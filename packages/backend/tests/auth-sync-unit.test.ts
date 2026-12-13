@@ -895,7 +895,17 @@ test('Google Drive client passes AbortSignal.timeout (default 10s) to every fetc
           reject(signal.reason);
           return;
         }
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        // Keep the event loop ref'd like an open TCP socket until AbortSignal fires
+        // (AbortSignal.timeout uses an unref'd timer on Node 22.x).
+        const keepAlive = setTimeout(() => {}, 60_000);
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(keepAlive);
+            reject(signal.reason);
+          },
+          { once: true },
+        );
       });
     };
   };
