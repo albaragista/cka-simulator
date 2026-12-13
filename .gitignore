@@ -10,3 +10,4 @@ data/
 lab-workspace/
 test-results/
 playwright-report/
+.turbo/
