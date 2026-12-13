@@ -5,6 +5,7 @@
   "type": "module",
   "description": "CKA Simulator — local practice environment for the Certified Kubernetes Administrator exam",
   "license": "MIT",
+  "packageManager": "npm@11.18.0",
   "workspaces": [
     "packages/*",
     "apps/*"
@@ -24,6 +25,7 @@
   "devDependencies": {
     "@playwright/test": "^1.65.2",
     "@types/node": "^22.10.2",
+    "turbo": "^2.11.14",
     "typescript": "^5.7.2"
   },
   "allowScripts": {
