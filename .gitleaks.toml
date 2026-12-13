@@ -1,0 +1,13 @@
+title = "CKA Simulator Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allowlist official Kubernetes CKA study documentation Secret/EncryptionConfiguration example values in knowledgeV2Content.json"
+regexes = [
+  '''^c3VwZXJzZWNyZXQ=$''',
+  '''^y0xTt\+U6xgRdNxe4nDYYsij0GgRDoUYC\+wAwOKeNfPs=$''',
+  '''^MWYyZDFiMmU2N2Rm$''',
+  '''^CalksdIkeBGmxcv23kjsdlkjr==$'''
+]

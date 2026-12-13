@@ -1,0 +1,36 @@
+{
+  "name": "cka-simulator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "CKA Simulator — local practice environment for the Certified Kubernetes Administrator exam",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "import": "node --experimental-strip-types packages/content/src/importer/cli.ts",
+    "test": "node --experimental-strip-types --test \"packages/*/tests/*.test.ts\" \"apps/*/tests/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit && npm run typecheck -w @cka/web",
+    "build": "npm run build -w @cka/web",
+    "dev": "node --experimental-strip-types packages/backend/src/cli.ts serve & npm run dev -w @cka/web",
+    "serve": "node --experimental-strip-types packages/backend/src/cli.ts serve",
+    "web:dev": "npm run dev -w @cka/web"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  },
+  "allowScripts": {
+    "node-pty@1.1.0": true
+  },
+  "dependencies": {
+    "node-pty": "^1.1.0",
+    "yaml": "^2.9.1"
+  }
+}

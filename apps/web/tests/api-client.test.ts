@@ -1,0 +1,125 @@
+/**
+ * API client: a 404 flagged as a backend restart is distinguishable from any
+ * other 404, so the exam screen can recover instead of ticking at 00:00:00.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  ApiRequestError,
+  getSession,
+  listSessions,
+  pauseSession,
+  resumeSession,
+  verifyTask,
+} from '../src/lib/api.ts';
+
+type FetchArgs = [string, RequestInit | undefined];
+
+function stubFetch(response: Response): { calls: FetchArgs[]; restore: () => void } {
+  const original = globalThis.fetch;
+  const calls: FetchArgs[] = [];
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    calls.push([url, init]);
+    return response;
+  }) as typeof fetch;
+  return { calls, restore: () => (globalThis.fetch = original) };
+}
+
+function jsonResponse(body: unknown, status: number, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
+}
+
+test('a restart-flagged 404 raises sessionsLost', async () => {
+  const stub = stubFetch(jsonResponse({ error: 'session not found' }, 404, { 'x-sessions-since-restart': '2026-01-01T00:00:00.000Z' }));
+  try {
+    await assert.rejects(getSession('gone'), (error: unknown) => {
+      assert.ok(error instanceof ApiRequestError);
+      assert.equal(error.status, 404);
+      assert.equal(error.sessionsLost, true);
+      return true;
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('a plain 404 leaves sessionsLost off', async () => {
+  const stub = stubFetch(jsonResponse({ error: 'session not found' }, 404));
+  try {
+    await assert.rejects(getSession('gone'), (error: unknown) => {
+      assert.equal((error as ApiRequestError).sessionsLost, false);
+      return true;
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('a successful read returns the payload', async () => {
+  const stub = stubFetch(jsonResponse({ id: 's1', cluster: 'c', context: 'x', createdAt: '', exam: null }, 200));
+  try {
+    const session = await getSession('s1');
+    assert.equal(session.id, 's1');
+    assert.equal(stub.calls[0]![0], '/api/sessions/s1');
+  } finally {
+    stub.restore();
+  }
+});
+
+test('verifyTask posts a mock-question target and returns the verdict', async () => {
+  const verdict = { index: 1, title: 't', passed: true, command: 'c', observed: 'o', expected: 'e' };
+  const stub = stubFetch(jsonResponse(verdict, 200));
+  try {
+    const result = await verifyTask('abc', { questionNumber: 2, index: 1 });
+
+    assert.equal(stub.calls[0]![0], '/api/sessions/abc/verify-task');
+    assert.equal(stub.calls[0]![1]!.method, 'POST');
+    assert.equal(stub.calls[0]![1]!.body, JSON.stringify({ questionNumber: 2, index: 1 }));
+    assert.deepEqual(result, verdict);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('verifyTask posts a lab exercise target to the same path', async () => {
+  const stub = stubFetch(jsonResponse({ index: 0, title: 't', passed: false, command: 'c', observed: 'o', expected: 'e' }, 200));
+  try {
+    await verifyTask('abc', { exerciseNumber: 5, index: 0 });
+
+    assert.equal(stub.calls[0]![0], '/api/sessions/abc/verify-task');
+    assert.equal(stub.calls[0]![1]!.method, 'POST');
+    assert.equal(stub.calls[0]![1]!.body, JSON.stringify({ exerciseNumber: 5, index: 0 }));
+  } finally {
+    stub.restore();
+  }
+});
+
+test('listSessions, pauseSession and resumeSession hit canonical /api/sessions routes', async () => {
+  const listStub = stubFetch(jsonResponse({ sessions: [] }, 200));
+  try {
+    await listSessions({ kind: 'exercise', status: ['running', 'paused'] });
+    assert.equal(listStub.calls[0]![0], '/api/sessions?kind=exercise&status=running%2Cpaused');
+  } finally {
+    listStub.restore();
+  }
+
+  const pauseStub = stubFetch(jsonResponse({ id: 's1', cluster: 'cka-s1', context: 'kind-cka-s1', createdAt: '', exam: null, prep: null, exerciseNumber: 1, status: 'paused' }, 200));
+  try {
+    await pauseSession('s1');
+    assert.equal(pauseStub.calls[0]![0], '/api/sessions/s1/pause');
+    assert.equal(pauseStub.calls[0]![1]!.method, 'POST');
+  } finally {
+    pauseStub.restore();
+  }
+
+  const resumeStub = stubFetch(jsonResponse({ id: 's1', cluster: 'cka-s1', context: 'kind-cka-s1', createdAt: '', exam: null, prep: null, exerciseNumber: 1, status: 'running' }, 200));
+  try {
+    await resumeSession('s1');
+    assert.equal(resumeStub.calls[0]![0], '/api/sessions/s1/resume');
+    assert.equal(resumeStub.calls[0]![1]!.method, 'POST');
+  } finally {
+    resumeStub.restore();
+  }
+});

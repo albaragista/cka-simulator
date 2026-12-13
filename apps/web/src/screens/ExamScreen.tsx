@@ -1,0 +1,936 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+import { TopBar, type Mode } from '../components/TopBar.tsx';
+import { SessionTabs } from '../components/SessionTabs.tsx';
+import { QuestionPanel } from '../components/QuestionPanel.tsx';
+import { ExercisePanel, EMPTY_LAB_TASK_STATE, type LabTaskState } from '../components/ExercisePanel.tsx';
+import { TerminalPane } from '../components/TerminalPane.tsx';
+import { Navigator } from '../components/Navigator.tsx';
+import { useCountdown } from '../hooks/useCountdown.ts';
+import {
+  getKnowledgeRead,
+  getSession,
+  getSubmittedExam,
+  listExercises,
+  listSessions,
+  resumeSession,
+  revealAnswer,
+  setKnowledgeRead,
+  submitExam,
+  updateSessionExercise,
+  verifyTask,
+  type ApiRequestError,
+  type SubmitExamResult,
+} from '../lib/api.ts';
+import { KnowledgeArticleCard } from '../components/KnowledgeArticleCard.tsx';
+import { MarkdownReader } from '../components/MarkdownReader.tsx';
+import { getKnowledgeForLab } from '../lib/knowledgeBase.ts';
+import { deadlineAfterSubmit, deadlineFrom, isRevealed, isSubmitted, nextRevealPhase, nextSubmitPhase, revealedCount, submitButton, submitToast, type RevealPhase, type SubmitPhase } from '../lib/examState.ts';
+import { formatDuration, pauseRemaining, resumeDeadline } from '../lib/timer.ts';
+import { PauseOverlay } from '../components/PauseOverlay.tsx';
+import type { ExerciseSummary, HistoryEntry, MockExamDetail, MockQuestion, QuestionResultWire, SessionSummaryWire, SessionView, SubmitReason, TaskSystemState, TaskVerifyResultWire } from '../lib/types.ts';
+import { allPassed, nextUnlockedIndex, rowStates } from '../lib/taskChecklist.ts';
+import { passingExerciseNumbers } from '../lib/history.ts';
+
+const RESYNC_MS = 30_000;
+const CONFIRM_MS = 4_000;
+/** Re-render at least this often so the clock never waits on the server resync. */
+const MIN_TICK_MS = 500;
+
+interface ExamScreenProps {
+  session: SessionView;
+  /** Null for a lab-only practice session opened from the sequence. */
+  exam: MockExamDetail | null;
+  onExit: () => void;
+  /** Pause the lab session server-side (keep cluster alive) and return to Practice. */
+  onPauseSession?: () => void;
+  pausingSession?: boolean;
+  /** Called after a successful submit or lab grade so history refreshes. */
+  onGraded: () => void;
+  /** Attempt history, so exercise completion reflects persisted passing grades. */
+  history: HistoryEntry[];
+  /** Switch to another active or paused session from the tab strip. */
+  onSwitchSession?: (session: SessionView) => void;
+}
+
+/** Verification state for one question or one lab: server verdicts + self notes. */
+interface TaskVerifyStore {
+  results: Record<number, TaskVerifyResultWire>;
+  system: Record<number, TaskSystemState>;
+  selfChecked: Set<number>;
+}
+
+const EMPTY_STORE: TaskVerifyStore = { results: {}, system: {}, selfChecked: new Set() };
+
+/** Which checklist the action targets: a mock question or a practice lab. */
+type VerifyTarget = { kind: 'question'; number: number } | { kind: 'lab'; number: number };
+
+export function ExamScreen({
+  session,
+  exam,
+  onExit,
+  onPauseSession,
+  pausingSession = false,
+  onGraded,
+  history,
+  onSwitchSession,
+}: ExamScreenProps) {
+  const isLabOnly = exam === null;
+  const questions = exam?.questions ?? [];
+  const first = questions[0]?.number ?? 1;
+  const total = questions.length;
+
+  // A lab-only session opens straight into exercise mode; an exam opens on exam mode.
+  const [mode, setMode] = useState<Mode>(isLabOnly ? 'exercise' : 'exam');
+  const [current, setCurrent] = useState(first);
+  const [answered, setAnswered] = useState<Set<number>>(() => new Set());
+  const [flagged, setFlagged] = useState<Set<number>>(() => new Set());
+  const [visited, setVisited] = useState<Set<number>>(() => new Set([first]));
+
+  // The deadline must come from the attempt the server just created. Seeding
+  // it from `session.exam` alone froze the clock at 00:00:00 whenever that
+  // payload arrived without timing (the create response used to send `exam:null`).
+  // A lab-only session has no exam clock.
+  const [deadlineAt, setDeadlineAt] = useState<number | null>(() => deadlineFrom(session.exam, Date.now()));
+  const [phase, setPhase] = useState<SubmitPhase>(isSubmitted(session.exam) ? 'submitted' : 'idle');
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  // The full weighted result (score/pass/per-question + suggestions). Comes
+  // straight from the submit response, or re-fetched after a reload so a
+  // submitted attempt still shows its review without re-grading twice.
+  const [result, setResult] = useState<SubmitExamResult | null>(null);
+
+  const [revealPhases, setRevealPhases] = useState<Record<number, RevealPhase>>({});
+  // Seeded from the session payload so a reload keeps the answers already revealed.
+  const [revealedNumbers, setRevealedNumbers] = useState<Set<number>>(
+    () => new Set(session.exam?.revealedQuestions ?? []),
+  );
+  const [revealError, setRevealError] = useState<string | null>(null);
+  // Solutions are not part of the exam payload; they arrive only from the reveal
+  // endpoint, so keep what it returned for the rest of the attempt.
+  const [revealedSolutions, setRevealedSolutions] = useState<Record<number, NonNullable<MockQuestion['solution']>>>({});
+
+  // Live per-task verification, keyed by question number and by lab number.
+  // The server verdicts are authoritative (they gate unlocking and completion);
+  // the self-check ticks are the learner's own journey notes and never gate.
+  const [questionTask, setQuestionTask] = useState<Record<number, TaskVerifyStore>>({});
+  const [labTask, setLabTask] = useState<Record<number, TaskVerifyStore>>({});
+
+  const questionTaskRef = useRef(questionTask);
+  questionTaskRef.current = questionTask;
+  const labTaskRef = useRef(labTask);
+  labTaskRef.current = labTask;
+
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
+
+  const allDone = answered.size === total;
+  const submitted = phase === 'submitted';
+
+  // Even with a correct deadline the screen only re-renders when the set state
+  // changes; this watermark makes the clock tick by itself.
+  const [, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (submitted || deadlineAt === null) return;
+    const timer = window.setInterval(() => setNow(Date.now()), MIN_TICK_MS);
+    return () => window.clearInterval(timer);
+  }, [submitted, deadlineAt]);
+
+  const doSubmit = useCallback(
+    async (reason: SubmitReason) => {
+      if (phaseRef.current === 'submitted' || phaseRef.current === 'submitting') return;
+      phaseRef.current = 'submitting';
+      setPhase('submitting'); // guards the auto-submit/manual race
+      try {
+        // The backend grades every question and returns the full weighted
+        // breakdown; render results straight from this response (no re-grade).
+        const outcome = await submitExam(session.id, reason);
+        setDeadlineAt(deadlineAfterSubmit(outcome.exam));
+        setSubmittedState();
+        setSubmitError(null);
+        setResult(outcome);
+        onGraded();
+      } catch (error) {
+        phaseRef.current = 'idle';
+        setPhase('idle');
+        setSubmitError((error as Error).message);
+      }
+    },
+    [session.id, onGraded],
+  );
+
+  function setSubmittedState() {
+    phaseRef.current = 'submitted';
+    setPhase('submitted');
+  }
+
+  const remainingMs = useCountdown(deadlineAt, () => {
+    // A paused session must not auto-submit even if the underlying (still
+    // ticking) deadline lapses while paused — the frozen clock is what the
+    // learner sees, and resume will re-anchor it.
+    if (pausedRef.current) return;
+    void doSubmit('timeout');
+  });
+
+  // Pause is a client-only freeze of the practice clock (lab-only exercise
+  // sessions). While paused we stop charging time: the frozen remaining is
+  // captured at the pause instant, the expiry auto-submit is suppressed, and
+  // the server resync is not allowed to re-anchor the deadline. Resume
+  // re-anchors a fresh deadline from the frozen value.
+  const [paused, setPaused] = useState(false);
+  const [pausedRemainingMs, setPausedRemainingMs] = useState(0);
+  const pausedRef = useRef(false);
+  pausedRef.current = paused;
+
+  // A lab-only practice session has no exam clock (`deadlineAt === null`, the
+  // TopBar reads 00:00:00), so the gate must not require remaining > 0 — pause
+  // is still meaningful there as a freeze of the (absent) countdown plus the
+  // blurred overlay. Everything else still requires an active exercise attempt.
+  const canPause = isLabOnly && mode === 'exercise' && !submitted;
+
+  const togglePause = useCallback(() => {
+    if (pausedRef.current) {
+      // Resume: re-anchor the live deadline from the frozen remaining so the
+      // time spent paused is not deducted. A session that had no clock to begin
+      // with (lab-only) keeps `null` — resuming must not mint a fresh deadline
+      // out of a zero frozen value, which would instantly lapse and auto-submit.
+      setDeadlineAt(deadlineAt === null ? null : resumeDeadline(pausedRemainingMs, Date.now()));
+      pausedRef.current = false;
+      setPaused(false);
+      return;
+    }
+    if (!canPause) return;
+    // Capture the frozen remaining at the pause instant; `null` stays `null`
+    // (nothing to freeze) and resume preserves that.
+    setPausedRemainingMs(deadlineAt === null ? 0 : pauseRemaining(deadlineAt, Date.now()));
+    pausedRef.current = true;
+    setPaused(true);
+  }, [canPause, deadlineAt, pausedRemainingMs]);
+
+  // The displayed clock reads the frozen value while paused, otherwise the live
+  // countdown. Suppress the auto-submit while paused so holding the deadline at
+  // (or near) zero cannot fire a timeout submit.
+  const displayRemainingMs = paused ? pausedRemainingMs : remainingMs;
+
+  // If the attempt was already submitted before this screen mounted (a reload
+  // or a resync after a backend restart), fetch its graded review so the
+  // results are shown without re-grading each question separately.
+  useEffect(() => {
+    if (!submitted || result) return;
+    let active = true;
+    void getSubmittedExam(session.id)
+      .then((review) => {
+        if (active) setResult(review);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [submitted, result, session.id]);
+
+  // Re-align with the server clock periodically so tab throttling or clock skew
+  // cannot extend the attempt. A 404 after a backend restart means the attempt
+  // is gone; the held session state would otherwise tick at 00:00:00 forever.
+  const [lost, setLost] = useState(false);
+  useEffect(() => {
+    if (submitted || lost) return;
+    let active = true;
+    const probe = async () => {
+      try {
+        const fresh = await getSession(session.id);
+        if (!active) return;
+        if (!fresh.exam) return;
+        // While paused, keep the frozen clock: do not let the server re-anchor
+        // the deadline or a resync would silently un-pause the session.
+        if (!pausedRef.current) setDeadlineAt(deadlineFrom(fresh.exam, Date.now()));
+        if (fresh.exam.submitted && phaseRef.current !== 'submitted') setSubmittedState();
+      } catch (error) {
+        if (active && (error as ApiRequestError).sessionsLost) setLost(true);
+      }
+    };
+    void probe(); // immediately, so a restart is caught without waiting a resync
+    const timer = window.setInterval(probe, RESYNC_MS);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [session.id, submitted, lost]);
+
+  useEffect(() => {
+    if (phase !== 'confirming') return;
+    const timer = window.setTimeout(() => setPhase((prev) => (prev === 'confirming' ? 'idle' : prev)), CONFIRM_MS);
+    return () => window.clearTimeout(timer);
+  }, [phase]);
+
+  const handleManualSubmit = useCallback(() => {
+    const next = nextSubmitPhase(phaseRef.current, allDone);
+    if (next === 'submitting') {
+      void doSubmit('manual');
+      return;
+    }
+    phaseRef.current = next;
+    setPhase(next);
+  }, [allDone, doSubmit]);
+
+  const goTo = (number: number) => {
+    if (number < 1 || number > questions.length) return;
+    setCurrent(number);
+    setVisited((prev) => (prev.has(number) ? prev : new Set(prev).add(number)));
+  };
+
+  const question = questions.find((candidate) => candidate.number === current) ?? questions[0] ?? null;
+  const index = question ? questions.findIndex((candidate) => candidate.number === question.number) : 0;
+
+  const toggle = (setter: typeof setAnswered) => {
+    if (!question) return;
+    const number = question.number;
+    setter((prev) => {
+      const next = new Set(prev);
+      if (next.has(number)) next.delete(number);
+      else next.add(number);
+      return next;
+    });
+  };
+
+  const phaseFor = (n: number): RevealPhase => revealPhases[n] ?? 'idle';
+
+  const storeFor = (target: VerifyTarget): TaskVerifyStore =>
+    (target.kind === 'question' ? questionTaskRef.current[target.number] : labTaskRef.current[target.number]) ??
+    EMPTY_STORE;
+
+  const updateStore = (target: VerifyTarget, mutate: (store: TaskVerifyStore) => TaskVerifyStore) => {
+    if (target.kind === 'question') {
+      setQuestionTask((prev) => ({ ...prev, [target.number]: mutate(prev[target.number] ?? EMPTY_STORE) }));
+    } else {
+      setLabTask((prev) => ({ ...prev, [target.number]: mutate(prev[target.number] ?? EMPTY_STORE) }));
+    }
+  };
+
+  const callVerify = (target: VerifyTarget, index: number) =>
+    verifyTask(
+      session.id,
+      target.kind === 'question'
+        ? { questionNumber: target.number, index }
+        : { exerciseNumber: target.number, index },
+    );
+
+  // Precheck answers "is my task already correct?" without committing anything:
+  // it only refreshes the system indicator, so a locked row stays locked.
+  const handlePrecheck = async (target: VerifyTarget, index: number) => {
+    if (storeFor(target).system[index] === 'checking') return;
+    updateStore(target, (store) => ({ ...store, system: { ...store.system, [index]: 'checking' } }));
+    try {
+      const result = await callVerify(target, index);
+      updateStore(target, (store) => ({
+        ...store,
+        system: { ...store.system, [index]: result.passed ? 'correct' : 'incorrect' },
+      }));
+    } catch {
+      updateStore(target, (store) => ({ ...store, system: { ...store.system, [index]: 'incorrect' } }));
+    }
+  };
+
+  // Check task is the committing check: it records the verdict (unlocking the
+  // next row) and auto-completes a question once every row has passed.
+  const handleVerify = async (target: VerifyTarget, index: number, total: number) => {
+    const store = storeFor(target);
+    if (store.system[index] === 'checking') return;
+    if (nextUnlockedIndex(store.results, total) !== index) return;
+    updateStore(target, (prev) => ({ ...prev, system: { ...prev.system, [index]: 'checking' } }));
+    try {
+      const result = await callVerify(target, index);
+      const results = { ...store.results, [index]: result };
+      updateStore(target, (prev) => ({
+        ...prev,
+        results,
+        system: { ...prev.system, [index]: result.passed ? 'correct' : 'incorrect' },
+      }));
+      if (target.kind === 'question' && allPassed(results, total)) {
+        setAnswered((prev) => (prev.has(target.number) ? prev : new Set(prev).add(target.number)));
+      }
+    } catch {
+      updateStore(target, (prev) => ({ ...prev, system: { ...prev.system, [index]: 'incorrect' } }));
+    }
+  };
+
+  // The self-check tick is the learner's own note; it never gates or completes.
+  const handleSelfCheck = (target: VerifyTarget, index: number) => {
+    updateStore(target, (store) => {
+      const selfChecked = new Set(store.selfChecked);
+      if (selfChecked.has(index)) selfChecked.delete(index);
+      else selfChecked.add(index);
+      return { ...store, selfChecked };
+    });
+  };
+
+  // Reveal is a one-way gate: press opens the warning, confirm fetches the
+  // solution, and a revealed answer stays revealed for the rest of the attempt.
+  const handleRevealPress = () => {
+    if (!question) return;
+    const n = question.number;
+    setRevealError(null);
+    setRevealPhases((prev) => ({ ...prev, [n]: nextRevealPhase(prev[n] ?? 'idle', 'press') }));
+  };
+
+  const handleRevealCancel = () => {
+    if (!question) return;
+    const n = question.number;
+    setRevealPhases((prev) => ({ ...prev, [n]: nextRevealPhase(prev[n] ?? 'idle', 'cancel') }));
+  };
+
+  const handleRevealConfirm = async () => {
+    if (!question) return;
+    const n = question.number;
+    setRevealError(null);
+    setRevealPhases((prev) => ({ ...prev, [n]: 'revealing' }));
+    try {
+      const result = await revealAnswer(session.id, n);
+      if (result.solution) setRevealedSolutions((prev) => ({ ...prev, [n]: result.solution as NonNullable<MockQuestion['solution']> }));
+      setRevealedNumbers((prev) => new Set([...prev, ...(result.exam.revealedQuestions ?? [n])]));
+      setRevealPhases((prev) => ({ ...prev, [n]: nextRevealPhase('revealing', 'done') }));
+    } catch (error) {
+      setRevealError((error as Error).message);
+      setRevealPhases((prev) => ({ ...prev, [n]: 'warning' }));
+    }
+  };
+
+  // A reload brings revealedNumbers back but not the solution text, so re-fetch
+  // the solution for questions already revealed (the endpoint is idempotent).
+  useEffect(() => {
+    if (submitted) return;
+    for (const n of revealedNumbers) {
+      if (revealedSolutions[n]) continue;
+      void revealAnswer(session.id, n)
+        .then((result) => {
+          if (result.solution) {
+            setRevealedSolutions((prev) => ({ ...prev, [n]: result.solution as NonNullable<MockQuestion['solution']> }));
+          }
+        })
+        .catch(() => undefined);
+    }
+  }, [revealedNumbers, revealedSolutions, session.id, submitted]);
+
+  // Keyboard: j/k or arrows step, d marks done, f flags.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable || /^(INPUT|TEXTAREA)$/.test(target.tagName))) return;
+      if (mode !== 'exam') return;
+      switch (event.key) {
+        case 'j':
+        case 'ArrowDown':
+          event.preventDefault();
+          goTo(current + 1);
+          break;
+        case 'k':
+        case 'ArrowUp':
+          event.preventDefault();
+          goTo(current - 1);
+          break;
+        case 'd':
+          toggle(setAnswered);
+          break;
+        case 'f':
+          toggle(setFlagged);
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  // Exercise mode runs off the authored practice bundle, loaded once.
+  // Seed `lab` from `session.exerciseNumber` so starting or resuming Lab N opens Lab N directly.
+  const [exercises, setExercises] = useState<ExerciseSummary[]>([]);
+  const [lab, setLab] = useState<number | null>(() => session.exerciseNumber ?? null);
+  const [referenceOpen, setReferenceOpen] = useState(false);
+  const [knowledgeReadIds, setKnowledgeReadIds] = useState<Set<string>>(new Set());
+  const [docViewer, setDocViewer] = useState<{
+    label: string;
+    href: string;
+    content: string | null;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+
+  const openDoc = useCallback(async (label: string, href: string) => {
+    setDocViewer({ label, href, content: null, loading: true, error: null });
+    try {
+      const res = await fetch(href);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      setDocViewer({ label, href, content: text, loading: false, error: null });
+    } catch (err) {
+      setDocViewer({
+        label,
+        href,
+        content: null,
+        loading: false,
+        error: err instanceof Error ? err.message : 'Failed to load document',
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    getKnowledgeRead()
+      .then((res) => {
+        if (!cancelled) setKnowledgeReadIds(new Set(res.readIds));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const toggleKnowledgeRead = useCallback((id: string) => {
+    setKnowledgeReadIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      void setKnowledgeRead([...next]).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const activeKnowledge = useMemo(() => getKnowledgeForLab(lab), [lab]);
+
+  const isBlankCluster = !session.exam && session.exerciseNumber == null;
+
+  useEffect(() => {
+    if (!session.exam && !isBlankCluster && lab !== null && lab !== session.exerciseNumber) {
+      void updateSessionExercise(session.id, lab).catch(() => {});
+    }
+  }, [session.exam, isBlankCluster, lab, session.id, session.exerciseNumber]);
+  const loadExercises = useCallback(() => {
+    let active = true;
+    listExercises()
+      .then((list) => {
+        if (!active) return;
+        setExercises(list);
+        if (!isBlankCluster) {
+          setLab((prev) => {
+            if (prev !== null && list.some((ex) => ex.number === prev)) return prev;
+            return list[0]?.number ?? null;
+          });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [isBlankCluster]);
+  useEffect(loadExercises, [loadExercises]);
+
+  // The checklist for the lab on screen; the panel only needs its own rows.
+  const labStore = lab === null ? EMPTY_STORE : labTask[lab] ?? EMPTY_STORE;
+  const labTaskCount = lab === null ? 0 : exercises.find((item) => item.number === lab)?.taskChecks.length ?? 0;
+  const labTaskState: LabTaskState =
+    lab === null || labTaskCount === 0
+      ? EMPTY_LAB_TASK_STATE
+      : {
+          states: rowStates(labStore.results, labTaskCount),
+          system: labStore.system,
+          results: labStore.results,
+          selfChecked: labStore.selfChecked,
+        };
+
+  const questionStore = question ? questionTask[question.number] ?? EMPTY_STORE : EMPTY_STORE;
+  const questionTaskCount = question?.taskChecks.length ?? 0;
+
+  // Exercise completion is earned: a lab is done only once history holds a
+  // passing grade for it, so the ladder always mirrors persisted attempts.
+  const passedNumbers = useMemo(() => passingExerciseNumbers(history), [history]);
+
+  const toast = submitToast(phase, answered.size, total, submitError);
+  const button = submitButton(phase, allDone);
+
+  // Derive the review table from the single weighted result (each question's
+  // points were applied server-side and the total is their sum, not an average).
+  const questionResults: QuestionResultWire[] = result?.questionResults ?? [];
+  const passingScore = result?.passingScore ?? 66;
+  const examPercent = result?.score ?? 0;
+  const examPassed = result?.passed ?? false;
+  const revealView = { revealedQuestions: [...revealedNumbers] };
+  const revealedTotal = revealedCount(revealView);
+  // Active & paused sessions for the Chrome-style tab strip below TopBar.
+  const [activeSessions, setActiveSessions] = useState<SessionSummaryWire[]>([]);
+  const [switchingSessionId, setSwitchingSessionId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    listSessions()
+      .then((res) => {
+        if (!cancelled) setActiveSessions(res.sessions);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [session.id]);
+
+  const handleSelectSessionTab = useCallback(
+    async (target: SessionSummaryWire) => {
+      if (!onSwitchSession || target.id === session.id) return;
+      setSwitchingSessionId(target.id);
+      try {
+        const view =
+          target.status === 'paused'
+            ? await resumeSession(target.id)
+            : await getSession(target.id);
+        onSwitchSession(view);
+      } catch {
+        // Refresh the list in case the session disappeared.
+        listSessions()
+          .then((res) => setActiveSessions(res.sessions))
+          .catch(() => undefined);
+      } finally {
+        setSwitchingSessionId(null);
+      }
+    },
+    [onSwitchSession, session.id],
+  );
+
+  const exerciseTitles = useMemo(() => {
+    const map: Record<number, string> = {};
+    for (const ex of exercises) map[ex.number] = ex.title;
+    return map;
+  }, [exercises]);
+
+  // Which question's suggestion is expanded (SPEC 2: every graded question
+  // carries a suggestion the learner can open from the results table).
+  const [openSuggestion, setOpenSuggestion] = useState<number | null>(null);
+
+  return (
+    <div className="flex h-full flex-col bg-ink">
+      <TopBar
+        mode={mode}
+        onModeChange={setMode}
+        visibleModes={!exam && session.exerciseNumber == null ? [] : isLabOnly ? ['exercise'] : ['exam']}
+        remainingMs={displayRemainingMs}
+        cluster={session.cluster}
+        submitted={submitted}
+        // A lab-only session has no exam to submit; "End session" is its primary action.
+        submitLabel={isLabOnly ? '' : button.label}
+        submitDisabled={button.disabled}
+        showDoneDot={button.showDot}
+        allDone={allDone}
+        onSubmit={handleManualSubmit}
+        onEnd={isLabOnly ? () => void onExit() : undefined}
+        onPauseSession={onPauseSession}
+        pausingSession={pausingSession}
+        paused={paused}
+        onTogglePause={canPause || paused ? togglePause : undefined}
+      />
+
+      {onSwitchSession ? (
+        <SessionTabs
+          currentSessionId={session.id}
+          sessions={activeSessions}
+          exerciseTitles={exerciseTitles}
+          switchingId={switchingSessionId}
+          onSelect={(target) => void handleSelectSessionTab(target)}
+        />
+      ) : null}
+
+      {paused ? (
+        <PauseOverlay
+          remainingLabel={formatDuration(displayRemainingMs)}
+          onResume={togglePause}
+        />
+      ) : null}
+
+      {lost ? (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center gap-2 border-b border-time/30 bg-time/12 px-4 py-1.5 text-[12px] text-caution"
+        >
+          The backend restarted and no longer knows this attempt (the cluster is still up).
+          <button
+            type="button"
+            onClick={async () => {
+              setLost(false);
+              try {
+                const fresh = await getSession(session.id);
+                setDeadlineAt(deadlineFrom(fresh.exam, Date.now()));
+                if (fresh.exam && isSubmitted(fresh.exam)) setSubmittedState();
+              } catch (error) {
+                if ((error as ApiRequestError).sessionsLost) setLost(true);
+              }
+            }}
+            className="rounded border border-time/40 px-2 py-0.5 text-[11.5px] text-caution transition-colors hover:bg-time/10"
+          >
+            Recheck
+          </button>
+          <span className="text-caution/80">If it persists, end the session and start again.</span>
+        </div>
+      ) : null}
+
+      {toast ? (
+        <div
+          role="status"
+          className={`shrink-0 border-b px-4 py-1.5 text-[12px] ${
+            toast.tone === 'error'
+              ? 'border-critical/30 bg-critical/12 text-critical'
+              : toast.tone === 'warning'
+                ? 'border-time/30 bg-time/12 text-caution'
+                : 'border-ink-line bg-ink-2 text-inv-muted'
+          }`}
+        >
+          {toast.text}
+        </div>
+      ) : null}
+
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row animate-fade">
+        {!exam && session.exerciseNumber == null ? (
+          <TerminalPane sessionId={session.id} cluster={session.cluster} onBackHome={onExit} />
+        ) : (
+          <>
+            {mode === 'exercise' ? (
+          <ExercisePanel
+            exercises={exercises}
+            currentNumber={lab}
+            sessionId={session.id}
+            onSelect={setLab}
+            onRetry={loadExercises}
+            onGraded={onGraded}
+            planPath={session.planPath ?? null}
+            onLabPassed={(passedLab) => {
+              const plan = session.planPath;
+              if (!plan || plan.length === 0) return;
+              const nextPassed = new Set(passedNumbers);
+              nextPassed.add(passedLab);
+              const idx = plan.indexOf(passedLab);
+              const after = idx >= 0 ? plan.slice(idx + 1).find((n) => !nextPassed.has(n)) : undefined;
+              const nextLab = after ?? plan.find((n) => n !== passedLab && !nextPassed.has(n));
+              if (nextLab !== undefined) {
+                setLab(nextLab);
+              }
+            }}
+            passedNumbers={passedNumbers}
+            taskState={labTaskState}
+            onPrecheck={(index) => {
+              if (lab !== null) void handlePrecheck({ kind: 'lab', number: lab }, index);
+            }}
+            onVerify={(index) => {
+              if (lab !== null) void handleVerify({ kind: 'lab', number: lab }, index, labTaskCount);
+            }}
+            onSelfCheck={(index) => {
+              if (lab !== null) handleSelfCheck({ kind: 'lab', number: lab }, index);
+            }}
+            referenceOpen={referenceOpen}
+            onToggleReference={() => {
+              setDocViewer(null);
+              setReferenceOpen((v) => !v);
+            }}
+            onOpenDoc={(label, href) => void openDoc(label, href)}
+          />
+        ) : (
+          <QuestionPanel
+            question={question}
+            index={index}
+            total={questions.length}
+            answered={question ? answered.has(question.number) : false}
+            flagged={question ? flagged.has(question.number) : false}
+            revealed={submitted || (question ? revealedNumbers.has(question.number) : false)}
+            revealedSolution={question ? revealedSolutions[question.number] ?? question.solution ?? null : null}
+            revealPhase={question ? phaseFor(question.number) : 'idle'}
+            submitted={submitted}
+            onRevealPress={handleRevealPress}
+            onRevealConfirm={handleRevealConfirm}
+            onRevealCancel={handleRevealCancel}
+            revealError={revealError}
+            canGoPrev={index > 0}
+            canGoNext={index >= 0 && index < questions.length - 1}
+            onPrev={() => goTo(current - 1)}
+            onNext={() => goTo(current + 1)}
+            onToggleAnswered={() => toggle(setAnswered)}
+            onToggleFlag={() => toggle(setFlagged)}
+            taskStates={rowStates(questionStore.results, questionTaskCount)}
+            taskSystem={questionStore.system}
+            taskResults={questionStore.results}
+            taskSelfChecked={questionStore.selfChecked}
+            onPrecheck={(taskIndex) => {
+              if (question) void handlePrecheck({ kind: 'question', number: question.number }, taskIndex);
+            }}
+            onVerify={(taskIndex) => {
+              if (question) void handleVerify({ kind: 'question', number: question.number }, taskIndex, questionTaskCount);
+            }}
+            onSelfCheck={(taskIndex) => {
+              if (question) handleSelfCheck({ kind: 'question', number: question.number }, taskIndex);
+            }}
+          />
+        )}
+
+        <TerminalPane sessionId={session.id} cluster={session.cluster} onBackHome={onExit} />
+
+        <Navigator
+          total={questions.length}
+          current={current}
+          answered={answered}
+          flagged={flagged}
+          visited={visited}
+          allDone={allDone}
+          onSelect={goTo}
+        />
+
+        {mode === 'exercise' && (docViewer || (referenceOpen && activeKnowledge)) ? (
+          <aside
+            aria-label={docViewer ? docViewer.label : 'Lab Knowledge Reference'}
+            data-testid="lab-reference-panel"
+            className="flex w-full max-w-[460px] shrink-0 flex-col border-l border-ink-line bg-ink text-inv"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-ink-line px-4 py-2.5">
+              <span className="truncate text-xs font-semibold uppercase tracking-wider text-inv-muted">
+                {docViewer ? docViewer.label : 'Knowledge Reference'}
+              </span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {docViewer && activeKnowledge ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDocViewer(null);
+                      setReferenceOpen(true);
+                    }}
+                    className="rounded px-2 py-0.5 text-xs font-medium text-green transition-colors hover:bg-white/10"
+                  >
+                    Lab Ref
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  data-testid="lab-reference-close"
+                  onClick={() => {
+                    setDocViewer(null);
+                    setReferenceOpen(false);
+                  }}
+                  aria-label="Close reference panel"
+                  className="rounded px-2 py-0.5 text-xs font-medium text-inv-muted transition-colors hover:bg-white/10 hover:text-inv"
+                >
+                  ✕ Close
+                </button>
+              </div>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto p-4">
+              {docViewer ? (
+                docViewer.loading ? (
+                  <p className="font-mono text-xs text-inv-muted">Loading {docViewer.label}…</p>
+                ) : docViewer.error ? (
+                  <p className="font-mono text-xs text-critical">Failed to load: {docViewer.error}</p>
+                ) : docViewer.content !== null ? (
+                  /\.md($|[?#])/i.test(docViewer.href) ? (
+                    <MarkdownReader markdown={docViewer.content} />
+                  ) : (
+                    <pre className="whitespace-pre-wrap font-mono text-xs text-inv">{docViewer.content}</pre>
+                  )
+                ) : null
+              ) : activeKnowledge ? (
+                <KnowledgeArticleCard
+                  entry={activeKnowledge}
+                  read={knowledgeReadIds.has(activeKnowledge.id)}
+                  onToggleRead={toggleKnowledgeRead}
+                  compact
+                />
+              ) : null}
+            </div>
+          </aside>
+        ) : null}
+          </>
+        )}
+      </div>
+
+      {submitted ? (
+        <div className="shrink-0 border-t border-ink-line bg-ink-2 px-4 py-2 flex flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-4 text-[12px] text-inv-muted">
+            <span>
+              Exam submitted. {result ? `${questionResults.filter((q) => q.passed).length}/${questionResults.length} questions fully passed, ` : ''}
+              {revealedTotal} revealed.
+            </span>
+            {result ? (
+              <span className="font-mono text-inv">
+                Score: {examPercent}%{examPassed ? ' · PASS' : ' · below passing'} (pass ≥ {passingScore}%)
+              </span>
+            ) : (
+              <span className="font-mono text-inv-muted">Scoring…</span>
+            )}
+            <button
+              type="button"
+              onClick={onExit}
+              className="rounded border border-ink-line px-2 py-0.5 text-[11.5px] text-inv transition-colors hover:bg-white/5"
+            >
+              End session
+            </button>
+          </div>
+          <div className="overflow-x-auto rounded border border-ink-line/50 bg-ink/20 text-[11px]">
+            <table className="w-full border-collapse text-left">
+              <thead className="bg-ink/10">
+                <tr>
+                  <th className="border border-ink-line/50 px-2 py-1">Q</th>
+                  <th className="border border-ink-line/50 px-2 py-1">Score</th>
+                  <th className="border border-ink-line/50 px-2 py-1">Points</th>
+                  <th className="border border-ink-line/50 px-2 py-1">Status</th>
+                  <th className="border border-ink-line/50 px-2 py-1">Revealed</th>
+                  <th className="border border-ink-line/50 px-2 py-1 text-right">Suggestion</th>
+                </tr>
+              </thead>
+              <tbody>
+                {questions.map((q) => {
+                  const graded = questionResults.find((item) => item.questionNumber === q.number);
+                  const open = openSuggestion === q.number;
+                  return (
+                    [
+                      <tr key={q.number}>
+                        <td className="border border-ink-line/50 px-2 py-1 font-mono">{q.number}</td>
+                        <td className="border border-ink-line/50 px-2 py-1">{graded ? `${graded.score}%` : '—'}</td>
+                        <td className="border border-ink-line/50 px-2 py-1">
+                          {graded ? `${graded.awarded}/${graded.points}` : '—'}
+                        </td>
+                        <td className="border border-ink-line/50 px-2 py-1 text-[10px]">
+                          {graded ? (graded.passed ? 'Passed' : 'Failed') : '—'}
+                        </td>
+                        <td className="border border-ink-line/50 px-2 py-1 text-[10px]">
+                          {isRevealed(revealView, q.number) ? <span className="text-caution">Revealed</span> : ''}
+                        </td>
+                        <td className="border border-ink-line/50 px-2 py-1 text-right">
+                          {graded ? (
+                            <button
+                              type="button"
+                              onClick={() => setOpenSuggestion(open ? null : q.number)}
+                              aria-expanded={open}
+                              className="text-[11px] text-inv-muted transition-colors hover:text-inv"
+                            >
+                              {open ? 'Hide ▲' : 'Why? ▼'}
+                            </button>
+                          ) : null}
+                        </td>
+                      </tr>,
+                      open && graded ? (
+                        <tr key={`${q.number}-why`} className="bg-ink/20">
+                          <td colSpan={6} className="border border-ink-line/50 px-2 py-2 text-[11.5px] leading-5 text-caution">
+                            {graded.suggestion}
+                          </td>
+                        </tr>
+                      ) : null,
+                    ] as React.ReactNode[]
+                  );
+                })}
+                <tr className="bg-ink/10 font-bold">
+                  <td className="border border-ink-line/50 px-2 py-1">Total</td>
+                  <td className="border border-ink-line/50 px-2 py-1">{result ? `${examPercent}%` : '—'}</td>
+                  <td className="border border-ink-line/50 px-2 py-1">
+                    {result ? `${examPercent}/100` : '—'}
+                  </td>
+                  <td className="border border-ink-line/50 px-2 py-1 text-[10px]">
+                    {result ? (examPassed ? 'PASS' : 'FAIL') : '—'}
+                  </td>
+                  <td className="border border-ink-line/50 px-2 py-1" />
+                  <td className="border border-ink-line/50 px-2 py-1" />
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
