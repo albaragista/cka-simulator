@@ -3,15 +3,11 @@ title = "CKA Simulator Gitleaks Configuration"
 [extend]
 useDefault = true
 
-[[allowlists]]
+[allowlist]
 description = "Allowlist official Kubernetes CKA study documentation Secret/EncryptionConfiguration example values in knowledgeV2Content.json"
-condition = "AND"
-paths = [
-  '''^apps/web/src/lib/knowledgeV2Content\.json$'''
-]
 regexes = [
-  '''c3VwZXJzZWNyZXQ=''',
-  '''y0xTt\+U6xgRdNxe4nDYYsij0GgRDoUYC\+wAwOKeNfPs=''',
-  '''MWYyZDFiMmU2N2Rm''',
-  '''CalksdIkeBGmxcv23kjsdlkjr=='''
+  '''^c3VwZXJzZWNyZXQ=$''',
+  '''^y0xTt\+U6xgRdNxe4nDYYsij0GgRDoUYC\+wAwOKeNfPs=$''',
+  '''^MWYyZDFiMmU2N2Rm$''',
+  '''^CalksdIkeBGmxcv23kjsdlkjr==$'''
 ]
