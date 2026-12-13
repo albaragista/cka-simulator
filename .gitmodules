@@ -1,0 +1,3 @@
+[submodule "vendor/CKA-Certified-Kubernetes-Administrator"]
+	path = vendor/CKA-Certified-Kubernetes-Administrator
+	url = https://github.com/theplatformlab/CKA-Certified-Kubernetes-Administrator

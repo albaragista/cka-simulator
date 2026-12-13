@@ -1,0 +1,3439 @@
+[
+  {
+    "id": "sec-1",
+    "title": "Section 1: Introduction",
+    "items": [
+      {
+        "id": "sec-1-item-1",
+        "title": "1. Course Introduction",
+        "completed": true,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Introduction",
+          "title": "Course Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Introduction/Course-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-1-item-2",
+        "title": "2. Certification",
+        "completed": true,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Introduction",
+          "title": "Certification",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Introduction/Certification/page"
+        }
+      },
+      {
+        "id": "sec-1-item-3",
+        "title": "3. Course Release Notes",
+        "completed": true,
+        "duration": "2min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-1-item-4",
+        "title": "4. The Kubernetes Trilogy",
+        "completed": true,
+        "duration": "5min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-1-item-5",
+        "title": "5. Notes available at KodeKloud Notes",
+        "completed": true,
+        "duration": "1min",
+        "kodekloud": null
+      }
+    ]
+  },
+  {
+    "id": "sec-2",
+    "title": "Section 2: Core Concepts",
+    "items": [
+      {
+        "id": "sec-2-item-1",
+        "title": "6. Core Concepts - Section Introduction",
+        "completed": true,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Core Concepts Section Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Core-Concepts-Section-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-2-item-2",
+        "title": "7. Cluster Architecture",
+        "completed": true,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Cluster Architecture",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Cluster-Architecture/page"
+        }
+      },
+      {
+        "id": "sec-2-item-3",
+        "title": "8. Docker-vs-ContainerD",
+        "completed": true,
+        "duration": "13min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Docker vs ContainerD",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Docker-vs-ContainerD/page"
+        }
+      },
+      {
+        "id": "sec-2-item-4",
+        "title": "9. A note on Docker deprecation",
+        "completed": true,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "A Note on Docker Deprecation",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/A-Note-on-Docker-Deprecation/page"
+        }
+      },
+      {
+        "id": "sec-2-item-5",
+        "title": "10. ETCD For Beginners",
+        "completed": true,
+        "duration": "7min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "etcd for Beginners",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/etcd-for-Beginners/page"
+        }
+      },
+      {
+        "id": "sec-2-item-6",
+        "title": "11. ETCD in Kubernetes",
+        "completed": true,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "etcd in Kubernetes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/etcd-in-Kubernetes/page"
+        }
+      },
+      {
+        "id": "sec-2-item-7",
+        "title": "12. ETCD - Commands (Optional)",
+        "completed": true,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-2-item-8",
+        "title": "13. Kube-API Server",
+        "completed": true,
+        "duration": "5min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Kube API Server",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Kube-API-Server/page"
+        }
+      },
+      {
+        "id": "sec-2-item-9",
+        "title": "14. Kube Controller Manager",
+        "completed": true,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Kube Controller Manager",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Kube-Controller-Manager/page"
+        }
+      },
+      {
+        "id": "sec-2-item-10",
+        "title": "15. Kube Scheduler",
+        "completed": true,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Kube Scheduler",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Kube-Scheduler/page"
+        }
+      },
+      {
+        "id": "sec-2-item-11",
+        "title": "16. Kubelet",
+        "completed": true,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Kubelet",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Kubelet/page"
+        }
+      },
+      {
+        "id": "sec-2-item-12",
+        "title": "17. Kube Proxy",
+        "completed": true,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Kube Proxy",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Kube-Proxy/page"
+        }
+      },
+      {
+        "id": "sec-2-item-13",
+        "title": "18. Pods",
+        "completed": true,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Pods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Pods/page"
+        }
+      },
+      {
+        "id": "sec-2-item-14",
+        "title": "19. Pods with YAML",
+        "completed": true,
+        "duration": "7min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Pods With YAML",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Pods-With-YAML/page"
+        }
+      },
+      {
+        "id": "sec-2-item-15",
+        "title": "20. Demo - Pods with YAML",
+        "completed": true,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Demo Pods With YAML",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Demo-Pods-With-YAML/page"
+        }
+      },
+      {
+        "id": "sec-2-item-16",
+        "title": "21. Practice Test Introduction",
+        "completed": true,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Practice Test Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Practice-Test-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-2-item-17",
+        "title": "22. Demo: Accessing Labs",
+        "completed": true,
+        "duration": "2min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-2-item-18",
+        "title": "23. Course setup - accessing the labs",
+        "completed": true,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-2-item-19",
+        "title": "24. Lab - Pods",
+        "completed": true,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Pods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Pods/page"
+        }
+      },
+      {
+        "id": "sec-2-item-20",
+        "title": "25. Lab Solution - Pods (optional)",
+        "completed": true,
+        "duration": "16min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Lab Solution Pods optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Lab-Solution-Pods-optional/page"
+        }
+      },
+      {
+        "id": "sec-2-item-21",
+        "title": "26. Recap - ReplicaSets",
+        "completed": true,
+        "duration": "16min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "ReplicaSets",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/ReplicaSets/page"
+        }
+      },
+      {
+        "id": "sec-2-item-22",
+        "title": "27. Lab - ReplicaSets",
+        "completed": true,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "ReplicaSets",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/ReplicaSets/page"
+        }
+      },
+      {
+        "id": "sec-2-item-23",
+        "title": "28. Lab Solution - ReplicaSets (optional)",
+        "completed": true,
+        "duration": "17min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Lab Solution ReplicaSets optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Lab-Solution-ReplicaSets-optional/page"
+        }
+      },
+      {
+        "id": "sec-2-item-24",
+        "title": "29. Deployments",
+        "completed": true,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Deployments",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Deployments/page"
+        }
+      },
+      {
+        "id": "sec-2-item-25",
+        "title": "30. Certification Tip!",
+        "completed": true,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Introduction",
+          "title": "Certification",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Introduction/Certification/page"
+        }
+      },
+      {
+        "id": "sec-2-item-26",
+        "title": "31. Lab - Deployments",
+        "completed": true,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Deployments",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Deployments/page"
+        }
+      },
+      {
+        "id": "sec-2-item-27",
+        "title": "32. Lab Solution - Deployments (optional)",
+        "completed": true,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Deployments",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Deployments/page"
+        }
+      },
+      {
+        "id": "sec-2-item-28",
+        "title": "33. Services",
+        "completed": true,
+        "duration": "14min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Services",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Services/page"
+        }
+      },
+      {
+        "id": "sec-2-item-29",
+        "title": "34. Services Cluster IP",
+        "completed": true,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Services Cluster IP",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Services-Cluster-IP/page"
+        }
+      },
+      {
+        "id": "sec-2-item-30",
+        "title": "35. Services - Loadbalancer",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Services Loadbalancer",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Services-Loadbalancer/page"
+        }
+      },
+      {
+        "id": "sec-2-item-31",
+        "title": "36. Lab- Services",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Services",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Services/page"
+        }
+      },
+      {
+        "id": "sec-2-item-32",
+        "title": "37. Lab Solution - Services (optional)",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Lab Solution Services optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Lab-Solution-Services-optional/page"
+        }
+      },
+      {
+        "id": "sec-2-item-33",
+        "title": "38. Namespaces",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Namespaces",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Namespaces/page"
+        }
+      },
+      {
+        "id": "sec-2-item-34",
+        "title": "39. Lab - Namespaces",
+        "completed": true,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Namespaces",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Namespaces/page"
+        }
+      },
+      {
+        "id": "sec-2-item-35",
+        "title": "40. Lab Solution - Namespaces (optional)",
+        "completed": false,
+        "duration": "7min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Namespaces",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Namespaces/page"
+        }
+      },
+      {
+        "id": "sec-2-item-36",
+        "title": "41. Imperative vs Declarative",
+        "completed": false,
+        "duration": "13min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Imperative vs Declarative",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Imperative-vs-Declarative/page"
+        }
+      },
+      {
+        "id": "sec-2-item-37",
+        "title": "42. Certification Tips - Imperative Commands with Kubectl",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Introduction",
+          "title": "Certification",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Introduction/Certification/page"
+        }
+      },
+      {
+        "id": "sec-2-item-38",
+        "title": "43. Kubectl Explain Command",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Kubectl Explain Command",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Kubectl-Explain-Command/page"
+        }
+      },
+      {
+        "id": "sec-2-item-39",
+        "title": "44. Lab - Imperative Commands",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-2-item-40",
+        "title": "45. Lab Solution - Imperative Commands (optional)",
+        "completed": false,
+        "duration": "19min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Lab Solution Imperative Commands optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Lab-Solution-Imperative-Commands-optional/page"
+        }
+      },
+      {
+        "id": "sec-2-item-41",
+        "title": "46. Kubectl Apply Command",
+        "completed": false,
+        "duration": "5min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Kubectl Apply Command",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Kubectl-Apply-Command/page"
+        }
+      },
+      {
+        "id": "sec-2-item-42",
+        "title": "47. Here's some inspiration to keep going",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-2-item-43",
+        "title": "48. A Quick Reminder",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "A Quick Reminder",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/A-Quick-Reminder/page"
+        }
+      },
+      {
+        "id": "sec-2-item-44",
+        "title": "49. Reference Notes for lectures and labs",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      }
+    ]
+  },
+  {
+    "id": "sec-3",
+    "title": "Section 3: Scheduling",
+    "items": [
+      {
+        "id": "sec-3-item-1",
+        "title": "50. Scheduling - Section Introduction",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Scheduling Section Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Scheduling-Section-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-3-item-2",
+        "title": "51. Manual Scheduling",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Manual Scheduling",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Manual-Scheduling/page"
+        }
+      },
+      {
+        "id": "sec-3-item-3",
+        "title": "52. Lab- Manual Scheduling",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Manual Scheduling",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Manual-Scheduling/page"
+        }
+      },
+      {
+        "id": "sec-3-item-4",
+        "title": "53. Lab Solution -  Manual Scheduling (optional)",
+        "completed": false,
+        "duration": "7min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Lab Solution Manual Scheduling optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Lab-Solution-Manual-Scheduling-optional/page"
+        }
+      },
+      {
+        "id": "sec-3-item-5",
+        "title": "54. Labels and Selectors",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Labels and Selectors",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Labels-and-Selectors/page"
+        }
+      },
+      {
+        "id": "sec-3-item-6",
+        "title": "55. Lab - Labels and Selectors",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Labels and Selectors",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Labels-and-Selectors/page"
+        }
+      },
+      {
+        "id": "sec-3-item-7",
+        "title": "56. Lab Solution : Labels and Selectors : (Optional)",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Labels and Selectors",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Labels-and-Selectors/page"
+        }
+      },
+      {
+        "id": "sec-3-item-8",
+        "title": "57. Taints and Tolerations",
+        "completed": false,
+        "duration": "10min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Taints and Tolerations",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Taints-and-Tolerations/page"
+        }
+      },
+      {
+        "id": "sec-3-item-9",
+        "title": "58. Lab - Taints and Tolerations",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Taints and Tolerations",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Taints-and-Tolerations/page"
+        }
+      },
+      {
+        "id": "sec-3-item-10",
+        "title": "59. Lab Solution -  Taints and Tolerations (Optional)",
+        "completed": false,
+        "duration": "12min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Taints and Tolerations",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Taints-and-Tolerations/page"
+        }
+      },
+      {
+        "id": "sec-3-item-11",
+        "title": "60. Node Selectors",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Node Selectors",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Node-Selectors/page"
+        }
+      },
+      {
+        "id": "sec-3-item-12",
+        "title": "61. Node Affinity",
+        "completed": false,
+        "duration": "7min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Node Affinity",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Node-Affinity/page"
+        }
+      },
+      {
+        "id": "sec-3-item-13",
+        "title": "62. Lab - Node Affinity",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Node Affinity",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Node-Affinity/page"
+        }
+      },
+      {
+        "id": "sec-3-item-14",
+        "title": "63. Lab Solution - Node Affinity (Optional)",
+        "completed": false,
+        "duration": "14min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Lab Solution Node Affinity Optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Lab-Solution-Node-Affinity-Optional/page"
+        }
+      },
+      {
+        "id": "sec-3-item-15",
+        "title": "64. Taints and Tolerations vs Node Affinity",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Taints and Tolerations vs Node Affinity",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Taints-and-Tolerations-vs-Node-Affinity/page"
+        }
+      },
+      {
+        "id": "sec-3-item-16",
+        "title": "65. Resource Requirements",
+        "completed": false,
+        "duration": "15min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Resource Requirements",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Resource-Requirements/page"
+        }
+      },
+      {
+        "id": "sec-3-item-17",
+        "title": "66. A quick note on editing Pods and Deployments",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Pods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Pods/page"
+        }
+      },
+      {
+        "id": "sec-3-item-18",
+        "title": "67. Lab - Resource Limits",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-3-item-19",
+        "title": "68. Lab Solution - Resource Limits",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Lab Solution Resource Limits",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Lab-Solution-Resource-Limits/page"
+        }
+      },
+      {
+        "id": "sec-3-item-20",
+        "title": "69. DaemonSets",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "DaemonSets",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/DaemonSets/page"
+        }
+      },
+      {
+        "id": "sec-3-item-21",
+        "title": "70. Lab - DaemonSets",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "DaemonSets",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/DaemonSets/page"
+        }
+      },
+      {
+        "id": "sec-3-item-22",
+        "title": "71. Lab Solution - DaemonSets (optional)",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Lab Solution DaemonSets optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Lab-Solution-DaemonSets-optional/page"
+        }
+      },
+      {
+        "id": "sec-3-item-23",
+        "title": "72. Static Pods",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Static Pods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Static-Pods/page"
+        }
+      },
+      {
+        "id": "sec-3-item-24",
+        "title": "73. Lab - Static Pods",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Pods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Pods/page"
+        }
+      },
+      {
+        "id": "sec-3-item-25",
+        "title": "74. Lab Solution - Static Pods (Optional)",
+        "completed": false,
+        "duration": "15min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Lab Solution Static Pods Optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Lab-Solution-Static-Pods-Optional/page"
+        }
+      },
+      {
+        "id": "sec-3-item-26",
+        "title": "75. Priority Classes",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Priority Classes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Priority-Classes/page"
+        }
+      },
+      {
+        "id": "sec-3-item-27",
+        "title": "76. Lab - Priority Classes",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Priority Classes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Priority-Classes/page"
+        }
+      },
+      {
+        "id": "sec-3-item-28",
+        "title": "77. Multiple Schedulers",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Multiple Schedulers",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Multiple-Schedulers/page"
+        }
+      },
+      {
+        "id": "sec-3-item-29",
+        "title": "78. Lab - Multiple Schedulers",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Multiple Schedulers",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Multiple-Schedulers/page"
+        }
+      },
+      {
+        "id": "sec-3-item-30",
+        "title": "79. Lab Solution - Multiple Scheduler",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Lab Solution Multiple Scheduler",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Lab-Solution-Multiple-Scheduler/page"
+        }
+      },
+      {
+        "id": "sec-3-item-31",
+        "title": "80. Configuring Scheduler Profiles",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "Configuring Scheduler Profiles",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/Configuring-Scheduler-Profiles/page"
+        }
+      },
+      {
+        "id": "sec-3-item-32",
+        "title": "81. References",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-3-item-33",
+        "title": "82. (2025 Updates)Admission Controllers",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "2025 Updates Admission Controllers",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/2025-Updates-Admission-Controllers/page"
+        }
+      },
+      {
+        "id": "sec-3-item-34",
+        "title": "83. (2025 Updates)Lab – Admission Controllers",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-3-item-35",
+        "title": "84. (2025 Updates)Lab Solution: Admission Controllers",
+        "completed": false,
+        "duration": "12min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "2025 Updates Lab Solution Admission Controllers",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/2025-Updates-Lab-Solution-Admission-Controllers/page"
+        }
+      },
+      {
+        "id": "sec-3-item-36",
+        "title": "85. (2025 Updates)Validating and Mutating Admission Controllers",
+        "completed": false,
+        "duration": "10min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "2025 Updates Validating and Mutating Admission Controllers",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/2025-Updates-Validating-and-Mutating-Admission-Controllers/page"
+        }
+      },
+      {
+        "id": "sec-3-item-37",
+        "title": "86. (2025 Updates)Lab  – Validating and Mutating Admission Controllers",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-3-item-38",
+        "title": "87. (2025 Updates)Lab Solution: Validating and Mutating Admission Controllers",
+        "completed": false,
+        "duration": "14min",
+        "kodekloud": {
+          "section": "Scheduling",
+          "title": "2025 Updates Lab Solution Validating and Mutating Admission Controllers",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Scheduling/2025-Updates-Lab-Solution-Validating-and-Mutating-Admission-Controllers/page"
+        }
+      }
+    ]
+  },
+  {
+    "id": "sec-4",
+    "title": "Section 4: Logging & Monitoring",
+    "items": [
+      {
+        "id": "sec-4-item-1",
+        "title": "88. Logging and Monitoring - Section Introduction",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Logging-Monitoring",
+          "title": "Logging and Monitoring Section Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Logging-Monitoring/Logging-and-Monitoring-Section-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-4-item-2",
+        "title": "89. Monitor Cluster Components",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Logging-Monitoring",
+          "title": "Lab Solution Monitor Cluster Components",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Logging-Monitoring/Lab-Solution-Monitor-Cluster-Components/page"
+        }
+      },
+      {
+        "id": "sec-4-item-3",
+        "title": "90. Lab - Monitoring Cluster Components",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Logging-Monitoring",
+          "title": "Monitoring Cluster Components",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Logging-Monitoring/Monitoring-Cluster-Components/page"
+        }
+      },
+      {
+        "id": "sec-4-item-4",
+        "title": "91. Lab Solution: Monitor Cluster Components",
+        "completed": false,
+        "duration": "5min",
+        "kodekloud": {
+          "section": "Logging-Monitoring",
+          "title": "Lab Solution Monitor Cluster Components",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Logging-Monitoring/Lab-Solution-Monitor-Cluster-Components/page"
+        }
+      },
+      {
+        "id": "sec-4-item-5",
+        "title": "92. Managing Application Logs",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Logging-Monitoring",
+          "title": "Managing Application Logs",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Logging-Monitoring/Managing-Application-Logs/page"
+        }
+      },
+      {
+        "id": "sec-4-item-6",
+        "title": "93. Lab - Monitor Application Logs",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-4-item-7",
+        "title": "94. Lab Solution: Logging : (Optional)",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Logging-Monitoring",
+          "title": "Lab Solution Logging Optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Logging-Monitoring/Lab-Solution-Logging-Optional/page"
+        }
+      }
+    ]
+  },
+  {
+    "id": "sec-5",
+    "title": "Section 5: Application Lifecycle Management",
+    "items": [
+      {
+        "id": "sec-5-item-1",
+        "title": "95. Application Lifecycle Management - Section Introduction",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Application Lifecycle Management Section Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Application-Lifecycle-Management-Section-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-5-item-2",
+        "title": "96. Rolling Updates and Rollbacks",
+        "completed": false,
+        "duration": "7min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Rolling Updates and Rollbacks",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Rolling-Updates-and-Rollbacks/page"
+        }
+      },
+      {
+        "id": "sec-5-item-3",
+        "title": "97. Lab - Rolling Updates and Rollbacks",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Rolling Updates and Rollbacks",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Rolling-Updates-and-Rollbacks/page"
+        }
+      },
+      {
+        "id": "sec-5-item-4",
+        "title": "98. Lab Solution: Rolling update",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Lab Solution Rolling update",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Lab-Solution-Rolling-update/page"
+        }
+      },
+      {
+        "id": "sec-5-item-5",
+        "title": "99. Configure Applications",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-6",
+        "title": "100. Commands and Arguments in Docker",
+        "completed": false,
+        "duration": "7min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Commands and Arguments in Docker",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Commands-and-Arguments-in-Docker/page"
+        }
+      },
+      {
+        "id": "sec-5-item-7",
+        "title": "101. Commands and Arguments in Kubernetes",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Commands and Arguments in Kubernetes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Commands-and-Arguments-in-Kubernetes/page"
+        }
+      },
+      {
+        "id": "sec-5-item-8",
+        "title": "102. Lab - Commands and Arguments",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-9",
+        "title": "103. Lab Solution -  Commands and Arguments (Optional)",
+        "completed": false,
+        "duration": "11min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Lab Solution Commands and Arguments Optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Lab-Solution-Commands-and-Arguments-Optional/page"
+        }
+      },
+      {
+        "id": "sec-5-item-10",
+        "title": "104. Configure Environment Variables in Applications",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-11",
+        "title": "105. Configuring ConfigMaps in Applications",
+        "completed": false,
+        "duration": "5min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Configuring ConfigMaps in Applications",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Configuring-ConfigMaps-in-Applications/page"
+        }
+      },
+      {
+        "id": "sec-5-item-12",
+        "title": "106. Lab: Env Variables",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-13",
+        "title": "107. Lab Solution -  Env Variables (Optional)",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Lab Solution Env Variables Optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Lab-Solution-Env-Variables-Optional/page"
+        }
+      },
+      {
+        "id": "sec-5-item-14",
+        "title": "108. Secrets",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Secrets",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Secrets/page"
+        }
+      },
+      {
+        "id": "sec-5-item-15",
+        "title": "109. Lab - Secrets",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Secrets",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Secrets/page"
+        }
+      },
+      {
+        "id": "sec-5-item-16",
+        "title": "110. Additional Resource",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-17",
+        "title": "111. Lab Solution -  Secrets (Optional)",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Lab Solution Secrets Optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Lab-Solution-Secrets-Optional/page"
+        }
+      },
+      {
+        "id": "sec-5-item-18",
+        "title": "112. Demo: Encrypting Secret Data at Rest",
+        "completed": false,
+        "duration": "19min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Demo Encrypting Secret Data at Rest",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Demo-Encrypting-Secret-Data-at-Rest/page"
+        }
+      },
+      {
+        "id": "sec-5-item-19",
+        "title": "113. A Note on Secrets",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Secrets",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Secrets/page"
+        }
+      },
+      {
+        "id": "sec-5-item-20",
+        "title": "114. Multi Container Pods",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Multi Container Pods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Multi-Container-Pods/page"
+        }
+      },
+      {
+        "id": "sec-5-item-21",
+        "title": "115. Multi container Pods Design Pattern",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Pods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Pods/page"
+        }
+      },
+      {
+        "id": "sec-5-item-22",
+        "title": "116. Lab - Multi Container Pods",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Pods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Pods/page"
+        }
+      },
+      {
+        "id": "sec-5-item-23",
+        "title": "117. Lab Solution - Multi Container Pods",
+        "completed": false,
+        "duration": "14min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Pods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Pods/page"
+        }
+      },
+      {
+        "id": "sec-5-item-24",
+        "title": "118. InitContainers",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-25",
+        "title": "119. Lab - Init Containers",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-26",
+        "title": "120. Lab Solution - Init Containers (Optional)",
+        "completed": false,
+        "duration": "14min",
+        "kodekloud": {
+          "section": "Application-Lifecycle-Management",
+          "title": "Lab Solution Init Containers Optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Application-Lifecycle-Management/Lab-Solution-Init-Containers-Optional/page"
+        }
+      },
+      {
+        "id": "sec-5-item-27",
+        "title": "121. Self Healing Applications",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-28",
+        "title": "122. (2025 Updates) Introduction to Autoscaling?",
+        "completed": false,
+        "duration": "5min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-29",
+        "title": "123. (2025 Updates) Horizontal Pod Autoscaler (HPA)?",
+        "completed": false,
+        "duration": "5min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-30",
+        "title": "124. (2025 Updates) Lab - Manual Scaling?",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-31",
+        "title": "125. (2025 Updates) Lab Solution - Manual Scaling?",
+        "completed": false,
+        "duration": "11min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-32",
+        "title": "126. (2025 Updates) Lab - HPA?",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-33",
+        "title": "127. (2025 Updates) Lab Solution - HPA?",
+        "completed": false,
+        "duration": "11min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-34",
+        "title": "128. (2025 Updates) In-Place Resize of Pods?",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Pods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Pods/page"
+        }
+      },
+      {
+        "id": "sec-5-item-35",
+        "title": "129. (2025 Updates) Vertical Pod Autoscaling (VPA)?",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-36",
+        "title": "130. (2025 Updates) Lab - Install VPA?",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-37",
+        "title": "131. (2025 Updates) Lab Solution - Install VPA?",
+        "completed": false,
+        "duration": "11min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-38",
+        "title": "132. (2025 Updates) Lab - Modifying CPU resources in VPA?",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-5-item-39",
+        "title": "133. (2025 Updates) Lab Solution- Modifying CPU resources in VPA?",
+        "completed": false,
+        "duration": "5min",
+        "kodekloud": null
+      }
+    ]
+  },
+  {
+    "id": "sec-6",
+    "title": "Section 6: Cluster Maintenance",
+    "items": [
+      {
+        "id": "sec-6-item-1",
+        "title": "134. Cluster Maintenance - Section Introduction",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Cluster-Maintenance",
+          "title": "Cluster Maintenance Section Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Cluster-Maintenance/Cluster-Maintenance-Section-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-6-item-2",
+        "title": "135. OS Upgrades",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Cluster-Maintenance",
+          "title": "OS Upgrades",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Cluster-Maintenance/OS-Upgrades/page"
+        }
+      },
+      {
+        "id": "sec-6-item-3",
+        "title": "136. Lab - OS Upgrades",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Cluster-Maintenance",
+          "title": "OS Upgrades",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Cluster-Maintenance/OS-Upgrades/page"
+        }
+      },
+      {
+        "id": "sec-6-item-4",
+        "title": "137. Lab Solution - OS Upgrades  (optional)",
+        "completed": false,
+        "duration": "10min",
+        "kodekloud": {
+          "section": "Cluster-Maintenance",
+          "title": "Lab Solution OS Upgrades optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Cluster-Maintenance/Lab-Solution-OS-Upgrades-optional/page"
+        }
+      },
+      {
+        "id": "sec-6-item-5",
+        "title": "138. Kubernetes Releases",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Cluster-Maintenance",
+          "title": "Kubernetes Releases",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Cluster-Maintenance/Kubernetes-Releases/page"
+        }
+      },
+      {
+        "id": "sec-6-item-6",
+        "title": "139. References",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-6-item-7",
+        "title": "140. Cluster Upgrade Introduction",
+        "completed": false,
+        "duration": "11min",
+        "kodekloud": {
+          "section": "Cluster-Maintenance",
+          "title": "Cluster Upgrade Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Cluster-Maintenance/Cluster-Upgrade-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-6-item-8",
+        "title": "141. Demo - Cluster upgrade",
+        "completed": false,
+        "duration": "19min",
+        "kodekloud": {
+          "section": "Cluster-Maintenance",
+          "title": "Demo Cluster Upgrade",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Cluster-Maintenance/Demo-Cluster-Upgrade/page"
+        }
+      },
+      {
+        "id": "sec-6-item-9",
+        "title": "142. Lab - Cluster Upgrade",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-6-item-10",
+        "title": "143. Lab Solution: Cluster Upgrade",
+        "completed": false,
+        "duration": "16min",
+        "kodekloud": {
+          "section": "Cluster-Maintenance",
+          "title": "Lab Solution Cluster Upgrade Process",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Cluster-Maintenance/Lab-Solution-Cluster-Upgrade-Process/page"
+        }
+      },
+      {
+        "id": "sec-6-item-11",
+        "title": "144. Backup and Restore Methods",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Cluster-Maintenance",
+          "title": "Backup and Restore Methods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Cluster-Maintenance/Backup-and-Restore-Methods/page"
+        }
+      },
+      {
+        "id": "sec-6-item-12",
+        "title": "145. Working with ETCDCTL and ETCDUTL",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-6-item-13",
+        "title": "146. Lab - Backup and Restore Methods",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Cluster-Maintenance",
+          "title": "Backup and Restore Methods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Cluster-Maintenance/Backup-and-Restore-Methods/page"
+        }
+      },
+      {
+        "id": "sec-6-item-14",
+        "title": "147. Lab Solution - Backup and Restore Methods",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Cluster-Maintenance",
+          "title": "Backup and Restore Methods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Cluster-Maintenance/Backup-and-Restore-Methods/page"
+        }
+      },
+      {
+        "id": "sec-6-item-15",
+        "title": "148. Certification Exam Tip!",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Introduction",
+          "title": "Certification",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Introduction/Certification/page"
+        }
+      },
+      {
+        "id": "sec-6-item-16",
+        "title": "149. References",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      }
+    ]
+  },
+  {
+    "id": "sec-7",
+    "title": "Section 7: Security",
+    "items": [
+      {
+        "id": "sec-7-item-1",
+        "title": "150. Security - Section Introduction",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Security Section Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Security-Section-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-7-item-2",
+        "title": "151. Kubernetes Security Primitives",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Kubernetes Security Primitives",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Kubernetes-Security-Primitives/page"
+        }
+      },
+      {
+        "id": "sec-7-item-3",
+        "title": "152. Authentication",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Authentication",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Authentication/page"
+        }
+      },
+      {
+        "id": "sec-7-item-4",
+        "title": "153. TLS Introduction",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "TLS Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/TLS-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-7-item-5",
+        "title": "154. TLS Basics",
+        "completed": false,
+        "duration": "20min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "TLS Basics",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/TLS-Basics/page"
+        }
+      },
+      {
+        "id": "sec-7-item-6",
+        "title": "155. TLS in Kubernetes",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "TLS in Kubernetes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/TLS-in-Kubernetes/page"
+        }
+      },
+      {
+        "id": "sec-7-item-7",
+        "title": "156. TLS in Kubernetes - Certificate Creation",
+        "completed": false,
+        "duration": "11min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "TLS in Kubernetes Certificate Creation",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/TLS-in-Kubernetes-Certificate-Creation/page"
+        }
+      },
+      {
+        "id": "sec-7-item-8",
+        "title": "157. View Certificate Details",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "View Certificate Details",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/View-Certificate-Details/page"
+        }
+      },
+      {
+        "id": "sec-7-item-9",
+        "title": "158. Resource: Download Kubernetes Certificate Health Check Spreadsheet",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-7-item-10",
+        "title": "159. Lab - View Certificates",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-7-item-11",
+        "title": "160. Lab Solution - View Certification Details",
+        "completed": false,
+        "duration": "14min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Lab Solution View Certification Details",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Lab-Solution-View-Certification-Details/page"
+        }
+      },
+      {
+        "id": "sec-7-item-12",
+        "title": "161. Certificates API",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Certificates API",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Certificates-API/page"
+        }
+      },
+      {
+        "id": "sec-7-item-13",
+        "title": "162. Lab - Certificates API",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Certificates API",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Certificates-API/page"
+        }
+      },
+      {
+        "id": "sec-7-item-14",
+        "title": "163. Lab Solution - Certificates API",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Lab Solution Certificates API",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Lab-Solution-Certificates-API/page"
+        }
+      },
+      {
+        "id": "sec-7-item-15",
+        "title": "164. KubeConfig",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "KubeConfig",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/KubeConfig/page"
+        }
+      },
+      {
+        "id": "sec-7-item-16",
+        "title": "165. Lab - KubeConfig",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "KubeConfig",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/KubeConfig/page"
+        }
+      },
+      {
+        "id": "sec-7-item-17",
+        "title": "166. Lab Solution - KubeConfig",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Lab Solution KubeConfig",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Lab-Solution-KubeConfig/page"
+        }
+      },
+      {
+        "id": "sec-7-item-18",
+        "title": "167. Persistent Key/Value Store",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-7-item-19",
+        "title": "168. API Groups",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "API Groups",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/API-Groups/page"
+        }
+      },
+      {
+        "id": "sec-7-item-20",
+        "title": "169. Authorization",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Authorization",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Authorization/page"
+        }
+      },
+      {
+        "id": "sec-7-item-21",
+        "title": "170. Role Based Access Controls",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Role Based Access Controls",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Role-Based-Access-Controls/page"
+        }
+      },
+      {
+        "id": "sec-7-item-22",
+        "title": "171. Lab - Role-Based Access Controls",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Lab Role Based Access Controls",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Lab-Role-Based-Access-Controls/page"
+        }
+      },
+      {
+        "id": "sec-7-item-23",
+        "title": "172. Lab Solution - Role-Based Access Controls",
+        "completed": false,
+        "duration": "11min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Role Based Access Controls",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Role-Based-Access-Controls/page"
+        }
+      },
+      {
+        "id": "sec-7-item-24",
+        "title": "173. Cluster Roles",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Cluster Roles",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Cluster-Roles/page"
+        }
+      },
+      {
+        "id": "sec-7-item-25",
+        "title": "174. Lab - Cluster Roles",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Cluster Roles",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Cluster-Roles/page"
+        }
+      },
+      {
+        "id": "sec-7-item-26",
+        "title": "175. Lab Solution - Cluster Roles",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Lab Solution Cluster Roles",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Lab-Solution-Cluster-Roles/page"
+        }
+      },
+      {
+        "id": "sec-7-item-27",
+        "title": "176. Service Accounts",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Service Accounts",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Service-Accounts/page"
+        }
+      },
+      {
+        "id": "sec-7-item-28",
+        "title": "177. Lab: Service Accounts",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Service Accounts",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Service-Accounts/page"
+        }
+      },
+      {
+        "id": "sec-7-item-29",
+        "title": "178. Lab Solution:  Service Accounts",
+        "completed": false,
+        "duration": "10min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Lab Solution Service Accounts",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Lab-Solution-Service-Accounts/page"
+        }
+      },
+      {
+        "id": "sec-7-item-30",
+        "title": "179. Image Security",
+        "completed": false,
+        "duration": "5min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Image Security",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Image-Security/page"
+        }
+      },
+      {
+        "id": "sec-7-item-31",
+        "title": "180. Lab - Image Security",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Image Security",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Image-Security/page"
+        }
+      },
+      {
+        "id": "sec-7-item-32",
+        "title": "181. Lab Solution - Image Security",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Lab Solution Image Security",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Lab-Solution-Image-Security/page"
+        }
+      },
+      {
+        "id": "sec-7-item-33",
+        "title": "182. Pre-requisite - Security in Docker",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-7-item-34",
+        "title": "183. Security Contexts",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Security Contexts",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Security-Contexts/page"
+        }
+      },
+      {
+        "id": "sec-7-item-35",
+        "title": "184. Lab - Security Contexts",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Security Contexts",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Security-Contexts/page"
+        }
+      },
+      {
+        "id": "sec-7-item-36",
+        "title": "185. Lab Solution -  Security Contexts",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Lab Solution Security Contexts",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Lab-Solution-Security-Contexts/page"
+        }
+      },
+      {
+        "id": "sec-7-item-37",
+        "title": "186. Network Policy",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-7-item-38",
+        "title": "187. Developing network policies",
+        "completed": false,
+        "duration": "11min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Developing Network Policies",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Developing-Network-Policies/page"
+        }
+      },
+      {
+        "id": "sec-7-item-39",
+        "title": "188. Lab - Network Policy",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-7-item-40",
+        "title": "189. Lab Solution -  Network Policies (optional)",
+        "completed": false,
+        "duration": "14min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "Lab Solution Network Policies optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/Lab-Solution-Network-Policies-optional/page"
+        }
+      },
+      {
+        "id": "sec-7-item-41",
+        "title": "190. Kubectx and Kubens - Command Line Utilities",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-7-item-42",
+        "title": "191. (2025 Updates)Custom Resource Definition (CRD)",
+        "completed": false,
+        "duration": "11min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "2025 Updates Custom Resource Definition CRD",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/2025-Updates-Custom-Resource-Definition-CRD/page"
+        }
+      },
+      {
+        "id": "sec-7-item-43",
+        "title": "192. (2025 Updates) Lab - Custom Resource Definition",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-7-item-44",
+        "title": "193. (2025 Updates) Lab Solution- Custom Resource Definition",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-7-item-45",
+        "title": "194. (2025 Updates) Custom Controllers",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "2025 Updates Custom Controllers",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/2025-Updates-Custom-Controllers/page"
+        }
+      },
+      {
+        "id": "sec-7-item-46",
+        "title": "195. (2025 Updates) Operator Framework",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Security",
+          "title": "2025 Updates Operator Framework",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Security/2025-Updates-Operator-Framework/page"
+        }
+      }
+    ]
+  },
+  {
+    "id": "sec-8",
+    "title": "Section 8: Storage",
+    "items": [
+      {
+        "id": "sec-8-item-1",
+        "title": "196. Storage - Section Introduction",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Storage Section Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Storage-Section-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-8-item-2",
+        "title": "197. Docker Storage - Introduction",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Docker Storage Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Docker-Storage-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-8-item-3",
+        "title": "198. Storage in Docker",
+        "completed": false,
+        "duration": "12min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Storage in Docker",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Storage-in-Docker/page"
+        }
+      },
+      {
+        "id": "sec-8-item-4",
+        "title": "199. Volume Driver Plugins in Docker",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Volume Driver Plugins in Docker",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Volume-Driver-Plugins-in-Docker/page"
+        }
+      },
+      {
+        "id": "sec-8-item-5",
+        "title": "200. Container Storage Interface",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Container Storage Interface",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Container-Storage-Interface/page"
+        }
+      },
+      {
+        "id": "sec-8-item-6",
+        "title": "201. Lab - CSI Volume Expansion",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-8-item-7",
+        "title": "202. Volumes",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Volumes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Volumes/page"
+        }
+      },
+      {
+        "id": "sec-8-item-8",
+        "title": "203. Persistent Volumes",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Persistent Volumes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Persistent-Volumes/page"
+        }
+      },
+      {
+        "id": "sec-8-item-9",
+        "title": "204. Persistent Volume Claims",
+        "completed": false,
+        "duration": "5min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Persistent Volume Claims",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Persistent-Volume-Claims/page"
+        }
+      },
+      {
+        "id": "sec-8-item-10",
+        "title": "205. Using PVCs in Pods",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Core-Concepts",
+          "title": "Pods",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Core-Concepts/Pods/page"
+        }
+      },
+      {
+        "id": "sec-8-item-11",
+        "title": "206. Lab - Persistent Volume Claims",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Persistent Volume Claims",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Persistent-Volume-Claims/page"
+        }
+      },
+      {
+        "id": "sec-8-item-12",
+        "title": "207. Lab Solution - Persistent Volumes and Persistent Volume Claims",
+        "completed": false,
+        "duration": "22min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Volumes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Volumes/page"
+        }
+      },
+      {
+        "id": "sec-8-item-13",
+        "title": "208. Application Configuration",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-8-item-14",
+        "title": "209. Additional Topics",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-8-item-15",
+        "title": "210. Storage Class",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Storage Class",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Storage-Class/page"
+        }
+      },
+      {
+        "id": "sec-8-item-16",
+        "title": "211. Lab - Storage Class",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Storage Class",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Storage-Class/page"
+        }
+      },
+      {
+        "id": "sec-8-item-17",
+        "title": "212. Lab Solution - Storage Class",
+        "completed": false,
+        "duration": "14min",
+        "kodekloud": {
+          "section": "Storage",
+          "title": "Lab Solution Storage Class",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Storage/Lab-Solution-Storage-Class/page"
+        }
+      }
+    ]
+  },
+  {
+    "id": "sec-9",
+    "title": "Section 9: Networking",
+    "items": [
+      {
+        "id": "sec-9-item-1",
+        "title": "213. Networking - Introduction",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Networking Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Networking-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-9-item-2",
+        "title": "214. Prerequisite Switching, Routing, Gateways CNI in Kubernetes",
+        "completed": false,
+        "duration": "13min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Prerequisite Switching Routing Gateways CNI in kubernetes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Prerequisite-Switching-Routing-Gateways-CNI-in-kubernetes/page"
+        }
+      },
+      {
+        "id": "sec-9-item-3",
+        "title": "215. Prerequisite DNS",
+        "completed": false,
+        "duration": "14min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Prerequisite DNS",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Prerequisite-DNS/page"
+        }
+      },
+      {
+        "id": "sec-9-item-4",
+        "title": "216. Prerequisite - CoreDNS",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-9-item-5",
+        "title": "217. Prerequisite Network Namespaces",
+        "completed": false,
+        "duration": "15min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Prerequisite Network Namespaces",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Prerequisite-Network-Namespaces/page"
+        }
+      },
+      {
+        "id": "sec-9-item-6",
+        "title": "218. FAQ",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-9-item-7",
+        "title": "219. Prerequisite Docker Networking",
+        "completed": false,
+        "duration": "7min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Prerequisite Docker Networking",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Prerequisite-Docker-Networking/page"
+        }
+      },
+      {
+        "id": "sec-9-item-8",
+        "title": "220. Prerequisite CNI",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Prerequisite CNI",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Prerequisite-CNI/page"
+        }
+      },
+      {
+        "id": "sec-9-item-9",
+        "title": "221. Cluster Networking",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Cluster Networking",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Cluster-Networking/page"
+        }
+      },
+      {
+        "id": "sec-9-item-10",
+        "title": "222. Important Note about CNI and CKA Exam",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-9-item-11",
+        "title": "223. Lab - Explore Environment",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-9-item-12",
+        "title": "224. Lab Solution - Explore Environment (optional)",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Lab Solution Explore Environment optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Lab-Solution-Explore-Environment-optional/page"
+        }
+      },
+      {
+        "id": "sec-9-item-13",
+        "title": "225. Pod Networking",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Pod Networking",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Pod-Networking/page"
+        }
+      },
+      {
+        "id": "sec-9-item-14",
+        "title": "226. CNI in kubernetes",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "CNI in kubernetes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/CNI-in-kubernetes/page"
+        }
+      },
+      {
+        "id": "sec-9-item-15",
+        "title": "227. Lab - CNI",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-9-item-16",
+        "title": "228. Lab Solution - Explore CNI (optional)",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Lab Solution Explore CNI optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Lab-Solution-Explore-CNI-optional/page"
+        }
+      },
+      {
+        "id": "sec-9-item-17",
+        "title": "229. ipam weave",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "ipam",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/ipam/page"
+        }
+      },
+      {
+        "id": "sec-9-item-18",
+        "title": "230. Lab - Networking CNIs",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-9-item-19",
+        "title": "231. Lab Solution - Networking CNIs",
+        "completed": false,
+        "duration": "15min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-9-item-20",
+        "title": "232. Service Networking",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Service Networking",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Service-Networking/page"
+        }
+      },
+      {
+        "id": "sec-9-item-21",
+        "title": "233. Lab - Service Networking",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Service Networking",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Service-Networking/page"
+        }
+      },
+      {
+        "id": "sec-9-item-22",
+        "title": "234. Lab Solution - Service Networking (optional)",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Lab Solution Service Networking optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Lab-Solution-Service-Networking-optional/page"
+        }
+      },
+      {
+        "id": "sec-9-item-23",
+        "title": "235. DNS in kubernetes",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "DNS in kubernetes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/DNS-in-kubernetes/page"
+        }
+      },
+      {
+        "id": "sec-9-item-24",
+        "title": "236. CoreDNS in Kubernetes",
+        "completed": false,
+        "duration": "7min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "CoreDNS in Kubernetes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/CoreDNS-in-Kubernetes/page"
+        }
+      },
+      {
+        "id": "sec-9-item-25",
+        "title": "237. Lab - CoreDNS in Kubernetes",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "DNS in kubernetes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/DNS-in-kubernetes/page"
+        }
+      },
+      {
+        "id": "sec-9-item-26",
+        "title": "238. Lab Solution -  Explore DNS (optional)",
+        "completed": false,
+        "duration": "16min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Lab Solution Explore DNS optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Lab-Solution-Explore-DNS-optional/page"
+        }
+      },
+      {
+        "id": "sec-9-item-27",
+        "title": "239. Ingress",
+        "completed": false,
+        "duration": "18min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Ingress",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Ingress/page"
+        }
+      },
+      {
+        "id": "sec-9-item-28",
+        "title": "240. Article: Ingress",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Ingress",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Ingress/page"
+        }
+      },
+      {
+        "id": "sec-9-item-29",
+        "title": "241. Ingress - Annotations and rewrite-target",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Ingress",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Ingress/page"
+        }
+      },
+      {
+        "id": "sec-9-item-30",
+        "title": "242. Lab - CKA Ingress Networking - 1",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Ingress",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Ingress/page"
+        }
+      },
+      {
+        "id": "sec-9-item-31",
+        "title": "243. Lab Solution -  Ingress Networking 1  - (optional)",
+        "completed": false,
+        "duration": "23min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Lab Solution Ingress Networking 1 optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Lab-Solution-Ingress-Networking-1-optional/page"
+        }
+      },
+      {
+        "id": "sec-9-item-32",
+        "title": "244. Lab - CKA Ingress Networking - 2",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Ingress",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Ingress/page"
+        }
+      },
+      {
+        "id": "sec-9-item-33",
+        "title": "245. Lab Solution - Ingress Networking - 2 (optional)",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Lab Solution Ingress Networking 2 optional",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Lab-Solution-Ingress-Networking-2-optional/page"
+        }
+      },
+      {
+        "id": "sec-9-item-34",
+        "title": "246. Introduction to Gateway API (2025 updates)",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Networking",
+          "title": "Introduction to Gateway API 2025 Updates",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Networking/Introduction-to-Gateway-API-2025-Updates/page"
+        }
+      },
+      {
+        "id": "sec-9-item-35",
+        "title": "247. Practical Guide to Gateway API (2025 Updates)",
+        "completed": false,
+        "duration": "7min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-9-item-36",
+        "title": "248. (2025 Updates) Lab - Gateway API (2025 Updates)",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      }
+    ]
+  },
+  {
+    "id": "sec-10",
+    "title": "Section 10: Design and Install a Kubernetes Cluster",
+    "items": [
+      {
+        "id": "sec-10-item-1",
+        "title": "249. Design a Kubernetes Cluster",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-10-item-2",
+        "title": "250. Choosing Kubernetes Infrastructure",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Design-and-Install-a-Kubernetes-Cluster",
+          "title": "Choosing Kubernetes Infrastructure",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Design-and-Install-a-Kubernetes-Cluster/Choosing-Kubernetes-Infrastructure/page"
+        }
+      },
+      {
+        "id": "sec-10-item-3",
+        "title": "251. Configure High Availability",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-10-item-4",
+        "title": "252. ETCD in HA",
+        "completed": false,
+        "duration": "12min",
+        "kodekloud": {
+          "section": "Design-and-Install-a-Kubernetes-Cluster",
+          "title": "etcd in HA",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Design-and-Install-a-Kubernetes-Cluster/etcd-in-HA/page"
+        }
+      },
+      {
+        "id": "sec-10-item-5",
+        "title": "253. Important Update: Kubernetes the Hard Way",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      }
+    ]
+  },
+  {
+    "id": "sec-11",
+    "title": "Section 11: Install \"Kubernetes the kubeadm way\"",
+    "items": [
+      {
+        "id": "sec-11-item-1",
+        "title": "254. Deployment With kubeadm - Introduction",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Install-Kubernetes-the-kubeadm-way",
+          "title": "Deployment With kubeadm Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Install-Kubernetes-the-kubeadm-way/Deployment-With-kubeadm-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-11-item-2",
+        "title": "255. Resources",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-11-item-3",
+        "title": "256. Deployment With Kubeadm - Provision VMs With Vagrant",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Install-Kubernetes-the-kubeadm-way",
+          "title": "Deployment With Kubeadm Provision VMs With Vagrant",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Install-Kubernetes-the-kubeadm-way/Deployment-With-Kubeadm-Provision-VMs-With-Vagrant/page"
+        }
+      },
+      {
+        "id": "sec-11-item-4",
+        "title": "257. Demo - Deployment with Kubeadm",
+        "completed": false,
+        "duration": "26min",
+        "kodekloud": {
+          "section": "Install-Kubernetes-the-kubeadm-way",
+          "title": "Demo Deployment With Kubeadm",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Install-Kubernetes-the-kubeadm-way/Demo-Deployment-With-Kubeadm/page"
+        }
+      },
+      {
+        "id": "sec-11-item-5",
+        "title": "258. Lab - Deploy a Kubernetes Cluster using Kubeadm",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-11-item-6",
+        "title": "259. Lab Solution - Deploy a Kubernetes Cluster using kubeadm : (Optional)",
+        "completed": false,
+        "duration": "15min",
+        "kodekloud": null
+      }
+    ]
+  },
+  {
+    "id": "sec-12",
+    "title": "Section 12: (2025 Updates)Helm Basics",
+    "items": [
+      {
+        "id": "sec-12-item-1",
+        "title": "260. Helm - Introduction",
+        "completed": false,
+        "duration": "7min",
+        "kodekloud": {
+          "section": "Helm-Basics-2025-Updates",
+          "title": "Helm Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Helm-Basics-2025-Updates/Helm-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-12-item-2",
+        "title": "261. Installation and Configuration",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Helm-Basics-2025-Updates",
+          "title": "Installation and Configuration",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Helm-Basics-2025-Updates/Installation-and-Configuration/page"
+        }
+      },
+      {
+        "id": "sec-12-item-3",
+        "title": "262. Lab: Installing Helm",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-12-item-4",
+        "title": "263. Lab Solution: Installing Helm",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-12-item-5",
+        "title": "264. A Quick Note on Helm2 vs Helm3",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-12-item-6",
+        "title": "265. Helm Components",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Helm-Basics-2025-Updates",
+          "title": "Helm Components",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Helm-Basics-2025-Updates/Helm-Components/page"
+        }
+      },
+      {
+        "id": "sec-12-item-7",
+        "title": "266. Helm Charts",
+        "completed": false,
+        "duration": "7min",
+        "kodekloud": {
+          "section": "Helm-Basics-2025-Updates",
+          "title": "Helm charts",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Helm-Basics-2025-Updates/Helm-charts/page"
+        }
+      },
+      {
+        "id": "sec-12-item-8",
+        "title": "267. Working With Helm - Basics",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Helm-Basics-2025-Updates",
+          "title": "Working with Helm basics",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Helm-Basics-2025-Updates/Working-with-Helm-basics/page"
+        }
+      },
+      {
+        "id": "sec-12-item-9",
+        "title": "268. Customizing Chart Parameters",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": {
+          "section": "Helm-Basics-2025-Updates",
+          "title": "Customizing chart parameters",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Helm-Basics-2025-Updates/Customizing-chart-parameters/page"
+        }
+      },
+      {
+        "id": "sec-12-item-10",
+        "title": "269. Lab: Using Helm to Deploy a chart",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-12-item-11",
+        "title": "270. Lab Solution: Using Helm to Deploy a chart",
+        "completed": false,
+        "duration": "11min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-12-item-12",
+        "title": "271. Lifecycle Management With Helm",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Helm-Basics-2025-Updates",
+          "title": "Lifecycle management with Helm",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Helm-Basics-2025-Updates/Lifecycle-management-with-Helm/page"
+        }
+      },
+      {
+        "id": "sec-12-item-13",
+        "title": "272. Lab: Upgrading a Helm Chart",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-12-item-14",
+        "title": "273. Lab Solution : Upgrading a Helm Chart",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": null
+      }
+    ]
+  },
+  {
+    "id": "sec-13",
+    "title": "Section 13: (2025 Updates)Kustomize Basics",
+    "items": [
+      {
+        "id": "sec-13-item-1",
+        "title": "274. Kustomize Problem Statement and Ideology",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Kustomize Problem Statement and Ideology",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Kustomize-Problem-Statement-and-Ideology/page"
+        }
+      },
+      {
+        "id": "sec-13-item-2",
+        "title": "275. Kustomize vs Helm",
+        "completed": false,
+        "duration": "5min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Kustomize vs Helm",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Kustomize-vs-Helm/page"
+        }
+      },
+      {
+        "id": "sec-13-item-3",
+        "title": "276. Installation/Setup",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-13-item-4",
+        "title": "277. The kustomization.yaml File",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-13-item-5",
+        "title": "278. Kustomize Output",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Kustomize Output",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Kustomize-Output/page"
+        }
+      },
+      {
+        "id": "sec-13-item-6",
+        "title": "279. Kustomize ApiVersion & Kind",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-13-item-7",
+        "title": "280. Managing Directories",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Managing Directories",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Managing-Directories/page"
+        }
+      },
+      {
+        "id": "sec-13-item-8",
+        "title": "281. Managing Directories Demo",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Managing Directories Demo",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Managing-Directories-Demo/page"
+        }
+      },
+      {
+        "id": "sec-13-item-9",
+        "title": "282. Lab: Managing Directories",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Managing Directories",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Managing-Directories/page"
+        }
+      },
+      {
+        "id": "sec-13-item-10",
+        "title": "283. Lab Solution: Managing Directories",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Managing Directories",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Managing-Directories/page"
+        }
+      },
+      {
+        "id": "sec-13-item-11",
+        "title": "284. Common Transformers",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Common Transformers",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Common-Transformers/page"
+        }
+      },
+      {
+        "id": "sec-13-item-12",
+        "title": "285. Image Transformers",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Image Transformers",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Image-Transformers/page"
+        }
+      },
+      {
+        "id": "sec-13-item-13",
+        "title": "286. Transformers Demo",
+        "completed": false,
+        "duration": "12min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Transformers Demo",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Transformers-Demo/page"
+        }
+      },
+      {
+        "id": "sec-13-item-14",
+        "title": "287. Lab: Transformers",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-13-item-15",
+        "title": "288. Lab Solution: Transformers",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-13-item-16",
+        "title": "289. Patches Intro",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Patches Intro",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Patches-Intro/page"
+        }
+      },
+      {
+        "id": "sec-13-item-17",
+        "title": "290. Different Types of Patches",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Different Types of Patches",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Different-Types-of-Patches/page"
+        }
+      },
+      {
+        "id": "sec-13-item-18",
+        "title": "291. Patches Dictionary",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Patches Dictionary",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Patches-Dictionary/page"
+        }
+      },
+      {
+        "id": "sec-13-item-19",
+        "title": "292. Patches List",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Patches List",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Patches-List/page"
+        }
+      },
+      {
+        "id": "sec-13-item-20",
+        "title": "293. Lab: Patches",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-13-item-21",
+        "title": "294. Lab solution: Patches",
+        "completed": false,
+        "duration": "15min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-13-item-22",
+        "title": "295. Overlays",
+        "completed": false,
+        "duration": "6min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Overlays",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Overlays/page"
+        }
+      },
+      {
+        "id": "sec-13-item-23",
+        "title": "296. Lab: Overlay",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-13-item-24",
+        "title": "297. Lab Solution: Overlay",
+        "completed": false,
+        "duration": "21min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-13-item-25",
+        "title": "298. Components",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Components",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Components/page"
+        }
+      },
+      {
+        "id": "sec-13-item-26",
+        "title": "299. Lab: Components",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Components",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Components/page"
+        }
+      },
+      {
+        "id": "sec-13-item-27",
+        "title": "300. Lab Solution: Components",
+        "completed": false,
+        "duration": "10min",
+        "kodekloud": {
+          "section": "Kustomize-Basics-2025-Updates",
+          "title": "Components",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Kustomize-Basics-2025-Updates/Components/page"
+        }
+      }
+    ]
+  },
+  {
+    "id": "sec-14",
+    "title": "Section 14: Troubleshooting",
+    "items": [
+      {
+        "id": "sec-14-item-1",
+        "title": "301. Troubleshooting - Section Introduction",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Troubleshooting",
+          "title": "Troubleshooting Section Introduction",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Troubleshooting/Troubleshooting-Section-Introduction/page"
+        }
+      },
+      {
+        "id": "sec-14-item-2",
+        "title": "302. Application Failure",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": {
+          "section": "Troubleshooting",
+          "title": "Application Failure",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Troubleshooting/Application-Failure/page"
+        }
+      },
+      {
+        "id": "sec-14-item-3",
+        "title": "303. Lab - Application Failure",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Troubleshooting",
+          "title": "Application Failure",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Troubleshooting/Application-Failure/page"
+        }
+      },
+      {
+        "id": "sec-14-item-4",
+        "title": "304. Lab Solution - Application Failure : (Optional)",
+        "completed": false,
+        "duration": "32min",
+        "kodekloud": {
+          "section": "Troubleshooting",
+          "title": "Application Failure",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Troubleshooting/Application-Failure/page"
+        }
+      },
+      {
+        "id": "sec-14-item-5",
+        "title": "305. Control Plane Failure",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Troubleshooting",
+          "title": "Control Plane Failure",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Troubleshooting/Control-Plane-Failure/page"
+        }
+      },
+      {
+        "id": "sec-14-item-6",
+        "title": "306. Lab - Control Plane Failure",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Troubleshooting",
+          "title": "Control Plane Failure",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Troubleshooting/Control-Plane-Failure/page"
+        }
+      },
+      {
+        "id": "sec-14-item-7",
+        "title": "307. Lab Solution - Control Plane Failure : (Optional)",
+        "completed": false,
+        "duration": "15min",
+        "kodekloud": {
+          "section": "Troubleshooting",
+          "title": "Control Plane Failure",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Troubleshooting/Control-Plane-Failure/page"
+        }
+      },
+      {
+        "id": "sec-14-item-8",
+        "title": "308. Worker Node Failure",
+        "completed": false,
+        "duration": "2min",
+        "kodekloud": {
+          "section": "Troubleshooting",
+          "title": "Worker Node Failure",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Troubleshooting/Worker-Node-Failure/page"
+        }
+      },
+      {
+        "id": "sec-14-item-9",
+        "title": "309. Lab - Worker Node Failure",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Troubleshooting",
+          "title": "Worker Node Failure",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Troubleshooting/Worker-Node-Failure/page"
+        }
+      },
+      {
+        "id": "sec-14-item-10",
+        "title": "310. Lab Solution - Worker Node Failure : (Optional)",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": {
+          "section": "Troubleshooting",
+          "title": "Worker Node Failure",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Troubleshooting/Worker-Node-Failure/page"
+        }
+      },
+      {
+        "id": "sec-14-item-11",
+        "title": "311. Network Troubleshooting",
+        "completed": false,
+        "duration": "12min",
+        "kodekloud": {
+          "section": "Troubleshooting",
+          "title": "Network Troubleshooting",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Troubleshooting/Network-Troubleshooting/page"
+        }
+      },
+      {
+        "id": "sec-14-item-12",
+        "title": "312. Lab - Troubleshoot Network",
+        "completed": false,
+        "duration": "0min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-14-item-13",
+        "title": "313. Lab Solution- Troubleshoot Network",
+        "completed": false,
+        "duration": "10min",
+        "kodekloud": null
+      }
+    ]
+  },
+  {
+    "id": "sec-15",
+    "title": "Section 15: Other Topics",
+    "items": [
+      {
+        "id": "sec-15-item-1",
+        "title": "314. Pre-Requisites - JSON PATH",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-15-item-2",
+        "title": "315. JSON Path in Kubernetes",
+        "completed": false,
+        "duration": "12min",
+        "kodekloud": {
+          "section": "Other-Topics",
+          "title": "JSON Path in Kubernetes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Other-Topics/JSON-Path-in-Kubernetes/page"
+        }
+      },
+      {
+        "id": "sec-15-item-3",
+        "title": "316. Lab: JSON Path in Kubernetes",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Other-Topics",
+          "title": "JSON Path in Kubernetes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Other-Topics/JSON-Path-in-Kubernetes/page"
+        }
+      },
+      {
+        "id": "sec-15-item-4",
+        "title": "317. Lab Solution: JSON Path in Kubernetes (Q1-7)",
+        "completed": false,
+        "duration": "18min",
+        "kodekloud": {
+          "section": "Other-Topics",
+          "title": "JSON Path in Kubernetes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Other-Topics/JSON-Path-in-Kubernetes/page"
+        }
+      },
+      {
+        "id": "sec-15-item-5",
+        "title": "318. Lab Solution: JSON Path in Kubernetes (Q8)",
+        "completed": false,
+        "duration": "5min",
+        "kodekloud": {
+          "section": "Other-Topics",
+          "title": "JSON Path in Kubernetes",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Other-Topics/JSON-Path-in-Kubernetes/page"
+        }
+      }
+    ]
+  },
+  {
+    "id": "sec-16",
+    "title": "Section 16: Lightning Labs",
+    "items": [
+      {
+        "id": "sec-16-item-1",
+        "title": "319. Lightning Lab Introduction",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-16-item-2",
+        "title": "320. Lightning Lab - 1",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-16-item-3",
+        "title": "321. Lab Solution: Lightning Lab 1 - Q1",
+        "completed": false,
+        "duration": "15min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-16-item-4",
+        "title": "322. Lab Solution: Lightning Lab 1 - Q2",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-16-item-5",
+        "title": "323. Lab Solution: Lightning Lab 1 - Q3",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-16-item-6",
+        "title": "324. Lab Solution: Lightning Lab 1 - Q4",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-16-item-7",
+        "title": "325. Lab Solution: Lightning Lab 1 - Q5",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-16-item-8",
+        "title": "326. Lab Solution: Lightning Lab 1 - Q6",
+        "completed": false,
+        "duration": "4min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-16-item-9",
+        "title": "327. Lab Solution: Lightning Lab 1 - Q7",
+        "completed": false,
+        "duration": "8min",
+        "kodekloud": null
+      }
+    ]
+  },
+  {
+    "id": "sec-17",
+    "title": "Section 17: Mock Exams",
+    "items": [
+      {
+        "id": "sec-17-item-1",
+        "title": "328. Mock Exam - 1",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Mock-Exams",
+          "title": "Mock Exam 1 Step by Step Solutions",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Mock-Exams/Mock-Exam-1-Step-by-Step-Solutions/page"
+        }
+      },
+      {
+        "id": "sec-17-item-2",
+        "title": "329. Solution - Mock Exam -1 (Optional)",
+        "completed": false,
+        "duration": "32min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-17-item-3",
+        "title": "330. Mock Exam - 2",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Mock-Exams",
+          "title": "Mock Exam 2 Step by Step Solutions",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Mock-Exams/Mock-Exam-2-Step-by-Step-Solutions/page"
+        }
+      },
+      {
+        "id": "sec-17-item-4",
+        "title": "331. Mock Exam - 2 - Solution : (Optional)",
+        "completed": false,
+        "duration": "44min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-17-item-5",
+        "title": "332. Mock Exam - 3",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Mock-Exams",
+          "title": "Mock Exam 3 Step by Step Solutions",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Mock-Exams/Mock-Exam-3-Step-by-Step-Solutions/page"
+        }
+      },
+      {
+        "id": "sec-17-item-6",
+        "title": "333. Mock Exam - 3 - Solution : (Optional)",
+        "completed": false,
+        "duration": "48min",
+        "kodekloud": null
+      }
+    ]
+  },
+  {
+    "id": "sec-18",
+    "title": "Section 18: Bonus Section",
+    "items": [
+      {
+        "id": "sec-18-item-1",
+        "title": "334. Bonus Lecture",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-18-item-2",
+        "title": "335. Frequently Asked Questions!",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-18-item-3",
+        "title": "336. More Certification Tips!",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": {
+          "section": "Introduction",
+          "title": "Certification",
+          "url": "https://notes.kodekloud.com/docs/Certified-Kubernetes-Administrator-CKA/Introduction/Certification/page"
+        }
+      },
+      {
+        "id": "sec-18-item-4",
+        "title": "337. Conclusion",
+        "completed": false,
+        "duration": "3min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-18-item-5",
+        "title": "338. What's Next?",
+        "completed": false,
+        "duration": "9min",
+        "kodekloud": null
+      },
+      {
+        "id": "sec-18-item-6",
+        "title": "339. Kubernetes Update and Project Videos - Your Essential Guide",
+        "completed": false,
+        "duration": "1min",
+        "kodekloud": null
+      }
+    ]
+  }
+]

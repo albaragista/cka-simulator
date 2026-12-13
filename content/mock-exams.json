@@ -1,0 +1,2243 @@
+[
+  {
+    "id": "mock-1",
+    "number": 1,
+    "title": "Mock Exam 01 — CKA Practice (Kubernetes 1.37)",
+    "kubernetesVersion": "1.37",
+    "durationMinutes": 120,
+    "questionCount": 15,
+    "passingScore": 66,
+    "intro": [
+      "Duration: 2 hours (120 minutes)",
+      "Questions: 15",
+      "Passing Score: 66% (approximately 10 questions correct)",
+      "Do not look at the solutions until you complete the exam.",
+      "Total Time: 120 minutes",
+      "After completing, review your answers against the solutions provided in `MOCK-EXAM-01-SOLUTIONS.md`."
+    ],
+    "questions": [
+      {
+        "number": 1,
+        "id": "q1",
+        "title": "Fix a CrashLoopBackOff Deployment",
+        "domain": "troubleshooting",
+        "domainSource": "domains.md",
+        "points": 5.8,
+        "prompt": [
+          "The deployment `payments-api` in namespace `prod` is stuck in `CrashLoopBackOff`.",
+          "Investigate the pod and identify the root cause. Then fix the configuration so the application starts successfully.",
+          "Requirements:",
+          "The deployment manifest already exists. You only need to fix the configuration."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "The application expects a configuration file at `/etc/app/app.env`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "The file content must include the setting `DB_HOST=postgres.prod.svc.cluster.local`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "The pod should start and become Ready without manual container restarts",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Start by confirming the failure and inspecting recent container output and events:",
+            "The scenario's root cause is that the expected configuration file is absent. Create a ConfigMap whose key is the expected filename:",
+            "Edit the Deployment and add a mount to its existing application container:",
+            "Add the following under the existing container and Pod spec respectively:",
+            "Verify the rollout and mounted file:",
+            "If the Deployment uses a different pod label or container setup, inspect its template and adjust the verification command. The ConfigMap key app.env becomes the file /etc/app/app.env.",
+            "Key insight: Diagnose from pod events and previous logs first. Fix the declarative Deployment template so replacement pods receive the configuration."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl get pods -n prod -l app=payments-api\nkubectl describe pod -n prod <payments-api-pod>\nkubectl logs -n prod <payments-api-pod> --previous",
+              "role": "solution",
+              "section": "Solution 1"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl create configmap payments-api-config \\\n  --from-literal=app.env='DB_HOST=postgres.prod.svc.cluster.local' \\\n  -n prod",
+              "role": "solution",
+              "section": "Solution 1"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl edit deployment payments-api -n prod",
+              "role": "solution",
+              "section": "Solution 1"
+            },
+            {
+              "lang": "yaml",
+              "content": "# Under the existing application container:\nvolumeMounts:\n  - name: app-config\n    mountPath: /etc/app\n    readOnly: true\n\n# Under spec.template.spec:\nvolumes:\n  - name: app-config\n    configMap:\n      name: payments-api-config",
+              "role": "solution",
+              "section": "Solution 1"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl rollout status deployment/payments-api -n prod\nkubectl get pods -n prod -l app=payments-api\nkubectl exec -n prod deploy/payments-api -- cat /etc/app/app.env",
+              "role": "solution",
+              "section": "Solution 1"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 7
+      },
+      {
+        "number": 2,
+        "id": "q2",
+        "title": "Service Selector Mismatch",
+        "domain": "services-networking",
+        "domainSource": "domains.md",
+        "points": 6.7,
+        "prompt": [
+          "The application `web` in namespace `dev` is not reachable through its Service even though the Deployment exists and the Pods are Running.",
+          "Your task:",
+          "Use `kubectl get endpoints`, `kubectl describe svc`, and `kubectl get pods -o wide` to confirm the fix."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Inspect the Service and Deployment labels",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Identify why the Service has no endpoints",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Fix the selector mismatch",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "Verify the Service resolves traffic to the pod successfully",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [
+          "kubectl get endpoints",
+          "kubectl describe svc",
+          "kubectl get pods -o wide"
+        ],
+        "solution": {
+          "prose": [
+            "Compare the Service selector with the labels on the ready Pods:",
+            "Update the Service selector to match the Deployment's pod-template labels. For example, if the Deployment Pods have app=web:",
+            "Use the actual labels discovered in the cluster; do not assume app=web if the pod template uses another label. Verify that the endpoints now contain ready Pod addresses:",
+            "Test the service from a Pod in dev using the service DNS name and its configured port, for example:",
+            "Key insight: A Service selects Pods by labels. A Running Deployment does not guarantee its Service has endpoints; readiness and selector matching both matter."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl get service web -n dev -o yaml\nkubectl get deployment web -n dev --show-labels\nkubectl get pods -n dev --show-labels\nkubectl get endpoints web -n dev\nkubectl get endpointslices -n dev -l kubernetes.io/service-name=web",
+              "role": "solution",
+              "section": "Solution 2"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl patch service web -n dev --type=merge \\\n  -p '{\"spec\":{\"selector\":{\"app\":\"web\"}}}'",
+              "role": "solution",
+              "section": "Solution 2"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl get endpoints web -n dev\nkubectl describe service web -n dev",
+              "role": "solution",
+              "section": "Solution 2"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl run service-check -n dev --rm -i --restart=Never \\\n  --image=busybox:1.36 -- wget -qO- http://web:<service-port>/",
+              "role": "solution",
+              "section": "Solution 2"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 8
+      },
+      {
+        "number": 3,
+        "id": "q3",
+        "title": "Namespace-Scoped RBAC",
+        "domain": "cluster-architecture",
+        "domainSource": "domains.md",
+        "points": 5,
+        "prompt": [
+          "A junior engineer needs permission to list Pods and Deployments only in the `staging` namespace. They must not be able to view resources in other namespaces.",
+          "Create:",
+          "Verify with `kubectl auth can-i list pods --namespace staging --as dev-user` and `kubectl auth can-i list pods --namespace default --as dev-user`."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "A `Role` named `staging-reader`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "A `RoleBinding` that grants the user `dev-user` access in `staging`",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [
+          "kubectl auth can-i list pods --namespace staging --as dev-user",
+          "kubectl auth can-i list pods --namespace default --as dev-user"
+        ],
+        "solution": {
+          "prose": [
+            "Create a Role and bind it to the user in staging:",
+            "Verify the requested list permission and its namespace scope:",
+            "Expected results in a clean test setup are yes, yes, and no. Existing ClusterRoleBindings could grant additional access, so the final check depends on the cluster's other bindings.",
+            "Key insight: A Role and RoleBinding grant permissions only within their namespace. Grant only the verb asked for; list does not imply get."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl create role staging-reader \\\n  --verb=list --resource=pods,deployments.apps \\\n  -n staging\n\nkubectl create rolebinding staging-reader-binding \\\n  --role=staging-reader --user=dev-user \\\n  -n staging",
+              "role": "solution",
+              "section": "Solution 3"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl auth can-i list pods -n staging --as=dev-user\nkubectl auth can-i list deployments.apps -n staging --as=dev-user\nkubectl auth can-i list pods -n default --as=dev-user",
+              "role": "solution",
+              "section": "Solution 3"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 6
+      },
+      {
+        "number": 4,
+        "id": "q4",
+        "title": "Prepare a Node for Maintenance",
+        "domain": "cluster-architecture",
+        "domainSource": "domains.md",
+        "points": 5.8,
+        "prompt": [
+          "Node `worker-2` needs maintenance. There are multiple pods on the node, including one critical database pod whose only data copy is on local storage and must not be evicted or interrupted.",
+          "Perform the required maintenance preparation:",
+          "Use the correct drain strategy and explain why this is safe."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Mark the node unschedulable",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Evict or move the non-critical workloads safely",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Ensure the database pod is not evicted",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "Identify whether the node can safely be taken offline now, and state what must happen before it can be shut down",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "First inspect the node and identify the database Pod, its local storage, and labels that distinguish it from workloads that may be evicted:",
+            "Cordon the node so no new workloads are scheduled there:",
+            "Drain only the non-database Pods. If inspection confirms the database Pod has label app=database, for example:",
+            "Use the actual labels from the cluster. Do not add --force or --delete-emptydir-data as a substitute for a data-protection plan. If a suitable selector cannot isolate the database Pod, do not run a broad drain that would evict it; move other workloads individually or establish an appropriate selector first.",
+            "Verify which Pods remain on the node:",
+            "Important limitation: If the database's only copy of data is local to worker-2, it cannot continue running after that node is powered off. Cordon and drain can prepare other workloads, but the node is not safe to take offline until the database data has been backed up or migrated and the service owner has approved downtime. The task's data-preservation requirement takes precedence over declaring the node ready for shutdown.",
+            "Key insight: cordon prevents new scheduling; drain evicts selected Pods. Local data is not protected merely by excluding a Pod from drain; plan for the workload before taking its node offline."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl get pods -A -o wide --field-selector spec.nodeName=worker-2\nkubectl describe node worker-2\nkubectl get pods -A --field-selector spec.nodeName=worker-2 --show-labels",
+              "role": "solution",
+              "section": "Solution 4"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl cordon worker-2",
+              "role": "solution",
+              "section": "Solution 4"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl drain worker-2 --ignore-daemonsets --pod-selector='app!=database'",
+              "role": "solution",
+              "section": "Solution 4"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl get pods -A -o wide --field-selector spec.nodeName=worker-2\nkubectl get node worker-2",
+              "role": "solution",
+              "section": "Solution 4"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 7
+      },
+      {
+        "number": 5,
+        "id": "q5",
+        "title": "Persistent Storage with a StorageClass",
+        "domain": "storage",
+        "domainSource": "domains.md",
+        "points": 7.5,
+        "prompt": [
+          "An application in namespace `data` needs a persistent volume of 5Gi that can be mounted by multiple pods at the same time. The lab environment provides an RWX-capable StorageClass named `fast-rwx`.",
+          "Create the required resources:",
+          "Requirements:"
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Inspect the provided `fast-rwx` StorageClass and determine whether dynamic provisioning is available",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Create a `PersistentVolumeClaim` of 5Gi using that class",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Create a `PersistentVolume` only if the lab requires static provisioning and supplies backend details",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "Update the Deployment `db-app` to mount the volume at `/data`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Access mode should allow multiple pods to read and write concurrently",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "The application must start successfully with the mounted volume",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Check which StorageClasses and provisioners are available:",
+            "Use the environment's existing RWX-capable StorageClass named fast-rwx. If it is absent, the cluster administrator or lab instructions must provide the correct provisioner and parameters; a StorageClass cannot be made functional by inventing a generic provisioner name. A static PV also requires backend-specific details.",
+            "Create the claim:",
+            "Apply it, then add the claim to the Deployment template:",
+            "Edit the Deployment:",
+            "Add a mount to the existing application container and a PVC volume under spec.template.spec:",
+            "Verify the rollout:",
+            "If the Deployment already has a volume named data, update the pod template instead of adding a duplicate volume. Confirm the claim becomes Bound and inspect the Pod to confirm /data is mounted.",
+            "Key insight: ReadWriteMany is an access mode request, not a guarantee that the storage backend supports multi-node read/write. The provisioner must support it."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl get storageclass\nkubectl get pv",
+              "role": "solution",
+              "section": "Solution 5"
+            },
+            {
+              "lang": "yaml",
+              "content": "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: db-storage\n  namespace: data\nspec:\n  accessModes:\n    - ReadWriteMany\n  storageClassName: fast-rwx\n  resources:\n    requests:\n      storage: 5Gi",
+              "role": "solution",
+              "section": "Solution 5"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f db-storage-pvc.yaml\nkubectl get pvc -n data",
+              "role": "solution",
+              "section": "Solution 5"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl edit deployment db-app -n data",
+              "role": "solution",
+              "section": "Solution 5"
+            },
+            {
+              "lang": "yaml",
+              "content": "# Under the existing application container:\nvolumeMounts:\n  - name: data\n    mountPath: /data\n\n# Under spec.template.spec:\nvolumes:\n  - name: data\n    persistentVolumeClaim:\n      claimName: db-storage",
+              "role": "solution",
+              "section": "Solution 5"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl rollout status deployment/db-app -n data",
+              "role": "solution",
+              "section": "Solution 5"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 9
+      },
+      {
+        "number": 6,
+        "id": "q6",
+        "title": "Restrict Network Traffic in a Namespace",
+        "domain": "services-networking",
+        "domainSource": "domains.md",
+        "points": 7.5,
+        "prompt": [
+          "The namespace `shop` currently allows unrestricted communication between all Pods. You must enforce a basic least-privilege policy.",
+          "Implement NetworkPolicies so that:",
+          "Test the policies using a pod from the same namespace where needed."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Pods labeled `app=frontend` can receive HTTP traffic on port 80 from Pods in the `shop` namespace",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Pods labeled `app=backend` accept traffic from `app=frontend` only on port 8080",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Pods labeled `app=database` accept traffic from `app=backend` only on port 5432",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "No other ingress should be allowed",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Apply a default-deny ingress policy first, then allow only the requested traffic to the three application tiers. NetworkPolicies are additive, so these rules provide exceptions to the default deny.",
+            "Save and apply the manifest:",
+            "Test allowed and disallowed flows from Pods in the namespace. NetworkPolicy enforcement requires a CNI plugin that supports NetworkPolicy.",
+            "The empty podSelector in the frontend rule matches Pods in shop; it does not match Pods in other namespaces. NetworkPolicy enforcement depends on the CNI plugin."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny-ingress\n  namespace: shop\nspec:\n  podSelector: {}\n  policyTypes:\n  - Ingress\n  ingress:\n    - ports:\n        - protocol: TCP\n          port: 80\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: frontend-ingress\n  namespace: shop\nspec:\n  podSelector:\n    matchLabels:\n      app: frontend\n  policyTypes:\n  - Ingress\n  ingress:\n    - from:\n        - podSelector:\n            matchLabels:\n              tier: frontend\n      ports:\n        - protocol: TCP\n          port: 3000\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: backend-ingress\n  namespace: shop\nspec:\n  podSelector:\n    matchLabels:\n      app: backend\n  policyTypes:\n  - Ingress\n  ingress:\n    - from:\n        - podSelector:\n            matchLabels:\n              tier: backend\n      ports:\n        - protocol: TCP\n          port: 5432\n---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: database-ingress\n  namespace: shop\nspec:\n  podSelector:\n    matchLabels:\n      app: database\n  policyTypes:\n    - Ingress\n  ingress:\n    - from:\n        - podSelector:\n            matchLabels:\n              app: backend\n      ports:\n        - protocol: TCP\n          port: 5432",
+              "role": "solution",
+              "section": "Solution 6"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f shop-network-policies.yaml\nkubectl get networkpolicy -n shop",
+              "role": "solution",
+              "section": "Solution 6"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 9
+      },
+      {
+        "number": 7,
+        "id": "q7",
+        "title": "Horizontal Pod Autoscaler",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 5.8,
+        "prompt": [
+          "The deployment `web-app` in namespace `prod` currently runs with 2 replicas. The application normally uses CPU, and you need to scale automatically to handle load.",
+          "Create a `HorizontalPodAutoscaler` that:",
+          "Verify the HPA is created and can scale the deployment based on CPU usage."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Maintains an average CPU utilization of 60%",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Keeps the minimum replicas at 2",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Keeps the maximum replicas at 8",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create an HPA using the stable autoscaling/v2 API:",
+            "Apply and inspect it:",
+            "CPU utilization requires CPU requests on the target containers and a working metrics API, commonly provided by metrics-server. If TARGETS shows <unknown>, inspect those dependencies before expecting scaling.",
+            "Key insight: The HPA computes desired replicas from observed average CPU utilization relative to the target, then clamps the result between minReplicas and maxReplicas."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: autoscaling/v2\nkind: HorizontalPodAutoscaler\nmetadata:\n  name: web-app-hpa\n  namespace: prod\nspec:\n  scaleTargetRef:\n    apiVersion: apps/v1\n    kind: Deployment\n    name: web-app\n  minReplicas: 2\n  maxReplicas: 8\n  metrics:\n    - type: Resource\n      resource:\n        name: cpu\n        target:\n          type: Utilization\n          averageUtilization: 60",
+              "role": "solution",
+              "section": "Solution 7"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f web-app-hpa.yaml\nkubectl get hpa web-app-hpa -n prod\nkubectl describe hpa web-app-hpa -n prod",
+              "role": "solution",
+              "section": "Solution 7"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 7
+      },
+      {
+        "number": 8,
+        "id": "q8",
+        "title": "Ingress with TLS and Host Routing",
+        "domain": "services-networking",
+        "domainSource": "domains.md",
+        "points": 5.8,
+        "prompt": [
+          "The service `api-server` in namespace `apps` must be exposed through an Ingress resource.",
+          "Create an Ingress that:",
+          "Assume the TLS secret already exists and that the Ingress controller is installed."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Uses hostname `api.example.com`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Serves TLS using the secret `api-tls-cert`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Routes `/api` to service `api-server` on port 80",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "Routes `/health` to the same backend",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create an Ingress using networking.k8s.io/v1. The controller must be installed, and api-tls-cert must be in the same namespace as the Ingress.",
+            "Apply and verify:",
+            "Both paths use the same backend. TLS termination occurs at the Ingress controller for the configured host; /health is not exempted from TLS by this manifest. If the requirement is to serve /health without TLS, it needs a separate host or controller-specific configuration and should be specified as a different task.",
+            "Key insight: pathType is required by networking.k8s.io/v1. Ingress path behavior beyond the API's matching rules can depend on the installed controller."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: api-server\n  namespace: apps\nspec:\n  rules:\n    - host: api.example.com\n      http:\n        paths:\n          - path: /api\n            pathType: Prefix\n            backend:\n              service:\n                name: api-server\n                port:\n                  number: 80\n          - path: /health\n            pathType: Exact\n            backend:\n              service:\n                name: api-server\n                port:\n                  number: 80\n  tls:\n    - hosts:\n        - api.example.com\n      secretName: api-tls-cert",
+              "role": "solution",
+              "section": "Solution 8"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f api-server-ingress.yaml\nkubectl describe ingress api-server -n apps\nkubectl get ingress api-server -n apps",
+              "role": "solution",
+              "section": "Solution 8"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 7
+      },
+      {
+        "number": 9,
+        "id": "q9",
+        "title": "StatefulSet with Stable Identity",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 7.5,
+        "prompt": [
+          "Deploy a StatefulSet named `redis-cluster` in namespace `db` with the following requirements:",
+          "Verify that the pods come up in order and that each has its own persistent volume."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "3 replicas",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Each pod gets a stable network identity such as `redis-cluster-0.redis-cluster.db.svc.cluster.local`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Pods use a headless Service named `redis-cluster`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "Each pod has a 10Gi PVC mounted at `/data`",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create the headless Service and StatefulSet. This example relies on a default StorageClass that supports dynamic PVC provisioning; use the lab's provided class if there is no default.",
+            "Apply and verify:",
+            "Each ordinal gets its own PVC, and the headless Service gives stable per-Pod DNS such as redis-cluster-0.redis-cluster.db.svc.cluster.local.",
+            "Key insight: volumeClaimTemplates creates one claim per StatefulSet Pod. StatefulSet storage and stable identity do not by themselves configure Redis replication; this task asks for Kubernetes identity and storage only."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: v1\nkind: Service\nmetadata:\n  name: redis-cluster\n  namespace: db\nspec:\n  clusterIP: None\n  selector:\n    app: redis-cluster\n  ports:\n    - name: redis\n      port: 6379\n      targetPort: 6379\n---\napiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: redis-cluster\n  namespace: db\nspec:\n  serviceName: redis-cluster\n  replicas: 3\n  selector:\n    matchLabels:\n      app: redis-cluster\n  template:\n    metadata:\n      labels:\n        app: redis-cluster\n    spec:\n      containers:\n        - name: redis\n          image: redis:7\n          ports:\n            - name: redis\n              containerPort: 6379\n          volumeMounts:\n            - name: data\n              mountPath: /data\n  volumeClaimTemplates:\n    - metadata:\n        name: data\n      spec:\n        accessModes:\n          - ReadWriteOnce\n        resources:\n          requests:\n            storage: 10Gi",
+              "role": "solution",
+              "section": "Solution 9"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f redis-statefulset.yaml\nkubectl rollout status statefulset/redis-cluster -n db\nkubectl get pods,pvc -n db\nkubectl get endpoints redis-cluster -n db",
+              "role": "solution",
+              "section": "Solution 9"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 9
+      },
+      {
+        "number": 10,
+        "id": "q10",
+        "title": "Resource Quotas and Admission Control",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 6.7,
+        "prompt": [
+          "The namespace `team-a` is overcommitting resources. You need to enforce a quota and a default minimum request policy.",
+          "Create:"
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "A `ResourceQuota` that limits total requested CPU to 4 cores and requested memory to 8Gi",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "A `LimitRange` that ensures all containers request at least 100m CPU and 128Mi memory",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "A check showing that a pod requesting 5 CPU and 9Gi memory is rejected by quota admission",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create a quota for total requested resources and a LimitRange for the per-container minimum:",
+            "Apply the policy, then create a Pod manifest whose requests exceed the quota. This is deterministic even in an otherwise empty namespace:",
+            "The Pod should be rejected by quota admission. Inspect the policy and usage:",
+            "Key insight: A request of 2 CPU and 2Gi does not exceed a 4-CPU/8-Gi quota in an empty namespace. To demonstrate rejection, the request must exceed the quota or existing namespace usage must be specified."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: v1\nkind: ResourceQuota\nmetadata:\n  name: team-a-quota\n  namespace: team-a\nspec:\n  hard:\n    requests.cpu: \"4\"\n    requests.memory: 8Gi\n---\napiVersion: v1\nkind: LimitRange\nmetadata:\n  name: team-a-minimums\n  namespace: team-a\nspec:\n  limits:\n    - type: Container\n      min:\n        cpu: 100m\n        memory: 128Mi",
+              "role": "solution",
+              "section": "Solution 10"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f team-a-resource-controls.yaml\nkubectl apply -f quota-check.yaml",
+              "role": "solution",
+              "section": "Solution 10"
+            },
+            {
+              "lang": "yaml",
+              "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: quota-check\n  namespace: team-a\nspec:\n  containers:\n    - name: nginx\n      image: nginx:1.25\n      resources:\n        requests:\n          cpu: \"5\"\n          memory: 9Gi",
+              "role": "solution",
+              "section": "Solution 10"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl describe resourcequota team-a-quota -n team-a\nkubectl describe limitrange team-a-minimums -n team-a",
+              "role": "solution",
+              "section": "Solution 10"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 8
+      },
+      {
+        "number": 11,
+        "id": "q11",
+        "title": "Pod Security Admission",
+        "domain": "cluster-architecture",
+        "domainSource": "domains.md",
+        "points": 6.7,
+        "prompt": [
+          "The namespace `restricted` must enforce a secure baseline for workloads.",
+          "Configure Pod Security Admission so that:",
+          "Use a test pod to validate that the admission policy is working."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "`enforce` mode is set to `restricted`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "`audit` mode is set to `baseline`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "A pod with `securityContext.privileged: true` is rejected",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Label the existing namespace with the requested admission levels:",
+            "Try a privileged Pod:",
+            "Applying this Pod should be denied by the enforce=restricted policy:",
+            "Pod Security Admission namespace labels are supported by the exam target. enforce rejects violations; audit records violations. restricted is stricter than baseline, so a privileged container is rejected."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl label namespace restricted \\\n  pod-security.kubernetes.io/enforce=restricted \\\n  pod-security.kubernetes.io/audit=baseline \\\n  --overwrite",
+              "role": "solution",
+              "section": "Solution 11"
+            },
+            {
+              "lang": "yaml",
+              "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: privileged-test\n  namespace: restricted\nspec:\n  containers:\n    - name: test\n      image: nginx:1.25\n      securityContext:\n        privileged: true",
+              "role": "solution",
+              "section": "Solution 11"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f privileged-test.yaml",
+              "role": "solution",
+              "section": "Solution 11"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 8
+      },
+      {
+        "number": 12,
+        "id": "q12",
+        "title": "CronJob Scheduling and Retry Behavior",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 6.7,
+        "prompt": [
+          "The cluster needs a CronJob that runs a database cleanup job every 5 minutes. The job should be reliable but should not keep retrying forever.",
+          "Create a CronJob named `db-cleanup` in namespace `ops` with:",
+          "Trigger the job manually once and verify it completes successfully."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Schedule: `*/5 * * * *`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Container image: `busybox`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Command: `sh -c 'echo cleanup; date'`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "`backoffLimit: 2`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "5.",
+            "indent": 0,
+            "text": "`concurrencyPolicy: Forbid`",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create the CronJob. backoffLimit belongs to the Job template, not to the top-level CronJob spec.",
+            "Apply it, trigger an immediate run from the CronJob, and verify completion:",
+            "Key insight: CronJobs create Jobs on a schedule. concurrencyPolicy: Forbid prevents a new scheduled Job from starting while the previous one is still active; it does not affect a manually created Job."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: db-cleanup\n  namespace: ops\nspec:\n  schedule: \"*/5 * * * *\"\n  concurrencyPolicy: Forbid\n  jobTemplate:\n    spec:\n      backoffLimit: 2\n      template:\n        spec:\n          restartPolicy: Never\n          containers:\n            - name: cleanup\n              image: busybox:1.36\n              command: [\"sh\", \"-c\", \"echo cleanup; date\"]",
+              "role": "solution",
+              "section": "Solution 12"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f db-cleanup-cronjob.yaml\nkubectl create job db-cleanup-manual --from=cronjob/db-cleanup -n ops\nkubectl wait --for=condition=complete job/db-cleanup-manual -n ops --timeout=90s\nkubectl get jobs,pods -n ops\nkubectl logs job/db-cleanup-manual -n ops",
+              "role": "solution",
+              "section": "Solution 12"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 8
+      },
+      {
+        "number": 13,
+        "id": "q13",
+        "title": "Diagnose a Node That Is Not Ready",
+        "domain": "troubleshooting",
+        "domainSource": "domains.md",
+        "points": 9.2,
+        "prompt": [
+          "The lab has deliberately stopped kubelet on one worker node, which is now marked `NotReady`. Identify the cause and restore the node.",
+          "Investigate:",
+          "Start kubelet on the affected worker and confirm the node becomes `Ready` again."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "`kubectl get nodes`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "`kubectl describe node <node-name>`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "`journalctl` or kubelet logs",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "The actual issue preventing the node from reporting ready",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [
+          "kubectl get nodes",
+          "kubectl describe node <node-name>"
+        ],
+        "solution": {
+          "prose": [
+            "Confirm the node condition and the kubelet failure in the lab:",
+            "On the affected worker, inspect kubelet status and recent logs:",
+            "The lab fault is a stopped kubelet. Start it on that worker, then wait for the node to recover:"
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl get nodes\nkubectl describe node <node-name>\nkubectl get events -A --sort-by=.lastTimestamp",
+              "role": "solution",
+              "section": "Solution 13"
+            },
+            {
+              "lang": "bash",
+              "content": "sudo systemctl status kubelet\nsudo journalctl -u kubelet -n 100 --no-pager",
+              "role": "solution",
+              "section": "Solution 13"
+            },
+            {
+              "lang": "bash",
+              "content": "sudo systemctl start kubelet\nsudo systemctl status kubelet\nkubectl wait --for=condition=Ready node/<node-name> --timeout=2m\nkubectl describe node <node-name>",
+              "role": "solution",
+              "section": "Solution 13"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 11
+      },
+      {
+        "number": 14,
+        "id": "q14",
+        "title": "API Server Audit Log Review",
+        "domain": "troubleshooting",
+        "domainSource": "domains.md",
+        "points": 7.5,
+        "prompt": [
+          "You suspect unauthorized access to ConfigMaps in the `default` namespace.",
+          "Investigate the audit logs to determine:",
+          "You may need to inspect the API server configuration, audit policy, and log output."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Which user or service account accessed the ConfigMaps",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Which ConfigMap was targeted",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Whether the access was successful",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "When the access occurred",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Inspect the control-plane API server configuration to find the audit policy and log path, then read the existing audit log. For a kubeadm static Pod, the relevant manifest is commonly /etc/kubernetes/manifests/kube-apiserver.yaml:",
+            "Audit logs are newline-delimited JSON. Filter events for ConfigMaps in default and print the relevant identity, object, response, and time fields:",
+            "Use the actual log path configured on the API server. A successful request generally has a 2xx response code; inspect verb, stage, and response status to distinguish reads, failed attempts, and duplicate audit stages.",
+            "Key insight: Audit events identify the authenticated user, request target, timestamp, and response status. The log path and policy are cluster configuration, not guaranteed to be the example path above."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "sudo grep -E -- '--audit-(policy-file|log-path)' \\\n  /etc/kubernetes/manifests/kube-apiserver.yaml",
+              "role": "solution",
+              "section": "Solution 14"
+            },
+            {
+              "lang": "bash",
+              "content": "sudo jq 'select(.objectRef.resource == \"configmaps\" and\n  .objectRef.namespace == \"default\") |\n  {requestReceivedTimestamp, user: .user.username,\n   verb, name: .objectRef.name, code: .responseStatus.code,\n   stage}' /var/log/kubernetes/audit.log",
+              "role": "solution",
+              "section": "Solution 14"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 9
+      },
+      {
+        "number": 15,
+        "id": "q15",
+        "title": "Job Completion and Failure Handling",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 5.8,
+        "prompt": [
+          "Create a Job in namespace `batch` configured for three successful completions:",
+          "Verify that the Job completes and all three task Pods succeed."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Runs a container using `busybox`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Executes a script that prints the current date and exits successfully after a short delay",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Uses `restartPolicy: Never`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "Uses `completions: 3` and `parallelism: 1`",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create the Job with three required completions and one Pod running at a time:",
+            "Apply the Job and wait for all three Pods to succeed:",
+            "Verify the Job and its Pods:",
+            "The Job controller creates three successful executions. Defining the required completion count in the manifest makes the task explicit and avoids relying on an update during an active Job."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: date-report\n  namespace: batch\nspec:\n  completions: 3\n  parallelism: 1\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n        - name: report\n          image: busybox:1.36\n          command: [\"sh\", \"-c\", \"sleep 5; date\"]",
+              "role": "solution",
+              "section": "Solution 15"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f date-report-job.yaml\nkubectl wait --for=condition=complete job/date-report -n batch --timeout=120s",
+              "role": "solution",
+              "section": "Solution 15"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl get job date-report -n batch\nkubectl get pods -n batch -l job-name=date-report\nkubectl logs job/date-report -n batch",
+              "role": "solution",
+              "section": "Solution 15"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-01.md",
+        "warnings": [],
+        "timeBudgetMinutes": 7
+      }
+    ],
+    "warnings": [],
+    "solutionsPath": "mock-exams/MOCK-EXAM-01-SOLUTIONS.md"
+  },
+  {
+    "id": "mock-2",
+    "number": 2,
+    "title": "Mock Exam 02 — CKA Practice (Kubernetes 1.37)",
+    "kubernetesVersion": "1.37",
+    "durationMinutes": 120,
+    "questionCount": 15,
+    "passingScore": 66,
+    "intro": [
+      "Duration: 2 hours (120 minutes)",
+      "Questions: 15",
+      "Passing Score: 66% (approximately 10 questions correct)",
+      "Do not look at the solutions until you complete this exam.",
+      "Total Time: 120 minutes",
+      "After completing, review your answers against the solutions provided in `MOCK-EXAM-02-SOLUTIONS.md`."
+    ],
+    "questions": [
+      {
+        "number": 1,
+        "id": "q1",
+        "title": "Service Discovery and DNS",
+        "domain": "services-networking",
+        "domainSource": "domains.md",
+        "points": 5,
+        "prompt": [
+          "A Deployment in namespace `backend` cannot reach the `web-ui` Service in namespace `frontend`, which exposes TCP port 3000."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Determine the Service's fully qualified DNS name and the short cross-namespace name",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "From a temporary Pod in `backend`, verify DNS resolution and connect to the Service",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "If DNS resolves but the connection fails, inspect the Service endpoints and identify the next likely cause",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "The fully qualified Service DNS name is:",
+            "The short cross-namespace form from a Pod in backend is web-ui.frontend. Verify DNS and connectivity from a temporary Pod:",
+            "If the name resolves but the request fails, inspect the Service selector, ready Pods, and endpoints:",
+            "Key insight: DNS resolution proves the Service name resolves, not that it has ready endpoints or that the application is listening on the target port."
+          ],
+          "blocks": [
+            {
+              "lang": "text",
+              "content": "web-ui.frontend.svc.cluster.local",
+              "role": "solution",
+              "section": "Solution 1"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl run dns-check -n backend --rm -i --restart=Never \\\n  --image=busybox:1.36 -- nslookup web-ui.frontend.svc.cluster.local\n\nkubectl run service-check -n backend --rm -i --restart=Never \\\n  --image=busybox:1.36 -- wget -qO- http://web-ui.frontend:3000/",
+              "role": "solution",
+              "section": "Solution 1"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl describe service web-ui -n frontend\nkubectl get pods -n frontend --show-labels\nkubectl get endpoints web-ui -n frontend\nkubectl get endpointslices -n frontend \\\n  -l kubernetes.io/service-name=web-ui",
+              "role": "solution",
+              "section": "Solution 1"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [],
+        "timeBudgetMinutes": 6
+      },
+      {
+        "number": 2,
+        "id": "q2",
+        "title": "Deployment Rollback",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 6.7,
+        "prompt": [
+          "The Deployment `payment-service` in namespace `prod` was updated to a faulty image. Roll back to the previous revision."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Inspect rollout history and identify the previous revision",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Roll back to that revision",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Verify the rollout completed and confirm the image now in use",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Inspect the rollout history and revision details:",
+            "Roll back one revision, or choose the known-good revision explicitly:",
+            "Verify rollout status and the image in the Deployment template:",
+            "Key insight: Rollback creates a new rollout revision using the prior Pod template. Use revision details to select the intended known-good version rather than guessing a revision number."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl rollout history deployment/payment-service -n prod\nkubectl rollout history deployment/payment-service -n prod --revision=<revision>",
+              "role": "solution",
+              "section": "Solution 2"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl rollout undo deployment/payment-service -n prod\n# Or:\nkubectl rollout undo deployment/payment-service -n prod --to-revision=<good-revision>",
+              "role": "solution",
+              "section": "Solution 2"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl rollout status deployment/payment-service -n prod\nkubectl get deployment payment-service -n prod \\\n  -o jsonpath='{.spec.template.spec.containers[*].image}{\"\\n\"}'\nkubectl rollout history deployment/payment-service -n prod",
+              "role": "solution",
+              "section": "Solution 2"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [],
+        "timeBudgetMinutes": 8
+      },
+      {
+        "number": 3,
+        "id": "q3",
+        "title": "Secret as Environment Variables",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 5.8,
+        "prompt": [
+          "The Deployment `app-deploy` in namespace `apps` needs database credentials supplied as environment variables.",
+          "Create a Secret named `db-creds` with:",
+          "Update the Deployment so the container receives these values as `DB_USERNAME`, `DB_PASSWORD`, and `DB_DATABASE`. Verify the variables are present without printing their values or exposing them in logs."
+        ],
+        "taskSteps": [
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "`username`: `dbuser`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "`password`: `secret123`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "`database`: `appdb`",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create the Secret in the same namespace as the Deployment. For real credentials, avoid committing plaintext values or placing them in shell history; use an approved secret-management workflow.",
+            "Add explicit environment variable references to the Deployment's container:",
+            "Apply the updated Deployment and verify the Pod template rolled out:",
+            "Check the variables exist without printing their values:",
+            "The command exits successfully if all variables are non-empty and does not display the credentials. Do not log or print their values.",
+            "Key insight: secretKeyRef injects selected Secret keys into the container environment. Environment variables are set when a container starts, so changing the Secret alone does not update existing container environments."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl create secret generic db-creds -n apps \\\n  --from-literal=username=dbuser \\\n  --from-literal=password=secret123 \\\n  --from-literal=database=appdb",
+              "role": "solution",
+              "section": "Solution 3"
+            },
+            {
+              "lang": "yaml",
+              "content": "env:\n  - name: DB_USERNAME\n    valueFrom:\n      secretKeyRef:\n        name: db-creds\n        key: username\n  - name: DB_PASSWORD\n    valueFrom:\n      secretKeyRef:\n        name: db-creds\n        key: password\n  - name: DB_DATABASE\n    valueFrom:\n      secretKeyRef:\n        name: db-creds\n        key: database",
+              "role": "solution",
+              "section": "Solution 3"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl rollout status deployment/app-deploy -n apps\nkubectl get pods -n apps",
+              "role": "solution",
+              "section": "Solution 3"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl exec -n apps deployment/app-deploy -- sh -c \\\n  'test -n \"$DB_USERNAME\" && test -n \"$DB_PASSWORD\" && test -n \"$DB_DATABASE\"'",
+              "role": "solution",
+              "section": "Solution 3"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [],
+        "timeBudgetMinutes": 7
+      },
+      {
+        "number": 4,
+        "id": "q4",
+        "title": "DaemonSet Tolerations",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 6.7,
+        "prompt": [
+          "A DaemonSet named `monitoring-agent` in namespace `monitoring` should run on every Linux node, including control-plane nodes. The DaemonSet is already configured with its container and node selector, but its Pods are missing from control-plane nodes.",
+          "Add the required toleration for `node-role.kubernetes.io/control-plane:NoSchedule` and verify the DaemonSet has a Pod on each eligible node. Do not change the image."
+        ],
+        "taskSteps": [
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "A DaemonSet named `monitoring-agent` in namespace `monitoring` should run on every Linux node, including control-plane nodes.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "The DaemonSet is already configured with its container and node selector, but its Pods are missing from control-plane nodes.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Add the required toleration for `node-role.kubernetes.io/control-plane:NoSchedule` and verify the DaemonSet has a Pod on each eligible node.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Do not change the image.",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Inspect the DaemonSet and node taints, then add a toleration to its Pod template. For example, edit the DaemonSet:",
+            "Add under spec.template.spec while preserving any existing tolerations:",
+            "Verify the DaemonSet rollout and its placement:",
+            "Compare the DaemonSet's desired number with eligible nodes. A node selector, affinity rule, or other untolerated taint can still prevent scheduling.",
+            "Key insight: A toleration allows a Pod to schedule onto a matching tainted node; it does not force scheduling or override node selectors and affinity."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl edit daemonset monitoring-agent -n monitoring",
+              "role": "solution",
+              "section": "Solution 4"
+            },
+            {
+              "lang": "yaml",
+              "content": "tolerations:\n  - key: node-role.kubernetes.io/control-plane\n    operator: Exists\n    effect: NoSchedule",
+              "role": "solution",
+              "section": "Solution 4"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl rollout status daemonset/monitoring-agent -n monitoring\nkubectl get daemonset monitoring-agent -n monitoring\nkubectl get pods -n monitoring -o wide\nkubectl get nodes --show-labels\nkubectl describe node <control-plane-node>",
+              "role": "solution",
+              "section": "Solution 4"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [
+          "No task list found; steps derived from the prompt prose."
+        ],
+        "timeBudgetMinutes": 8
+      },
+      {
+        "number": 5,
+        "id": "q5",
+        "title": "API Server Troubleshooting",
+        "domain": "troubleshooting",
+        "domainSource": "domains.md",
+        "points": 7.5,
+        "prompt": [
+          "The API server on the control-plane node is intermittently slow. Investigate without changing cluster configuration:"
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Check API server Pod status, recent logs, and readiness",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Check node and etcd health indicators available in the cluster",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "If audit logging is configured, inspect recent failed or unusually frequent requests and identify the requesting user",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "Report findings; do not enable new audit logging as part of this task",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Check control-plane Pod status and recent API server logs:",
+            "On the control-plane node, check kubelet logs and resource pressure:",
+            "Check etcd Pod health and logs when that component is available in the lab:",
+            "If audit logging is already configured, locate the configured audit log path from the API server manifest and inspect recent failed requests. For a JSON-lines audit log:",
+            "Summarize repeated requests by authenticated user only after selecting relevant events. Do not enable audit logging or change API server configuration during this diagnostic task.",
+            "Key insight: Check readiness, logs, node pressure, and etcd health before assuming the API server itself is the root cause. Audit data is available only if the cluster already collects it."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl get pods -n kube-system -o wide | grep kube-apiserver\nkubectl logs -n kube-system <kube-apiserver-pod> --since=10m\nkubectl get --raw='/readyz?verbose'\nkubectl get --raw='/livez?verbose'",
+              "role": "solution",
+              "section": "Solution 5"
+            },
+            {
+              "lang": "bash",
+              "content": "sudo journalctl -u kubelet -n 100 --no-pager\nkubectl describe node <control-plane-node>\nkubectl top node <control-plane-node>",
+              "role": "solution",
+              "section": "Solution 5"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl get pods -n kube-system -l component=etcd -o wide\nkubectl logs -n kube-system <etcd-pod> --since=10m",
+              "role": "solution",
+              "section": "Solution 5"
+            },
+            {
+              "lang": "bash",
+              "content": "sudo jq 'select(.stage == \"ResponseComplete\" and\n  .responseStatus.code >= 400) |\n  {time: .requestReceivedTimestamp,\n   user: .user.username,\n   verb,\n   resource: .objectRef.resource,\n   namespace: .objectRef.namespace,\n   name: .objectRef.name,\n   code: .responseStatus.code}' <audit-log-path>",
+              "role": "solution",
+              "section": "Solution 5"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [],
+        "timeBudgetMinutes": 9
+      },
+      {
+        "number": 6,
+        "id": "q6",
+        "title": "Apply a ConfigMap Update",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 6.7,
+        "prompt": [
+          "The Deployment `catalog` in namespace `apps` mounts a ConfigMap named `catalog-config` as a volume. The ConfigMap has been updated, but the application has not reloaded the new configuration.",
+          "Trigger a safe rolling restart of the Deployment, then verify the new Pods are Ready and the updated file is mounted. Do not install a third-party reloader."
+        ],
+        "taskSteps": [
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "The Deployment `catalog` in namespace `apps` mounts a ConfigMap named `catalog-config` as a volume.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "The ConfigMap has been updated, but the application has not reloaded the new configuration.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Trigger a safe rolling restart of the Deployment, then verify the new Pods are Ready and the updated file is mounted.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Do not install a third-party reloader.",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Trigger a rolling restart of the Deployment so the application process reloads the mounted configuration:",
+            "Verify new Pods are Ready and inspect the mounted configuration file without changing it:",
+            "Use the actual labels, mount path, and filename from the Deployment. Confirm the mounted file contains the updated value specified in the lab.",
+            "Key insight: A ConfigMap mounted as a volume is eventually projected into the Pod, but the application may not watch or reload the file. A rollout restart is a straightforward way to ensure the process starts with the updated configuration."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl rollout restart deployment/catalog -n apps\nkubectl rollout status deployment/catalog -n apps",
+              "role": "solution",
+              "section": "Solution 6"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl get pods -n apps -l app=catalog\nkubectl exec -n apps deployment/catalog -- cat <mount-path>/<config-file>",
+              "role": "solution",
+              "section": "Solution 6"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [
+          "No task list found; steps derived from the prompt prose."
+        ],
+        "timeBudgetMinutes": 8
+      },
+      {
+        "number": 7,
+        "id": "q7",
+        "title": "PriorityClass and Scheduling",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 7.5,
+        "prompt": [
+          "Create two PriorityClasses:",
+          "Assign two Pods to the critical class and one Pod to the standard class. Verify their assigned priorities and briefly explain how priority affects scheduling and preemption.",
+          "Do not induce node memory pressure. Priority does not guarantee a particular kubelet memory-pressure eviction order."
+        ],
+        "taskSteps": [
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "`critical-workload` with value `1000`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "`standard-workload` with value `100`",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create the two PriorityClasses:",
+            "Create the requested Pods with priorityClassName set in each Pod spec. For example:",
+            "Verify the classes and Pod priorities:",
+            "Key insight: Higher priority affects scheduling order and can enable scheduler preemption of lower-priority Pods when a higher-priority Pod cannot fit. Priority alone does not guarantee a specific kubelet memory-pressure eviction order; resource requests and usage, quality of service, and node conditions also matter."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: scheduling.k8s.io/v1\nkind: PriorityClass\nmetadata:\n  name: critical-workload\nvalue: 1000\nglobalDefault: false\npreemptionPolicy: PreemptLowerPriority\n---\napiVersion: scheduling.k8s.io/v1\nkind: PriorityClass\nmetadata:\n  name: standard-workload\nvalue: 100\nglobalDefault: false\npreemptionPolicy: PreemptLowerPriority",
+              "role": "solution",
+              "section": "Solution 7"
+            },
+            {
+              "lang": "yaml",
+              "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: critical-1\n  namespace: default\nspec:\n  priorityClassName: critical-workload\n  containers:\n    - name: app\n      image: registry.k8s.io/pause:3.9\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: critical-2\n  namespace: default\nspec:\n  priorityClassName: critical-workload\n  containers:\n    - name: app\n      image: registry.k8s.io/pause:3.9\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: standard-1\n  namespace: default\nspec:\n  priorityClassName: standard-workload\n  containers:\n    - name: app\n      image: registry.k8s.io/pause:3.9",
+              "role": "solution",
+              "section": "Solution 7"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl get priorityclass\nkubectl get pods -o custom-columns=NAME:.metadata.name,CLASS:.spec.priorityClassName,PRIORITY:.spec.priority",
+              "role": "solution",
+              "section": "Solution 7"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [],
+        "timeBudgetMinutes": 9
+      },
+      {
+        "number": 8,
+        "id": "q8",
+        "title": "Expose a Service with NodePort",
+        "domain": "services-networking",
+        "domainSource": "domains.md",
+        "points": 5.8,
+        "prompt": [
+          "A Deployment in namespace `legacy` has Pods labeled `app=legacy` listening on TCP port 3000. Expose it externally without Ingress.",
+          "Create a NodePort Service named `legacy-app` with:",
+          "Verify the Service has endpoints and, if the lab network permits, test `http://<node-ip>:30080` from outside the cluster."
+        ],
+        "taskSteps": [
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Service port 3000",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Target port 3000",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "NodePort 30080",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create the Service:",
+            "Apply and verify endpoints:",
+            "From a host that can reach a node's IP and the NodePort:",
+            "The default NodePort range includes 30080. External reachability depends on the lab network and firewall configuration.",
+            "Key insight: port is the Service port, targetPort is the Pod port, and nodePort is opened on cluster nodes. A NodePort Service does not itself create a public external IP."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: v1\nkind: Service\nmetadata:\n  name: legacy-app\n  namespace: legacy\nspec:\n  type: NodePort\n  selector:\n    app: legacy\n  ports:\n    - name: http\n      protocol: TCP\n      port: 3000\n      targetPort: 3000\n      nodePort: 30080",
+              "role": "solution",
+              "section": "Solution 8"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f legacy-app-service.yaml\nkubectl get service legacy-app -n legacy\nkubectl get endpoints legacy-app -n legacy\nkubectl get pods -n legacy -l app=legacy -o wide",
+              "role": "solution",
+              "section": "Solution 8"
+            },
+            {
+              "lang": "bash",
+              "content": "curl http://<node-ip>:30080",
+              "role": "solution",
+              "section": "Solution 8"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [],
+        "timeBudgetMinutes": 7
+      },
+      {
+        "number": 9,
+        "id": "q9",
+        "title": "CronJob Schedule and Suspension",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 5.8,
+        "prompt": [
+          "Create a CronJob named `daily-backup` in namespace `ops` that runs a placeholder backup command (`echo backup started`) every day at 02:00 UTC. Keep the three most recent successful Jobs and suspend scheduled runs for now.",
+          "Verify its schedule, timezone, history limit, and suspended state. Then resume it by updating the CronJob."
+        ],
+        "taskSteps": [
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Create a CronJob named `daily-backup` in namespace `ops` that runs a placeholder backup command (`echo backup started`) every day at 02:00 UTC.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Keep the three most recent successful Jobs and suspend scheduled runs for now.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Verify its schedule, timezone, history limit, and suspended state.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Then resume it by updating the CronJob.",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create the suspended CronJob with an explicit UTC schedule:",
+            "Apply and inspect:",
+            "Resume scheduled runs when appropriate:",
+            "Key insight: suspend: true prevents future scheduled Jobs; it does not delete Jobs that already exist. timeZone: Etc/UTC makes the intended schedule explicit."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: daily-backup\n  namespace: ops\nspec:\n  schedule: \"0 2 * * *\"\n  timeZone: \"Etc/UTC\"\n  suspend: true\n  successfulJobsHistoryLimit: 3\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          restartPolicy: OnFailure\n          containers:\n            - name: backup\n              image: busybox:1.36\n              command: [\"sh\", \"-c\", \"echo backup started\"]",
+              "role": "solution",
+              "section": "Solution 9"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f daily-backup-cronjob.yaml\nkubectl get cronjob daily-backup -n ops -o yaml\nkubectl describe cronjob daily-backup -n ops",
+              "role": "solution",
+              "section": "Solution 9"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl patch cronjob daily-backup -n ops --type=merge \\\n  -p '{\"spec\":{\"suspend\":false}}'",
+              "role": "solution",
+              "section": "Solution 9"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [
+          "No task list found; steps derived from the prompt prose."
+        ],
+        "timeBudgetMinutes": 7
+      },
+      {
+        "number": 10,
+        "id": "q10",
+        "title": "Renew kubeadm Certificates",
+        "domain": "cluster-architecture",
+        "domainSource": "domains.md",
+        "points": 8.3,
+        "prompt": [
+          "On the control-plane node of a kubeadm cluster:",
+          "Follow the cluster's maintenance procedure and perform this only in the designated lab environment."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Check certificate expiration",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Renew the cluster certificates using kubeadm",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Restart the relevant static control-plane Pods safely so they load renewed certificates",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "Recheck certificate expiration and confirm the API server is healthy",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "On the control-plane node, inspect expiration and renew the certificates managed by kubeadm:",
+            "Renewal does not automatically reload every certificate into already-running static control-plane Pods. Follow the cluster's maintenance procedure to restart the control-plane static Pods one at a time. In a single-control-plane lab, the general mechanism is to temporarily move the relevant manifest out of /etc/kubernetes/manifests/, wait for the static Pod to stop, then move the manifest back and wait for it to become healthy. Keep the API server available between component restarts where possible, and do not leave backup manifests in the watched directory.",
+            "After restart, verify the control-plane Pods and API server health:",
+            "For HA clusters, renew and restart one control-plane node at a time according to the cluster's operational runbook. Certificate authority certificates are not renewed by kubeadm certs renew all.",
+            "Key insight: Check the actual certificate inventory and expiry first. Static Pods must reload renewed files, and certificate renewal is a maintenance operation that can affect control-plane availability."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "sudo kubeadm certs check-expiration\nsudo kubeadm certs renew all\nsudo kubeadm certs check-expiration",
+              "role": "solution",
+              "section": "Solution 10"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl get pods -n kube-system -o wide\nkubectl get --raw='/readyz?verbose'\nsudo kubeadm certs check-expiration",
+              "role": "solution",
+              "section": "Solution 10"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [],
+        "timeBudgetMinutes": 10
+      },
+      {
+        "number": 11,
+        "id": "q11",
+        "title": "Pod Disruption Budget",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 6.7,
+        "prompt": [
+          "The Deployment `web` in namespace `apps` has 10 Ready replicas labeled `app=web`. It must retain at least 8 available Pods during voluntary disruptions.",
+          "Create a PodDisruptionBudget with the appropriate selector and availability requirement. Inspect its status, then attempt to drain a worker with multiple `web` Pods. If the budget prevents eviction, explain why and what must become available before the drain can complete."
+        ],
+        "taskSteps": [
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "The Deployment `web` in namespace `apps` has 10 Ready replicas labeled `app=web`.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "It must retain at least 8 available Pods during voluntary disruptions.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Create a PodDisruptionBudget with the appropriate selector and availability requirement.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "Inspect its status, then attempt to drain a worker with multiple `web` Pods.",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "If the budget prevents eviction, explain why and what must become available before the drain can complete.",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create a PDB selecting the Deployment's Pods:",
+            "Apply and inspect its status:",
+            "In the designated lab, attempt to drain a node containing multiple matching Pods:",
+            "The eviction API can evict Pods only while the PDB's disruption budget allows. If 8 Pods are already available, further voluntary eviction is blocked until a disrupted Pod is healthy again or the workload has enough additional healthy replicas. Do not bypass the PDB with a force option for the purpose of this exercise.",
+            "Key insight: A PDB constrains voluntary disruptions submitted through the eviction API. It does not prevent involuntary node failures, and a drain can remain blocked if the minimum availability cannot be maintained."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: web-pdb\n  namespace: apps\nspec:\n  minAvailable: 8\n  selector:\n    matchLabels:\n      app: web",
+              "role": "solution",
+              "section": "Solution 11"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f web-pdb.yaml\nkubectl get pdb web-pdb -n apps\nkubectl describe pdb web-pdb -n apps\nkubectl get pods -n apps -l app=web -o wide",
+              "role": "solution",
+              "section": "Solution 11"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl drain <worker-node> --ignore-daemonsets --timeout=2m",
+              "role": "solution",
+              "section": "Solution 11"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [
+          "No task list found; steps derived from the prompt prose."
+        ],
+        "timeBudgetMinutes": 8
+      },
+      {
+        "number": 12,
+        "id": "q12",
+        "title": "Work with a Custom Resource",
+        "domain": "cluster-architecture",
+        "domainSource": "domains.md",
+        "points": 5.8,
+        "prompt": [
+          "The cluster has an existing CRD named `databases.example.com`. The lab provides a valid sample `Database` resource manifest for that CRD.",
+          "Do not attempt to query etcd directly."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Check whether the CRD is installed and discover the served API version",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Apply the provided custom resource",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Verify it through the Kubernetes API",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "4.",
+            "indent": 0,
+            "text": "Delete the custom resource",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Check whether the CRD exists and discover served versions:",
+            "Use the lab-provided sample manifest, including the exact apiVersion and fields accepted by the installed CRD:",
+            "Delete the test resource when finished:",
+            "Key insight: A custom resource is managed through the Kubernetes API once its CRD is installed. Confirm the served API version and schema from the CRD or the provided sample; do not assume that resource names or spec fields are universal. Direct etcd inspection is unnecessary for verifying the resource."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl get crd databases.example.com\nkubectl get crd databases.example.com \\\n  -o jsonpath='{range .spec.versions[?(@.served==true)]}{.name}{\"\\n\"}{end}'\nkubectl api-resources --api-group=example.com",
+              "role": "solution",
+              "section": "Solution 12"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f database-sample.yaml\nkubectl get databases.example.com\nkubectl get databases.example.com <resource-name> -o yaml",
+              "role": "solution",
+              "section": "Solution 12"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl delete -f database-sample.yaml",
+              "role": "solution",
+              "section": "Solution 12"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [],
+        "timeBudgetMinutes": 7
+      },
+      {
+        "number": 13,
+        "id": "q13",
+        "title": "Pod Security Admission",
+        "domain": "cluster-architecture",
+        "domainSource": "domains.md",
+        "points": 7.5,
+        "prompt": [
+          "Create a namespace named `restricted` and configure Pod Security Admission to enforce and warn on the `restricted` standard."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Create a Pod named `restricted-pod` that complies with the standard",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Attempt to create a privileged Pod named `blocked-pod`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Confirm that enforcement rejects the privileged Pod",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create and label the namespace:",
+            "A compliant Pod can use a non-root user, the RuntimeDefault seccomp profile, no privilege escalation, and no added capabilities:",
+            "Apply it, then attempt the privileged Pod:",
+            "The second request should be rejected by enforcement. The admission response should also contain a warning because the namespace has the matching warn label.",
+            "Key insight: enforce rejects violating Pods. warn reports the violation to the requesting client; it does not override or weaken enforcement."
+          ],
+          "blocks": [
+            {
+              "lang": "bash",
+              "content": "kubectl create namespace restricted\nkubectl label namespace restricted \\\n  pod-security.kubernetes.io/enforce=restricted \\\n  pod-security.kubernetes.io/warn=restricted",
+              "role": "solution",
+              "section": "Solution 13"
+            },
+            {
+              "lang": "yaml",
+              "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: restricted-pod\n  namespace: restricted\nspec:\n  securityContext:\n    runAsNonRoot: true\n    runAsUser: 1000\n    seccompProfile:\n      type: RuntimeDefault\n  containers:\n    - name: pause\n      image: registry.k8s.io/pause:3.9\n      securityContext:\n        allowPrivilegeEscalation: false\n        capabilities:\n          drop:\n            - ALL",
+              "role": "solution",
+              "section": "Solution 13"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f restricted-pod.yaml\nkubectl run blocked-pod -n restricted --image=nginx:1.25 \\\n  --restart=Never --overrides='{\"spec\":{\"containers\":[{\"name\":\"blocked-pod\",\"image\":\"nginx:1.25\",\"securityContext\":{\"privileged\":true}}]}}'",
+              "role": "solution",
+              "section": "Solution 13"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [],
+        "timeBudgetMinutes": 9
+      },
+      {
+        "number": 14,
+        "id": "q14",
+        "title": "Dynamic Volume Provisioning",
+        "domain": "storage",
+        "domainSource": "domains.md",
+        "points": 6.7,
+        "prompt": [
+          "The lab cluster provides an SSD-capable StorageClass named `fast-ssd` with a working provisioner.",
+          "Do not create or modify the cluster's StorageClass or provisioner."
+        ],
+        "taskSteps": [
+          {
+            "marker": "1.",
+            "indent": 0,
+            "text": "Create a 20Gi PVC using `fast-ssd`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "2.",
+            "indent": 0,
+            "text": "Create a Pod that mounts the claim at `/data`",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "3.",
+            "indent": 0,
+            "text": "Verify the claim binds and the Pod mounts the volume",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create a PVC that uses the lab-provided StorageClass:",
+            "Create a Pod that mounts the claim:",
+            "Apply both manifests and verify provisioning and mount:",
+            "With WaitForFirstConsumer, the claim may remain Pending until the Pod is scheduled. If it does not bind, inspect the PVC events and the provisioner rather than modifying the provided StorageClass.",
+            "Key insight: A PVC triggers dynamic provisioning only when the StorageClass provisioner is functional and supports the requested capacity/access mode. Provisioner implementation and storage parameters are environment-specific."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: fast-ssd-claim\n  namespace: default\nspec:\n  accessModes:\n    - ReadWriteOnce\n  storageClassName: fast-ssd\n  resources:\n    requests:\n      storage: 20Gi",
+              "role": "solution",
+              "section": "Solution 14"
+            },
+            {
+              "lang": "yaml",
+              "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: storage-check\n  namespace: default\nspec:\n  containers:\n    - name: web\n      image: nginx:1.25\n      volumeMounts:\n        - name: data\n          mountPath: /data\n  volumes:\n    - name: data\n      persistentVolumeClaim:\n        claimName: fast-ssd-claim",
+              "role": "solution",
+              "section": "Solution 14"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f fast-ssd-claim.yaml\nkubectl apply -f storage-check-pod.yaml\nkubectl get pvc fast-ssd-claim\nkubectl get pv\nkubectl wait --for=condition=Ready pod/storage-check --timeout=120s\nkubectl exec storage-check -- df -h /data",
+              "role": "solution",
+              "section": "Solution 14"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [],
+        "timeBudgetMinutes": 8
+      },
+      {
+        "number": 15,
+        "id": "q15",
+        "title": "Namespace Quota and LimitRange",
+        "domain": "workloads-scheduling",
+        "domainSource": "domains.md",
+        "points": 7.5,
+        "prompt": [
+          "Create namespace `batch-jobs` and configure:",
+          "Verify the policies, then attempt to create a Pod whose request and limit exceed the per-container maximum and confirm admission rejects it."
+        ],
+        "taskSteps": [
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "A ResourceQuota limiting total requested CPU to 10 cores and requested memory to 20Gi",
+            "continuation": [],
+            "children": []
+          },
+          {
+            "marker": "-",
+            "indent": 0,
+            "text": "A LimitRange requiring each container to request at least 500m CPU and 256Mi memory, and limiting it to at most 4 CPU and 8Gi memory",
+            "continuation": [],
+            "children": []
+          }
+        ],
+        "contextCommands": [],
+        "solution": {
+          "prose": [
+            "Create the namespace and apply a quota for aggregate requested resources plus a per-container LimitRange:",
+            "Apply the policy and inspect it:",
+            "Use a Pod manifest with requests and limits above the per-container maximum but below the aggregate quota, to isolate the LimitRange rejection:",
+            "Apply it and confirm admission rejects it because its container exceeds the LimitRange maximum:",
+            "Key insight: ResourceQuota limits aggregate namespace usage; LimitRange constrains individual containers. The test requests 5 CPU and 9Gi, which is below the empty namespace's total quota but above the per-container maximum."
+          ],
+          "blocks": [
+            {
+              "lang": "yaml",
+              "content": "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: batch-jobs\n---\napiVersion: v1\nkind: ResourceQuota\nmetadata:\n  name: batch-jobs-quota\n  namespace: batch-jobs\nspec:\n  hard:\n    requests.cpu: \"10\"\n    requests.memory: 20Gi\n---\napiVersion: v1\nkind: LimitRange\nmetadata:\n  name: batch-jobs-limits\n  namespace: batch-jobs\nspec:\n  limits:\n    - type: Container\n      min:\n        cpu: 500m\n        memory: 256Mi\n      max:\n        cpu: \"4\"\n        memory: 8Gi",
+              "role": "solution",
+              "section": "Solution 15"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f batch-jobs-policy.yaml\nkubectl describe resourcequota batch-jobs-quota -n batch-jobs\nkubectl describe limitrange batch-jobs-limits -n batch-jobs",
+              "role": "solution",
+              "section": "Solution 15"
+            },
+            {
+              "lang": "yaml",
+              "content": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: oversized-pod\n  namespace: batch-jobs\nspec:\n  restartPolicy: Never\n  containers:\n    - name: app\n      image: nginx:1.25\n      resources:\n        requests:\n          cpu: \"5\"\n          memory: 9Gi\n        limits:\n          cpu: \"5\"\n          memory: 9Gi",
+              "role": "solution",
+              "section": "Solution 15"
+            },
+            {
+              "lang": "bash",
+              "content": "kubectl apply -f oversized-pod.yaml",
+              "role": "solution",
+              "section": "Solution 15"
+            }
+          ]
+        },
+        "sourcePath": "mock-exams/MOCK-EXAM-02.md",
+        "warnings": [],
+        "timeBudgetMinutes": 9
+      }
+    ],
+    "warnings": [],
+    "solutionsPath": "mock-exams/MOCK-EXAM-02-SOLUTIONS.md"
+  }
+]

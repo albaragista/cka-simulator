@@ -1,0 +1,784 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { applySyncedTheme, getThemeSyncPayload, hydrateStoredTheme } from './lib/theme.ts';
+import {
+  canAutoSync,
+  classifyDriveError,
+  consumeAuthCallbackFromLocation,
+  createDebouncedAutoSync,
+  formatAuthErrorReason,
+  type AutoSyncController,
+} from './lib/driveSync.ts';
+import type { AuthNoticeBanner } from './components/GoogleDriveSyncCard.tsx';
+
+import { ExamScreen } from './screens/ExamScreen.tsx';
+import { HistoryDetailScreen } from './screens/HistoryDetailScreen.tsx';
+import { PrepScreen } from './screens/PrepScreen.tsx';
+import { StartScreen } from './screens/StartScreen.tsx';
+import type { MainView } from './components/Sidebar.tsx';
+import {
+  createSession,
+  destroySession,
+  getAttendance,
+  getAuthSession,
+  getHistoryDetail,
+  getMockExam,
+  getSession,
+  getStudyPlan,
+  getStudyProfile,
+  getStudyProgress,
+  listExercises,
+  listHistory,
+  listMockExams,
+  listStudyPaths,
+  pauseSession,
+  runDriveSync,
+  saveStudyProfile,
+  saveStudyProgress,
+} from './lib/api.ts';
+import type {
+  AuthSessionWire,
+  DayActivity,
+  ExamPrepWire,
+  ExerciseSummary,
+  HistoryDetail,
+  HistoryEntry,
+  LearnerProfileWire,
+  MockExamDetail,
+  MockExamSummary,
+  PathProgressWire,
+  SessionView,
+  StudyPathSummary,
+  StudyPathView,
+} from './lib/types.ts';
+
+/** Survives a reload so the UI can re-attach to the attempt still held by the backend. */
+const ATTEMPT_KEY = 'cka-active-attempt';
+
+interface StoredAttempt {
+  sessionId: string;
+  examId: string | null;
+}
+
+function readStoredAttempt(): StoredAttempt | null {
+  try {
+    const raw = sessionStorage.getItem(ATTEMPT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const { sessionId, examId } = parsed as { sessionId?: unknown; examId?: unknown };
+    if (typeof sessionId !== 'string') return null;
+    // examId is null for a lab session, a string for an exam session.
+    if (examId !== null && typeof examId !== 'string') return null;
+    return { sessionId, examId };
+  } catch {
+    return null;
+  }
+}
+
+function forgetAttempt() {
+  try {
+    sessionStorage.removeItem(ATTEMPT_KEY);
+  } catch {
+    // Storage can throw (private mode, quota); the in-memory state still resets.
+  }
+}
+
+export function App() {
+  const [exams, setExams] = useState<MockExamSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [creatingId, setCreatingId] = useState<string | null>(null);
+  const [startingLab, setStartingLab] = useState<number | null>(null);
+  const [startingPlanPath, setStartingPlanPath] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [session, setSession] = useState<SessionView | null>(null);
+  const [exam, setExam] = useState<MockExamDetail | null>(null);
+  const [exercises, setExercises] = useState<ExerciseSummary[]>([]);
+
+  // SPEC 2: attempt history + the open detail screen.
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [historyDetail, setHistoryDetail] = useState<HistoryDetail | null>(null);
+
+  // SPEC 3: per-day study activity for the attendance dashboard.
+  const [attendance, setAttendance] = useState<DayActivity[]>([]);
+  const [attendanceLoading, setAttendanceLoading] = useState(true);
+
+  // SPEC 4: pre-built study paths, the learner's profile and per-path progress.
+  const [studyPaths, setStudyPaths] = useState<StudyPathSummary[]>([]);
+  const [studyPathsLoading, setStudyPathsLoading] = useState(true);
+  const [studyProfile, setStudyProfile] = useState<LearnerProfileWire>({});
+  const [studyProgress, setStudyProgress] = useState<PathProgressWire>({ pathId: null, done: [] });
+  const [studySaving, setStudySaving] = useState(false);
+  const [openPathView, setOpenPathView] = useState<StudyPathView | null>(null);
+  const [openPathLoading, setOpenPathLoading] = useState(false);
+
+  // UI revamp: active sidebar view + mobile drawer open state.
+  const [activeView, setActiveView] = useState<MainView>(() => {
+    const h = (window.location.hash.replace(/^#/, '').split('?')[0] ?? '') as MainView;
+    const valid: MainView[] = [
+      'dashboard', 'labs', 'practice', 'session', 'plan', 'calendar', 'prediction',
+      'insight', 'mapping', 'knowledge', 'progress', 'history', 'changelog', 'settings',
+    ];
+    return valid.includes(h) ? h : 'dashboard';
+  });
+
+  // Google account & Drive sync state
+  const [authSession, setAuthSession] = useState<AuthSessionWire | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authSessionError, setAuthSessionError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<AuthNoticeBanner | null>(null);
+  const [autoOpenDrivePreview, setAutoOpenDrivePreview] = useState(false);
+
+  const authSessionRef = useRef<AuthSessionWire | null>(null);
+  authSessionRef.current = authSession;
+
+  const autoSyncRef = useRef<AutoSyncController | null>(null);
+  if (!autoSyncRef.current) {
+    autoSyncRef.current = createDebouncedAutoSync({
+      getSession: () => authSessionRef.current,
+      syncFn: () =>
+        runDriveSync({
+          direction: 'merge',
+          clientLocalStorage: getThemeSyncPayload(),
+        }),
+      onSyncStart: () => {
+        setAuthSession((prev) =>
+          prev ? { ...prev, drive: { ...prev.drive, lastStatus: 'syncing', lastError: null } } : prev,
+        );
+      },
+      onSyncSuccess: (res) => {
+        applySyncedTheme(res.clientLocalStorage, res.syncedAt);
+        setAuthSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                drive: {
+                  ...prev.drive,
+                  lastSyncedAt: res.syncedAt,
+                  lastStatus: 'synced',
+                  lastError: null,
+                },
+              }
+            : prev,
+        );
+      },
+      onSyncError: (cause) => {
+        const classified = classifyDriveError(cause);
+        setAuthSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                drive: {
+                  ...prev.drive,
+                  lastStatus: 'error',
+                  lastError: classified.message,
+                },
+              }
+            : prev,
+        );
+      },
+    });
+  }
+
+  const scheduleAutoSync = useCallback(() => {
+    autoSyncRef.current?.schedule();
+  }, []);
+
+  const cancelAutoSync = useCallback(() => {
+    autoSyncRef.current?.cancel();
+  }, []);
+
+  const handleAuthSessionChange = useCallback(
+    (next: AuthSessionWire) => {
+      authSessionRef.current = next;
+      setAuthSession(next);
+      setAuthSessionError(null);
+      if (!canAutoSync(next)) {
+        cancelAutoSync();
+      }
+    },
+    [cancelAutoSync],
+  );
+
+  const refreshAuthSession = useCallback(async (): Promise<AuthSessionWire | null> => {
+    try {
+      const next = await getAuthSession();
+      authSessionRef.current = next;
+      setAuthSession(next);
+      setAuthSessionError(null);
+      if (!canAutoSync(next)) {
+        cancelAutoSync();
+      }
+      return next;
+    } catch (cause) {
+      setAuthSessionError(cause instanceof Error ? cause.message : 'Could not check Google session.');
+      return null;
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [cancelAutoSync]);
+
+  useEffect(() => {
+    hydrateStoredTheme();
+    return () => {
+      autoSyncRef.current?.cancel();
+    };
+  }, []);
+
+  useEffect(() => {
+    const callback = consumeAuthCallbackFromLocation();
+    if (callback) {
+      setActiveView('settings');
+    }
+    let active = true;
+    void refreshAuthSession().then((fetched) => {
+      if (!active || !callback) return;
+      if (callback.status === 'ok') {
+        setAuthNotice({ tone: 'success', message: 'Signed in with Google.' });
+      } else if (callback.status === 'drive_connected') {
+        if (fetched?.authenticated && fetched.drive.scopeGranted && !fetched.drive.enabled) {
+          setAuthNotice({
+            tone: 'info',
+            message: 'Google Drive connected. Review your initial sync setup below.',
+          });
+          setAutoOpenDrivePreview(true);
+        } else {
+          setAuthNotice({ tone: 'success', message: 'Google Drive connected.' });
+        }
+      } else if (callback.status === 'error') {
+        setAuthNotice({ tone: 'error', message: formatAuthErrorReason(callback.reason) });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [refreshAuthSession]);
+
+  useEffect(() => {
+    window.location.hash = activeView;
+  }, [activeView]);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [pausingSession, setPausingSession] = useState(false);
+  const [practiceBanner, setPracticeBanner] = useState<string | null>(null);
+  const [sessionsRefreshToken, setSessionsRefreshToken] = useState(0);
+
+  // A slow restore must never clobber an attempt the user started manually.
+  const startedRef = useRef(false);
+  // Latest progress mirror so rapid toggle/start calls don't read a stale closure.
+  const studyProgressRef = useRef<PathProgressWire>({ pathId: null, done: [] });
+  studyProgressRef.current = studyProgress;
+
+  useEffect(() => {
+    let active = true;
+    listMockExams()
+      .then((list) => {
+        if (active) setExams(list);
+      })
+      .catch((cause: unknown) => {
+        if (active) setError(`Could not reach the backend. Is it running on 127.0.0.1:5174? (${(cause as Error).message})`);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // The exercise ladder feeds the "Exercise by sequence" section; history feeds
+  // both that section's completion badges and the History section.
+  const refreshHistory = useCallback(() => {
+    listHistory()
+      .then(setHistory)
+      .catch(() => undefined);
+  }, []);
+
+  // SPEC 3: attendance days are derived from graded attempts, so they refresh
+  // alongside history.
+  const refreshAttendance = useCallback(() => {
+    getAttendance()
+      .then((res) => setAttendance(res.days))
+      .catch(() => undefined)
+      .finally(() => setAttendanceLoading(false));
+  }, []);
+
+  // SPEC 4: study paths refresh when the profile changes (auto-pick may shift).
+  const refreshStudyPaths = useCallback(() => {
+    listStudyPaths()
+      .then(setStudyPaths)
+      .catch(() => undefined)
+      .finally(() => setStudyPathsLoading(false));
+  }, []);
+
+  /**
+   * After a graded attempt: refresh badges/history/attendance, and SPEC 4 — if a
+   * lab was just passed, auto-check it in the active study path.
+   */
+  const onGraded = useCallback(() => {
+    refreshHistory();
+    refreshAttendance();
+    refreshStudyPaths();
+    listHistory()
+      .then((entries) => {
+        const latest = entries[0];
+        if (
+          !latest ||
+          latest.kind !== 'exercise' ||
+          !latest.passed ||
+          latest.exerciseNumber === null
+        )
+          return;
+        const base = studyProgressRef.current;
+        if (base.pathId === null || base.done.includes(latest.exerciseNumber)) return;
+        const next: PathProgressWire = {
+          ...base,
+          done: [...base.done, latest.exerciseNumber].sort((a, b) => a - b),
+        };
+        studyProgressRef.current = next;
+        setStudyProgress(next);
+        saveStudyProgress(next)
+          .then((res) => setStudyProgress(res.progress))
+          .catch(() => undefined);
+      })
+      .catch(() => undefined);
+    scheduleAutoSync();
+  }, [refreshHistory, refreshAttendance, refreshStudyPaths, scheduleAutoSync]);
+
+  useEffect(() => {
+    let active = true;
+    listExercises()
+      .then((list) => {
+        if (active) setExercises(list);
+      })
+      .catch(() => undefined);
+    refreshHistory();
+    refreshAttendance();
+    // SPEC 4: load study data on mount (profile + progress + paths).
+    getStudyProfile()
+      .then((res) => { if (active) setStudyProfile(res.profile); })
+      .catch(() => undefined);
+    getStudyProgress()
+      .then((res) => { if (active) setStudyProgress(res.progress); })
+      .catch(() => undefined);
+    refreshStudyPaths();
+    return () => {
+      active = false;
+    };
+  }, [refreshHistory, refreshAttendance, refreshStudyPaths]);
+
+  // Restore an in-flight attempt (exam or lab) across a reload.
+  useEffect(() => {
+    const stored = readStoredAttempt();
+    if (!stored) return;
+    let active = true;
+    Promise.all([
+      getSession(stored.sessionId),
+      stored.examId ? getMockExam(stored.examId) : Promise.resolve(null),
+    ])
+      .then(([fresh, detail]) => {
+        if (!active || startedRef.current) return;
+        if (fresh.status === 'paused') {
+          forgetAttempt();
+          return;
+        }
+        setSession(fresh);
+        setExam(detail);
+      })
+      .catch(() => {
+        // The stored attempt is gone (the backend restarted). Start clean, quietly.
+        forgetAttempt();
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const rememberAttempt = useCallback((created: SessionView, examId: string | null) => {
+    try {
+      sessionStorage.setItem(ATTEMPT_KEY, JSON.stringify({ sessionId: created.id, examId }));
+    } catch {
+      // Storage can throw; the attempt itself is unaffected.
+    }
+  }, []);
+
+  const start = useCallback(async (examId: string) => {
+    startedRef.current = true;
+    setCreatingId(examId);
+    setError(null);
+    try {
+      const [detail, created] = await Promise.all([getMockExam(examId), createSession({ examId })]);
+      setExam(detail);
+      setSession(created);
+      setHistoryDetail(null);
+      rememberAttempt(created, examId);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setCreatingId(null);
+    }
+  }, [rememberAttempt]);
+
+  /** Start (or resume) a single-lab practice session from the sequence. */
+  const startLab = useCallback(async (exerciseNumber: number) => {
+    startedRef.current = true;
+    setStartingLab(exerciseNumber);
+    setError(null);
+    setPracticeBanner(null);
+    try {
+      const created = await createSession({ exerciseNumber });
+      setExam(null);
+      setSession(created);
+      setHistoryDetail(null);
+      rememberAttempt(created, null);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setStartingLab(null);
+    }
+  }, [rememberAttempt]);
+
+  /** Start or resume the single guided Plan Path session. */
+  const startPlanPath = useCallback(async (planPath: number[], initialLab?: number) => {
+    if (planPath.length === 0) return;
+    startedRef.current = true;
+    setStartingPlanPath(true);
+    setError(null);
+    setPracticeBanner(null);
+    try {
+      const created = await createSession({
+        planPath,
+        exerciseNumber: initialLab ?? planPath[0],
+      });
+      setExam(null);
+      setSession(created);
+      setHistoryDetail(null);
+      rememberAttempt(created, null);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setStartingPlanPath(false);
+    }
+  }, [rememberAttempt]);
+
+  /** Open an already-resumed SessionView directly without a redundant POST /api/sessions. */
+  const openResumedSession = useCallback(async (resumed: SessionView) => {
+    startedRef.current = true;
+    setError(null);
+    setPracticeBanner(null);
+    let detail: MockExamDetail | null = null;
+    if (resumed.exam?.examId) {
+      try {
+        detail = await getMockExam(resumed.exam.examId);
+      } catch {
+        detail = null;
+      }
+    }
+    setExam(detail);
+    setSession(resumed);
+    setHistoryDetail(null);
+    rememberAttempt(resumed, detail?.id ?? null);
+  }, [rememberAttempt]);
+
+  /** Pause the live lab session server-side, keep its cluster alive, and return to Practice. */
+  const pauseAndLeave = useCallback(async () => {
+    if (!session) return;
+    setPausingSession(true);
+    setError(null);
+    try {
+      await pauseSession(session.id);
+      setSession(null);
+      setExam(null);
+      forgetAttempt();
+      setActiveView('practice');
+      setPracticeBanner('Session paused — workloads kept alive.');
+      setSessionsRefreshToken((n) => n + 1);
+      refreshHistory();
+      refreshAttendance();
+    } catch (cause) {
+      setError(`Could not pause session: ${(cause as Error).message}`);
+    } finally {
+      setPausingSession(false);
+    }
+  }, [session, refreshHistory, refreshAttendance]);
+
+  const exit = useCallback(async () => {
+    const id = session?.id;
+    setSession(null);
+    setExam(null);
+    forgetAttempt();
+    refreshHistory(); // a graded attempt may have landed; refresh the badges
+    refreshAttendance();
+    if (!id) return;
+    try {
+      await destroySession(id);
+      setSessionsRefreshToken((n) => n + 1);
+    } catch (cause) {
+      setError(`Cluster teardown failed: ${(cause as Error).message}`);
+    }
+  }, [session?.id, refreshHistory, refreshAttendance]);
+
+  const refreshPrep = useCallback((prep: ExamPrepWire) => {
+    setSession((prev) => (prev ? { ...prev, prep } : prev));
+  }, []);
+
+  const enterExam = useCallback(async () => {
+    if (!session) return;
+    try {
+      const fresh = await getSession(session.id);
+      setSession(fresh); // fresh.exam is non-null once prep is done, which swaps to ExamScreen
+    } catch (cause) {
+      setError((cause as Error).message);
+    }
+  }, [session?.id]);
+
+  /** Open a past attempt's detail; back returns to the start screen. */
+  const openHistory = useCallback(async (id: string) => {
+    setError(null);
+    try {
+      const detail = await getHistoryDetail(id);
+      setHistoryDetail(detail);
+    } catch (cause) {
+      setError((cause as Error).message);
+    }
+  }, []);
+
+  const closeHistory = useCallback(() => setHistoryDetail(null), []);
+
+  // ---- SPEC 4: study paths ----
+
+  /** Save the profile, then re-lay out paths (auto-pick may shift). */
+  const saveProfile = useCallback((profile: LearnerProfileWire) => {
+    setStudySaving(true);
+    setStudyProfile(profile); // optimistic so sliders feel live
+    saveStudyProfile(profile)
+      .then((res) => {
+        setStudyProfile(res.profile);
+        scheduleAutoSync();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        setStudySaving(false);
+        refreshStudyPaths();
+      });
+  }, [refreshStudyPaths, scheduleAutoSync]);
+
+  /** Sync an already-saved profile (e.g. from Settings) without a duplicate PUT. */
+  const applySavedProfile = useCallback((profile: LearnerProfileWire) => {
+    setStudyProfile(profile);
+    refreshStudyPaths();
+    scheduleAutoSync();
+  }, [refreshStudyPaths, scheduleAutoSync]);
+
+  /** Mark a path as the active one (progress.pathId). */
+  const startPath = useCallback((pathId: string) => {
+    const next: PathProgressWire = { ...studyProgressRef.current, pathId };
+    studyProgressRef.current = next;
+    setStudyProgress(next);
+    setStudySaving(true);
+    saveStudyProgress(next)
+      .then((res) => {
+        setStudyProgress(res.progress);
+        scheduleAutoSync();
+      })
+      .catch(() => undefined)
+      .finally(() => setStudySaving(false));
+  }, [scheduleAutoSync]);
+
+  /** Toggle a lab's done flag inside the active path, persisting the change. */
+  const toggleDone = useCallback((exerciseNumber: number) => {
+    const base = studyProgressRef.current;
+    const set = new Set(base.done);
+    if (set.has(exerciseNumber)) set.delete(exerciseNumber);
+    else set.add(exerciseNumber);
+    const next: PathProgressWire = { ...base, done: [...set].sort((a, b) => a - b) };
+    studyProgressRef.current = next;
+    setStudyProgress(next);
+    setStudySaving(true);
+    saveStudyProgress(next)
+      .then((res) => {
+        setStudyProgress(res.progress);
+        scheduleAutoSync();
+      })
+      .catch(() => undefined)
+      .finally(() => setStudySaving(false));
+  }, [scheduleAutoSync]);
+
+  /** Open the laid-out detail view for one path. */
+  const viewPath = useCallback((pathId: string) => {
+    setOpenPathLoading(true);
+    setOpenPathView(null);
+    getStudyPlan(pathId)
+      .then(setOpenPathView)
+      .catch(() => setOpenPathView(null))
+      .finally(() => setOpenPathLoading(false));
+  }, []);
+
+  const closePath = useCallback(() => setOpenPathView(null), []);
+
+  const refreshWorkspaceAfterChange = useCallback(() => {
+    refreshHistory();
+    refreshAttendance();
+    refreshStudyPaths();
+    getStudyProfile()
+      .then((res) => setStudyProfile(res.profile))
+      .catch(() => undefined);
+    getStudyProgress()
+      .then((res) => {
+        studyProgressRef.current = res.progress;
+        setStudyProgress(res.progress);
+      })
+      .catch(() => undefined);
+    setOpenPathView(null);
+    setPracticeBanner(null);
+    setSessionsRefreshToken((n) => n + 1);
+  }, [refreshHistory, refreshAttendance, refreshStudyPaths]);
+
+  const handleAfterReset = useCallback(() => {
+    // US-6 safeguard: local reset must never trigger auto-sync (cancel any queued timer).
+    cancelAutoSync();
+    refreshWorkspaceAfterChange();
+  }, [cancelAutoSync, refreshWorkspaceAfterChange]);
+
+  const handleAfterDriveSync = useCallback(() => {
+    refreshWorkspaceAfterChange();
+  }, [refreshWorkspaceAfterChange]);
+
+  if (historyDetail) {
+    return <HistoryDetailScreen detail={historyDetail} onBack={closeHistory} />;
+  }
+
+  if (session && exam) {
+    // The exam clock only starts once the environment is seeded.
+    if (!session.exam) {
+      return (
+        <PrepScreen
+          session={session}
+          exam={exam}
+          prep={session.prep}
+          onRefresh={refreshPrep}
+          onEnter={() => void enterExam()}
+          onBack={() => void exit()}
+        />
+      );
+    }
+    // Keyed on the session so a new attempt remounts the screen with a fresh
+    // clock instead of inheriting the previous attempt's state.
+    return (
+      <ExamScreen
+        key={session.id}
+        session={session}
+        exam={exam}
+        history={history}
+        onExit={() => void exit()}
+        onGraded={onGraded}
+        onSwitchSession={openResumedSession}
+      />
+    );
+  }
+
+  // A lab-only session (no mock exam) opens straight into the lab panel.
+  if (session && !exam) {
+    return (
+      <ExamScreen
+        key={session.id}
+        session={session}
+        exam={null}
+        history={history}
+        onExit={() => void exit()}
+        onPauseSession={() => void pauseAndLeave()}
+        pausingSession={pausingSession}
+        onGraded={onGraded}
+        onSwitchSession={openResumedSession}
+      />
+    );
+  }
+
+  return (
+    <>
+      <StartScreen
+        exams={exams}
+        loading={loading}
+        creatingId={creatingId}
+        error={error}
+        onStart={(id) => void start(id)}
+        exercises={exercises}
+        history={history}
+        attendance={attendance}
+        attendanceLoading={attendanceLoading}
+        startingLab={startingLab}
+        onStartLab={(number) => void startLab(number)}
+        startingPlanPath={startingPlanPath}
+        onStartPlanPath={(planPath, initialLab) => void startPlanPath(planPath, initialLab)}
+        onOpenResumedSession={openResumedSession}
+        practiceBanner={practiceBanner}
+        onDismissPracticeBanner={() => setPracticeBanner(null)}
+        sessionsRefreshToken={sessionsRefreshToken}
+        onAfterReset={handleAfterReset}
+        onAfterDriveSync={handleAfterDriveSync}
+        onProgressChanged={scheduleAutoSync}
+        authSession={authSession}
+        authLoading={authLoading}
+        authSessionError={authSessionError}
+        authNotice={authNotice}
+        onDismissAuthNotice={() => setAuthNotice(null)}
+        autoOpenDrivePreview={autoOpenDrivePreview}
+        onAutoOpenDrivePreviewConsumed={() => setAutoOpenDrivePreview(false)}
+        onAuthSessionChange={handleAuthSessionChange}
+        onRefreshAuthSession={refreshAuthSession}
+        onOpenHistory={(id) => void openHistory(id)}
+        studyPaths={studyPaths}
+        studyPathsLoading={studyPathsLoading}
+        studyProfile={studyProfile}
+        studyProgress={studyProgress}
+        studySaving={studySaving}
+        openPathView={openPathView}
+        openPathLoading={openPathLoading}
+        onSaveProfile={saveProfile}
+        onProfileSaved={applySavedProfile}
+        onStartPath={startPath}
+        onToggleDone={toggleDone}
+        onViewPath={viewPath}
+        onClosePath={closePath}
+        activeView={activeView}
+        onSelectView={setActiveView}
+        mobileOpen={mobileOpen}
+        onMobileChange={setMobileOpen}
+      />
+
+      {startingLab !== null || startingPlanPath ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-live="polite"
+          data-testid="lab-prep-dialog"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-md rounded-xl border border-ink-line bg-ink-2 p-6 shadow-lift">
+            <div className="flex items-center gap-2">
+              <span aria-hidden className="grid h-6 w-6 place-items-center rounded bg-green text-[11px] font-bold text-ink">
+                K8s
+              </span>
+              <span className="font-mono text-[11px] font-semibold tracking-[0.16em] text-inv">
+                CKA SIMULATOR
+              </span>
+            </div>
+            <h2 className="mt-4 text-[17px] font-semibold text-inv">
+              Preparing your lab environment…
+            </h2>
+            <p className="mt-1.5 text-[13px] text-inv-muted">
+              {startingPlanPath
+                ? 'Provisioning kind cluster & workspace for your Learning Path.'
+                : `Provisioning kind cluster & lab-workspace for Lab ${startingLab}.`}
+            </p>
+            <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-ink-3">
+              <div className="h-full w-2/3 animate-pulse rounded-full bg-green" />
+            </div>
+            <p className="mt-2 font-mono text-[11px] text-ink-soft">
+              This may take a few seconds on first cluster boot…
+            </p>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+}
