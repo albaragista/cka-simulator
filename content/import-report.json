@@ -1,0 +1,731 @@
+{
+  "generatedAt": "2026-12-03T07:34:33.226Z",
+  "contentRoot": "/Users/abay/Documents/dotwarp/cka-simulator/vendor/CKA-Certified-Kubernetes-Administrator",
+  "counts": {
+    "exerciseFiles": 34,
+    "exercisesParsed": 34,
+    "mockExams": 2,
+    "questions": 30,
+    "questionsWithSolution": 30,
+    "skeletons": 23,
+    "knowledgeDocs": 5
+  },
+  "exercises": [
+    {
+      "id": "01-pod-basics",
+      "title": "Pod Basics",
+      "domain": "workloads-scheduling",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 10,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 3,
+      "bytes": 2680,
+      "warnings": []
+    },
+    {
+      "id": "02-multi-container-pod",
+      "title": "Multi-Container Pod (Sidecar Logging)",
+      "domain": "workloads-scheduling",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 12,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 2,
+      "bytes": 3271,
+      "warnings": []
+    },
+    {
+      "id": "03-configmap-secret",
+      "title": "ConfigMap and Secret",
+      "domain": "workloads-scheduling",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 14,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 3,
+      "bytes": 3262,
+      "warnings": []
+    },
+    {
+      "id": "04-rbac",
+      "title": "RBAC",
+      "domain": "cluster-architecture",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 11,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 6491,
+      "warnings": []
+    },
+    {
+      "id": "05-networkpolicy",
+      "title": "NetworkPolicy",
+      "domain": "services-networking",
+      "domainSource": "domains.md",
+      "runnable": "requires-setup",
+      "requirements": [
+        "networkpolicy-cni",
+        "container-runtime",
+        "node-access"
+      ],
+      "tasks": 7,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 3,
+      "bytes": 8438,
+      "warnings": []
+    },
+    {
+      "id": "06-deployment-rollout",
+      "title": "Deployment Rolling Update and Rollback",
+      "domain": "workloads-scheduling",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 12,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 3,
+      "bytes": 4258,
+      "warnings": []
+    },
+    {
+      "id": "07-statefulset",
+      "title": "StatefulSet Deployment",
+      "domain": "workloads-scheduling",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 7,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 3,
+      "bytes": 4868,
+      "warnings": []
+    },
+    {
+      "id": "08-node-drain-cordon",
+      "title": "Node Drain and Cordon",
+      "domain": "cluster-architecture",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 8,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 2762,
+      "warnings": []
+    },
+    {
+      "id": "09-kubeadm-upgrade",
+      "title": "kubeadm Cluster Upgrade",
+      "domain": "cluster-architecture",
+      "domainSource": "domains.md",
+      "runnable": "not-on-kind",
+      "requirements": [
+        "kubeadm",
+        "node-access"
+      ],
+      "tasks": 14,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 4285,
+      "warnings": [
+        "No cleanup commands found (`## Cleanup` or combined section)."
+      ]
+    },
+    {
+      "id": "10-static-pod",
+      "title": "Static Pod",
+      "domain": "workloads-scheduling",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [
+        "node-access"
+      ],
+      "tasks": 8,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 4401,
+      "warnings": []
+    },
+    {
+      "id": "11-troubleshoot-cluster",
+      "title": "Troubleshoot Cluster Components",
+      "domain": "troubleshooting",
+      "domainSource": "domains.md",
+      "runnable": "requires-setup",
+      "requirements": [
+        "networkpolicy-cni",
+        "kubeadm",
+        "audit-logs",
+        "node-access"
+      ],
+      "tasks": 20,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 4,
+      "bytes": 7798,
+      "warnings": []
+    },
+    {
+      "id": "12-storage-pv-pvc",
+      "title": "Storage: PV, PVC, and StorageClass",
+      "domain": "storage",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [
+        "node-access",
+        "privileged"
+      ],
+      "tasks": 18,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 5,
+      "bytes": 11560,
+      "warnings": [
+        "No `## What tripped me up` section; gotchas may be under a differently named section."
+      ]
+    },
+    {
+      "id": "13-helm-install-upgrade",
+      "title": "Helm Install, Upgrade, and Rollback",
+      "domain": "cluster-architecture",
+      "domainSource": "domains.md",
+      "runnable": "requires-setup",
+      "requirements": [
+        "helm"
+      ],
+      "tasks": 9,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 2778,
+      "warnings": []
+    },
+    {
+      "id": "14-kustomize-overlays",
+      "title": "Kustomize: Base and Overlay",
+      "domain": "cluster-architecture",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [
+        "kustomize"
+      ],
+      "tasks": 22,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 6,
+      "bytes": 3457,
+      "warnings": []
+    },
+    {
+      "id": "15-gateway-api",
+      "title": "Gateway API: Gateway and HTTPRoute",
+      "domain": "services-networking",
+      "domainSource": "domains.md",
+      "runnable": "requires-setup",
+      "requirements": [
+        "gateway-api-crds"
+      ],
+      "tasks": 13,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 5,
+      "bytes": 3768,
+      "warnings": []
+    },
+    {
+      "id": "16-hpa",
+      "title": "Horizontal Pod Autoscaler",
+      "domain": "workloads-scheduling",
+      "domainSource": "domains.md",
+      "runnable": "requires-setup",
+      "requirements": [
+        "metrics-server",
+        "kubeadm"
+      ],
+      "tasks": 15,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 3,
+      "bytes": 9512,
+      "warnings": []
+    },
+    {
+      "id": "17-kubectl-debug",
+      "title": "kubectl debug: Pod and Node",
+      "domain": "troubleshooting",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [
+        "container-runtime",
+        "node-access"
+      ],
+      "tasks": 12,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 2,
+      "bytes": 5580,
+      "warnings": []
+    },
+    {
+      "id": "18-cri-dockerd-setup",
+      "title": "CRI-dockerd Installation & Configuration",
+      "domain": "cluster-architecture",
+      "domainSource": "study-guide",
+      "runnable": "not-on-kind",
+      "requirements": [
+        "container-runtime",
+        "kubeadm",
+        "node-access",
+        "internet"
+      ],
+      "tasks": 7,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 6381,
+      "warnings": []
+    },
+    {
+      "id": "19-ingress-classic",
+      "title": "Classic Ingress",
+      "domain": "services-networking",
+      "domainSource": "domains.md",
+      "runnable": "requires-setup",
+      "requirements": [
+        "ingress-controller",
+        "gateway-api-crds"
+      ],
+      "tasks": 12,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 5533,
+      "warnings": []
+    },
+    {
+      "id": "20-pod-security-standards",
+      "title": "Pod Security Standards",
+      "domain": "workloads-scheduling",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [
+        "audit-logs",
+        "privileged"
+      ],
+      "tasks": 9,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 8683,
+      "warnings": []
+    },
+    {
+      "id": "21-jobs-cronjobs",
+      "title": "Jobs and CronJobs",
+      "domain": "workloads-scheduling",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 6,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 8,
+      "bytes": 5179,
+      "warnings": []
+    },
+    {
+      "id": "22-priorityclass",
+      "title": "PriorityClass",
+      "domain": "workloads-scheduling",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 6,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 9,
+      "bytes": 5907,
+      "warnings": []
+    },
+    {
+      "id": "23-resource-requests-tuning",
+      "title": "Resource Requests Tuning (Pods Won't Schedule)",
+      "domain": "workloads-scheduling",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 12,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 5,
+      "bytes": 4389,
+      "warnings": []
+    },
+    {
+      "id": "24-priorityclass-patch",
+      "title": "PriorityClass and Patch Operations",
+      "domain": "workloads-scheduling",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 13,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 2,
+      "bytes": 4190,
+      "warnings": []
+    },
+    {
+      "id": "25-storage-waitforfirstconsumer",
+      "title": "Storage with WaitForFirstConsumer Binding",
+      "domain": "storage",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 21,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 4871,
+      "warnings": []
+    },
+    {
+      "id": "26-cri-dockerd-setup",
+      "title": "CRI-dockerd Installation and Configuration",
+      "domain": "cluster-architecture",
+      "domainSource": "study-guide",
+      "runnable": "not-on-kind",
+      "requirements": [
+        "container-runtime",
+        "node-access",
+        "internet"
+      ],
+      "tasks": 13,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 4227,
+      "warnings": []
+    },
+    {
+      "id": "27-cni-tigera-install",
+      "title": "CNI Installation (Calico/Tigera Operator)",
+      "domain": "cluster-architecture",
+      "domainSource": "domains.md",
+      "runnable": "not-on-kind",
+      "requirements": [
+        "networkpolicy-cni",
+        "kubeadm",
+        "internet"
+      ],
+      "tasks": 13,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 4608,
+      "warnings": []
+    },
+    {
+      "id": "28-network-policy-complex",
+      "title": "Complex NetworkPolicy (Multi-Namespace, Traffic Control)",
+      "domain": "services-networking",
+      "domainSource": "domains.md",
+      "runnable": "requires-setup",
+      "requirements": [
+        "networkpolicy-cni"
+      ],
+      "tasks": 17,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 9962,
+      "warnings": []
+    },
+    {
+      "id": "29-troubleshoot-etcd-endpoint",
+      "title": "Troubleshoot Broken Cluster (Incorrect etcd Endpoint)",
+      "domain": "troubleshooting",
+      "domainSource": "domains.md",
+      "runnable": "requires-setup",
+      "requirements": [
+        "kubeadm",
+        "node-access"
+      ],
+      "tasks": 12,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 6273,
+      "warnings": [
+        "No cleanup commands found (`## Cleanup` or combined section)."
+      ]
+    },
+    {
+      "id": "30-tls-configuration-update",
+      "title": "TLS Configuration Update (Cipher Support)",
+      "domain": "cluster-architecture",
+      "domainSource": "study-guide",
+      "runnable": "not-on-kind",
+      "requirements": [],
+      "tasks": 11,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 6910,
+      "warnings": []
+    },
+    {
+      "id": "31-argocd-gitops-setup",
+      "title": "Argo CD Setup (GitOps Deployment)",
+      "domain": "cluster-architecture",
+      "domainSource": "study-guide",
+      "runnable": "not-on-kind",
+      "requirements": [
+        "internet"
+      ],
+      "tasks": 13,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 1,
+      "bytes": 4596,
+      "warnings": []
+    },
+    {
+      "id": "32-service-endpoints-troubleshooting",
+      "title": "Troubleshoot a Service with No Endpoints",
+      "domain": "services-networking",
+      "domainSource": "domains.md",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 4,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 3,
+      "bytes": 3902,
+      "warnings": [
+        "No `## What tripped me up` section; gotchas may be under a differently named section."
+      ]
+    },
+    {
+      "id": "33-named-port-nodeport",
+      "title": "Named Container Ports and NodePort",
+      "domain": "services-networking",
+      "domainSource": "frontmatter-domain",
+      "runnable": "direct",
+      "requirements": [],
+      "tasks": 12,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 3,
+      "bytes": 3831,
+      "warnings": [
+        "No `## What tripped me up` section; gotchas may be under a differently named section."
+      ]
+    },
+    {
+      "id": "34-crd-discovery",
+      "title": "CRD Discovery and kubectl explain",
+      "domain": "cluster-architecture",
+      "domainSource": "frontmatter-domain",
+      "runnable": "direct",
+      "requirements": [
+        "internet"
+      ],
+      "tasks": 12,
+      "hintRungs": 2,
+      "verifyBlocks": 1,
+      "solutionBlocks": 2,
+      "bytes": 3603,
+      "warnings": [
+        "No `## What tripped me up` section; gotchas may be under a differently named section."
+      ]
+    }
+  ],
+  "mockExams": [
+    {
+      "id": "mock-1",
+      "questions": 15,
+      "questionsWithSolution": 15,
+      "totalPoints": 100,
+      "missingSolutions": [],
+      "warnings": []
+    },
+    {
+      "id": "mock-2",
+      "questions": 15,
+      "questionsWithSolution": 15,
+      "totalPoints": 100,
+      "missingSolutions": [],
+      "warnings": []
+    }
+  ],
+  "domainConflicts": [
+    {
+      "exerciseNumber": 10,
+      "table": "workloads-scheduling",
+      "checklist": "cluster-architecture"
+    },
+    {
+      "exerciseNumber": 24,
+      "table": "workloads-scheduling",
+      "checklist": "cluster-architecture"
+    }
+  ],
+  "notParsed": [
+    {
+      "item": "exercises/",
+      "detail": "The pinned upstream content ships 34 labs; the project brief described 32. New upstream labs: 33-named-port-nodeport, 34-crd-discovery.",
+      "severity": "info"
+    },
+    {
+      "item": "GRADING.md",
+      "detail": "No self-grading rubric for exercise(s): 24, 26, 27, 33, 34.",
+      "severity": "info"
+    },
+    {
+      "item": "exercises/*/README.md (## Setup)",
+      "detail": "Only 05-networkpolicy, 32-service-endpoints-troubleshooting, 33-named-port-nodeport, 34-crd-discovery ship explicit setup commands. Every other lab needs an authored setup script before it can be seeded into a live cluster.",
+      "severity": "warning"
+    },
+    {
+      "item": "machine-readable grading checks",
+      "detail": "The repository has no machine-readable assertions. GRADING.md is a human rubric and each lab’s \"## Verify\" section is prose + kubectl commands. Per-check grading rules must be authored on top of the parsed verify steps.",
+      "severity": "warning"
+    },
+    {
+      "item": "labs that cannot run on kind",
+      "detail": "Marked theory/guided only: 09-kubeadm-upgrade, 18-cri-dockerd-setup, 26-cri-dockerd-setup, 27-cni-tigera-install, 30-tls-configuration-update, 31-argocd-gitops-setup",
+      "severity": "info"
+    }
+  ],
+  "unparsedSections": [
+    {
+      "exerciseId": "04-rbac",
+      "title": "Additional Real-Exam Scenarios",
+      "key": "scenarios"
+    },
+    {
+      "exerciseId": "05-networkpolicy",
+      "title": "CNI Troubleshooting",
+      "key": "background"
+    },
+    {
+      "exerciseId": "11-troubleshoot-cluster",
+      "title": "Conventions",
+      "key": "conventions"
+    },
+    {
+      "exerciseId": "12-storage-pv-pvc",
+      "title": "Diagnostic: PVC Stuck in Pending (Reddit Feedback)",
+      "key": "diagnostic"
+    },
+    {
+      "exerciseId": "17-kubectl-debug",
+      "title": "Conventions",
+      "key": "conventions"
+    },
+    {
+      "exerciseId": "20-pod-security-standards",
+      "title": "Conventions",
+      "key": "conventions"
+    },
+    {
+      "exerciseId": "21-jobs-cronjobs",
+      "title": "Resources",
+      "key": "resources"
+    },
+    {
+      "exerciseId": "22-priorityclass",
+      "title": "Resources",
+      "key": "resources"
+    },
+    {
+      "exerciseId": "23-resource-requests-tuning",
+      "title": "Key Learning",
+      "key": "key-learning"
+    },
+    {
+      "exerciseId": "24-priorityclass-patch",
+      "title": "Key Learning",
+      "key": "key-learning"
+    },
+    {
+      "exerciseId": "25-storage-waitforfirstconsumer",
+      "title": "Key Learning",
+      "key": "key-learning"
+    },
+    {
+      "exerciseId": "26-cri-dockerd-setup",
+      "title": "Key Learning",
+      "key": "key-learning"
+    },
+    {
+      "exerciseId": "27-cni-tigera-install",
+      "title": "Key Learning",
+      "key": "key-learning"
+    },
+    {
+      "exerciseId": "28-network-policy-complex",
+      "title": "Conventions",
+      "key": "conventions"
+    },
+    {
+      "exerciseId": "28-network-policy-complex",
+      "title": "Important: CNI-Aware Testing",
+      "key": "background"
+    },
+    {
+      "exerciseId": "28-network-policy-complex",
+      "title": "Key Learning",
+      "key": "key-learning"
+    },
+    {
+      "exerciseId": "29-troubleshoot-etcd-endpoint",
+      "title": "Conventions",
+      "key": "conventions"
+    },
+    {
+      "exerciseId": "29-troubleshoot-etcd-endpoint",
+      "title": "Key Learning",
+      "key": "key-learning"
+    },
+    {
+      "exerciseId": "30-tls-configuration-update",
+      "title": "Conventions",
+      "key": "conventions"
+    },
+    {
+      "exerciseId": "30-tls-configuration-update",
+      "title": "Key Learning",
+      "key": "key-learning"
+    },
+    {
+      "exerciseId": "31-argocd-gitops-setup",
+      "title": "Key Learning",
+      "key": "key-learning"
+    }
+  ],
+  "unknownSections": [
+    {
+      "exerciseId": "12-storage-pv-pvc",
+      "title": "Recover a Released PV"
+    }
+  ],
+  "contentCommit": "2dcccda29642c540e3e99660bf73fe0aa3d2b786"
+}

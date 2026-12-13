@@ -1,0 +1,1712 @@
+/**
+ * HTTP + WebSocket API.
+ *
+ * Binds to localhost only. The frontend uses it to list exercises, create a
+ * session (which provisions a disposable kind cluster), seed a lab, grade a lab
+ * and open an interactive terminal over `/ws/terminal`.
+ */
+
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { posix, resolve, sep } from 'node:path';
+
+import Fastify, { type FastifyInstance } from 'fastify';
+
+import { WebSocketServer, type WebSocket } from 'ws';
+
+import { REPO_ROOT, type ContentBundle } from './content.ts';
+import { layoutStudyPath, pickBestPath, type Exercise, type LearnerProfile, type StudyPath } from '@cka/content';
+import { examStatus, revealQuestion, submitExam, type SubmitReason } from './exam.ts';
+import { gradeCheckSet, runSingleCheck } from './grader/engine.ts';
+import { labTaskChecks, checkSetFor } from './grader/registry.ts';
+import { authoredExamCheckSet } from './grader/exam-checks.ts';
+import { examTaskChecks } from './grader/exam-task-checks.ts';
+import type { Session, SessionManager } from './sessions.ts';
+import type { TaskCheck, TaskVerifyResult } from './grader/types.ts';
+import type { SessionFilter, SessionStatus, Store } from './store.ts';
+import { summariseInsight, summariseMapping, summariseUsage } from './summary.ts';
+import { setupExercise } from './tasks/setup.ts';
+import { attachTerminal, prepareTerminalShell, type PtyProcessLike, type TerminalShell, type TerminalSocket } from './terminal.ts';
+import { registerAuthAndSyncRoutes, resolveAuthenticatedAccount } from './auth/routes.ts';
+import { isAllowedCsrfOrigin, parseCookies, resolveAuthConfig, SESSION_COOKIE_NAME, type AuthEnvInput, type FetchLike } from './auth/google.ts';
+import { sha256Hex } from './crypto.ts';
+import {
+  applyKnowledgeReadingTick,
+  defaultKnowledgeReadingTime,
+  isValidKnowledgeDay,
+  isValidKnowledgeEntryId,
+  isValidKnowledgeIdleTimeoutMs,
+  isValidTickDeltaMs,
+  KNOWLEDGE_READING_TIME_KEY,
+  KnowledgeTimeCapError,
+  normalizeStoredKnowledgeReadingTime,
+  readKnowledgeReadingTime,
+  shanghaiDayOf,
+  toKnowledgeReadingTimeResponse,
+  type KnowledgeReadingTime,
+} from './knowledgeTime.ts';
+import {
+  applyExamCalendarPatch,
+  buildCalendarPlannerReport,
+  computeCalendarPlannerFromStore,
+  defaultExamCalendarConfig,
+  EXAM_CALENDAR_KEY,
+  ExamCalendarValidationError,
+  isValidCoverageMode,
+  normalizeStoredExamCalendarConfig,
+  readExamCalendarConfig,
+  type CoverageMode,
+  type ExamCalendarConfig,
+} from './calendarPlanner.ts';
+import {
+  computeScorePredictionFromStore,
+  parseTargetScoreQuery,
+} from './scorePrediction.ts';
+
+export interface ServerDeps {
+  content: ContentBundle;
+  sessions: SessionManager;
+  /** Durable store; when absent (tests) history endpoints return empty. */
+  store?: Store;
+  /** Overridable so tests need no native PTY. */
+  createPty?: (shell: TerminalShell) => Promise<PtyProcessLike>;
+  /** kubectl bound into the terminal; from the client wiring. */
+  kubectlBinary?: string;
+  /** Optional Google OAuth/sync env override (defaults to `process.env`). */
+  authEnv?: AuthEnvInput;
+  /** Optional `fetch` override for Google OAuth/JWKS/Drive calls in tests. */
+  fetchFn?: FetchLike;
+  /** Optional Google Drive upstream fetch timeout override (ms) for tests; defaults to 10s. */
+  driveTimeoutMs?: number;
+  /** Optional clock override for auth/sync timestamps in tests. */
+  authNow?: () => Date;
+  logger?: boolean;
+}
+
+function exerciseSummary(exercise: ContentBundle['exercises'][number]) {
+  return {
+    number: exercise.number,
+    id: exercise.id,
+    title: exercise.title,
+    domain: exercise.domain,
+    domainName: exercise.domainName,
+    domainWeight: exercise.domainWeight,
+    difficulty: exercise.difficulty,
+    estimatedMinutes: exercise.estimatedMinutes,
+    runnable: exercise.runnable,
+    requirements: exercise.requirements,
+    countsTowardWeight: exercise.countsTowardWeight,
+  };
+}
+
+/** Mock exam list entry: header fields only, no questions. */
+function examSummary(exam: ContentBundle['mockExams'][number]) {
+  return {
+    id: exam.id,
+    number: exam.number,
+    title: exam.title,
+    kubernetesVersion: exam.kubernetesVersion,
+    durationMinutes: exam.durationMinutes,
+    questionCount: exam.questionCount,
+    passingScore: exam.passingScore,
+  };
+}
+
+/**
+ * A question as sent to a candidate mid-exam. Solutions are withheld unless
+ * explicitly requested (`?solutions=1`), which the review screen uses after
+ * submitting.
+ */
+function questionFor(
+  question: ContentBundle['mockExams'][number]['questions'][number],
+  withSolution: boolean,
+) {
+  const base = {
+    number: question.number,
+    id: question.id,
+    title: question.title,
+    domain: question.domain,
+    points: question.points,
+    timeBudgetMinutes: question.timeBudgetMinutes,
+    prompt: question.prompt,
+    taskSteps: question.taskSteps,
+    contextCommands: question.contextCommands,
+    // The per-task checklist is finer-grained than the markdown steps, so the
+    // client needs the server's ordered row titles to render it.
+    taskChecks: examTaskChecks(question.number)?.map((task) => task.title) ?? [],
+  };
+  return withSolution ? { ...base, solution: question.solution } : base;
+}
+
+function sessionView(session: Session, now: number) {
+  return {
+    id: session.id,
+    cluster: session.cluster.name,
+    context: session.cluster.context,
+    createdAt: session.createdAt,
+    exam: session.exam ? examStatus(session.exam, now) : null,
+    prep: session.prep ?? null,
+    // Set for a practice session started from a specific lab, so the client can
+    // resume the lab panel on reload.
+    exerciseNumber: session.exerciseNumber ?? null,
+    planPath: session.planPath ?? null,
+    title: session.title ?? null,
+    status: session.status,
+  };
+}
+
+/** Compact wire row for the Practice page's session table (from a durable row). */
+function sessionSummaryWire(
+  row: import('./store.ts').SessionRow,
+  planPath?: number[] | null,
+  title?: string | null,
+) {
+  return {
+    id: row.id,
+    clusterName: row.clusterName,
+    clusterContext: row.clusterName ? `kind-${row.clusterName}` : null,
+    kind: row.kind,
+    exerciseNumber: row.exerciseNumber,
+    planPath: planPath ?? null,
+    title: title ?? null,
+    status: row.status,
+    createdAt: row.createdAt,
+    startedAt: row.startedAt,
+    finishedAt: row.finishedAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+const VALID_SESSION_STATUSES = new Set<SessionStatus>([
+  'preparing',
+  'running',
+  'paused',
+  'grading',
+  'completed',
+  'failed',
+  'interrupted',
+]);
+
+function resolveExerciseLinks(exercise: Exercise): { label: string; href: string }[] {
+  const baseDir = posix.dirname(exercise.sourcePath || '');
+  const out: { label: string; href: string }[] = [];
+  for (const link of exercise.frontMatter?.links ?? []) {
+    if (!link.href) continue;
+    if (/^https?:\/\//i.test(link.href)) {
+      out.push({ label: link.label, href: link.href });
+      continue;
+    }
+    const hashIdx = link.href.indexOf('#');
+    const rawPath = hashIdx >= 0 ? link.href.slice(0, hashIdx) : link.href;
+    const hash = hashIdx >= 0 ? link.href.slice(hashIdx) : '';
+    const joined = posix.normalize(baseDir ? posix.join(baseDir, rawPath) : rawPath).replace(/^\/+/, '');
+    if (!joined || joined.startsWith('..')) continue;
+    out.push({ label: link.label, href: `/api/docs/${joined}${hash}` });
+  }
+  return out;
+}
+
+async function defaultCreatePty(shell: TerminalShell): Promise<PtyProcessLike> {
+  const { createPty } = await import('./pty.ts');
+  return createPty(shell);
+}
+
+/** Wire shape of one graded question returned by the submit/grade endpoints. */
+interface QuestionResultWire {
+  questionNumber: number;
+  points: number;
+  awarded: number;
+  score: number;
+  passed: boolean;
+  report: import('./grader/types.ts').GradeReport;
+  suggestion: string;
+}
+
+/**
+ * Grade every exam question against the live cluster and sum to a total score.
+ *
+ * Each question's authored check set scores 0-100 (`gradeCheckSet`); that is
+ * applied to the question's `points` to get points awarded, and the exam total
+ * is the sum across all questions (points sum to 100). A question whose grading
+ * throws (cluster gone, kubectl failure) scores zero rather than failing the
+ * whole submit. Every graded question also carries a human-readable suggestion.
+ */
+async function gradeExamAttempt(
+  deps: ServerDeps,
+  session: Session,
+  now: number,
+  persist: boolean,
+): Promise<{
+  attemptId: string | null;
+  score: number;
+  passingScore: number;
+  passed: boolean;
+  questionResults: QuestionResultWire[];
+}> {
+  const exam = session.exam!;
+  const mock = deps.content.mockById.get(exam.examId);
+  const passingScore = mock?.passingScore ?? 66;
+
+  const questionResults: QuestionResultWire[] = [];
+  for (const question of mock?.questions ?? []) {
+    const checkSet = authoredExamCheckSet(question.number);
+    let report: import('./grader/types.ts').GradeReport;
+    if (!checkSet) {
+      report = {
+        exerciseNumber: question.number,
+        source: 'authored',
+        score: 0,
+        passed: 0,
+        total: 0,
+        results: [],
+      };
+    } else {
+      try {
+        report = await gradeCheckSet(checkSet, session.client);
+      } catch {
+        // A failing command must not sink the whole attempt.
+        report = {
+          exerciseNumber: question.number,
+          source: checkSet.source,
+          score: 0,
+          passed: 0,
+          total: checkSet.checks.length,
+          results: checkSet.checks.map((check) => ({
+            id: check.id,
+            title: check.title,
+            passed: false,
+            weight: check.weight ?? 1,
+            command: `kubectl ${check.args.join(' ')}`,
+            observed: 'grading failed (cluster or kubectl unavailable)',
+            expected: check.hint ?? check.title,
+          })),
+        };
+      }
+    }
+
+    const awarded = round2((report.score / 100) * question.points);
+    questionResults.push({
+      questionNumber: question.number,
+      points: question.points,
+      awarded,
+      score: report.score,
+      passed: report.score >= 100,
+      report,
+      suggestion: suggestionFor(question, report),
+    });
+  }
+
+  const totalScore = round2(questionResults.reduce((sum, q) => sum + q.awarded, 0));
+  const passed = totalScore >= passingScore;
+
+  // Persist the attempt + per-question breakdown so history survives restart.
+  // Only the first submit writes a row; a repeat submit just re-grades the same
+  // cluster and returns the breakdown without duplicating history.
+  let attemptId: string | null = null;
+  if (deps.store && persist) {
+    const startedAt = new Date(exam.startedAt).toISOString();
+    const submittedAt = new Date(now).toISOString();
+    const id = deps.store.insertAttempt({
+      sessionId: session.id,
+      kind: 'exam',
+      examId: exam.examId,
+      exerciseNumber: null,
+      title: mock?.title ?? exam.examId,
+      domain: null,
+      score: Math.round(totalScore),
+      passed: passed ? 1 : 0,
+      durationMs: Math.max(0, now - exam.startedAt),
+      startedAt,
+      submittedAt,
+      detail: {
+        ...((deps.store?.getSession(session.id)?.accountId) ? { accountId: deps.store.getSession(session.id)?.accountId } : {}),
+        reason: exam.submittedReason ?? 'manual',
+        passingScore,
+        perQuestion: questionResults.map((q) => ({
+          questionNumber: q.questionNumber,
+          awarded: q.awarded,
+          points: q.points,
+          score: q.score,
+          passed: q.passed,
+        })),
+      },
+    });
+    deps.store.insertQuestionResults(
+      id,
+      questionResults.map((q) => ({
+        attemptId: id,
+        questionNumber: q.questionNumber,
+        awarded: q.awarded,
+        points: q.points,
+        score: q.score,
+        passed: q.passed ? 1 : 0,
+        report: q.report,
+        suggestion: q.suggestion,
+      })),
+    );
+    attemptId = id;
+  }
+
+  return { attemptId, score: totalScore, passingScore, passed, questionResults };
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/** Persisted study-path progress: the chosen path + which exercises are done. */
+interface StudyProgress {
+  pathId: string | null;
+  /** Exercise numbers the learner has checked off on the active path. */
+  done: number[];
+}
+
+/**
+ * Persist a lab grade as an `attempts` row (`kind='exercise'`) so practice
+ * history survives restart. Fire-and-forget: a store hiccup must not sink the
+ * grading response. `detail` collapses the checks into a compact summary.
+ */
+async function persistExerciseAttempt(
+  deps: ServerDeps,
+  session: Session,
+  exercise: Exercise,
+  report: import('./grader/types.ts').GradeReport,
+  now: number,
+): Promise<void> {
+  if (!deps.store) return;
+  try {
+    // Pull the learner's note + elapsed timer for this lab so the history row
+    // carries the study context, not just the grade.
+    const progressKey = `lab:${session.id}:${exercise.number}`;
+    const progress = deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(progressKey);
+    deps.store.insertAttempt({
+      sessionId: session.id,
+      kind: 'exercise',
+      exerciseNumber: exercise.number,
+      title: exercise.title ?? `Exercise ${exercise.number}`,
+      domain: exercise.domain ?? null,
+      score: report.score,
+      // report.passed is the COUNT of passing checks; a lab is passed only when
+      // every check does, matching the in-lab badge and gradeSummary().
+      passed: report.total > 0 && report.passed === report.total ? 1 : 0,
+      durationMs: Math.max(0, now - new Date(session.createdAt).getTime()),
+      startedAt: session.createdAt,
+      submittedAt: new Date(now).toISOString(),
+      detail: {
+        ...((deps.store?.getSession(session.id)?.accountId) ? { accountId: deps.store.getSession(session.id)?.accountId } : {}),
+        total: report.total,
+        passedChecks: report.results.filter((r) => r.passed).length,
+        note: typeof progress?.note === 'string' ? progress.note : '',
+        elapsedMs: typeof progress?.elapsedMs === 'number' ? progress.elapsedMs : 0,
+        results: report.results.map((r) => ({
+          title: r.title,
+          passed: r.passed,
+          command: r.command,
+          observed: r.observed,
+          expected: r.expected,
+        })),
+      },
+    });
+  } catch {
+    // Fire-and-forget: a store hiccup must not sink the grading response.
+  }
+}
+
+/**
+ * A human-readable "how to answer this" line for a graded question: prefer the
+ * first failed check's hint, else name the failed checks and what they expect.
+ */
+function suggestionFor(
+  question: ContentBundle['mockExams'][number]['questions'][number],
+  report: import('./grader/types.ts').GradeReport,
+): string {
+  if (report.score >= 100) return 'All checks passed.';
+  const failed = report.results.filter((r) => !r.passed);
+  const withHint = failed.find((r) => r.hint);
+  if (withHint?.hint) return withHint.hint;
+  if (failed.length > 0) {
+    const names = failed.map((r) => r.title).join('; ');
+    return `Not yet correct. Failed: ${names}. Review the question's task steps and re-run the checks.`;
+  }
+  return `Scored ${report.score}/100. Review the question's task steps and the expected state.`;
+}
+
+export function buildServer(deps: ServerDeps): FastifyInstance {
+  const app = Fastify({ logger: deps.logger ?? false });
+
+  // Planner and prediction data is account-owned. Keep the existing durable
+  // store API while namespacing learner-state keys by the authenticated account.
+  function requireStudyAccount(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply) {
+    if (!deps.store) {
+      reply.code(503).send({ error: 'STORE_UNAVAILABLE', message: 'Durable store is required.' });
+      return null;
+    }
+    const auth = resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime());
+    if (!auth) {
+      reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+      return null;
+    }
+    return auth.account;
+  }
+
+  function accountStateKey(accountId: string, key: string): string {
+    return `account:${accountId}:${key}`;
+  }
+
+  function accountStore(accountId: string): Store {
+    const base = deps.store!;
+    return new Proxy(base, {
+      get(target, prop, receiver) {
+        if (prop === 'getLearnerState') return (key: string) => target.getLearnerState(accountStateKey(accountId, key));
+        if (prop === 'setLearnerState') return (key: string, value: unknown, at?: string) => target.setLearnerState(accountStateKey(accountId, key), value, at);
+        if (prop === 'updateLearnerState') return (key: string, updater: (current: unknown) => unknown, at?: string) =>
+          target.updateLearnerState(accountStateKey(accountId, key), updater, at);
+        if (prop === 'getAttemptRows') return () => target.getAttemptRows().filter((row) =>
+          row.detail !== null && typeof row.detail === 'object' &&
+          (row.detail as { accountId?: unknown }).accountId === accountId);
+        if (prop === 'getUsageRows') return () => {
+          const owned = new Set(target.getAttemptRows().filter((row) =>
+            row.detail !== null && typeof row.detail === 'object' &&
+            (row.detail as { accountId?: unknown }).accountId === accountId && row.sessionId).map((row) => row.sessionId));
+          return target.getUsageRows().filter((row) => owned.has(row.id));
+        };
+        if (prop === 'getAllQuestionResults') return () => {
+          const ids = new Set(target.getAttemptRows().filter((row) =>
+            row.detail !== null && typeof row.detail === 'object' &&
+            (row.detail as { accountId?: unknown }).accountId === accountId).map((row) => row.id));
+          return target.getAllQuestionResults().filter((row) => ids.has(row.attemptId));
+        };
+        if (prop === 'listAttempts') return (kind?: 'exam' | 'exercise') => (kind ? target.listAttempts(kind) : target.listAttempts()).filter((row) =>
+          row.detail !== null && typeof row.detail === 'object' && (row.detail as { accountId?: unknown }).accountId === accountId);
+        if (prop === 'getAttempt') return (id: string) => {
+          const row = target.getAttempt(id);
+          return row && row.detail !== null && typeof row.detail === 'object' && (row.detail as { accountId?: unknown }).accountId === accountId ? row : null;
+        };
+        if (prop === 'getQuestionResults') return (id: string) => {
+          const row = target.getAttempt(id);
+          return row && row.detail !== null && typeof row.detail === 'object' && (row.detail as { accountId?: unknown }).accountId === accountId
+            ? target.getQuestionResults(id) : [];
+        };
+        if (prop === 'listSessions') return (filter?: import('./store.ts').SessionFilter) => target.listSessions(filter).filter((row) => row.accountId === accountId);
+        if (prop === 'getSession') return (id: string) => {
+          const row = target.getSession(id); return row?.accountId === accountId ? row : null;
+        };
+        if (prop === 'resetState') return (scope: import('./store.ts').ResetScope | import('./store.ts').ResetScope[]) =>
+          target.resetStateForAccount(accountId, scope);
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+  }
+
+  // ---- Google Login & Drive Progress Sync ---------------------------------
+  registerAuthAndSyncRoutes(app, {
+    store: deps.store,
+    authEnv: deps.authEnv,
+    fetchFn: deps.fetchFn,
+    driveTimeoutMs: deps.driveTimeoutMs,
+    now: deps.authNow ?? (() => deps.sessions.now()),
+  });
+
+  // ---- History (store-backed; survives restart) ---------------------------
+
+  /** List attempt summaries, newest first. Optional `?kind=exam|exercise`. */
+  app.get<{ Querystring: { kind?: 'exam' | 'exercise' } }>('/api/history', async (request, reply) => {
+    if (!deps.store) return [];
+    const account = requireStudyAccount(request, reply);
+    if (!account) return [];
+    const kind = request.query?.kind === 'exam' || request.query?.kind === 'exercise'
+      ? request.query.kind
+      : undefined;
+    return accountStore(account.id).listAttempts(kind).map((a) => ({
+      id: a.id,
+      kind: a.kind,
+      title: a.title,
+      domain: a.domain,
+      score: a.score,
+      passed: a.passed === 1,
+      durationMs: a.durationMs,
+      submittedAt: a.submittedAt,
+      exerciseNumber: a.exerciseNumber,
+    }));
+  });
+
+  /** Full attempt detail: parsed `detail` + per-question results for exams. */
+  app.get<{ Params: { id: string } }>('/api/history/:id', async (request, reply) => {
+    if (!deps.store) return reply.code(404).send({ error: 'store not configured' });
+    const account = requireStudyAccount(request, reply);
+    if (!account) return;
+    const scoped = accountStore(account.id);
+    const attempt = scoped.getAttempt(request.params.id);
+    if (!attempt) return reply.code(404).send({ error: 'attempt not found' });
+    const questionResults = attempt.kind === 'exam'
+      ? scoped.getQuestionResults(attempt.id)
+      : [];
+    return {
+      id: attempt.id,
+      kind: attempt.kind,
+      examId: attempt.examId,
+      exerciseNumber: attempt.exerciseNumber,
+      title: attempt.title,
+      domain: attempt.domain,
+      score: attempt.score,
+      passed: attempt.passed === 1,
+      durationMs: attempt.durationMs,
+      startedAt: attempt.startedAt,
+      submittedAt: attempt.submittedAt,
+      detail: attempt.detail,
+      questionResults,
+    };
+  });
+
+  // Legacy alias: the client used to POST attempts; now they are written by
+  // the submit path. Kept for any client still calling it.
+  app.post<{ Body: Record<string, never> }>('/api/attempts', async (_request, reply) => {
+    return reply.code(410).send({ error: 'attempts are recorded automatically on submit' });
+  });
+
+  /**
+   * Per-lab progress: the lab's free-text note plus the elapsed timer, scoped to
+   * a single lab within a session. Stored via the durable `learner_state` table
+   * under a `lab:{sessionId}:{number}` key, so both survive restart and are
+   * restored when the candidate re-attaches to the lab.
+   */
+  app.get<{ Params: { id: string; number: string } }>('/api/sessions/:id/labs/:number/progress', async (request) => {
+    if (!deps.store) return { note: '', elapsedMs: 0 };
+    const key = `lab:${request.params.id}:${Number(request.params.number)}`;
+    const state = deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(key);
+    return {
+      note: typeof state?.note === 'string' ? state.note : '',
+      elapsedMs: typeof state?.elapsedMs === 'number' && state.elapsedMs > 0 ? state.elapsedMs : 0,
+    };
+  });
+
+  app.put<{ Params: { id: string; number: string }; Body: { note?: string; elapsedMs?: number } }>(
+    '/api/sessions/:id/labs/:number/progress',
+    async (request) => {
+      const key = `lab:${request.params.id}:${Number(request.params.number)}`;
+      if (!deps.store) return { note: request.body?.note ?? '', elapsedMs: request.body?.elapsedMs ?? 0 };
+      // Merge with what is stored so a note-only save does not clobber the timer
+      // and a timer heartbeat does not clobber the note.
+      const existing = deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(key);
+      const note = typeof request.body?.note === 'string' ? request.body.note : (existing?.note ?? '');
+      const elapsedMs =
+        typeof request.body?.elapsedMs === 'number' && request.body.elapsedMs >= 0
+          ? Math.round(request.body.elapsedMs)
+          : (existing?.elapsedMs ?? 0);
+      deps.store.setLearnerState(key, { note, elapsedMs });
+      return { note, elapsedMs };
+    },
+  );
+
+  // ---- Attendance (store-backed; per Asia/Shanghai day) -------------------
+  app.get('/api/attendance', async () => {
+    if (!deps.store) return { days: [] };
+    return { days: deps.store.listActivityDays() };
+  });
+
+  // ---- Usage & Settings (SPEC 3) + Insight (SPEC 5) ------------------------
+
+  /** exercise number -> canonical domain id + title, for usage/insight aggregation. */
+  const domainOfExercise = new Map<number, import('@cka/content').DomainId>();
+  const titleByExercise = new Map<number, string>();
+  for (const exercise of deps.content.exercises) {
+    domainOfExercise.set(exercise.number, exercise.domain);
+    titleByExercise.set(exercise.number, exercise.title);
+  }
+
+  /** Usage & Settings aggregate: current/previous sessions, totals, activity. */
+  app.get('/api/usage', async () => {
+    if (!deps.store) {
+      return {
+        sessions: [],
+        totals: {
+          sessions: 0,
+          activeMinutes: 0,
+          attempts: 0,
+          examHours: 0,
+          practiceHours: 0,
+          knowledgeMinutes: 0,
+          knowledgeHours: 0,
+        },
+        activities: [],
+      };
+    }
+    const knowledgeTime = readKnowledgeReadingTime(deps.store);
+    return summariseUsage(
+      deps.store.getUsageRows(),
+      deps.store.getAttemptRows(),
+      domainOfExercise,
+      knowledgeTime.totalMs,
+    );
+  });
+
+  /** Insight dashboard: trend, lab ordering, domain breakdown, weak domains. */
+  app.get('/api/insight', async () => {
+    if (!deps.store) {
+      return { trend: [], labOrder: [], domainBreakdown: [], weakDomains: [], studyFocus: [], checklist: [] };
+    }
+    const profile = deps.store.getLearnerState<import('./summary.ts').LearnerProfile>('study:profile') ?? {};
+    const progress = deps.store.getLearnerState<StudyProgress>('study:progress') ?? { pathId: null, done: [] };
+    const nextLabByDomain: Partial<Record<import('@cka/content').DomainId, number>> = {};
+    const paths = deps.content.strategyPlan.paths;
+    const chosen = (progress.pathId ? paths.find((p) => p.id === progress.pathId) : undefined)
+      ?? pickBestPath(paths, profile).path
+      ?? paths[0];
+    if (chosen) {
+      const laidOut = layoutStudyPath(deps.content.strategyPlan, chosen, deps.content.exercises, profile);
+      const doneSet = new Set(progress.done);
+      for (const seg of laidOut.segments) {
+        if (nextLabByDomain[seg.domain] !== undefined) continue;
+        const candidate = seg.exercises.find((n) => !doneSet.has(n)) ?? seg.exercises[0];
+        if (candidate !== undefined) nextLabByDomain[seg.domain] = candidate;
+      }
+    }
+    return summariseInsight(deps.store.getAttemptRows(), deps.store.getUsageRows(), profile, {
+      nextLabByDomain,
+      titleByExercise,
+    });
+  });
+
+  app.get('/api/study/mapping', async () => {
+    const attempts = deps.store ? deps.store.getAttemptRows() : [];
+    return summariseMapping(deps.content.exercises, deps.content.mockExams, attempts);
+  });
+
+  app.get('/api/changelog', async (_request, reply) => {
+    const changelogPath = resolve(REPO_ROOT, 'CHANGELOG.md');
+    if (!existsSync(changelogPath)) {
+      return reply.code(404).send({ error: 'CHANGELOG.md not found' });
+    }
+    const content = readFileSync(changelogPath, 'utf8');
+    return { content };
+  });
+
+  /**
+   * Scoped reset. Deletes ONLY the requested scopes; returns a summary plus
+   * best-effort cluster-teardown warnings (never throws on a live cluster).
+   */
+  app.post<{ Body: { scope?: import('./store.ts').ResetScope; scopes?: import('./store.ts').ResetScope[] } }>(
+    '/api/admin/reset',
+    async (request, reply) => {
+      if (!deps.store) return reply.code(503).send({ error: 'store not configured' });
+      if (!enforceLocalCsrf(request, reply)) return;
+      const account = requireStudyAccount(request, reply);
+      if (!account) return;
+      const body = request.body ?? {};
+      const requested: import('./store.ts').ResetScope[] = body.scopes ?? (body.scope ? [body.scope] : ['all']);
+      const clearingSessions = requested.includes('sessions') || requested.includes('all');
+
+      // Best-effort teardown of live + persisted non-terminal clusters before resetState deletes their rows.
+      const warnings: string[] = [];
+      if (clearingSessions) {
+        const ownedSessionIds = new Set(deps.store.listSessions({ status: ['paused', 'running', 'preparing'] })
+          .filter((row) => row.accountId === account.id).map((row) => row.id));
+        const ids = new Set([
+          ...deps.sessions.list().filter((s) => ownedSessionIds.has(s.id)).map((s) => s.id),
+          ...deps.store.listSessions({ status: ['paused', 'running', 'preparing'] }).filter((s) => ownedSessionIds.has(s.id)).map((s) => s.id),
+        ]);
+        for (const id of ids) {
+          try {
+            await deps.sessions.destroy(id);
+          } catch (err) {
+            warnings.push(`failed to destroy session ${id}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      }
+
+      const result = accountStore(account.id).resetState(requested);
+      return { ...result, warnings };
+    },
+  );
+
+  /** List kind clusters matching prefix (default `cka-`) with session status. */
+  app.get<{ Querystring: { prefix?: string } }>('/api/admin/clusters', async (request) => {
+    const raw = typeof request.query?.prefix === 'string' ? request.query.prefix.trim() : '';
+    const prefix = raw ? raw.replace(/\*+$/, '') : 'cka-';
+    const clusters = await deps.sessions.listClustersWithStatus(prefix);
+    return { clusters };
+  });
+
+  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/attach', async (request) => {
+    const session = await deps.sessions.attachCluster(request.params.name);
+    return sessionView(session, deps.sessions.now().getTime());
+  });
+
+  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/stop', async (request) => {
+    await deps.sessions.stopClusterByName(request.params.name);
+    return { ok: true };
+  });
+
+  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/start', async (request) => {
+    await deps.sessions.startClusterByName(request.params.name);
+    return { ok: true };
+  });
+
+  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/delete', async (request) => {
+    return deps.sessions.cleanupOrphanedClusters('', [request.params.name]);
+  });
+
+  /** Detect and remove kind clusters matching prefix or explicit names list. */
+  app.post<{ Body?: { prefix?: string; names?: string[] } }>('/api/admin/cleanup-clusters', async (request) => {
+    const raw = typeof request.body?.prefix === 'string' ? request.body.prefix.trim() : '';
+    const prefix = raw ? raw.replace(/\*+$/, '') : 'cka-';
+    const names = Array.isArray(request.body?.names)
+      ? request.body.names.filter((n): n is string => typeof n === 'string' && n.length > 0)
+      : undefined;
+    return deps.sessions.cleanupOrphanedClusters(prefix, names);
+  });
+
+  /** Pause all active/preparing sessions and stop their Docker containers. */
+  app.post('/api/admin/pause-all', async () => {
+    return deps.sessions.pauseAll();
+  });
+
+  /** Provision a fresh blank kind cluster with optional custom title. */
+  app.post<{ Body?: { title?: string } }>('/api/admin/blank-cluster', async (request, reply) => {
+    const title = typeof request.body?.title === 'string' ? request.body.title : undefined;
+    const cluster = await deps.sessions.createBlankCluster(title);
+    return reply.code(201).send(cluster);
+  });
+
+  // ---- Pre-built study paths (engine-backed; profile + progress in store) -
+
+  /** Estimated minutes for one lab (0 when the lab ships no estimate). */
+  const exerciseMinutes = (number: number): number =>
+    deps.content.byNumber.get(number)?.estimatedMinutes ?? 0;
+
+  /** All exercise numbers a path recommends, first-seen order, de-duplicated. */
+  function pathExercises(path: StudyPath): number[] {
+    const out: number[] = [];
+    for (const step of path.steps) for (const n of step.exercises) if (!out.includes(n)) out.push(n);
+    return out;
+  }
+
+  /** Total estimated time for a path: sum of its recommended labs' estimates. */
+  function pathTotalMinutes(path: StudyPath): number {
+    return pathExercises(path).reduce((sum, n) => sum + exerciseMinutes(n), 0);
+  }
+
+  /** Focus domains a path touches, derived from its recommended labs. */
+  function pathFocusDomains(path: StudyPath): string[] {
+    const out: string[] = [];
+    for (const n of pathExercises(path)) {
+      const domain = deps.content.byNumber.get(n)?.domain;
+      if (domain && !out.includes(domain)) out.push(domain);
+    }
+    return out;
+  }
+
+  /** The 5 pre-built paths with focus domains + total estimated time. */
+  app.get('/api/study/paths', async () =>
+    deps.content.strategyPlan.paths.map((path) => ({
+      id: path.id,
+      number: path.number,
+      title: path.title,
+      condition: path.condition,
+      timeline: path.timeline ?? null,
+      stepCount: path.steps.length,
+      focusDomains: pathFocusDomains(path),
+      totalMinutes: pathTotalMinutes(path),
+    })),
+  );
+
+  /**
+   * Lay one pre-built path out for a learner profile using the real engine
+   * (`layoutStudyPath` → `computeReadiness`/`prioritySegments`). `?pathId=`
+   * picks a path; omit it to let the engine auto-pick the best fit.
+   */
+  app.get<{ Querystring: { pathId?: string } }>('/api/study/plan', async (request, reply) => {
+    const profile = deps.store?.getLearnerState<LearnerProfile>('study:profile') ?? {};
+    const paths = deps.content.strategyPlan.paths;
+    const requested = request.query?.pathId
+      ? paths.find((p) => p.id === request.query!.pathId)
+      : undefined;
+    if (request.query?.pathId && !requested) {
+      return reply.code(404).send({ error: `study path ${request.query.pathId} not found` });
+    }
+    // No `?pathId=` → let the engine auto-pick the best fit; fall back to the
+    // foundations path when none of the doc's conditions match.
+    const auto = requested ? { path: requested } : pickBestPath(paths, profile);
+    const path = auto.path ?? paths[0];
+    if (!path) return reply.code(404).send({ error: 'no study paths available' });
+    return layoutStudyPath(deps.content.strategyPlan, path, deps.content.exercises, profile);
+  });
+
+  /** The learner profile (domain scores, hours remaining) from `learner_state`. */
+  app.get('/api/study/profile', async (request, reply) => {
+    const account = requireStudyAccount(request, reply); if (!account) return;
+    return { profile: accountStore(account.id).getLearnerState<LearnerProfile>('study:profile') ?? {} };
+  });
+
+  app.put<{ Body: LearnerProfile }>('/api/study/profile', async (request, reply) => {
+    const account = requireStudyAccount(request, reply); if (!account) return;
+    const body = request.body ?? {};
+    const profile: LearnerProfile = {};
+    if (body.domainScores && typeof body.domainScores === 'object') profile.domainScores = body.domainScores;
+    if (typeof body.hoursRemaining === 'number' && body.hoursRemaining >= 0) {
+      profile.hoursRemaining = body.hoursRemaining;
+    }
+    accountStore(account.id).setLearnerState('study:profile', profile);
+    return { profile };
+  });
+
+  /** Path progress: the chosen path + which exercises are checked off. */
+  app.get('/api/study/progress', async (request, reply) => {
+    const account = requireStudyAccount(request, reply); if (!account) return;
+    return { progress: accountStore(account.id).getLearnerState<StudyProgress>('study:progress') ?? { pathId: null, done: [] } };
+  });
+
+  app.put<{ Body: StudyProgress }>('/api/study/progress', async (request, reply) => {
+    const account = requireStudyAccount(request, reply); if (!account) return;
+    const body = request.body ?? {};
+    const progress: StudyProgress = {
+      pathId: typeof body.pathId === 'string' ? body.pathId : null,
+      done: Array.isArray(body.done) ? [...new Set(body.done.map(Number))].sort((a, b) => a - b) : [],
+    };
+    accountStore(account.id).setLearnerState('study:progress', progress);
+    return { progress };
+  });
+
+  /** Knowledge reading wiki: list of topic/lab IDs marked as read. */
+  app.get('/api/study/knowledge-read', async () => ({
+    readIds: deps.store?.getLearnerState<string[]>('study:knowledge_read') ?? [],
+  }));
+
+  app.put<{ Body: { readIds?: unknown } }>('/api/study/knowledge-read', async (request) => {
+    const raw = request.body?.readIds;
+    const readIds = Array.isArray(raw)
+      ? [...new Set(raw.filter((x): x is string => typeof x === 'string' && x.length > 0))].sort()
+      : [];
+    if (deps.store) deps.store.setLearnerState('study:knowledge_read', readIds);
+    return { readIds };
+  });
+
+  // ---- Knowledge Reading Running Timer ------------------------------------
+
+  const knowledgeNow = (): Date => {
+    if (deps.authNow) return deps.authNow();
+    if (typeof deps.sessions?.now === 'function') return deps.sessions.now();
+    return new Date();
+  };
+
+  function enforceLocalCsrf(
+    request: import('fastify').FastifyRequest,
+    reply: import('fastify').FastifyReply,
+  ): boolean {
+    const { allowedOrigins } = resolveAuthConfig(deps.authEnv ?? process.env);
+    if (!isAllowedCsrfOrigin(request.headers, allowedOrigins)) {
+      reply.code(403).send({
+        error: 'CSRF_FORBIDDEN',
+        message: 'Missing or disallowed Origin/Referer header.',
+      });
+      return false;
+    }
+    return true;
+  }
+
+  function mutateKnowledgeReadingTime(
+    updater: (current: KnowledgeReadingTime) => KnowledgeReadingTime,
+    nowIso: string,
+  ): KnowledgeReadingTime {
+    if (!deps.store) {
+      return updater(defaultKnowledgeReadingTime());
+    }
+    if (typeof deps.store.updateLearnerState === 'function') {
+      return deps.store.updateLearnerState<unknown>(
+        KNOWLEDGE_READING_TIME_KEY,
+        (raw) => updater(normalizeStoredKnowledgeReadingTime(raw)),
+        nowIso,
+      ) as KnowledgeReadingTime;
+    }
+    const next = updater(readKnowledgeReadingTime(deps.store));
+    deps.store.setLearnerState(KNOWLEDGE_READING_TIME_KEY, next, nowIso);
+    return next;
+  }
+
+  app.get('/api/study/knowledge-time', async () => {
+    const current = readKnowledgeReadingTime(deps.store);
+    return toKnowledgeReadingTimeResponse(current, process.env.CKA_KNOWLEDGE_IDLE_MS);
+  });
+
+  app.post<{ Body: { deltaMs?: unknown; entryId?: unknown; day?: unknown } }>(
+    '/api/study/knowledge-time/tick',
+    async (request, reply) => {
+      if (!enforceLocalCsrf(request, reply)) return;
+
+      const body =
+        request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+          ? request.body
+          : {};
+
+      if (!isValidTickDeltaMs(body.deltaMs)) {
+        return reply.code(400).send({
+          error: 'INVALID_DELTA',
+          message: 'deltaMs must be a finite integer between 1 and 60000.',
+        });
+      }
+
+      let entryId: string | undefined;
+      if (body.entryId !== undefined) {
+        if (!isValidKnowledgeEntryId(body.entryId)) {
+          return reply.code(400).send({
+            error: 'INVALID_ENTRY_ID',
+            message: 'entryId must match ^[a-zA-Z0-9._-]{1,128}$ and not be a reserved key.',
+          });
+        }
+        entryId = body.entryId;
+      }
+
+      const now = knowledgeNow();
+      const nowIso = now.toISOString();
+
+      let day: string;
+      if (body.day !== undefined) {
+        if (!isValidKnowledgeDay(body.day)) {
+          return reply.code(400).send({
+            error: 'INVALID_DAY',
+            message: 'day must match YYYY-MM-DD.',
+          });
+        }
+        day = body.day;
+      } else {
+        day = shanghaiDayOf(now);
+      }
+
+      try {
+        const updated = mutateKnowledgeReadingTime(
+          (current) =>
+            applyKnowledgeReadingTick(current, {
+              deltaMs: body.deltaMs as number,
+              entryId,
+              day,
+              nowIso,
+            }),
+          nowIso,
+        );
+        return toKnowledgeReadingTimeResponse(updated, process.env.CKA_KNOWLEDGE_IDLE_MS);
+      } catch (err) {
+        if (err instanceof KnowledgeTimeCapError) {
+          return reply.code(err.statusCode).send({
+            error: err.code,
+            message: err.message,
+          });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.patch<{ Body: { idleTimeoutMs?: unknown } }>(
+    '/api/study/knowledge-time/settings',
+    async (request, reply) => {
+      if (!enforceLocalCsrf(request, reply)) return;
+
+      const body =
+        request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+          ? request.body
+          : {};
+
+      if (!isValidKnowledgeIdleTimeoutMs(body.idleTimeoutMs)) {
+        return reply.code(400).send({
+          error: 'INVALID_IDLE_TIMEOUT',
+          message: 'idleTimeoutMs must be 300000 or 600000.',
+        });
+      }
+
+      const idleTimeoutMs = body.idleTimeoutMs;
+      const nowIso = knowledgeNow().toISOString();
+      const updated = mutateKnowledgeReadingTime(
+        (current) => ({
+          ...current,
+          idleTimeoutMs,
+          updatedAt: nowIso,
+        }),
+        nowIso,
+      );
+      return toKnowledgeReadingTimeResponse(updated, process.env.CKA_KNOWLEDGE_IDLE_MS);
+    },
+  );
+
+  // ---- Calendar Planner Exam & Score Prediction ---------------------------
+
+  app.get<{ Querystring: { coverageMode?: unknown } }>(
+    '/api/study/calendar-planner',
+    async (request, reply) => {
+      const account = requireStudyAccount(request, reply);
+      if (!account) return;
+      const scoped = accountStore(account.id);
+      const rawMode = request.query?.coverageMode;
+      let coverageModeOverride: CoverageMode | undefined;
+      if (rawMode !== undefined) {
+        if (!isValidCoverageMode(rawMode)) {
+          return reply.code(400).send({
+            error: 'INVALID_COVERAGE_MODE',
+            message: 'coverageMode must be "selected_path" or "all_exercises".',
+          });
+        }
+        coverageModeOverride = rawMode;
+      }
+
+      return computeCalendarPlannerFromStore(deps.content, scoped, {
+        coverageModeOverride,
+        now: knowledgeNow(),
+        envToday: process.env.CKA_PLANNER_TODAY,
+      });
+    },
+  );
+
+  app.put<{ Body: unknown }>('/api/study/calendar-planner', async (request, reply) => {
+    const account = requireStudyAccount(request, reply);
+    if (!account) return;
+    if (!enforceLocalCsrf(request, reply)) return;
+    const scoped = accountStore(account.id);
+
+    const now = knowledgeNow();
+    const nowIso = now.toISOString();
+
+    try {
+      if (!deps.store) {
+        const next = applyExamCalendarPatch(defaultExamCalendarConfig(), request.body, nowIso);
+        return buildCalendarPlannerReport({
+          content: deps.content,
+          config: next,
+          now,
+          envToday: process.env.CKA_PLANNER_TODAY,
+        });
+      }
+
+      if (typeof scoped.updateLearnerState === 'function') {
+        scoped.updateLearnerState<unknown>(
+          EXAM_CALENDAR_KEY,
+          (raw) => applyExamCalendarPatch(normalizeStoredExamCalendarConfig(raw), request.body, nowIso),
+          nowIso,
+        );
+      } else {
+        const current = readExamCalendarConfig(scoped);
+        const next: ExamCalendarConfig = applyExamCalendarPatch(current, request.body, nowIso);
+        scoped.setLearnerState(EXAM_CALENDAR_KEY, next, nowIso);
+      }
+
+      return computeCalendarPlannerFromStore(deps.content, scoped, {
+        now,
+        envToday: process.env.CKA_PLANNER_TODAY,
+      });
+    } catch (err) {
+      if (err instanceof ExamCalendarValidationError) {
+        return reply.code(err.statusCode).send({
+          error: err.code,
+          message: err.message,
+        });
+      }
+      throw err;
+    }
+  });
+
+  app.get<{ Querystring: { targetScore?: unknown } }>(
+    '/api/study/score-prediction',
+    async (request, reply) => {
+      const account = requireStudyAccount(request, reply);
+      if (!account) return;
+      const scoped = accountStore(account.id);
+      const rawTarget = request.query?.targetScore;
+      let targetScore: number | undefined;
+      if (rawTarget !== undefined) {
+        const parsed = parseTargetScoreQuery(rawTarget);
+        if (parsed === null) {
+          return reply.code(400).send({
+            error: 'INVALID_TARGET_SCORE',
+            message: 'targetScore must be an integer between 66 and 100.',
+          });
+        }
+        targetScore = parsed;
+      }
+
+      return computeScorePredictionFromStore(deps.content, scoped, {
+        targetScore,
+        now: knowledgeNow(),
+        envToday: process.env.CKA_PLANNER_TODAY,
+      });
+    },
+  );
+
+  const createPty = deps.createPty ?? defaultCreatePty;
+
+  app.get('/api/health', async () => ({ ok: true, exercises: deps.content.exercises.length }));
+
+  app.get('/api/prerequisites', async () => {
+    const cliChecks = await deps.sessions.checkPrerequisites();
+    return {
+      checks: [
+        ...cliChecks,
+        {
+          id: 'backend',
+          label: 'Backend',
+          ok: true,
+          detail: `${deps.content.exercises.length} labs`,
+        },
+      ],
+      checkedAt: new Date().toISOString(),
+    };
+  });
+
+  const vendorRoot = resolve(REPO_ROOT, 'vendor', 'CKA-Certified-Kubernetes-Administrator');
+
+  /** Read-only local reference files (cheatsheet, skeletons, domain docs) from vendor/. */
+  app.get<{ Params: { '*': string } }>('/api/docs/*', async (request, reply) => {
+    const rel = (request.params['*'] ?? '').replace(/^\/+/, '');
+    if (!rel) return reply.code(404).send({ error: 'document not found' });
+    const target = resolve(vendorRoot, rel);
+    if (target !== vendorRoot && !target.startsWith(`${vendorRoot}${sep}`)) {
+      return reply.code(404).send({ error: 'document not found' });
+    }
+    if (!existsSync(target) || !statSync(target).isFile()) {
+      return reply.code(404).send({ error: 'document not found' });
+    }
+    return reply.type('text/plain; charset=utf-8').send(readFileSync(target, 'utf8'));
+  });
+
+  app.get('/api/exercises', async () =>
+    deps.content.exercises.map((exercise) => ({
+      ...exerciseSummary(exercise),
+      summary: exercise.summary,
+      hints: exercise.hints,
+      setupBlocks: exercise.setupBlocks,
+      solution: exercise.solution,
+      tasks: exercise.tasks,
+      taskText: exercise.taskText,
+      gotchas: exercise.gotchas,
+      keyLearning: exercise.keyLearning,
+      conventions: exercise.conventions,
+      context: exercise.context,
+      setupProse: exercise.setupProse,
+      verifyBlocks: exercise.verifyBlocks,
+      cleanupBlocks: exercise.cleanupBlocks,
+      resources: exercise.resources,
+      runnableReason: exercise.runnableReason,
+      taskChecks: labTaskChecks(exercise).map((task) => task.title),
+      links: resolveExerciseLinks(exercise),
+      cheatsheetHref: '/api/docs/cheatsheet/cka-cheatsheet.md',
+    })),
+  );
+
+  app.get('/api/mock-exams', async () => deps.content.mockExams.map((exam) => examSummary(exam)));
+
+  app.get<{ Params: { id: string }; Querystring: { solutions?: string } }>(
+    '/api/mock-exams/:id',
+    async (request, reply) => {
+      const exam = deps.content.mockById.get(request.params.id);
+      if (!exam) return reply.code(404).send({ error: 'mock exam not found' });
+      const withSolution = request.query?.solutions === '1';
+      return {
+        ...examSummary(exam),
+        intro: exam.intro,
+        questions: exam.questions.map((question) => questionFor(question, withSolution)),
+      };
+    },
+  );
+
+  app.post<{ Body: { examId?: string; durationMinutes?: number; exerciseNumber?: number; resumeOnly?: boolean; planPath?: number[] } }>(
+    '/api/sessions',
+    async (request, reply) => {
+      const body = request.body ?? {};
+      let exam: { examId: string; durationMinutes: number } | undefined;
+      if (body.examId) {
+        const mock = deps.content.mockById.get(body.examId);
+        if (!mock) return reply.code(404).send({ error: `mock exam ${body.examId} not found` });
+        const override = Number(body.durationMinutes);
+        exam = {
+          examId: mock.id,
+          durationMinutes: Number.isFinite(override) && override > 0 ? override : mock.durationMinutes,
+        };
+      }
+
+      const planPath =
+        !exam && Array.isArray(body.planPath)
+          ? body.planPath
+              .map((n) => Number(n))
+              .filter((n) => Number.isInteger(n) && deps.content.byNumber.has(n))
+          : undefined;
+
+      // Plan Path guided session: spawn at most 1 session for the Plan Path
+      // sequence; if one is already running/preparing or paused, focus/resume it.
+      if (planPath && planPath.length > 0) {
+        const existing = deps.sessions
+          .list()
+          .find(
+            (s) =>
+              s.planPath &&
+              s.planPath.length > 0 &&
+              (s.status === 'running' || s.status === 'preparing' || s.status === 'paused'),
+          );
+        if (existing) {
+          if (existing.status === 'paused') {
+            const resumed = await deps.sessions.resume(existing.id);
+            if (resumed) {
+              return reply.code(200).send(sessionView(resumed, deps.sessions.now().getTime()));
+            }
+          } else {
+            return reply.code(200).send(sessionView(existing, deps.sessions.now().getTime()));
+          }
+        }
+        const initialLab =
+          body.exerciseNumber !== undefined && deps.content.byNumber.has(Number(body.exerciseNumber))
+            ? Number(body.exerciseNumber)
+            : planPath[0];
+        const session = await deps.sessions.create({ exerciseNumber: initialLab, planPath });
+        return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
+      }
+
+      // A session can start as a single-lab practice attempt instead of a timed
+      // exam; the lab panel resumes it on reload via `exerciseNumber`.
+      let exerciseNumber: number | undefined;
+      if (!exam && body.exerciseNumber !== undefined) {
+        const number = Number(body.exerciseNumber);
+        if (!deps.content.byNumber.get(number)) {
+          return reply.code(404).send({ error: `exercise ${body.exerciseNumber} not found` });
+        }
+        exerciseNumber = number;
+      }
+
+      // Resume-before-spawn: when the client opens a lab for which a paused
+      // session already exists, resume the newest surviving one instead of
+      // provisioning a second control plane. If `resumeOnly` is set and no
+      // paused match exists, respond 404.
+      if (!exam && exerciseNumber !== undefined) {
+        const pausedIds: string[] = deps.store
+          ? deps.store.listSessions({ kind: 'exercise', status: ['paused'], exerciseNumber }).map((r) => r.id)
+          : deps.sessions
+              .list()
+              .filter((s) => s.status === 'paused' && s.exerciseNumber === exerciseNumber)
+              .map((s) => s.id);
+        if (pausedIds.length > 1) {
+          request.log.warn(
+            { exerciseNumber, pausedIds, chosen: pausedIds[0] },
+            'multiple paused sessions found for exercise; resuming newest',
+          );
+        }
+        for (const candidateId of pausedIds) {
+          const resumed = await deps.sessions.resume(candidateId);
+          if (resumed) {
+            return reply.code(200).send(sessionView(resumed, deps.sessions.now().getTime()));
+          }
+        }
+        if (body.resumeOnly) {
+          return reply.code(404).send({ error: `no paused session for exercise ${exerciseNumber}` });
+        }
+      }
+
+      const owner = deps.store
+        ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
+        : undefined;
+      const session = await deps.sessions.create({ exam, exerciseNumber, accountId: owner });
+      return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
+    },
+  );
+
+  // ---- Practice session table (SPEC 2) -------------------------------------
+
+  /** List durable sessions, newest activity first, with optional kind/status/exercise filters. */
+  app.get<{ Querystring: { kind?: string; status?: string | string[]; exerciseNumber?: string } }>(
+    '/api/sessions',
+    async (request) => {
+      const q = request.query ?? {};
+      const filter: SessionFilter = {};
+      if (q.kind === 'exam' || q.kind === 'exercise') {
+        filter.kind = q.kind;
+      } else if (q.kind !== undefined && q.kind !== '') {
+        return { sessions: [] };
+      }
+
+      if (q.status !== undefined && q.status !== '') {
+        const rawList = Array.isArray(q.status) ? q.status : [q.status];
+        const parsed = rawList
+          .flatMap((item) => item.split(','))
+          .map((item) => item.trim())
+          .filter((item): item is SessionStatus => VALID_SESSION_STATUSES.has(item as SessionStatus));
+        if (parsed.length === 0) return { sessions: [] };
+        filter.status = parsed;
+      }
+
+      if (q.exerciseNumber !== undefined && q.exerciseNumber !== '') {
+        const ex = Number(q.exerciseNumber);
+        if (!Number.isInteger(ex)) return { sessions: [] };
+        filter.exerciseNumber = ex;
+      }
+
+      if (deps.store) {
+        const rows = deps.store.listSessions(filter);
+        return {
+          sessions: rows.map((row) =>
+            sessionSummaryWire(
+              row,
+              deps.sessions.get(row.id)?.planPath ?? null,
+              deps.sessions.get(row.id)?.title ??
+                deps.store?.getLearnerState<string>(`session:title:${row.id}`) ??
+                null,
+            ),
+          ),
+        };
+      }
+
+      const mem = deps.sessions
+        .list()
+        .map((s): import('./store.ts').SessionRow => ({
+          id: s.id,
+          kind: s.exam || s.pendingExam ? 'exam' : 'exercise',
+          examId: s.exam?.examId ?? s.pendingExam?.examId ?? null,
+          exerciseNumber: s.exerciseNumber ?? null,
+          status: s.status,
+          clusterName: s.cluster.name,
+          createdAt: s.createdAt,
+          startedAt: s.createdAt,
+          finishedAt: null,
+          updatedAt: s.createdAt,
+        }))
+        .filter((row) => (!filter.kind || row.kind === filter.kind))
+        .filter((row) => (!filter.status || filter.status.includes(row.status)))
+        .filter((row) => (filter.exerciseNumber === undefined || row.exerciseNumber === filter.exerciseNumber))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      return {
+        sessions: mem.map((row) =>
+          sessionSummaryWire(
+            row,
+            deps.sessions.get(row.id)?.planPath ?? null,
+            deps.sessions.get(row.id)?.title ?? null,
+          ),
+        ),
+      };
+    },
+  );
+
+  app.patch<{ Params: { id: string }; Body: { exerciseNumber?: number } }>(
+    '/api/sessions/:id',
+    async (request, reply) => {
+      const exerciseNumber = Number(request.body?.exerciseNumber);
+      if (!Number.isInteger(exerciseNumber) || exerciseNumber <= 0) {
+        return reply.code(400).send({ error: 'exerciseNumber must be a positive integer' });
+      }
+      const updated = deps.sessions.setExercise(request.params.id, exerciseNumber);
+      if (!updated) return reply.code(404).send({ error: 'session not found' });
+      if (updated.workspaceDir) {
+        const ptys = activePtys.get(updated.id);
+        if (ptys) {
+          const escaped = updated.workspaceDir.replace(/'/g, "'\\''");
+          for (const pty of ptys) {
+            pty.write(`cd '${escaped}'\r`);
+          }
+        }
+      }
+      return sessionView(updated, deps.sessions.now().getTime());
+    },
+  );
+
+  const handlePause = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
+    const paused = await deps.sessions.pause(request.params.id);
+    if (!paused) return reply.code(404).send({ error: 'session not found' });
+    return sessionView(paused, deps.sessions.now().getTime());
+  };
+
+  const handleResume = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
+    const resumed = await deps.sessions.resume(request.params.id);
+    if (!resumed) return reply.code(404).send({ error: 'session not found' });
+    return sessionView(resumed, deps.sessions.now().getTime());
+  };
+
+  /** Pause a live session: detach, persist `paused`, keep the cluster running. */
+  app.post<{ Params: { id: string } }>('/api/sessions/:id/pause', handlePause);
+  app.post<{ Params: { id: string } }>('/api/session/:id/pause', handlePause);
+  app.post<{ Params: { id: string } }>('/api/session/pause/:id', handlePause);
+
+  /** Resume a paused session: reattach to the same cluster, no new control plane. */
+  app.post<{ Params: { id: string } }>('/api/sessions/:id/resume', handleResume);
+  app.post<{ Params: { id: string } }>('/api/session/:id/resume', handleResume);
+  app.post<{ Params: { id: string } }>('/api/session/resume/:id', handleResume);
+
+  app.get<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
+    const session = await deps.sessions.getOrRehydrate(request.params.id);
+    if (session) return sessionView(session, deps.sessions.now().getTime());
+
+    // A live session that isn't in memory died in a previous process. Report
+    // its durable `interrupted` status so the client can offer a restart rather
+    // than treating the id as unknown.
+    const row = deps.store?.getSession(request.params.id);
+    if (row?.status === 'interrupted') {
+      return {
+        id: row.id,
+        cluster: row.clusterName,
+        context: row.clusterName ? `kind-${row.clusterName}` : null,
+        createdAt: row.createdAt,
+        exam: null,
+        prep: null,
+        interrupted: true,
+      };
+    }
+    return reply.code(404).send({ error: 'session not found' });
+  });
+
+  /**
+   * Exam seeding progress plus the exam once the clock has started. Lets the
+   * client show "preparing environment" and only begin the timer after the
+   * broken cluster is fully seeded.
+   */
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/prep', async (request, reply) => {
+    const session = deps.sessions.get(request.params.id);
+    if (!session) return reply.code(404).send({ error: 'session not found' });
+    const now = deps.sessions.now().getTime();
+    return {
+      sessionId: session.id,
+      prep: session.prep ?? null,
+      exam: session.exam ? examStatus(session.exam, now) : null,
+    };
+  });
+
+  const handleDelete = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
+    const removed = await deps.sessions.destroy(request.params.id);
+    if (!removed) return reply.code(404).send({ error: 'session not found' });
+    return { deleted: true };
+  };
+  app.delete<{ Params: { id: string } }>('/api/sessions/:id', handleDelete);
+  app.delete<{ Params: { id: string } }>('/api/session/:id', handleDelete);
+
+  /**
+   * End an exam attempt. The server owns the deadline: a `manual` submit that
+   * lands after time is recorded as `timeout`, and a repeat submit returns the
+   * first outcome unchanged.
+   *
+   * Submitting grades **every** question against the live cluster, sums the
+   * results into a total score, persists the attempt to history and returns the
+   * full breakdown, so the client never has to request each grade separately.
+   */
+  app.post<{ Params: { id: string }; Body: { reason?: SubmitReason } }>(
+    '/api/sessions/:id/submit',
+    async (request, reply) => {
+      const session = deps.sessions.get(request.params.id);
+      if (!session) return reply.code(404).send({ error: 'session not found' });
+      if (!session.exam) return reply.code(409).send({ error: 'session has no exam attempt' });
+
+      const now = deps.sessions.now().getTime();
+      const reason: SubmitReason = request.body?.reason === 'timeout' ? 'timeout' : 'manual';
+      const alreadySubmitted = session.exam.submittedAt !== undefined;
+      session.exam = submitExam(session.exam, reason, now);
+
+      // Grade everything now (idempotent: a repeat submit re-grades the same
+      // cluster and returns the same result). The breakdown is returned even on
+      // a repeat submit so the client can always render the review screen.
+      const result = await gradeExamAttempt(deps, session, now, !alreadySubmitted);
+
+      // A submitted exam is terminal — persist `completed` + `finished_at` so
+      // the session row on disk matches the in-memory attempt.
+      deps.sessions.markCompleted(session.id);
+
+      return {
+        sessionId: session.id,
+        exam: examStatus(session.exam, now),
+        alreadySubmitted,
+        attemptId: result.attemptId,
+        score: result.score,
+        passingScore: result.passingScore,
+        passed: result.passed,
+        questionResults: result.questionResults,
+      };
+    },
+  );
+
+  // The graded review for an already-submitted exam (a reload of the attempt
+  // re-grades the same cluster idempotently; it never writes a second row).
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/submit', async (request, reply) => {
+    const session = deps.sessions.get(request.params.id);
+    if (!session) return reply.code(404).send({ error: 'session not found' });
+    if (!session.exam || session.exam.submittedAt === undefined) {
+      return reply.code(409).send({ error: 'session is not submitted' });
+    }
+    const now = deps.sessions.now().getTime();
+    const result = await gradeExamAttempt(deps, session, now, false);
+    return {
+      sessionId: session.id,
+      exam: examStatus(session.exam, now),
+      alreadySubmitted: true,
+      attemptId: result.attemptId,
+      score: result.score,
+      passingScore: result.passingScore,
+      passed: result.passed,
+      questionResults: result.questionResults,
+    };
+  });
+
+  /**
+   * Reveal a single question's solution mid-exam. Allowed only while the
+   * attempt is live; the reveal is recorded so a reload still reports it.
+   */
+  app.post<{ Params: { id: string }; Body: { questionNumber?: number } }>(
+    '/api/sessions/:id/reveal',
+    async (request, reply) => {
+      const session = deps.sessions.get(request.params.id);
+      if (!session) return reply.code(404).send({ error: 'session not found' });
+      if (!session.exam) return reply.code(409).send({ error: 'session has no exam attempt' });
+      if (session.exam.submittedAt !== undefined) {
+        return reply.code(409).send({ error: 'cannot reveal after submit' });
+      }
+
+      const questionNumber = Number(request.body?.questionNumber);
+      const exam = deps.content.mockById.get(session.exam.examId);
+      const question = exam?.questions.find((item) => item.number === questionNumber);
+      if (!exam || !question) {
+        return reply.code(404).send({ error: `exam question ${questionNumber} not found` });
+      }
+
+      const now = deps.sessions.now().getTime();
+      session.exam = revealQuestion(session.exam, questionNumber);
+      return {
+        sessionId: session.id,
+        exam: examStatus(session.exam, now),
+        questionNumber,
+        solution: question.solution ?? null,
+      };
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { exerciseNumber?: number } }>(
+    '/api/sessions/:id/setup',
+    async (request, reply) => {
+      const session = deps.sessions.get(request.params.id);
+      if (!session) return reply.code(404).send({ error: 'session not found' });
+
+      const number = Number(request.body?.exerciseNumber);
+      const exercise = deps.content.byNumber.get(number);
+      if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
+
+      return setupExercise(exercise, session.client);
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { exerciseNumber?: number; questionNumber?: number } }>(
+    '/api/sessions/:id/grade',
+    async (request, reply) => {
+      const session = deps.sessions.get(request.params.id);
+      if (!session) return reply.code(404).send({ error: 'session not found' });
+
+      const questionNumber = Number(request.body?.questionNumber);
+      if (Number.isFinite(questionNumber) && questionNumber > 0) {
+        const checkSet = authoredExamCheckSet(questionNumber);
+        if (!checkSet) return reply.code(404).send({ error: `exam question ${questionNumber} not found` });
+        return gradeCheckSet(checkSet, session.client);
+      }
+
+      const number = Number(request.body?.exerciseNumber);
+      const exercise = deps.content.byNumber.get(number);
+      if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
+
+      const report = await gradeCheckSet(checkSetFor(exercise), session.client);
+      await persistExerciseAttempt(deps, session, exercise, report, deps.sessions.now().getTime());
+      return report;
+    },
+  );
+
+  /**
+   * Verify a single task of a question or lab against the live cluster.
+   *
+   * Stateless about gating: it runs exactly the check at `index` and reports
+   * its verdict. Precheck (read-only "am I already correct?") and the gated
+   * "Check task" button both call this; neither the row order nor which rows
+   * are unlocked is decided here — that is client-side.
+   */
+  app.post<{
+    Params: { id: string };
+    Body: { questionNumber?: number; exerciseNumber?: number; index?: number };
+  }>('/api/sessions/:id/verify-task', async (request, reply) => {
+    const session = deps.sessions.get(request.params.id);
+    if (!session) return reply.code(404).send({ error: 'session not found' });
+
+    const index = Number(request.body?.index);
+    if (!Number.isInteger(index) || index < 0) {
+      return reply.code(404).send({ error: `task ${String(request.body?.index)} not found` });
+    }
+
+    const questionNumber = Number(request.body?.questionNumber);
+    let tasks: TaskCheck[] | undefined;
+    if (Number.isFinite(questionNumber) && questionNumber > 0) {
+      tasks = examTaskChecks(questionNumber);
+      if (!tasks) return reply.code(404).send({ error: `exam question ${questionNumber} not found` });
+    } else {
+      const number = Number(request.body?.exerciseNumber);
+      const exercise = deps.content.byNumber.get(number);
+      if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
+      tasks = labTaskChecks(exercise);
+    }
+
+    const task = tasks[index];
+    if (!task) return reply.code(404).send({ error: `task ${index} not found` });
+
+    const verdict = await runSingleCheck(task.check, session.client);
+    const payload: TaskVerifyResult = {
+      index,
+      title: task.title,
+      passed: verdict.passed,
+      command: verdict.command,
+      observed: verdict.observed,
+      expected: verdict.expected,
+    };
+    if (task.check.hint) payload.hint = task.check.hint;
+    return payload;
+  });
+
+  // ---- Terminal WebSocket -------------------------------------------------
+  const wss = new WebSocketServer({ noServer: true });
+  const activePtys = new Map<string, Set<PtyProcessLike>>();
+
+  const openTerminal = async (socket: WebSocket, session: Session): Promise<void> => {
+    const untrack = deps.sessions.attachSocket(session.id, socket);
+    socket.on('close', untrack);
+
+    const terminalSocket: TerminalSocket = {
+      send: (data) => socket.send(data),
+      close: () => socket.close(),
+      onMessage: (handler) => socket.on('message', (data) => handler(data.toString())),
+      onClose: (handler) => socket.on('close', handler),
+    };
+
+    try {
+      const shell = prepareTerminalShell({
+        clusterName: session.cluster.name,
+        kubeconfig: session.cluster.kubeconfig,
+        kubectlBinary: deps.kubectlBinary,
+        cwd: session.workspaceDir,
+      });
+      const pty = await createPty(shell);
+      let set = activePtys.get(session.id);
+      if (!set) {
+        set = new Set();
+        activePtys.set(session.id, set);
+      }
+      set.add(pty);
+      const cleanupPty = () => {
+        set?.delete(pty);
+        if (set?.size === 0) activePtys.delete(session.id);
+      };
+      pty.onExit(cleanupPty);
+      socket.on('close', cleanupPty);
+      attachTerminal(terminalSocket, pty);
+    } catch (error) {
+      socket.send(`\r\n[terminal error] ${(error as Error).message}\r\n`);
+      socket.close();
+    }
+  };
+
+  app.server.on('upgrade', (request, socket, head) => {
+    const url = new URL(request.url ?? '/', 'http://localhost');
+    const sessionId = url.searchParams.get('session') ?? '';
+    const session = deps.sessions.get(sessionId);
+    if (url.pathname !== '/ws/terminal' || !session || session.status === 'paused') {
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      void openTerminal(ws, session);
+    });
+  });
+
+  app.addHook('onClose', async () => {
+    wss.close();
+  });
+
+  return app;
+}

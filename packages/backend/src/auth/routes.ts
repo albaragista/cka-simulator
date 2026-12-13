@@ -1,0 +1,1159 @@
+/**
+ * Fastify route registration for Google Login (OAuth 2.0 + PKCE + OIDC) and
+ * Google Drive `appDataFolder` progress sync.
+ */
+
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+
+import { decryptToken, encryptToken, randomToken, sha256Hex } from '../crypto.ts';
+import type { AuthAccountRow, Store, SyncStateRow } from '../store.ts';
+import {
+  buildClearSessionCookie,
+  buildGoogleAuthorizationUrl,
+  buildReturnToRedirectUrl,
+  buildSessionCookie,
+  exchangeGoogleCode,
+  GoogleJwksCache,
+  hasDriveScope,
+  isAllowedCsrfOrigin,
+  isHttpsRequest,
+  OAUTH_STATE_TTL_MS,
+  parseCookies,
+  PROFILE_SCOPES,
+  refreshGoogleAccessToken,
+  resolveAuthConfig,
+  revokeGoogleToken,
+  sanitizeReturnTo,
+  SESSION_COOKIE_NAME,
+  SESSION_MAX_AGE_SECONDS,
+  verifyGoogleIdToken,
+  type AuthConfig,
+  type AuthEnvInput,
+  type ConfiguredAuthConfig,
+  type FetchLike,
+} from './google.ts';
+import {
+  deleteDriveFile,
+  DriveApiError,
+  downloadDriveSnapshot,
+  findDriveSnapshotFile,
+  uploadDriveSnapshot,
+} from '../sync/drive.ts';
+import {
+  buildSnapshot,
+  clientLocalStorageFromPreferences,
+  extractLocalSnapshotData,
+  hasMeaningfulData,
+  mergeSnapshotData,
+  SnapshotCorruptError,
+  SnapshotTooLargeError,
+  summarizeSnapshotData,
+  validateClientLocalStorage,
+  type ClientLocalStoragePayload,
+  type SyncSnapshotData,
+} from '../sync/snapshot.ts';
+
+export interface AuthSyncRouteDeps {
+  store?: Store;
+  /** Optional env override for tests; defaults to `process.env`. */
+  authEnv?: AuthEnvInput;
+  /** Optional `fetch` override for tests; defaults to `globalThis.fetch`. */
+  fetchFn?: FetchLike;
+  /** Optional Google Drive upstream fetch timeout override (ms) for tests; defaults to 10s. */
+  driveTimeoutMs?: number;
+  /** Optional clock for deterministic timestamps in tests. */
+  now?: () => Date;
+}
+
+class TokenExpiredError extends Error {
+  constructor(message = 'Google access token expired; please sign in again.') {
+    super(message);
+    this.name = 'TokenExpiredError';
+  }
+}
+
+const UPSTREAM_NETWORK_ERROR_CODES = new Set([
+  'DRIVE_UPSTREAM_ERROR',
+  'ABORT_ERR',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EPIPE',
+  'ECONNABORTED',
+  'ESOCKETTIMEDOUT',
+  'ERR_NETWORK',
+]);
+
+const UPSTREAM_NETWORK_ERROR_NAMES = new Set([
+  'AbortError',
+  'TimeoutError',
+  'FetchError',
+  'DriveUpstreamError',
+]);
+
+const UPSTREAM_NETWORK_MESSAGE_RE =
+  /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ECONNABORTED|ESOCKETTIMEDOUT|DRIVE_UPSTREAM_ERROR|fetch failed|network(?:\s+error|\s+offline)?|offline|timed?\s*out|socket hang up)\b/i;
+
+function isUpstreamNetworkError(err: unknown, depth = 0): boolean {
+  if (depth > 3 || err === null || err === undefined) return false;
+  if (err instanceof TypeError) return true;
+  if (typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.name === 'string' && UPSTREAM_NETWORK_ERROR_NAMES.has(rec.name)) {
+      return true;
+    }
+    if (typeof rec.code === 'string') {
+      if (UPSTREAM_NETWORK_ERROR_CODES.has(rec.code) || rec.code.startsWith('UND_ERR_')) {
+        return true;
+      }
+    }
+    if (typeof rec.message === 'string' && UPSTREAM_NETWORK_MESSAGE_RE.test(rec.message)) {
+      return true;
+    }
+    if ('cause' in rec && rec.cause !== undefined && rec.cause !== err) {
+      return isUpstreamNetworkError(rec.cause, depth + 1);
+    }
+  }
+  return false;
+}
+
+function assertSnapshotReferentialIntegrity(data: SyncSnapshotData): void {
+  const sessionIds = new Set(data.sessions.map((s) => s.id));
+  for (const a of data.attempts) {
+    if (a.sessionId !== null && !sessionIds.has(a.sessionId)) {
+      throw new SnapshotCorruptError(
+        'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+      );
+    }
+  }
+  const attemptIds = new Set(data.attempts.map((a) => a.id));
+  for (const qr of data.questionResults) {
+    if (!attemptIds.has(qr.attemptId)) {
+      throw new SnapshotCorruptError(
+        'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+      );
+    }
+  }
+}
+
+function applySnapshotToStore(
+  store: Store,
+  mode: 'replace' | 'merge',
+  data: SyncSnapshotData,
+): void {
+  try {
+    store.applySyncedData({
+      mode,
+      sessions: data.sessions,
+      attempts: data.attempts,
+      questionResults: data.questionResults,
+      learnerState: data.learnerState,
+    });
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    const msg = err instanceof Error ? err.message : '';
+    if (code === 'ERR_SQLITE_ERROR' || /constraint|foreign key/i.test(msg)) {
+      throw new SnapshotCorruptError(
+        'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+      );
+    }
+    throw err;
+  }
+}
+
+function formatDriveView(
+  account: AuthAccountRow | null,
+  syncState: SyncStateRow | null,
+  syncDebounceMs: number,
+) {
+  return {
+    scopeGranted: account ? hasDriveScope(account.scopes) : false,
+    enabled: syncState ? syncState.driveEnabled === 1 : false,
+    autoSync: syncState ? syncState.autoSync === 1 : true,
+    syncDebounceMs,
+    lastSyncedAt: syncState?.lastSyncedAt ?? null,
+    lastStatus: syncState?.lastStatus ?? 'idle',
+    lastError: syncState?.lastError ?? null,
+  };
+}
+
+function formatUserView(account: AuthAccountRow) {
+  return {
+    id: account.id,
+    email: account.email,
+    name: account.name,
+    pictureUrl: account.pictureUrl,
+  };
+}
+
+export function resolveAuthenticatedAccount(
+  request: FastifyRequest,
+  store: Store,
+  nowMs: number,
+): { sessionHash: string; account: AuthAccountRow } | null {
+  const cookies = parseCookies(request.headers.cookie);
+  const rawToken = cookies[SESSION_COOKIE_NAME];
+  if (!rawToken) return null;
+
+  const sessionHash = sha256Hex(rawToken);
+  const session = store.getAuthSession(sessionHash);
+  if (!session) return null;
+
+  const expiresMs = Date.parse(session.expiresAt);
+  if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
+    store.deleteAuthSession(sessionHash);
+    return null;
+  }
+
+  const account = store.getAuthAccount(session.accountId);
+  if (!account) {
+    store.deleteAuthSession(sessionHash);
+    return null;
+  }
+
+  store.touchAuthSession(sessionHash, new Date(nowMs).toISOString());
+  return { sessionHash, account };
+}
+
+async function refreshAccountTokens(params: {
+  store: Store;
+  account: AuthAccountRow;
+  config: ConfiguredAuthConfig;
+  fetchFn: FetchLike;
+  nowMs: number;
+}): Promise<string> {
+  if (!params.account.refreshTokenEnc) {
+    throw new TokenExpiredError();
+  }
+  let refreshToken: string;
+  try {
+    refreshToken = decryptToken(params.account.refreshTokenEnc, params.config.encryptionKey);
+  } catch {
+    throw new TokenExpiredError();
+  }
+
+  let refreshed;
+  try {
+    refreshed = await refreshGoogleAccessToken({
+      refreshToken,
+      config: params.config,
+      fetchFn: params.fetchFn,
+    });
+  } catch (err) {
+    if (isUpstreamNetworkError(err)) {
+      throw err;
+    }
+    throw new TokenExpiredError();
+  }
+
+  const nowIso = new Date(params.nowMs).toISOString();
+  const expiresAt = new Date(params.nowMs + refreshed.expiresIn * 1000).toISOString();
+  const newAccessEnc = encryptToken(refreshed.accessToken, params.config.encryptionKey);
+  const newRefreshEnc = refreshed.refreshToken
+    ? encryptToken(refreshed.refreshToken, params.config.encryptionKey)
+    : null;
+
+  params.store.updateAuthAccountTokens(params.account.id, {
+    accessTokenEnc: newAccessEnc,
+    refreshTokenEnc: newRefreshEnc,
+    tokenExpiresAt: expiresAt,
+    scopes: refreshed.scope ?? undefined,
+    updatedAt: nowIso,
+  });
+
+  return refreshed.accessToken;
+}
+
+async function withValidAccessToken<T>(params: {
+  store: Store;
+  account: AuthAccountRow;
+  config: ConfiguredAuthConfig;
+  fetchFn: FetchLike;
+  nowMs: number;
+  fn: (accessToken: string) => Promise<T>;
+}): Promise<T> {
+  const expiresMs = Date.parse(params.account.tokenExpiresAt);
+  let accessToken: string;
+
+  if (!Number.isFinite(expiresMs) || expiresMs - params.nowMs <= 60_000) {
+    accessToken = await refreshAccountTokens(params);
+  } else {
+    try {
+      accessToken = decryptToken(params.account.accessTokenEnc, params.config.encryptionKey);
+    } catch {
+      throw new TokenExpiredError();
+    }
+  }
+
+  try {
+    return await params.fn(accessToken);
+  } catch (err) {
+    if (err instanceof DriveApiError && err.status === 401 && params.account.refreshTokenEnc) {
+      const refreshedToken = await refreshAccountTokens(params);
+      return await params.fn(refreshedToken);
+    }
+    throw err;
+  }
+}
+
+function sendSyncError(
+  reply: FastifyReply,
+  store: Store,
+  accountId: string,
+  nowIso: string,
+  err: unknown,
+) {
+  if (err instanceof SnapshotTooLargeError) {
+    store.upsertSyncState(accountId, {
+      lastStatus: 'error',
+      lastError: err.message,
+      updatedAt: nowIso,
+    });
+    return reply.code(413).send({ error: err.code, message: err.message });
+  }
+  if (err instanceof SnapshotCorruptError) {
+    store.upsertSyncState(accountId, {
+      lastStatus: 'error',
+      lastError: err.message,
+      updatedAt: nowIso,
+    });
+    return reply.code(409).send({ error: err.code, message: err.message });
+  }
+  if (err instanceof TokenExpiredError) {
+    store.upsertSyncState(accountId, {
+      lastStatus: 'error',
+      lastError: err.message,
+      updatedAt: nowIso,
+    });
+    return reply.code(401).send({ error: 'TOKEN_EXPIRED', message: err.message });
+  }
+  if (err instanceof DriveApiError) {
+    if (err.status === 401) {
+      const safeMsg = 'Google Drive authorization expired; please reconnect Google Drive.';
+      store.upsertSyncState(accountId, {
+        lastStatus: 'error',
+        lastError: safeMsg,
+        updatedAt: nowIso,
+      });
+      return reply.code(401).send({
+        error: 'TOKEN_EXPIRED',
+        message: safeMsg,
+      });
+    }
+    if (err.status === 403) {
+      const safeMsg =
+        'Google Drive permission was revoked or is missing required scope. Please reconnect Google Drive.';
+      store.upsertSyncState(accountId, {
+        lastStatus: 'error',
+        lastError: safeMsg,
+        updatedAt: nowIso,
+      });
+      return reply.code(403).send({
+        error: 'DRIVE_SCOPE_REQUIRED',
+        message: safeMsg,
+      });
+    }
+    const safeMsg = `Google Drive request failed (HTTP ${err.status})`;
+    store.upsertSyncState(accountId, {
+      lastStatus: 'error',
+      lastError: safeMsg,
+      updatedAt: nowIso,
+    });
+    return reply.code(502).send({
+      error: 'DRIVE_API_ERROR',
+      message: safeMsg,
+    });
+  }
+  if (isUpstreamNetworkError(err)) {
+    const safeMsg = 'Could not reach Google Drive. Local workspace data is unchanged — please retry.';
+    store.upsertSyncState(accountId, {
+      lastStatus: 'error',
+      lastError: safeMsg,
+      updatedAt: nowIso,
+    });
+    return reply.code(502).send({
+      error: 'DRIVE_UPSTREAM_ERROR',
+      message: safeMsg,
+    });
+  }
+
+  const safeMsg = 'Sync operation failed cleanly without partial local changes.';
+  store.upsertSyncState(accountId, {
+    lastStatus: 'error',
+    lastError: safeMsg,
+    updatedAt: nowIso,
+  });
+  return reply.code(500).send({ error: 'SYNC_INTERNAL_ERROR', message: safeMsg });
+}
+
+export function registerAuthAndSyncRoutes(
+  app: FastifyInstance,
+  deps: AuthSyncRouteDeps,
+): void {
+  const jwksCache = new GoogleJwksCache();
+  const fetchFn: FetchLike = deps.fetchFn ?? fetch;
+  const driveTimeoutMs = deps.driveTimeoutMs;
+  const getNow = () => (deps.now ? deps.now() : new Date());
+  const getConfig = (): AuthConfig => resolveAuthConfig(deps.authEnv ?? process.env);
+
+  function enforceCsrf(request: FastifyRequest, reply: FastifyReply, config: AuthConfig): boolean {
+    if (!isAllowedCsrfOrigin(request.headers, config.allowedOrigins)) {
+      reply.code(403).send({
+        error: 'CSRF_FORBIDDEN',
+        message: 'Missing or disallowed Origin/Referer header.',
+      });
+      return false;
+    }
+    return true;
+  }
+
+  function requireDriveAuth(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    config: AuthConfig,
+    options: { requireDriveScope?: boolean } = {},
+  ): { store: Store; config: ConfiguredAuthConfig; account: AuthAccountRow } | null {
+    if (!deps.store) {
+      reply.code(503).send({
+        error: 'OAUTH_NOT_CONFIGURED',
+        message: 'Durable store is not configured.',
+      });
+      return null;
+    }
+    const nowMs = getNow().getTime();
+    const auth = resolveAuthenticatedAccount(request, deps.store, nowMs);
+    if (!auth) {
+      reply.code(401).send({
+        error: 'UNAUTHORIZED',
+        message: 'Authentication required.',
+      });
+      return null;
+    }
+    if (!config.configured) {
+      reply.code(503).send({
+        error: 'OAUTH_NOT_CONFIGURED',
+        message: 'Google OAuth is not configured on this server.',
+      });
+      return null;
+    }
+    if (options.requireDriveScope !== false && !hasDriveScope(auth.account.scopes)) {
+      reply.code(403).send({
+        error: 'DRIVE_SCOPE_REQUIRED',
+        message: 'Google Drive appDataFolder permission is required.',
+      });
+      return null;
+    }
+    return { store: deps.store, config, account: auth.account };
+  }
+
+  // ---- Auth endpoints -----------------------------------------------------
+
+  app.get('/api/auth/session', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const config = getConfig();
+    if (!deps.store || !config.configured) {
+      return {
+        configured: false,
+        authenticated: false,
+        user: null,
+        drive: formatDriveView(null, null, config.syncDebounceMs),
+      };
+    }
+
+    const nowMs = getNow().getTime();
+    const nowIso = new Date(nowMs).toISOString();
+    const auth = resolveAuthenticatedAccount(request, deps.store, nowMs);
+    if (!auth) {
+      return {
+        configured: true,
+        authenticated: false,
+        user: null,
+        drive: formatDriveView(null, null, config.syncDebounceMs),
+      };
+    }
+
+    const syncState = deps.store.ensureSyncState(auth.account.id, nowIso);
+    return {
+      configured: true,
+      authenticated: true,
+      user: formatUserView(auth.account),
+      drive: formatDriveView(auth.account, syncState, config.syncDebounceMs),
+    };
+  });
+
+  app.get<{ Querystring: { scope?: string; returnTo?: string } }>(
+    '/api/auth/google/start',
+    async (request, reply) => {
+      reply.header('cache-control', 'no-store');
+      const config = getConfig();
+      if (!deps.store || !config.configured) {
+        return reply.code(503).send({
+          error: 'OAUTH_NOT_CONFIGURED',
+          message: 'Google OAuth is not configured. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI, and CKA_TOKEN_ENCRYPTION_KEY.',
+        });
+      }
+
+      const rawScope = request.query?.scope?.trim() ?? '';
+      let requestedScope: 'profile' | 'drive';
+      if (rawScope === '' || rawScope === 'profile') {
+        requestedScope = 'profile';
+      } else if (rawScope === 'drive') {
+        requestedScope = 'drive';
+      } else {
+        return reply.code(400).send({
+          error: 'INVALID_SCOPE',
+          message: 'scope must be "profile" or "drive".',
+        });
+      }
+
+      const returnTo = sanitizeReturnTo(request.query?.returnTo);
+      const nowMs = getNow().getTime();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + OAUTH_STATE_TTL_MS).toISOString();
+
+      const state = randomToken(32);
+      const nonce = randomToken(32);
+      const codeVerifier = randomToken(32);
+
+      deps.store.pruneExpiredOAuthStates(nowIso);
+      deps.store.createOAuthState({
+        state,
+        codeVerifier,
+        nonce,
+        requestedScope,
+        returnTo,
+        expiresAt,
+      });
+
+      const authUrl = buildGoogleAuthorizationUrl({
+        clientId: config.clientId,
+        redirectUri: config.redirectUri,
+        requestedScope,
+        state,
+        nonce,
+        codeVerifier,
+      });
+
+      return reply.redirect(authUrl, 302);
+    },
+  );
+
+  app.get<{
+    Querystring: { code?: string; state?: string; error?: string };
+  }>('/api/auth/google/callback', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const config = getConfig();
+    if (!deps.store || !config.configured) {
+      return reply.redirect('/?auth=error&reason=exchange_failed', 302);
+    }
+
+    const nowMs = getNow().getTime();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const stateParam = typeof request.query?.state === 'string' ? request.query.state : '';
+    if (!stateParam) {
+      deps.store.pruneExpiredOAuthStates(nowIso);
+      return reply.redirect('/?auth=error&reason=invalid_state', 302);
+    }
+
+    const stateRow = deps.store.consumeOAuthState(stateParam, nowIso);
+    if (!stateRow) {
+      return reply.redirect('/?auth=error&reason=invalid_state', 302);
+    }
+
+    const returnTo = sanitizeReturnTo(stateRow.returnTo);
+
+    if (request.query?.error) {
+      const reason = request.query.error === 'access_denied' ? 'access_denied' : 'exchange_failed';
+      return reply.redirect(buildReturnToRedirectUrl(returnTo, `auth=error&reason=${reason}`), 302);
+    }
+
+    const code = typeof request.query?.code === 'string' ? request.query.code : '';
+    if (!code) {
+      return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=exchange_failed'), 302);
+    }
+
+    try {
+      const tokenRes = await exchangeGoogleCode({
+        code,
+        codeVerifier: stateRow.codeVerifier,
+        config,
+        fetchFn,
+      });
+      if (!tokenRes.idToken) {
+        return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=exchange_failed'), 302);
+      }
+
+      const claims = await verifyGoogleIdToken({
+        idToken: tokenRes.idToken,
+        clientId: config.clientId,
+        expectedNonce: stateRow.nonce,
+        nowMs,
+        fetchFn,
+        jwksCache,
+      });
+
+      const accessTokenEnc = encryptToken(tokenRes.accessToken, config.encryptionKey);
+      const refreshTokenEnc = tokenRes.refreshToken
+        ? encryptToken(tokenRes.refreshToken, config.encryptionKey)
+        : null;
+      const tokenExpiresAt = new Date(nowMs + tokenRes.expiresIn * 1000).toISOString();
+      // Never assume Drive scope unless Google actually granted it in the token response.
+      const grantedScopes = tokenRes.scope.trim() || PROFILE_SCOPES;
+
+      const account = deps.store.upsertAuthAccount({
+        provider: 'google',
+        providerSub: claims.sub,
+        email: claims.email,
+        name: claims.name,
+        pictureUrl: claims.picture,
+        scopes: grantedScopes,
+        accessTokenEnc,
+        refreshTokenEnc,
+        tokenExpiresAt,
+        nowIso,
+      });
+
+      deps.store.ensureSyncState(account.id, nowIso);
+
+      // Rotate any existing browser session cookie on sign-in.
+      const existingCookies = parseCookies(request.headers.cookie);
+      if (existingCookies[SESSION_COOKIE_NAME]) {
+        deps.store.deleteAuthSession(sha256Hex(existingCookies[SESSION_COOKIE_NAME]));
+      }
+      deps.store.pruneExpiredAuthSessions(nowIso);
+
+      const rawSessionToken = randomToken(32);
+      const sessionIdHash = sha256Hex(rawSessionToken);
+      const sessionExpiresAt = new Date(nowMs + SESSION_MAX_AGE_SECONDS * 1000).toISOString();
+      deps.store.createAuthSession({
+        id: sessionIdHash,
+        accountId: account.id,
+        expiresAt: sessionExpiresAt,
+        createdAt: nowIso,
+        lastSeenAt: nowIso,
+      });
+
+      const secure = isHttpsRequest(request.protocol, request.headers);
+      reply.header('set-cookie', buildSessionCookie(rawSessionToken, secure));
+
+      const authStatus =
+        stateRow.requestedScope === 'drive' && hasDriveScope(account.scopes)
+          ? 'drive_connected'
+          : 'ok';
+      return reply.redirect(buildReturnToRedirectUrl(returnTo, `auth=${authStatus}`), 302);
+    } catch {
+      return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=exchange_failed'), 302);
+    }
+  });
+
+  app.post('/api/auth/logout', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const config = getConfig();
+    if (!enforceCsrf(request, reply, config)) return;
+
+    const cookies = parseCookies(request.headers.cookie);
+    const rawToken = cookies[SESSION_COOKIE_NAME];
+
+    if (deps.store && rawToken) {
+      const sessionHash = sha256Hex(rawToken);
+      const session = deps.store.getAuthSession(sessionHash);
+      const account = session ? deps.store.getAuthAccount(session.accountId) : null;
+      // Always delete the local session row first.
+      deps.store.deleteAuthSession(sessionHash);
+
+      // Best-effort Google token revocation (never fails logout).
+      if (account && config.configured) {
+        try {
+          const enc = account.refreshTokenEnc ?? account.accessTokenEnc;
+          const plain = decryptToken(enc, config.encryptionKey);
+          await revokeGoogleToken({ token: plain, fetchFn });
+        } catch {
+          // Intentionally ignored — logout must succeed even if Google is unreachable.
+        }
+      }
+    }
+
+    const secure = isHttpsRequest(request.protocol, request.headers);
+    reply.header('set-cookie', buildClearSessionCookie(secure));
+    return { ok: true };
+  });
+
+  // ---- Google Drive sync endpoints ----------------------------------------
+
+  app.get('/api/sync/drive/preview', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const config = getConfig();
+    const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
+    if (!ctx) return;
+
+    const nowMs = getNow().getTime();
+    const nowIso = new Date(nowMs).toISOString();
+    const syncState = ctx.store.ensureSyncState(ctx.account.id, nowIso);
+
+    const localData = extractLocalSnapshotData(ctx.store);
+    const hasLocalData = hasMeaningfulData(localData);
+    const localSummary = summarizeSnapshotData(localData);
+
+    try {
+      const remoteResult = await withValidAccessToken({
+        store: ctx.store,
+        account: ctx.account,
+        config: ctx.config,
+        fetchFn,
+        nowMs,
+        fn: async (accessToken) => {
+          const file = await findDriveSnapshotFile({
+            accessToken,
+            preferredFileId: syncState.driveFileId,
+            fetchFn,
+            timeoutMs: driveTimeoutMs,
+          });
+          if (!file) return null;
+          const snapshot = await downloadDriveSnapshot({
+            accessToken,
+            fileId: file.id,
+            fetchFn,
+            timeoutMs: driveTimeoutMs,
+          });
+          if (!snapshot) return null;
+          return { file, snapshot };
+        },
+      });
+
+      const hasRemoteData = remoteResult !== null;
+      const remoteSummary = remoteResult
+        ? {
+            driveFileId: remoteResult.file.id,
+            exportedAt: remoteResult.snapshot.exportedAt,
+            ...summarizeSnapshotData(remoteResult.snapshot.data, remoteResult.snapshot.exportedAt),
+          }
+        : null;
+      const conflict = hasLocalData && hasRemoteData;
+      const recommendedStrategy = conflict
+        ? 'merge'
+        : hasRemoteData
+          ? 'restore_drive'
+          : 'upload_local';
+
+      return {
+        hasLocalData,
+        hasRemoteData,
+        conflict,
+        recommendedStrategy,
+        localSummary,
+        remoteSummary,
+      };
+    } catch (err) {
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err);
+    }
+  });
+
+  app.post<{
+    Body?: {
+      strategy?: string;
+      clientLocalStorage?: unknown;
+    };
+  }>('/api/sync/drive/init', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const config = getConfig();
+    if (!enforceCsrf(request, reply, config)) return;
+    const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
+    if (!ctx) return;
+
+    const body = request.body ?? {};
+    const strategy = body.strategy;
+    if (strategy !== 'upload_local' && strategy !== 'restore_drive' && strategy !== 'merge') {
+      return reply.code(400).send({
+        error: 'INVALID_STRATEGY',
+        message: 'strategy must be "upload_local", "restore_drive", or "merge".',
+      });
+    }
+
+    let clientLocalStorage: ClientLocalStoragePayload | undefined;
+    try {
+      clientLocalStorage = validateClientLocalStorage(body.clientLocalStorage);
+    } catch (err) {
+      return reply.code(400).send({
+        error: 'INVALID_CLIENT_PREFERENCES',
+        message: err instanceof Error ? err.message : 'Invalid clientLocalStorage',
+      });
+    }
+
+    const nowMs = getNow().getTime();
+    const nowIso = new Date(nowMs).toISOString();
+    const syncState = ctx.store.ensureSyncState(ctx.account.id, nowIso);
+
+    try {
+      const outcome = await withValidAccessToken({
+        store: ctx.store,
+        account: ctx.account,
+        config: ctx.config,
+        fetchFn,
+        nowMs,
+        fn: async (accessToken) => {
+          const existingFile = await findDriveSnapshotFile({
+            accessToken,
+            preferredFileId: syncState.driveFileId,
+            fetchFn,
+            timeoutMs: driveTimeoutMs,
+          });
+
+          if (strategy === 'upload_local') {
+            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage);
+            const snapshot = buildSnapshot(localData, nowIso);
+            const uploaded = await uploadDriveSnapshot({
+              accessToken,
+              fileId: existingFile?.id ?? null,
+              snapshot,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
+            return {
+              driveFileId: uploaded.id,
+              checksumSha256: snapshot.checksumSha256,
+              data: snapshot.data,
+            };
+          }
+
+          if (strategy === 'restore_drive') {
+            if (!existingFile) {
+              return null;
+            }
+            const remoteSnapshot = await downloadDriveSnapshot({
+              accessToken,
+              fileId: existingFile.id,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
+            if (!remoteSnapshot) {
+              return null;
+            }
+            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data);
+            return {
+              driveFileId: existingFile.id,
+              checksumSha256: remoteSnapshot.checksumSha256,
+              data: remoteSnapshot.data,
+            };
+          }
+
+          // strategy === 'merge'
+          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage);
+          let mergedData: SyncSnapshotData = localData;
+          if (existingFile) {
+            const remoteSnapshot = await downloadDriveSnapshot({
+              accessToken,
+              fileId: existingFile.id,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
+            if (remoteSnapshot) {
+              mergedData = mergeSnapshotData(localData, remoteSnapshot.data);
+            }
+          }
+
+          assertSnapshotReferentialIntegrity(mergedData);
+
+          const mergedSnapshot = buildSnapshot(mergedData, nowIso);
+          const uploaded = await uploadDriveSnapshot({
+            accessToken,
+            fileId: existingFile?.id ?? null,
+            snapshot: mergedSnapshot,
+            fetchFn,
+            timeoutMs: driveTimeoutMs,
+          });
+
+          applySnapshotToStore(ctx.store, 'merge', mergedData);
+          return {
+            driveFileId: uploaded.id,
+            checksumSha256: mergedSnapshot.checksumSha256,
+            data: mergedSnapshot.data,
+          };
+        },
+      });
+
+      if (!outcome) {
+        return reply.code(404).send({
+          error: 'REMOTE_SNAPSHOT_NOT_FOUND',
+          message: 'No remote snapshot found in Google Drive appDataFolder.',
+        });
+      }
+
+      ctx.store.upsertSyncState(ctx.account.id, {
+        driveEnabled: 1,
+        driveFileId: outcome.driveFileId,
+        lastSyncedAt: nowIso,
+        lastSnapshotSha256: outcome.checksumSha256,
+        lastStatus: 'synced',
+        lastError: null,
+        updatedAt: nowIso,
+      });
+
+      return {
+        ok: true,
+        strategyApplied: strategy,
+        driveFileId: outcome.driveFileId,
+        syncedAt: nowIso,
+        summary: summarizeSnapshotData(outcome.data, nowIso),
+        clientLocalStorage: clientLocalStorageFromPreferences(outcome.data.clientPreferences),
+      };
+    } catch (err) {
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err);
+    }
+  });
+
+  app.post<{
+    Body?: {
+      direction?: string;
+      clientLocalStorage?: unknown;
+    };
+  }>('/api/sync/drive/sync', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const config = getConfig();
+    if (!enforceCsrf(request, reply, config)) return;
+    const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
+    if (!ctx) return;
+
+    const nowMs = getNow().getTime();
+    const nowIso = new Date(nowMs).toISOString();
+    const syncState = ctx.store.ensureSyncState(ctx.account.id, nowIso);
+
+    if (syncState.driveEnabled !== 1) {
+      return reply.code(400).send({
+        error: 'DRIVE_NOT_ENABLED',
+        message: 'Google Drive sync is not enabled. Initialize Drive sync first.',
+      });
+    }
+
+    const body = request.body ?? {};
+    const direction = body.direction ?? 'merge';
+    if (direction !== 'merge' && direction !== 'push' && direction !== 'pull') {
+      return reply.code(400).send({
+        error: 'INVALID_DIRECTION',
+        message: 'direction must be "merge", "push", or "pull".',
+      });
+    }
+
+    let clientLocalStorage: ClientLocalStoragePayload | undefined;
+    try {
+      clientLocalStorage = validateClientLocalStorage(body.clientLocalStorage);
+    } catch (err) {
+      return reply.code(400).send({
+        error: 'INVALID_CLIENT_PREFERENCES',
+        message: err instanceof Error ? err.message : 'Invalid clientLocalStorage',
+      });
+    }
+
+    try {
+      const outcome = await withValidAccessToken({
+        store: ctx.store,
+        account: ctx.account,
+        config: ctx.config,
+        fetchFn,
+        nowMs,
+        fn: async (accessToken) => {
+          const existingFile = await findDriveSnapshotFile({
+            accessToken,
+            preferredFileId: syncState.driveFileId,
+            fetchFn,
+            timeoutMs: driveTimeoutMs,
+          });
+
+          if (direction === 'push') {
+            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage);
+            const snapshot = buildSnapshot(localData, nowIso);
+            const uploaded = await uploadDriveSnapshot({
+              accessToken,
+              fileId: existingFile?.id ?? null,
+              snapshot,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
+            return {
+              driveFileId: uploaded.id,
+              checksumSha256: snapshot.checksumSha256,
+              data: snapshot.data,
+            };
+          }
+
+          if (direction === 'pull') {
+            if (!existingFile) return null;
+            const remoteSnapshot = await downloadDriveSnapshot({
+              accessToken,
+              fileId: existingFile.id,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
+            if (!remoteSnapshot) return null;
+            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data);
+            return {
+              driveFileId: existingFile.id,
+              checksumSha256: remoteSnapshot.checksumSha256,
+              data: remoteSnapshot.data,
+            };
+          }
+
+          // direction === 'merge'
+          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage);
+          let mergedData: SyncSnapshotData = localData;
+          if (existingFile) {
+            const remoteSnapshot = await downloadDriveSnapshot({
+              accessToken,
+              fileId: existingFile.id,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
+            if (remoteSnapshot) {
+              mergedData = mergeSnapshotData(localData, remoteSnapshot.data);
+            }
+          }
+
+          assertSnapshotReferentialIntegrity(mergedData);
+
+          const mergedSnapshot = buildSnapshot(mergedData, nowIso);
+          const uploaded = await uploadDriveSnapshot({
+            accessToken,
+            fileId: existingFile?.id ?? null,
+            snapshot: mergedSnapshot,
+            fetchFn,
+            timeoutMs: driveTimeoutMs,
+          });
+
+          applySnapshotToStore(ctx.store, 'merge', mergedData);
+          return {
+            driveFileId: uploaded.id,
+            checksumSha256: mergedSnapshot.checksumSha256,
+            data: mergedSnapshot.data,
+          };
+        },
+      });
+
+      if (!outcome) {
+        return reply.code(404).send({
+          error: 'REMOTE_SNAPSHOT_NOT_FOUND',
+          message: 'No remote snapshot found in Google Drive appDataFolder.',
+        });
+      }
+
+      ctx.store.upsertSyncState(ctx.account.id, {
+        driveFileId: outcome.driveFileId,
+        lastSyncedAt: nowIso,
+        lastSnapshotSha256: outcome.checksumSha256,
+        lastStatus: 'synced',
+        lastError: null,
+        updatedAt: nowIso,
+      });
+
+      return {
+        ok: true,
+        syncedAt: nowIso,
+        summary: summarizeSnapshotData(outcome.data, nowIso),
+        clientLocalStorage: clientLocalStorageFromPreferences(outcome.data.clientPreferences),
+      };
+    } catch (err) {
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err);
+    }
+  });
+
+  app.patch<{
+    Body?: {
+      enabled?: unknown;
+      autoSync?: unknown;
+    };
+  }>('/api/sync/drive/settings', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const config = getConfig();
+    if (!enforceCsrf(request, reply, config)) return;
+    const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: false });
+    if (!ctx) return;
+
+    const body = request.body ?? {};
+    if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
+      return reply.code(400).send({
+        error: 'INVALID_SETTINGS',
+        message: 'enabled must be a boolean.',
+      });
+    }
+    if (body.autoSync !== undefined && typeof body.autoSync !== 'boolean') {
+      return reply.code(400).send({
+        error: 'INVALID_SETTINGS',
+        message: 'autoSync must be a boolean.',
+      });
+    }
+    if (body.enabled === true && !hasDriveScope(ctx.account.scopes)) {
+      return reply.code(403).send({
+        error: 'DRIVE_SCOPE_REQUIRED',
+        message: 'Google Drive appDataFolder permission is required to enable sync.',
+      });
+    }
+
+    const nowIso = getNow().toISOString();
+    const updated = ctx.store.upsertSyncState(ctx.account.id, {
+      ...(body.enabled !== undefined ? { driveEnabled: body.enabled ? 1 : 0 } : {}),
+      ...(body.autoSync !== undefined ? { autoSync: body.autoSync ? 1 : 0 } : {}),
+      updatedAt: nowIso,
+    });
+
+    return {
+      ok: true,
+      drive: formatDriveView(ctx.account, updated, config.syncDebounceMs),
+    };
+  });
+
+  app.delete('/api/sync/drive/remote', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const config = getConfig();
+    if (!enforceCsrf(request, reply, config)) return;
+    const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
+    if (!ctx) return;
+
+    const nowMs = getNow().getTime();
+    const nowIso = new Date(nowMs).toISOString();
+    const syncState = ctx.store.ensureSyncState(ctx.account.id, nowIso);
+
+    try {
+      const deleted = await withValidAccessToken({
+        store: ctx.store,
+        account: ctx.account,
+        config: ctx.config,
+        fetchFn,
+        nowMs,
+        fn: async (accessToken) => {
+          const existingFile = await findDriveSnapshotFile({
+            accessToken,
+            preferredFileId: syncState.driveFileId,
+            fetchFn,
+            timeoutMs: driveTimeoutMs,
+          });
+          if (!existingFile) return false;
+          return await deleteDriveFile({
+            accessToken,
+            fileId: existingFile.id,
+            fetchFn,
+            timeoutMs: driveTimeoutMs,
+          });
+        },
+      });
+
+      ctx.store.upsertSyncState(ctx.account.id, {
+        driveFileId: null,
+        lastSyncedAt: null,
+        lastSnapshotSha256: null,
+        lastStatus: 'idle',
+        lastError: null,
+        updatedAt: nowIso,
+      });
+
+      return { ok: true, deleted };
+    } catch (err) {
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err);
+    }
+  });
+}

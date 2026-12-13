@@ -1,0 +1,1787 @@
+[
+  {
+    "sectionTitle": "Section 1: Introduction5 / 5 | 12min5 of 5 lectures completed12min",
+    "items": [
+      {
+        "title": "1. Course Introduction",
+        "completed": true,
+        "duration": "2min"
+      },
+      {
+        "title": "2. Certification",
+        "completed": true,
+        "duration": "3min"
+      },
+      {
+        "title": "3. Course Release Notes",
+        "completed": true,
+        "duration": "2min"
+      },
+      {
+        "title": "4. The Kubernetes Trilogy",
+        "completed": true,
+        "duration": "5min"
+      },
+      {
+        "title": "5. Notes available at KodeKloud Notes",
+        "completed": true,
+        "duration": "1min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 2: Core Concepts30 / 44 | 3hr 51min30 of 44 lectures completed3hr 51min",
+    "items": [
+      {
+        "title": "6. Core Concepts - Section Introduction",
+        "completed": true,
+        "duration": "1min"
+      },
+      {
+        "title": "7. Cluster Architecture",
+        "completed": true,
+        "duration": "9min"
+      },
+      {
+        "title": "8. Docker-vs-ContainerD",
+        "completed": true,
+        "duration": "13min"
+      },
+      {
+        "title": "9. A note on Docker deprecation",
+        "completed": true,
+        "duration": "2min"
+      },
+      {
+        "title": "10. ETCD For Beginners",
+        "completed": true,
+        "duration": "7min"
+      },
+      {
+        "title": "11. ETCD in Kubernetes",
+        "completed": true,
+        "duration": "3min"
+      },
+      {
+        "title": "12. ETCD - Commands (Optional)",
+        "completed": true,
+        "duration": "1min"
+      },
+      {
+        "title": "13. Kube-API Server",
+        "completed": true,
+        "duration": "5min"
+      },
+      {
+        "title": "14. Kube Controller Manager",
+        "completed": true,
+        "duration": "4min"
+      },
+      {
+        "title": "15. Kube Scheduler",
+        "completed": true,
+        "duration": "4min"
+      },
+      {
+        "title": "16. Kubelet",
+        "completed": true,
+        "duration": "2min"
+      },
+      {
+        "title": "17. Kube Proxy",
+        "completed": true,
+        "duration": "4min"
+      },
+      {
+        "title": "18. Pods",
+        "completed": true,
+        "duration": "9min"
+      },
+      {
+        "title": "19. Pods with YAML",
+        "completed": true,
+        "duration": "7min"
+      },
+      {
+        "title": "20. Demo - Pods with YAML",
+        "completed": true,
+        "duration": "6min"
+      },
+      {
+        "title": "21. Practice Test Introduction",
+        "completed": true,
+        "duration": "6min"
+      },
+      {
+        "title": "22. Demo: Accessing Labs",
+        "completed": true,
+        "duration": "2min"
+      },
+      {
+        "title": "23. Course setup - accessing the labs",
+        "completed": true,
+        "duration": "1min"
+      },
+      {
+        "title": "24. Lab - Pods",
+        "completed": true,
+        "duration": "1min"
+      },
+      {
+        "title": "25. Lab Solution - Pods (optional)",
+        "completed": true,
+        "duration": "16min"
+      },
+      {
+        "title": "26. Recap - ReplicaSets",
+        "completed": true,
+        "duration": "16min"
+      },
+      {
+        "title": "27. Lab - ReplicaSets",
+        "completed": true,
+        "duration": "1min"
+      },
+      {
+        "title": "28. Lab Solution - ReplicaSets (optional)",
+        "completed": true,
+        "duration": "17min"
+      },
+      {
+        "title": "29. Deployments",
+        "completed": true,
+        "duration": "4min"
+      },
+      {
+        "title": "30. Certification Tip!",
+        "completed": true,
+        "duration": "1min"
+      },
+      {
+        "title": "31. Lab - Deployments",
+        "completed": true,
+        "duration": "1min"
+      },
+      {
+        "title": "32. Lab Solution - Deployments (optional)",
+        "completed": true,
+        "duration": "8min"
+      },
+      {
+        "title": "33. Services",
+        "completed": true,
+        "duration": "14min"
+      },
+      {
+        "title": "34. Services Cluster IP",
+        "completed": true,
+        "duration": "4min"
+      },
+      {
+        "title": "35. Services - Loadbalancer",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "36. Lab- Services",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "37. Lab Solution - Services (optional)",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "38. Namespaces",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "39. Lab - Namespaces",
+        "completed": true,
+        "duration": "1min"
+      },
+      {
+        "title": "40. Lab Solution - Namespaces (optional)",
+        "completed": false,
+        "duration": "7min"
+      },
+      {
+        "title": "41. Imperative vs Declarative",
+        "completed": false,
+        "duration": "13min"
+      },
+      {
+        "title": "42. Certification Tips - Imperative Commands with Kubectl",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "43. Kubectl Explain Command",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "44. Lab - Imperative Commands",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "45. Lab Solution - Imperative Commands (optional)",
+        "completed": false,
+        "duration": "19min"
+      },
+      {
+        "title": "46. Kubectl Apply Command",
+        "completed": false,
+        "duration": "5min"
+      },
+      {
+        "title": "47. Here's some inspiration to keep going",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "48. A Quick Reminder",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "49. Reference Notes for lectures and labs",
+        "completed": false,
+        "duration": "1min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 3: Scheduling0 / 38 | 3hr 27min0 of 38 lectures completed3hr 27min",
+    "items": [
+      {
+        "title": "50. Scheduling - Section Introduction",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "51. Manual Scheduling",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "52. Lab- Manual Scheduling",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "53. Lab Solution -  Manual Scheduling (optional)",
+        "completed": false,
+        "duration": "7min"
+      },
+      {
+        "title": "54. Labels and Selectors",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "55. Lab - Labels and Selectors",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "56. Lab Solution : Labels and Selectors : (Optional)",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "57. Taints and Tolerations",
+        "completed": false,
+        "duration": "10min"
+      },
+      {
+        "title": "58. Lab - Taints and Tolerations",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "59. Lab Solution -  Taints and Tolerations (Optional)",
+        "completed": false,
+        "duration": "12min"
+      },
+      {
+        "title": "60. Node Selectors",
+        "completed": false,
+        "duration": "3min"
+      },
+      {
+        "title": "61. Node Affinity",
+        "completed": false,
+        "duration": "7min"
+      },
+      {
+        "title": "62. Lab - Node Affinity",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "63. Lab Solution - Node Affinity (Optional)",
+        "completed": false,
+        "duration": "14min"
+      },
+      {
+        "title": "64. Taints and Tolerations vs Node Affinity",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "65. Resource Requirements",
+        "completed": false,
+        "duration": "15min"
+      },
+      {
+        "title": "66. A quick note on editing Pods and Deployments",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "67. Lab - Resource Limits",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "68. Lab Solution - Resource Limits",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "69. DaemonSets",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "70. Lab - DaemonSets",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "71. Lab Solution - DaemonSets (optional)",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "72. Static Pods",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "73. Lab - Static Pods",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "74. Lab Solution - Static Pods (Optional)",
+        "completed": false,
+        "duration": "15min"
+      },
+      {
+        "title": "75. Priority Classes",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "76. Lab - Priority Classes",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "77. Multiple Schedulers",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "78. Lab - Multiple Schedulers",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "79. Lab Solution - Multiple Scheduler",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "80. Configuring Scheduler Profiles",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "81. References",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "82. (2025 Updates)Admission Controllers",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "83. (2025 Updates)Lab – Admission Controllers",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "84. (2025 Updates)Lab Solution: Admission Controllers",
+        "completed": false,
+        "duration": "12min"
+      },
+      {
+        "title": "85. (2025 Updates)Validating and Mutating Admission Controllers",
+        "completed": false,
+        "duration": "10min"
+      },
+      {
+        "title": "86. (2025 Updates)Lab  – Validating and Mutating Admission Controllers",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "87. (2025 Updates)Lab Solution: Validating and Mutating Admission Controllers",
+        "completed": false,
+        "duration": "14min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 4: Logging & Monitoring0 / 7 | 16min0 of 7 lectures completed16min",
+    "items": [
+      {
+        "title": "88. Logging and Monitoring - Section Introduction",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "89. Monitor Cluster Components",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "90. Lab - Monitoring Cluster Components",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "91. Lab Solution: Monitor Cluster Components",
+        "completed": false,
+        "duration": "5min"
+      },
+      {
+        "title": "92. Managing Application Logs",
+        "completed": false,
+        "duration": "3min"
+      },
+      {
+        "title": "93. Lab - Monitor Application Logs",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "94. Lab Solution: Logging : (Optional)",
+        "completed": false,
+        "duration": "4min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 5: Application Lifecycle Management0 / 39 | 3hr 8min0 of 39 lectures completed3hr 8min",
+    "items": [
+      {
+        "title": "95. Application Lifecycle Management - Section Introduction",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "96. Rolling Updates and Rollbacks",
+        "completed": false,
+        "duration": "7min"
+      },
+      {
+        "title": "97. Lab - Rolling Updates and Rollbacks",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "98. Lab Solution: Rolling update",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "99. Configure Applications",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "100. Commands and Arguments in Docker",
+        "completed": false,
+        "duration": "7min"
+      },
+      {
+        "title": "101. Commands and Arguments in Kubernetes",
+        "completed": false,
+        "duration": "3min"
+      },
+      {
+        "title": "102. Lab - Commands and Arguments",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "103. Lab Solution -  Commands and Arguments (Optional)",
+        "completed": false,
+        "duration": "11min"
+      },
+      {
+        "title": "104. Configure Environment Variables in Applications",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "105. Configuring ConfigMaps in Applications",
+        "completed": false,
+        "duration": "5min"
+      },
+      {
+        "title": "106. Lab: Env Variables",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "107. Lab Solution -  Env Variables (Optional)",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "108. Secrets",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "109. Lab - Secrets",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "110. Additional Resource",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "111. Lab Solution -  Secrets (Optional)",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "112. Demo: Encrypting Secret Data at Rest",
+        "completed": false,
+        "duration": "19min"
+      },
+      {
+        "title": "113. A Note on Secrets",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "114. Multi Container Pods",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "115. Multi container Pods Design Pattern",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "116. Lab - Multi Container Pods",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "117. Lab Solution - Multi Container Pods",
+        "completed": false,
+        "duration": "14min"
+      },
+      {
+        "title": "118. InitContainers",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "119. Lab - Init Containers",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "120. Lab Solution - Init Containers (Optional)",
+        "completed": false,
+        "duration": "14min"
+      },
+      {
+        "title": "121. Self Healing Applications",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "122. (2025 Updates) Introduction to Autoscaling?",
+        "completed": false,
+        "duration": "5min"
+      },
+      {
+        "title": "123. (2025 Updates) Horizontal Pod Autoscaler (HPA)?",
+        "completed": false,
+        "duration": "5min"
+      },
+      {
+        "title": "124. (2025 Updates) Lab - Manual Scaling?",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "125. (2025 Updates) Lab Solution - Manual Scaling?",
+        "completed": false,
+        "duration": "11min"
+      },
+      {
+        "title": "126. (2025 Updates) Lab - HPA?",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "127. (2025 Updates) Lab Solution - HPA?",
+        "completed": false,
+        "duration": "11min"
+      },
+      {
+        "title": "128. (2025 Updates) In-Place Resize of Pods?",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "129. (2025 Updates) Vertical Pod Autoscaling (VPA)?",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "130. (2025 Updates) Lab - Install VPA?",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "131. (2025 Updates) Lab Solution - Install VPA?",
+        "completed": false,
+        "duration": "11min"
+      },
+      {
+        "title": "132. (2025 Updates) Lab - Modifying CPU resources in VPA?",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "133. (2025 Updates) Lab Solution- Modifying CPU resources in VPA?",
+        "completed": false,
+        "duration": "5min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 6: Cluster Maintenance0 / 16 | 1hr 21min0 of 16 lectures completed1hr 21min",
+    "items": [
+      {
+        "title": "134. Cluster Maintenance - Section Introduction",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "135. OS Upgrades",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "136. Lab - OS Upgrades",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "137. Lab Solution - OS Upgrades  (optional)",
+        "completed": false,
+        "duration": "10min"
+      },
+      {
+        "title": "138. Kubernetes Releases",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "139. References",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "140. Cluster Upgrade Introduction",
+        "completed": false,
+        "duration": "11min"
+      },
+      {
+        "title": "141. Demo - Cluster upgrade",
+        "completed": false,
+        "duration": "19min"
+      },
+      {
+        "title": "142. Lab - Cluster Upgrade",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "143. Lab Solution: Cluster Upgrade",
+        "completed": false,
+        "duration": "16min"
+      },
+      {
+        "title": "144. Backup and Restore Methods",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "145. Working with ETCDCTL and ETCDUTL",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "146. Lab - Backup and Restore Methods",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "147. Lab Solution - Backup and Restore Methods",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "148. Certification Exam Tip!",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "149. References",
+        "completed": false,
+        "duration": "1min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 7: Security0 / 46 | 4hr 6min0 of 46 lectures completed4hr 6min",
+    "items": [
+      {
+        "title": "150. Security - Section Introduction",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "151. Kubernetes Security Primitives",
+        "completed": false,
+        "duration": "3min"
+      },
+      {
+        "title": "152. Authentication",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "153. TLS Introduction",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "154. TLS Basics",
+        "completed": false,
+        "duration": "20min"
+      },
+      {
+        "title": "155. TLS in Kubernetes",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "156. TLS in Kubernetes - Certificate Creation",
+        "completed": false,
+        "duration": "11min"
+      },
+      {
+        "title": "157. View Certificate Details",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "158. Resource: Download Kubernetes Certificate Health Check Spreadsheet",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "159. Lab - View Certificates",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "160. Lab Solution - View Certification Details",
+        "completed": false,
+        "duration": "14min"
+      },
+      {
+        "title": "161. Certificates API",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "162. Lab - Certificates API",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "163. Lab Solution - Certificates API",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "164. KubeConfig",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "165. Lab - KubeConfig",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "166. Lab Solution - KubeConfig",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "167. Persistent Key/Value Store",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "168. API Groups",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "169. Authorization",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "170. Role Based Access Controls",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "171. Lab - Role-Based Access Controls",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "172. Lab Solution - Role-Based Access Controls",
+        "completed": false,
+        "duration": "11min"
+      },
+      {
+        "title": "173. Cluster Roles",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "174. Lab - Cluster Roles",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "175. Lab Solution - Cluster Roles",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "176. Service Accounts",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "177. Lab: Service Accounts",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "178. Lab Solution:  Service Accounts",
+        "completed": false,
+        "duration": "10min"
+      },
+      {
+        "title": "179. Image Security",
+        "completed": false,
+        "duration": "5min"
+      },
+      {
+        "title": "180. Lab - Image Security",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "181. Lab Solution - Image Security",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "182. Pre-requisite - Security in Docker",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "183. Security Contexts",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "184. Lab - Security Contexts",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "185. Lab Solution -  Security Contexts",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "186. Network Policy",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "187. Developing network policies",
+        "completed": false,
+        "duration": "11min"
+      },
+      {
+        "title": "188. Lab - Network Policy",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "189. Lab Solution -  Network Policies (optional)",
+        "completed": false,
+        "duration": "14min"
+      },
+      {
+        "title": "190. Kubectx and Kubens - Command Line Utilities",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "191. (2025 Updates)Custom Resource Definition (CRD)",
+        "completed": false,
+        "duration": "11min"
+      },
+      {
+        "title": "192. (2025 Updates) Lab - Custom Resource Definition",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "193. (2025 Updates) Lab Solution- Custom Resource Definition",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "194. (2025 Updates) Custom Controllers",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "195. (2025 Updates) Operator Framework",
+        "completed": false,
+        "duration": "3min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 8: Storage0 / 17 | 1hr 12min0 of 17 lectures completed1hr 12min",
+    "items": [
+      {
+        "title": "196. Storage - Section Introduction",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "197. Docker Storage - Introduction",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "198. Storage in Docker",
+        "completed": false,
+        "duration": "12min"
+      },
+      {
+        "title": "199. Volume Driver Plugins in Docker",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "200. Container Storage Interface",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "201. Lab - CSI Volume Expansion",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "202. Volumes",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "203. Persistent Volumes",
+        "completed": false,
+        "duration": "3min"
+      },
+      {
+        "title": "204. Persistent Volume Claims",
+        "completed": false,
+        "duration": "5min"
+      },
+      {
+        "title": "205. Using PVCs in Pods",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "206. Lab - Persistent Volume Claims",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "207. Lab Solution - Persistent Volumes and Persistent Volume Claims",
+        "completed": false,
+        "duration": "22min"
+      },
+      {
+        "title": "208. Application Configuration",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "209. Additional Topics",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "210. Storage Class",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "211. Lab - Storage Class",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "212. Lab Solution - Storage Class",
+        "completed": false,
+        "duration": "14min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 9: Networking0 / 36 | 3hr 32min0 of 36 lectures completed3hr 32min",
+    "items": [
+      {
+        "title": "213. Networking - Introduction",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "214. Prerequisite Switching, Routing, Gateways CNI in Kubernetes",
+        "completed": false,
+        "duration": "13min"
+      },
+      {
+        "title": "215. Prerequisite DNS",
+        "completed": false,
+        "duration": "14min"
+      },
+      {
+        "title": "216. Prerequisite - CoreDNS",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "217. Prerequisite Network Namespaces",
+        "completed": false,
+        "duration": "15min"
+      },
+      {
+        "title": "218. FAQ",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "219. Prerequisite Docker Networking",
+        "completed": false,
+        "duration": "7min"
+      },
+      {
+        "title": "220. Prerequisite CNI",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "221. Cluster Networking",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "222. Important Note about CNI and CKA Exam",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "223. Lab - Explore Environment",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "224. Lab Solution - Explore Environment (optional)",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "225. Pod Networking",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "226. CNI in kubernetes",
+        "completed": false,
+        "duration": "3min"
+      },
+      {
+        "title": "227. Lab - CNI",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "228. Lab Solution - Explore CNI (optional)",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "229. ipam weave",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "230. Lab - Networking CNIs",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "231. Lab Solution - Networking CNIs",
+        "completed": false,
+        "duration": "15min"
+      },
+      {
+        "title": "232. Service Networking",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "233. Lab - Service Networking",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "234. Lab Solution - Service Networking (optional)",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "235. DNS in kubernetes",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "236. CoreDNS in Kubernetes",
+        "completed": false,
+        "duration": "7min"
+      },
+      {
+        "title": "237. Lab - CoreDNS in Kubernetes",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "238. Lab Solution -  Explore DNS (optional)",
+        "completed": false,
+        "duration": "16min"
+      },
+      {
+        "title": "239. Ingress",
+        "completed": false,
+        "duration": "18min"
+      },
+      {
+        "title": "240. Article: Ingress",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "241. Ingress - Annotations and rewrite-target",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "242. Lab - CKA Ingress Networking - 1",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "243. Lab Solution -  Ingress Networking 1  - (optional)",
+        "completed": false,
+        "duration": "23min"
+      },
+      {
+        "title": "244. Lab - CKA Ingress Networking - 2",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "245. Lab Solution - Ingress Networking - 2 (optional)",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "246. Introduction to Gateway API (2025 updates)",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "247. Practical Guide to Gateway API (2025 Updates)",
+        "completed": false,
+        "duration": "7min"
+      },
+      {
+        "title": "248. (2025 Updates) Lab - Gateway API (2025 Updates)",
+        "completed": false,
+        "duration": "1min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 10: Design and Install a Kubernetes Cluster0 / 5 | 32min0 of 5 lectures completed32min",
+    "items": [
+      {
+        "title": "249. Design a Kubernetes Cluster",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "250. Choosing Kubernetes Infrastructure",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "251. Configure High Availability",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "252. ETCD in HA",
+        "completed": false,
+        "duration": "12min"
+      },
+      {
+        "title": "253. Important Update: Kubernetes the Hard Way",
+        "completed": false,
+        "duration": "1min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 11: Install \"Kubernetes the kubeadm way\"0 / 6 | 50min0 of 6 lectures completed50min",
+    "items": [
+      {
+        "title": "254. Deployment With kubeadm - Introduction",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "255. Resources",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "256. Deployment With Kubeadm - Provision VMs With Vagrant",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "257. Demo - Deployment with Kubeadm",
+        "completed": false,
+        "duration": "26min"
+      },
+      {
+        "title": "258. Lab - Deploy a Kubernetes Cluster using Kubeadm",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "259. Lab Solution - Deploy a Kubernetes Cluster using kubeadm : (Optional)",
+        "completed": false,
+        "duration": "15min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 12: (2025 Updates)Helm Basics0 / 14 | 1hr 12min0 of 14 lectures completed1hr 12min",
+    "items": [
+      {
+        "title": "260. Helm - Introduction",
+        "completed": false,
+        "duration": "7min"
+      },
+      {
+        "title": "261. Installation and Configuration",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "262. Lab: Installing Helm",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "263. Lab Solution: Installing Helm",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "264. A Quick Note on Helm2 vs Helm3",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "265. Helm Components",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "266. Helm Charts",
+        "completed": false,
+        "duration": "7min"
+      },
+      {
+        "title": "267. Working With Helm - Basics",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "268. Customizing Chart Parameters",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "269. Lab: Using Helm to Deploy a chart",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "270. Lab Solution: Using Helm to Deploy a chart",
+        "completed": false,
+        "duration": "11min"
+      },
+      {
+        "title": "271. Lifecycle Management With Helm",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "272. Lab: Upgrading a Helm Chart",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "273. Lab Solution : Upgrading a Helm Chart",
+        "completed": false,
+        "duration": "8min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 13: (2025 Updates)Kustomize Basics0 / 27 | 2hr 34min0 of 27 lectures completed2hr 34min",
+    "items": [
+      {
+        "title": "274. Kustomize Problem Statement and Ideology",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "275. Kustomize vs Helm",
+        "completed": false,
+        "duration": "5min"
+      },
+      {
+        "title": "276. Installation/Setup",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "277. The kustomization.yaml File",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "278. Kustomize Output",
+        "completed": false,
+        "duration": "3min"
+      },
+      {
+        "title": "279. Kustomize ApiVersion & Kind",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "280. Managing Directories",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "281. Managing Directories Demo",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "282. Lab: Managing Directories",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "283. Lab Solution: Managing Directories",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "284. Common Transformers",
+        "completed": false,
+        "duration": "3min"
+      },
+      {
+        "title": "285. Image Transformers",
+        "completed": false,
+        "duration": "3min"
+      },
+      {
+        "title": "286. Transformers Demo",
+        "completed": false,
+        "duration": "12min"
+      },
+      {
+        "title": "287. Lab: Transformers",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "288. Lab Solution: Transformers",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "289. Patches Intro",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "290. Different Types of Patches",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "291. Patches Dictionary",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "292. Patches List",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "293. Lab: Patches",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "294. Lab solution: Patches",
+        "completed": false,
+        "duration": "15min"
+      },
+      {
+        "title": "295. Overlays",
+        "completed": false,
+        "duration": "6min"
+      },
+      {
+        "title": "296. Lab: Overlay",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "297. Lab Solution: Overlay",
+        "completed": false,
+        "duration": "21min"
+      },
+      {
+        "title": "298. Components",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "299. Lab: Components",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "300. Lab Solution: Components",
+        "completed": false,
+        "duration": "10min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 14: Troubleshooting0 / 13 | 1hr 24min0 of 13 lectures completed1hr 24min",
+    "items": [
+      {
+        "title": "301. Troubleshooting - Section Introduction",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "302. Application Failure",
+        "completed": false,
+        "duration": "3min"
+      },
+      {
+        "title": "303. Lab - Application Failure",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "304. Lab Solution - Application Failure : (Optional)",
+        "completed": false,
+        "duration": "32min"
+      },
+      {
+        "title": "305. Control Plane Failure",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "306. Lab - Control Plane Failure",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "307. Lab Solution - Control Plane Failure : (Optional)",
+        "completed": false,
+        "duration": "15min"
+      },
+      {
+        "title": "308. Worker Node Failure",
+        "completed": false,
+        "duration": "2min"
+      },
+      {
+        "title": "309. Lab - Worker Node Failure",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "310. Lab Solution - Worker Node Failure : (Optional)",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "311. Network Troubleshooting",
+        "completed": false,
+        "duration": "12min"
+      },
+      {
+        "title": "312. Lab - Troubleshoot Network",
+        "completed": false,
+        "duration": "0min"
+      },
+      {
+        "title": "313. Lab Solution- Troubleshoot Network",
+        "completed": false,
+        "duration": "10min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 15: Other Topics0 / 5 | 35min0 of 5 lectures completed35min",
+    "items": [
+      {
+        "title": "314. Pre-Requisites - JSON PATH",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "315. JSON Path in Kubernetes",
+        "completed": false,
+        "duration": "12min"
+      },
+      {
+        "title": "316. Lab: JSON Path in Kubernetes",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "317. Lab Solution: JSON Path in Kubernetes (Q1-7)",
+        "completed": false,
+        "duration": "18min"
+      },
+      {
+        "title": "318. Lab Solution: JSON Path in Kubernetes (Q8)",
+        "completed": false,
+        "duration": "5min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 16: Lightning Labs0 / 9 | 50min0 of 9 lectures completed50min",
+    "items": [
+      {
+        "title": "319. Lightning Lab Introduction",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "320. Lightning Lab - 1",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "321. Lab Solution: Lightning Lab 1 - Q1",
+        "completed": false,
+        "duration": "15min"
+      },
+      {
+        "title": "322. Lab Solution: Lightning Lab 1 - Q2",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "323. Lab Solution: Lightning Lab 1 - Q3",
+        "completed": false,
+        "duration": "3min"
+      },
+      {
+        "title": "324. Lab Solution: Lightning Lab 1 - Q4",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "325. Lab Solution: Lightning Lab 1 - Q5",
+        "completed": false,
+        "duration": "8min"
+      },
+      {
+        "title": "326. Lab Solution: Lightning Lab 1 - Q6",
+        "completed": false,
+        "duration": "4min"
+      },
+      {
+        "title": "327. Lab Solution: Lightning Lab 1 - Q7",
+        "completed": false,
+        "duration": "8min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 17: Mock Exams0 / 6 | 2hr 5min0 of 6 lectures completed2hr 5min",
+    "items": [
+      {
+        "title": "328. Mock Exam - 1",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "329. Solution - Mock Exam -1 (Optional)",
+        "completed": false,
+        "duration": "32min"
+      },
+      {
+        "title": "330. Mock Exam - 2",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "331. Mock Exam - 2 - Solution : (Optional)",
+        "completed": false,
+        "duration": "44min"
+      },
+      {
+        "title": "332. Mock Exam - 3",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "333. Mock Exam - 3 - Solution : (Optional)",
+        "completed": false,
+        "duration": "48min"
+      }
+    ]
+  },
+  {
+    "sectionTitle": "Section 18: Bonus Section0 / 6 | 15min0 of 6 lectures completed15min",
+    "items": [
+      {
+        "title": "334. Bonus Lecture",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "335. Frequently Asked Questions!",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "336. More Certification Tips!",
+        "completed": false,
+        "duration": "1min"
+      },
+      {
+        "title": "337. Conclusion",
+        "completed": false,
+        "duration": "3min"
+      },
+      {
+        "title": "338. What's Next?",
+        "completed": false,
+        "duration": "9min"
+      },
+      {
+        "title": "339. Kubernetes Update and Project Videos - Your Essential Guide",
+        "completed": false,
+        "duration": "1min"
+      }
+    ]
+  }
+]

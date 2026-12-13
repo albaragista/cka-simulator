@@ -1,0 +1,248 @@
+/*
+ * Design system for the CKA Simulator exam surface.
+ *
+ * Extracted from the accepted concept (apps/web/design/exam-screen-concept.jpg):
+ * charcoal chrome + terminal, off-white task panel, single amber time accent and
+ * a green primary action. Tokens live here so repeated elements (chips, meta
+ * rows, segmented control) stay consistent across screens.
+ */
+
+@import 'tailwindcss';
+
+@theme {
+  /* Chrome + terminal (calm low-glare dark) */
+  --color-ink: #14171c;
+  --color-ink-2: #1b1f26;
+  --color-ink-3: #232832;
+  --color-ink-line: #2b313d;
+
+  /* Task panel (dark mode default — soft dark slate with warm off-white text) */
+  --color-panel: #181c22;
+  --color-panel-2: #1f242d;
+  --color-line: #2b313d;
+  --color-line-2: #394150;
+
+  /* Text (eye-comfort warm off-white & calm muted slate) */
+  --color-fg: #e6ebf2;
+  --color-fg-muted: #9aa4b5;
+  --color-fg-soft: #758094;
+  --color-inv: #e6ebf2;
+  --color-inv-muted: #949eb0;
+
+  /* Time ramp (full → out of time) + semantics */
+  --color-time: #e8912d;
+  --color-caution: #dd7a1b;
+  --color-warning: #d9502b;
+  --color-critical: #e04f4f;
+  --color-green: #2fb36d;
+  --color-green-2: #38c77b;
+
+  /* Terminal palette */
+  --color-term: #14171c;
+  --color-term-fg: #d4dae3;
+  --color-term-green: #7bd88f;
+  --color-term-red: #ff6b6b;
+
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, Consolas, monospace;
+
+  --radius-chip: 6px;
+  --radius-card: 10px;
+  --radius-xl2: 14px;
+
+  /* Subtle elevation for dark chrome (cards, popovers, lifted panels) */
+  --shadow-soft: 0 1px 2px rgb(0 0 0 / 0.20), 0 2px 8px rgb(0 0 0 / 0.14);
+  --shadow-lift: 0 2px 6px rgb(0 0 0 / 0.28), 0 10px 28px rgb(0 0 0 / 0.20);
+
+  /* Sparkline accent (score trend) + muted track behind progress / sparkline rails */
+  --color-accent: #5ea2ff;
+  --color-track: #252a34;
+
+  /* Subtle hover surface above ink-3 (chrome hover states) */
+  --color-surface-hover: #2c323e;
+}
+
+@keyframes enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+
+  :root[data-theme="light"] {
+    color-scheme: light;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: var(--color-ink);
+    color: var(--color-fg);
+    font-family: var(--font-sans);
+    line-height: 1.55;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--color-green) 30%, transparent);
+  }
+}
+
+/* Slim scrollbars keep the panel dense and IDE-like. */
+@utility scroll-slim {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-2) transparent;
+}
+
+/* Subtle mount entrance (fade + slight upward slide). */
+@utility animate-enter {
+  animation: enter 300ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Plain fade-only entrance. */
+@utility animate-fade {
+  animation: fade 240ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-enter,
+  .animate-fade {
+    animation: none;
+  }
+}
+
+/* Collapse/expand via grid-template-rows (pair with a child wrapper with overflow:hidden).
+   Defaults to collapsed; add `.is-open` to expand. Height + opacity animate together. */
+@utility collapse-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 280ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 200ms ease-out;
+}
+
+.collapse-grid.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+/* The terminal host must not accumulate inline-block gaps from xterm's canvas. */
+.xterm .xterm-viewport {
+  background-color: transparent !important;
+}
+
+/* Light Mode — warm paper-stone surfaces with soft deep-ink text (low eye strain) */
+:root[data-theme="light"] {
+  --color-ink: #f6f7f9;
+  --color-ink-2: #ffffff;
+  --color-ink-3: #ebedf2;
+  --color-ink-line: #dce0e8;
+  --color-panel: #f7f7f5;
+  --color-panel-2: #ffffff;
+  --color-line: #e4e6ec;
+  --color-line-2: #d0d5df;
+  --color-fg: #1c2026;
+  --color-fg-muted: #555e6d;
+  --color-fg-soft: #707a8a;
+  --color-inv: #1c2026;
+  --color-inv-muted: #525b6a;
+  --color-track: #e4e7ee;
+  --color-surface-hover: #e7eaef;
+  --color-accent: #2563eb;
+  --color-green: #15803d;
+  --color-green-2: #166534;
+  --color-caution: #b45309;
+  --color-critical: #b91c1c;
+  --shadow-soft: 0 1px 2px rgb(0 0 0 / 0.05), 0 2px 6px rgb(0 0 0 / 0.03);
+  --shadow-lift: 0 2px 8px rgb(0 0 0 / 0.07), 0 10px 24px rgb(0 0 0 / 0.05);
+}
+
+/* Adapt hardcoded slate/light-text utilities used in Knowledge, Mapping, and Changelog */
+:root[data-theme="light"] .bg-slate-900\/60,
+:root[data-theme="light"] .bg-slate-900\/75,
+:root[data-theme="light"] .bg-slate-900\/90,
+:root[data-theme="light"] .bg-slate-900\/95,
+:root[data-theme="light"] .bg-slate-900\/50,
+:root[data-theme="light"] .bg-slate-900\/40 {
+  background-color: #ffffff;
+}
+
+:root[data-theme="light"] .bg-slate-950\/40,
+:root[data-theme="light"] .bg-slate-950\/60,
+:root[data-theme="light"] .bg-slate-950\/70,
+:root[data-theme="light"] .bg-slate-950\/80,
+:root[data-theme="light"] .bg-slate-950 {
+  background-color: #f1f5f9;
+}
+
+:root[data-theme="light"] .bg-slate-800,
+:root[data-theme="light"] .bg-slate-800\/80,
+:root[data-theme="light"] .bg-slate-700\/70 {
+  background-color: #e2e8f0;
+}
+
+:root[data-theme="light"] .border-slate-800,
+:root[data-theme="light"] .border-slate-800\/80,
+:root[data-theme="light"] .border-slate-700 {
+  border-color: #cbd5e1;
+}
+
+:root[data-theme="light"] .text-slate-100,
+:root[data-theme="light"] .text-slate-200 {
+  color: #0f172a;
+}
+
+:root[data-theme="light"] .text-slate-300 {
+  color: #334155;
+}
+
+:root[data-theme="light"] .text-slate-400 {
+  color: #475569;
+}
+
+:root[data-theme="light"] .text-sky-300 {
+  color: #0369a1;
+}
+
+:root[data-theme="light"] .text-emerald-300 {
+  color: #047857;
+}
+
+:root[data-theme="light"] .text-amber-300 {
+  color: #b45309;
+}
+
+:root[data-theme="light"] .text-rose-200,
+:root[data-theme="light"] .text-rose-300 {
+  color: #be123c;
+}
+
+:root[data-theme="light"] .text-violet-300 {
+  color: #6d28d9;
+}

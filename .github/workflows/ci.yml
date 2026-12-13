@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck, Test & Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.15.0"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build web bundle
+        run: npm run build
+
+  docker:
+    name: Docker Build & Health Validation
+    runs-on: ubuntu-24.04
+    needs: verify
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend image
+        run: docker buildx build --target backend --load -t cka-simulator-backend:ci .
+
+      - name: Build web image
+        run: docker buildx build --target web --load -t cka-simulator-web:ci .
+
+      - name: Verify backend container health endpoint
+        run: |
+          docker run -d --name cka-ci-backend -p 127.0.0.1:5174:5174 cka-simulator-backend:ci
+          trap 'docker rm -f cka-ci-backend >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:5174/api/health; then
+              echo ""
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs cka-ci-backend
+          exit 1
