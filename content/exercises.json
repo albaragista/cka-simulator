@@ -4922,7 +4922,7 @@
       {
         "marker": "3.",
         "indent": 0,
-        "text": "Verify evidence: `kubectl get pods -A -o wide` shows a Ready mirror pod whose name starts `static-web-`; record its owner UID and node suffix",
+        "text": "Verify evidence: `kubectl get pods -A -o wide` shows a Ready mirror pod whose name starts `static-web-`; record the mirror pod's own `metadata.uid` (not an ownerReference UID), plus its actual pod name and `spec.nodeName`",
         "continuation": [],
         "children": []
       },
@@ -4953,7 +4953,7 @@
       "Create a static pod manifest file for a pod named `static-web` with:",
       "  Image: `nginx:1.27`",
       "  Port: 80",
-      "Verify evidence: `kubectl get pods -A -o wide` shows a Ready mirror pod whose name starts `static-web-`; record its owner UID and node suffix",
+      "Verify evidence: `kubectl get pods -A -o wide` shows a Ready mirror pod whose name starts `static-web-`; record the mirror pod's own `metadata.uid` (not an ownerReference UID), plus its actual pod name and `spec.nodeName`",
       "Delete the recorded mirror pod by UID/name with kubectl, then bounded-poll until a replacement `static-web-` mirror pod appears; this is observation evidence, not cleanup",
       "Remove only `static-web.yaml` from the recorded manifest path, then wait with bounded polling until its mirror pod is absent",
       "Verify evidence: after removing only the recorded-path `static-web.yaml`, bounded-poll `kubectl get pods -A` until no `static-web-` mirror pod remains"
@@ -5030,7 +5030,7 @@
     "verifyBlocks": [
       {
         "lang": "bash",
-        "content": "# Should show static-web-<node>\nk get pods -A | grep static-web\n\n# Describe should show the static pod\nk describe pod static-web-<node> -n default",
+        "content": "# Discover the actual mirror pod name from its known label; do not type a placeholder\nSTATIC_POD=$(kubectl get pods -A -l app=static-web -o jsonpath='{.items[0].metadata.name}')\nkubectl get pods -A -l app=static-web -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,NODE:.spec.nodeName\n\n# Use the discovered name in the next command\nkubectl describe pod \"$STATIC_POD\" -n default",
         "role": "verify",
         "section": "Verify"
       }
@@ -5114,7 +5114,7 @@
           {
             "marker": "3.",
             "indent": 0,
-            "text": "Verify evidence: `kubectl get pods -A -o wide` shows a Ready mirror pod whose name starts `static-web-`; record its owner UID and node suffix",
+            "text": "Verify evidence: `kubectl get pods -A -o wide` shows a Ready mirror pod whose name starts `static-web-`; record the mirror pod's own `metadata.uid` (not an ownerReference UID), plus its actual pod name and `spec.nodeName`",
             "continuation": [],
             "children": []
           },
@@ -5199,7 +5199,7 @@
       {
         "kind": "fence",
         "lang": "bash",
-        "content": "# Should show static-web-<node>\nk get pods -A | grep static-web\n\n# Describe should show the static pod\nk describe pod static-web-<node> -n default",
+        "content": "# Discover the actual mirror pod name from its known label; do not type a placeholder\nSTATIC_POD=$(kubectl get pods -A -l app=static-web -o jsonpath='{.items[0].metadata.name}')\nkubectl get pods -A -l app=static-web -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,NODE:.spec.nodeName\n\n# Use the discovered name in the next command\nkubectl describe pod \"$STATIC_POD\" -n default",
         "line": 32
       },
       {
