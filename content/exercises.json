@@ -15382,7 +15382,7 @@
           {
             "marker": "-",
             "indent": 3,
-            "text": "Use the owner-provided checksummed Tigera manifests and record their digest; require a disposable multi-node kubeadm cluster with CRDs and CNI-replacement authority. If any artifact, CRD, or prerequisite is absent, stop with dependency unavailable (never fetch during grading)",
+            "text": "Use the owner-provided Tigera manifests preloaded by the harness; require a disposable multi-node kubeadm cluster, CRDs, and CNI-replacement authority. The manifest checksum is intentionally deferred until the owner publishes the artifact manifest; if it or any prerequisite is absent, stop with dependency unavailable (never fetch during grading)",
             "continuation": [],
             "children": []
           },
@@ -15464,7 +15464,7 @@
     "taskText": [
       "Verify cluster CIDR from kube-controller-manager",
       "Install Tigera Operator:",
-      "  Use the owner-provided checksummed Tigera manifests and record their digest; require a disposable multi-node kubeadm cluster with CRDs and CNI-replacement authority. If any artifact, CRD, or prerequisite is absent, stop with dependency unavailable (never fetch during grading)",
+      "  Use the owner-provided Tigera manifests preloaded by the harness; require a disposable multi-node kubeadm cluster, CRDs, and CNI-replacement authority. The manifest checksum is intentionally deferred until the owner publishes the artifact manifest; if it or any prerequisite is absent, stop with dependency unavailable (never fetch during grading)",
       "  Wait for operator deployment",
       "Create custom resource for Calico configuration:",
       "  Set cluster CIDR matching kube-controller-manager",
@@ -15537,7 +15537,7 @@
     "verifyBlocks": [
       {
         "lang": "bash",
-        "content": "# Operator is running\nk get deployment -n tigera-operator\n\n# Calico system pods are Ready\nk get pods -n calico-system\n\n# Nodes have calico agents\nk get pods -n calico-system -l k8s-app=calico-node\n\n# Test pod networking (create pods on different nodes)\nk run pod1 --image=busybox:1.36 --rm -it -- sleep 3600\nk run pod2 --image=busybox:1.36 --rm -it -- sleep 3600\n# From pod1: ping pod2 IP (should succeed)\n\n# NetworkPolicy works\nk apply -f networkpolicy-deny.yaml\n# The owner-provided disposable fixture must define NetworkPolicy `deny-cross-node` in namespace `exercise-27`; do not fetch it during grading",
+        "content": "# Operator is running\nk get deployment -n tigera-operator\n\n# Calico system pods are Ready\nk get pods -n calico-system\n\n# Nodes have calico agents\nk get pods -n calico-system -l k8s-app=calico-node\n\n# Test pod networking (create pods on different nodes)\nk run pod1 --image=busybox:1.36 --rm -it -- sleep 3600\nk run pod2 --image=busybox:1.36 --rm -it -- sleep 3600\n# From pod1: ping pod2 IP (should succeed)\n\n# NetworkPolicy works\nk apply -n exercise-27 -f /fixtures/networkpolicy/lab27/deny-cross-node.yaml\n# The harness preloads `/fixtures/networkpolicy/lab27/deny-cross-node.yaml` read-only and owns NetworkPolicy `deny-cross-node` in namespace `exercise-27`; the learner may apply it but must not modify or delete the fixture file, and grading must not fetch it",
         "role": "verify",
         "section": "Verify"
       }
@@ -15649,7 +15649,7 @@
               {
                 "marker": "-",
                 "indent": 3,
-                "text": "Use the owner-provided checksummed Tigera manifests and record their digest; require a disposable multi-node kubeadm cluster with CRDs and CNI-replacement authority. If any artifact, CRD, or prerequisite is absent, stop with dependency unavailable (never fetch during grading)",
+                "text": "Use the owner-provided Tigera manifests preloaded by the harness; require a disposable multi-node kubeadm cluster, CRDs, and CNI-replacement authority. The manifest checksum is intentionally deferred until the owner publishes the artifact manifest; if it or any prerequisite is absent, stop with dependency unavailable (never fetch during grading)",
                 "continuation": [],
                 "children": []
               },
@@ -15855,7 +15855,7 @@
       {
         "kind": "fence",
         "lang": "bash",
-        "content": "# Operator is running\nk get deployment -n tigera-operator\n\n# Calico system pods are Ready\nk get pods -n calico-system\n\n# Nodes have calico agents\nk get pods -n calico-system -l k8s-app=calico-node\n\n# Test pod networking (create pods on different nodes)\nk run pod1 --image=busybox:1.36 --rm -it -- sleep 3600\nk run pod2 --image=busybox:1.36 --rm -it -- sleep 3600\n# From pod1: ping pod2 IP (should succeed)\n\n# NetworkPolicy works\nk apply -f networkpolicy-deny.yaml\n# The owner-provided disposable fixture must define NetworkPolicy `deny-cross-node` in namespace `exercise-27`; do not fetch it during grading",
+        "content": "# Operator is running\nk get deployment -n tigera-operator\n\n# Calico system pods are Ready\nk get pods -n calico-system\n\n# Nodes have calico agents\nk get pods -n calico-system -l k8s-app=calico-node\n\n# Test pod networking (create pods on different nodes)\nk run pod1 --image=busybox:1.36 --rm -it -- sleep 3600\nk run pod2 --image=busybox:1.36 --rm -it -- sleep 3600\n# From pod1: ping pod2 IP (should succeed)\n\n# NetworkPolicy works\nk apply -n exercise-27 -f /fixtures/networkpolicy/lab27/deny-cross-node.yaml\n# The harness preloads `/fixtures/networkpolicy/lab27/deny-cross-node.yaml` read-only and owns NetworkPolicy `deny-cross-node` in namespace `exercise-27`; the learner may apply it but must not modify or delete the fixture file, and grading must not fetch it",
         "line": 57
       },
       {
@@ -17609,7 +17609,7 @@
       {
         "marker": "7.",
         "indent": 0,
-        "text": "Verify the same named `tls-fixture` endpoint with `openssl s_client ... -tls1_3`; require successful exit and negotiated TLSv1.3",
+        "text": "Verify the same named `tls-fixture` endpoint with `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_3`; require successful exit and negotiated TLSv1.3",
         "continuation": [],
         "children": []
       }
@@ -17625,7 +17625,7 @@
       "Verify service accepts TLS 1.2 connections:",
       "  Use `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_2` and require a successful exit with negotiated TLSv1.2",
       "  Do not substitute an unspecified endpoint; curl is optional against `https://tls-fixture.exercise-30.svc.cluster.local:8443` only when the fixture supplies trusted certificate/SNI details",
-      "Verify the same named `tls-fixture` endpoint with `openssl s_client ... -tls1_3`; require successful exit and negotiated TLSv1.3"
+      "Verify the same named `tls-fixture` endpoint with `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_3`; require successful exit and negotiated TLSv1.3"
     ],
     "hints": [
       {
@@ -17634,7 +17634,7 @@
         "items": [
           "Edit ConfigMap: `k edit cm tls-fixture-config -n exercise-30`",
           "Find TLS setting (could be `tlsVersion`, `tls1.3Min`, etc.)",
-          "After edit, restart pod: `k rollout restart deployment/<name>`"
+          "After edit, restart only `k rollout restart deployment/tls-fixture -n exercise-30`"
         ],
         "prose": []
       },
@@ -17642,9 +17642,9 @@
         "level": 2,
         "title": "Hint 2 — The details that matter",
         "items": [
-          "Test TLS 1.2: `openssl s_client -connect <ip>:<port> -tls1_2`",
+          "Test TLS 1.2: `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_2`",
           "Verify version in output: \"Protocol  : TLSv1.2\"",
-          "Test TLS 1.3: `openssl s_client -connect <ip>:<port> -tls1_3`"
+          "Test TLS 1.3: `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_3`"
         ],
         "prose": []
       }
@@ -17671,7 +17671,7 @@
       {
         "title": "ConfigMap Changes Don't Auto-Reload (Most Critical Gotcha):",
         "body": [
-          "Edited ConfigMap and tested immediately — still saw TLS 1.3 only. ConfigMaps mounted in pods are snapshot at pod start time. Changes to ConfigMap don't propagate to existing pods automatically. Must restart: `k rollout restart deployment/<name>`. Forget this step and your fix appears broken."
+          "Edited ConfigMap and tested immediately — still saw TLS 1.3 only. ConfigMaps mounted in pods are snapshot at pod start time. Changes to ConfigMap don't propagate to existing pods automatically. Must restart: `k rollout restart deployment/tls-fixture -n exercise-30`. Forget this step and your fix appears broken."
         ]
       },
       {
@@ -17689,7 +17689,7 @@
       {
         "title": "openssl s_client Syntax for Testing:",
         "body": [
-          "Command is: `echo | openssl s_client -connect <ip>:<port> -tls1_2 2>/dev/null | grep Protocol`"
+          "Command is: `echo | openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_2 2>/dev/null | grep Protocol`"
         ]
       },
       {
@@ -17718,8 +17718,8 @@
       "**Validation Criteria:** Your fix is correct if:",
       "  `k edit cm` shows both TLS 1.2 and 1.3 in configuration",
       "  Pod is running after restart (check timestamps with `k get pod -owide`)",
-      "  `openssl s_client -connect <ip>:<port> -tls1_2` shows \"Protocol: TLSv1.2\"",
-      "  `openssl s_client -connect <ip>:<port> -tls1_3` shows \"Protocol: TLSv1.3\"",
+      "  `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_2` shows \"Protocol: TLSv1.2\"",
+      "  `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_3` shows \"Protocol: TLSv1.3\"",
       "  Both protocols work (don't break existing functionality)",
       "**Scoring:** Full credit for both TLS versions working + ConfigMap correct. Partial for config edit without restart."
     ],
@@ -17729,7 +17729,7 @@
     "verifyBlocks": [
       {
         "lang": "bash",
-        "content": "# ConfigMap has both TLS 1.2 and 1.3\nk get cm tls-fixture-config -n exercise-30 -o yaml | grep -i tls\n\n# Deployment is running after restart\nk get deployment <name>\n\n# Service endpoint is responding\nk get svc <name> -o wide\n\n# Test TLS 1.2\necho | openssl s_client -connect <ip>:<port> -tls1_2 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.2\n\n# Test TLS 1.3\necho | openssl s_client -connect <ip>:<port> -tls1_3 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.3",
+        "content": "# ConfigMap has both TLS 1.2 and 1.3\nk get cm tls-fixture-config -n exercise-30 -o yaml | grep -i tls\n\n# Deployment is running after restart\nk get deployment tls-fixture -n exercise-30\n\n# Service endpoint is responding\nk get svc tls-fixture -n exercise-30 -o wide\n\n# Test TLS 1.2\necho | openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_2 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.2\n\n# Test TLS 1.3\necho | openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_3 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.3",
         "role": "verify",
         "section": "Verify"
       }
@@ -17737,7 +17737,7 @@
     "cleanupBlocks": [
       {
         "lang": "bash",
-        "content": "k delete svc <service>\nk delete deployment <deployment>\nk delete cm <config>",
+        "content": "k delete svc/tls-fixture deployment/tls-fixture configmap/tls-fixture-config -n exercise-30",
         "role": "cleanup",
         "section": "Cleanup"
       }
@@ -17824,14 +17824,14 @@
               {
                 "marker": "-",
                 "indent": 2,
-                "text": "`openssl s_client -connect <ip>:<port> -tls1_2` shows \"Protocol: TLSv1.2\"",
+                "text": "`openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_2` shows \"Protocol: TLSv1.2\"",
                 "continuation": [],
                 "children": []
               },
               {
                 "marker": "-",
                 "indent": 2,
-                "text": "`openssl s_client -connect <ip>:<port> -tls1_3` shows \"Protocol: TLSv1.3\"",
+                "text": "`openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_3` shows \"Protocol: TLSv1.3\"",
                 "continuation": [],
                 "children": []
               },
@@ -17939,7 +17939,7 @@
           {
             "marker": "7.",
             "indent": 0,
-            "text": "Verify the same named `tls-fixture` endpoint with `openssl s_client ... -tls1_3`; require successful exit and negotiated TLSv1.3",
+            "text": "Verify the same named `tls-fixture` endpoint with `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_3`; require successful exit and negotiated TLSv1.3",
             "continuation": [],
             "children": []
           }
@@ -18025,14 +18025,14 @@
               {
                 "marker": "-",
                 "indent": 0,
-                "text": "After edit, restart pod: `k rollout restart deployment/<name>`",
+                "text": "After edit, restart only `k rollout restart deployment/tls-fixture -n exercise-30`",
                 "continuation": [],
                 "children": []
               },
               {
                 "marker": "-",
                 "indent": 0,
-                "text": "Test TLS 1.2: `openssl s_client -connect <ip>:<port> -tls1_2`",
+                "text": "Test TLS 1.2: `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_2`",
                 "continuation": [],
                 "children": []
               },
@@ -18046,7 +18046,7 @@
               {
                 "marker": "-",
                 "indent": 0,
-                "text": "Test TLS 1.3: `openssl s_client -connect <ip>:<port> -tls1_3`",
+                "text": "Test TLS 1.3: `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_3`",
                 "continuation": [],
                 "children": []
               }
@@ -18067,7 +18067,7 @@
         "lines": [
           "**Replace vs Add Trap (Reading Comprehension):** ConfigMap has `tls_min_version=1.3`. Exam says \"ADD support for TLS 1.2.\" My instinct: replace it with `1.2` — this breaks 1.3. Correct approach: Change `tls_min_version=1.2` (allows 1.2 through 1.3+) or add a list `supported_versions=[1.2,1.3]`. Always read \"ADD support\" vs \"REPLACE\" vs \"UPDATE\" carefully. Adding ≠ Replacing.",
           "",
-          "**ConfigMap Changes Don't Auto-Reload (Most Critical Gotcha):** Edited ConfigMap and tested immediately — still saw TLS 1.3 only. ConfigMaps mounted in pods are snapshot at pod start time. Changes to ConfigMap don't propagate to existing pods automatically. Must restart: `k rollout restart deployment/<name>`. Forget this step and your fix appears broken.",
+          "**ConfigMap Changes Don't Auto-Reload (Most Critical Gotcha):** Edited ConfigMap and tested immediately — still saw TLS 1.3 only. ConfigMaps mounted in pods are snapshot at pod start time. Changes to ConfigMap don't propagate to existing pods automatically. Must restart: `k rollout restart deployment/tls-fixture -n exercise-30`. Forget this step and your fix appears broken.",
           "",
           "**Finding the TLS Config (Location Varies):** TLS settings might be in:"
         ],
@@ -18116,7 +18116,7 @@
           "",
           "**May 2026 Gotcha (TLS 1.3 Restrictions):** In k8s 1.35, some components enforce TLS 1.3 minimum by default (e.g., api-server defaults to `1.3` or `1.2-1.3`). Downgrading to support `1.0` or `1.1` might be blocked by admission webhooks or security policies. Always check what the minimum supported version actually is in k8s 1.35 — it's usually not below 1.2.",
           "",
-          "**openssl s_client Syntax for Testing:** Command is: `echo | openssl s_client -connect <ip>:<port> -tls1_2 2>/dev/null | grep Protocol`"
+          "**openssl s_client Syntax for Testing:** Command is: `echo | openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_2 2>/dev/null | grep Protocol`"
         ],
         "line": 69
       },
@@ -18176,7 +18176,7 @@
       {
         "kind": "fence",
         "lang": "bash",
-        "content": "# ConfigMap has both TLS 1.2 and 1.3\nk get cm tls-fixture-config -n exercise-30 -o yaml | grep -i tls\n\n# Deployment is running after restart\nk get deployment <name>\n\n# Service endpoint is responding\nk get svc <name> -o wide\n\n# Test TLS 1.2\necho | openssl s_client -connect <ip>:<port> -tls1_2 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.2\n\n# Test TLS 1.3\necho | openssl s_client -connect <ip>:<port> -tls1_3 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.3",
+        "content": "# ConfigMap has both TLS 1.2 and 1.3\nk get cm tls-fixture-config -n exercise-30 -o yaml | grep -i tls\n\n# Deployment is running after restart\nk get deployment tls-fixture -n exercise-30\n\n# Service endpoint is responding\nk get svc tls-fixture -n exercise-30 -o wide\n\n# Test TLS 1.2\necho | openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_2 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.2\n\n# Test TLS 1.3\necho | openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_3 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.3",
         "line": 85
       },
       {
@@ -18188,7 +18188,7 @@
       {
         "kind": "fence",
         "lang": "bash",
-        "content": "k delete svc <service>\nk delete deployment <deployment>\nk delete cm <config>",
+        "content": "k delete svc/tls-fixture deployment/tls-fixture configmap/tls-fixture-config -n exercise-30",
         "line": 106
       },
       {
@@ -18317,7 +18317,7 @@
           {
             "marker": "-",
             "indent": 3,
-            "text": "Point to the learner-supplied local repository `/fixtures/argocd-example` and record its full 40-hex commit; stop with dependency unavailable if the path, commit, or `guestbook/` manifests are absent",
+            "text": "Automated repository use is deferred: do not execute this Application template until the owner publishes a verified local repository adapter, bundle digest, and full 40-hex commit for `/fixtures/argocd-example`; otherwise stop with dependency unavailable",
             "continuation": [],
             "children": []
           },
@@ -18331,7 +18331,7 @@
           {
             "marker": "-",
             "indent": 3,
-            "text": "Use learner-supplied local Git fixture `/fixtures/argocd-example` at a full 40-hex immutable commit, containing `guestbook/` manifests and no external bases; target namespace `exercise-31`, and delete only that namespace and learner-created Application",
+            "text": "Automated reproducibility is deferred pending a verified local repository adapter, bundle digest, and immutable commit; do not execute the template until the owner publishes those prerequisites. When published, it must provide `/fixtures/argocd-example` at a full 40-hex commit with `guestbook/` manifests and no external bases, target namespace `exercise-31`, and cleanup limited to that namespace and learner-created Application",
             "continuation": [],
             "children": []
           }
@@ -18379,9 +18379,9 @@
       "  Require a preloaded, checksummed Argo CD bundle and CRDs in the disposable cluster; record bundle version/digest. If CRDs are preinstalled, verify ownership and do not apply or delete them; never fetch during grading",
       "Generate Kubernetes manifest template:",
       "  Define an Application resource",
-      "  Point to the learner-supplied local repository `/fixtures/argocd-example` and record its full 40-hex commit; stop with dependency unavailable if the path, commit, or `guestbook/` manifests are absent",
+      "  Automated repository use is deferred: do not execute this Application template until the owner publishes a verified local repository adapter, bundle digest, and full 40-hex commit for `/fixtures/argocd-example`; otherwise stop with dependency unavailable",
       "  Specify deployment target namespace",
-      "  Use learner-supplied local Git fixture `/fixtures/argocd-example` at a full 40-hex immutable commit, containing `guestbook/` manifests and no external bases; target namespace `exercise-31`, and delete only that namespace and learner-created Application",
+      "  Automated reproducibility is deferred pending a verified local repository adapter, bundle digest, and immutable commit; do not execute the template until the owner publishes those prerequisites. When published, it must provide `/fixtures/argocd-example` at a full 40-hex commit with `guestbook/` manifests and no external bases, target namespace `exercise-31`, and cleanup limited to that namespace and learner-created Application",
       "Save generated Application manifest to file",
       "Verify Argo CD server is Running",
       "Apply the Application manifest",
@@ -18419,7 +18419,7 @@
       "blocks": [
         {
           "lang": "bash",
-          "content": "# 1. Create Argo CD namespace\nk create namespace argocd\n\n# 2. Install Argo CD (check https://argo-cd.readthedocs.io/en/stable/getting_started/)\n# Use specific version, e.g., v2.10.3\nk apply -n argocd -f /fixtures/argocd/v2.10.3/manifests/install.yaml\n# Verify the preloaded bundle checksum before applying; never fetch during grading\n\n# Note: Don't apply -f manifests/crds.yaml separately\n\n# 3. Wait for Argo CD to be ready\nk wait --for=condition=available --timeout=300s deployment/argocd-server -n argocd\n\n# 4. Create an Application manifest (GitOps)\ncat <<EOF > application.yaml\napiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: my-app\n  namespace: argocd\nspec:\n  project: default\n  source:\n    repoURL: /fixtures/argocd-example\n    targetRevision: <full-40-hex-immutable-commit>\n    path: guestbook\n  destination:\n    server: https://kubernetes.default.svc\n    namespace: default\n  syncPolicy:\n    automated:\n      prune: true\n      selfHeal: true\n    syncOptions:\n      - CreateNamespace=true\nEOF\n\n# 5. Apply the Application\nk apply -f application.yaml\n\n# 6. Watch sync status\nk get application -n argocd -w\n\n# 7. Check deployment status\nk get pod -n default\n\n# 8. Verify resources created by Argo CD\nk get all -n default\n\n# 9. Access Argo CD UI (optional)\nk port-forward -n argocd svc/argocd-server 8080:443\n# Navigate to https://localhost:8080\n# Default password: admin / (stored in secret)\n# Get password: k get secret argocd-initial-admin-secret -n argocd -o jsonpath='{.data.password}' | base64 -d\n\n# 10. View application sync status\nk get application my-app -n argocd -o jsonpath='{.status.sync.status}'\n# Output: Synced",
+          "content": "# 1. Create Argo CD namespace\nk create namespace argocd\n\n# 2. Install Argo CD (check https://argo-cd.readthedocs.io/en/stable/getting_started/)\n# Use specific version, e.g., v2.10.3\nk apply -n argocd -f /fixtures/argocd/v2.10.3/manifests/install.yaml\n# Verify the preloaded bundle checksum before applying; never fetch during grading\n\n# Note: Don't apply -f manifests/crds.yaml separately\n\n# 3. Wait for Argo CD to be ready\nk wait --for=condition=available --timeout=300s deployment/argocd-server -n argocd\n\n# 4. Create an Application manifest (GitOps)\ncat <<EOF > application.yaml\napiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: my-app\n  namespace: argocd\nspec:\n  project: default\n  source:\n    repoURL: /fixtures/argocd-example\n    # NON-EXECUTABLE TEMPLATE: targetRevision deferred until owner publishes a verified full 40-hex fixture commit\n    path: guestbook\n  destination:\n    server: https://kubernetes.default.svc\n    namespace: default\n  syncPolicy:\n    automated:\n      prune: true\n      selfHeal: true\n    syncOptions:\n      - CreateNamespace=true\nEOF\n\n# 5. Apply the Application\nk apply -f application.yaml\n\n# 6. Watch sync status\nk get application -n argocd -w\n\n# 7. Check deployment status\nk get pod -n default\n\n# 8. Verify resources created by Argo CD\nk get all -n default\n\n# 9. Access Argo CD UI (optional)\nk port-forward -n argocd svc/argocd-server 8080:443\n# Navigate to https://localhost:8080\n# Default password: admin / (stored in secret)\n# Get password: k get secret argocd-initial-admin-secret -n argocd -o jsonpath='{.data.password}' | base64 -d\n\n# 10. View application sync status\nk get application my-app -n argocd -o jsonpath='{.status.sync.status}'\n# Output: Synced",
           "role": "solution",
           "section": "Solution"
         }
@@ -18539,7 +18539,7 @@
               {
                 "marker": "-",
                 "indent": 3,
-                "text": "Point to the learner-supplied local repository `/fixtures/argocd-example` and record its full 40-hex commit; stop with dependency unavailable if the path, commit, or `guestbook/` manifests are absent",
+                "text": "Automated repository use is deferred: do not execute this Application template until the owner publishes a verified local repository adapter, bundle digest, and full 40-hex commit for `/fixtures/argocd-example`; otherwise stop with dependency unavailable",
                 "continuation": [],
                 "children": []
               },
@@ -18553,7 +18553,7 @@
               {
                 "marker": "-",
                 "indent": 3,
-                "text": "Use learner-supplied local Git fixture `/fixtures/argocd-example` at a full 40-hex immutable commit, containing `guestbook/` manifests and no external bases; target namespace `exercise-31`, and delete only that namespace and learner-created Application",
+                "text": "Automated reproducibility is deferred pending a verified local repository adapter, bundle digest, and immutable commit; do not execute the template until the owner publishes those prerequisites. When published, it must provide `/fixtures/argocd-example` at a full 40-hex commit with `guestbook/` manifests and no external bases, target namespace `exercise-31`, and cleanup limited to that namespace and learner-created Application",
                 "continuation": [],
                 "children": []
               }
@@ -18744,7 +18744,7 @@
           {
             "kind": "fence",
             "lang": "bash",
-            "content": "# 1. Create Argo CD namespace\nk create namespace argocd\n\n# 2. Install Argo CD (check https://argo-cd.readthedocs.io/en/stable/getting_started/)\n# Use specific version, e.g., v2.10.3\nk apply -n argocd -f /fixtures/argocd/v2.10.3/manifests/install.yaml\n# Verify the preloaded bundle checksum before applying; never fetch during grading\n\n# Note: Don't apply -f manifests/crds.yaml separately\n\n# 3. Wait for Argo CD to be ready\nk wait --for=condition=available --timeout=300s deployment/argocd-server -n argocd\n\n# 4. Create an Application manifest (GitOps)\ncat <<EOF > application.yaml\napiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: my-app\n  namespace: argocd\nspec:\n  project: default\n  source:\n    repoURL: /fixtures/argocd-example\n    targetRevision: <full-40-hex-immutable-commit>\n    path: guestbook\n  destination:\n    server: https://kubernetes.default.svc\n    namespace: default\n  syncPolicy:\n    automated:\n      prune: true\n      selfHeal: true\n    syncOptions:\n      - CreateNamespace=true\nEOF\n\n# 5. Apply the Application\nk apply -f application.yaml\n\n# 6. Watch sync status\nk get application -n argocd -w\n\n# 7. Check deployment status\nk get pod -n default\n\n# 8. Verify resources created by Argo CD\nk get all -n default\n\n# 9. Access Argo CD UI (optional)\nk port-forward -n argocd svc/argocd-server 8080:443\n# Navigate to https://localhost:8080\n# Default password: admin / (stored in secret)\n# Get password: k get secret argocd-initial-admin-secret -n argocd -o jsonpath='{.data.password}' | base64 -d\n\n# 10. View application sync status\nk get application my-app -n argocd -o jsonpath='{.status.sync.status}'\n# Output: Synced",
+            "content": "# 1. Create Argo CD namespace\nk create namespace argocd\n\n# 2. Install Argo CD (check https://argo-cd.readthedocs.io/en/stable/getting_started/)\n# Use specific version, e.g., v2.10.3\nk apply -n argocd -f /fixtures/argocd/v2.10.3/manifests/install.yaml\n# Verify the preloaded bundle checksum before applying; never fetch during grading\n\n# Note: Don't apply -f manifests/crds.yaml separately\n\n# 3. Wait for Argo CD to be ready\nk wait --for=condition=available --timeout=300s deployment/argocd-server -n argocd\n\n# 4. Create an Application manifest (GitOps)\ncat <<EOF > application.yaml\napiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: my-app\n  namespace: argocd\nspec:\n  project: default\n  source:\n    repoURL: /fixtures/argocd-example\n    # NON-EXECUTABLE TEMPLATE: targetRevision deferred until owner publishes a verified full 40-hex fixture commit\n    path: guestbook\n  destination:\n    server: https://kubernetes.default.svc\n    namespace: default\n  syncPolicy:\n    automated:\n      prune: true\n      selfHeal: true\n    syncOptions:\n      - CreateNamespace=true\nEOF\n\n# 5. Apply the Application\nk apply -f application.yaml\n\n# 6. Watch sync status\nk get application -n argocd -w\n\n# 7. Check deployment status\nk get pod -n default\n\n# 8. Verify resources created by Argo CD\nk get all -n default\n\n# 9. Access Argo CD UI (optional)\nk port-forward -n argocd svc/argocd-server 8080:443\n# Navigate to https://localhost:8080\n# Default password: admin / (stored in secret)\n# Get password: k get secret argocd-initial-admin-secret -n argocd -o jsonpath='{.data.password}' | base64 -d\n\n# 10. View application sync status\nk get application my-app -n argocd -o jsonpath='{.status.sync.status}'\n# Output: Synced",
             "line": 2
           },
           {
