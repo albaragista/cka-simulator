@@ -3413,21 +3413,21 @@
       {
         "marker": "1.",
         "indent": 0,
-        "text": "Create a headless Service for the StatefulSet (required for DNS routing)",
+        "text": "Create a disposable namespace and a headless Service named `mysql` selecting `app=mysql` (use a default StorageClass or explicit fixture PV provisioner)",
         "continuation": [],
         "children": []
       },
       {
         "marker": "2.",
         "indent": 0,
-        "text": "Create a StatefulSet with 3 replicas using the `nginx:1.28` image",
+        "text": "Create StatefulSet `mysql` with 3 replicas, image `nginx:1.28`, and one PVC per replica",
         "continuation": [],
         "children": []
       },
       {
         "marker": "3.",
         "indent": 0,
-        "text": "Verify pods start in order (mysql-0 first, then mysql-1, then mysql-2)",
+        "text": "Observe ordered readiness and stable ordinal identity after deleting `mysql-1`; verify `mysql-0`, `mysql-1`, and `mysql-2` by label and bounded polling",
         "continuation": [],
         "children": []
       },
@@ -3441,33 +3441,33 @@
       {
         "marker": "5.",
         "indent": 0,
-        "text": "Delete a pod and observe it respawn with the same name and storage",
+        "text": "Scale the StatefulSet to 1 and back to 3, then observe bounded post-delete recreation of `mysql-1` and its claim",
         "continuation": [],
         "children": []
       },
       {
         "marker": "6.",
         "indent": 0,
-        "text": "Scale the StatefulSet up and down using `kubectl scale`",
+        "text": "Verify StatefulSet replicas and readyReplicas, pod ordinal names, PVC owner/phase, and bound claim names",
         "continuation": [],
         "children": []
       },
       {
         "marker": "7.",
         "indent": 0,
-        "text": "Delete the StatefulSet and verify PVCs persist (data survives)",
+        "text": "Delete only the StatefulSet and Service; inspect PVCs before any optional deletion. Do not claim data survival from the nginx image",
         "continuation": [],
         "children": []
       }
     ],
     "taskText": [
-      "Create a headless Service for the StatefulSet (required for DNS routing)",
-      "Create a StatefulSet with 3 replicas using the `nginx:1.28` image",
-      "Verify pods start in order (mysql-0 first, then mysql-1, then mysql-2)",
+      "Create a disposable namespace and a headless Service named `mysql` selecting `app=mysql` (use a default StorageClass or explicit fixture PV provisioner)",
+      "Create StatefulSet `mysql` with 3 replicas, image `nginx:1.28`, and one PVC per replica",
+      "Observe ordered readiness and stable ordinal identity after deleting `mysql-1`; verify `mysql-0`, `mysql-1`, and `mysql-2` by label and bounded polling",
       "Verify each pod has a persistent volume claim attached",
-      "Delete a pod and observe it respawn with the same name and storage",
-      "Scale the StatefulSet up and down using `kubectl scale`",
-      "Delete the StatefulSet and verify PVCs persist (data survives)"
+      "Scale the StatefulSet to 1 and back to 3, then observe bounded post-delete recreation of `mysql-1` and its claim",
+      "Verify StatefulSet replicas and readyReplicas, pod ordinal names, PVC owner/phase, and bound claim names",
+      "Delete only the StatefulSet and Service; inspect PVCs before any optional deletion. Do not claim data survival from the nginx image"
     ],
     "hints": [
       {
@@ -3659,21 +3659,21 @@
           {
             "marker": "1.",
             "indent": 0,
-            "text": "Create a headless Service for the StatefulSet (required for DNS routing)",
+            "text": "Create a disposable namespace and a headless Service named `mysql` selecting `app=mysql` (use a default StorageClass or explicit fixture PV provisioner)",
             "continuation": [],
             "children": []
           },
           {
             "marker": "2.",
             "indent": 0,
-            "text": "Create a StatefulSet with 3 replicas using the `nginx:1.28` image",
+            "text": "Create StatefulSet `mysql` with 3 replicas, image `nginx:1.28`, and one PVC per replica",
             "continuation": [],
             "children": []
           },
           {
             "marker": "3.",
             "indent": 0,
-            "text": "Verify pods start in order (mysql-0 first, then mysql-1, then mysql-2)",
+            "text": "Observe ordered readiness and stable ordinal identity after deleting `mysql-1`; verify `mysql-0`, `mysql-1`, and `mysql-2` by label and bounded polling",
             "continuation": [],
             "children": []
           },
@@ -3687,21 +3687,21 @@
           {
             "marker": "5.",
             "indent": 0,
-            "text": "Delete a pod and observe it respawn with the same name and storage",
+            "text": "Scale the StatefulSet to 1 and back to 3, then observe bounded post-delete recreation of `mysql-1` and its claim",
             "continuation": [],
             "children": []
           },
           {
             "marker": "6.",
             "indent": 0,
-            "text": "Scale the StatefulSet up and down using `kubectl scale`",
+            "text": "Verify StatefulSet replicas and readyReplicas, pod ordinal names, PVC owner/phase, and bound claim names",
             "continuation": [],
             "children": []
           },
           {
             "marker": "7.",
             "indent": 0,
-            "text": "Delete the StatefulSet and verify PVCs persist (data survives)",
+            "text": "Delete only the StatefulSet and Service; inspect PVCs before any optional deletion. Do not claim data survival from the nginx image",
             "continuation": [],
             "children": []
           }
@@ -3950,7 +3950,7 @@
       {
         "marker": "5.",
         "indent": 0,
-        "text": "Drain the worker node — handle DaemonSets and local data",
+        "text": "Drain one worker only on the disposable fixture, then upgrade it and uncordon it; record before/after versions, node Ready status, and workload rescheduling — handle DaemonSets and local data",
         "continuation": [],
         "children": []
       },
@@ -3981,7 +3981,7 @@
       "Cordon the worker node (mark it unschedulable)",
       "Verify the node shows `SchedulingDisabled`",
       "Create a Deployment with 3 replicas and observe where pods are scheduled",
-      "Drain the worker node — handle DaemonSets and local data",
+      "Drain one worker only on the disposable fixture, then upgrade it and uncordon it; record before/after versions, node Ready status, and workload rescheduling — handle DaemonSets and local data",
       "Verify all non-DaemonSet pods have been evicted from the node",
       "Uncordon the node",
       "Scale the deployment to 6 replicas and verify pods get scheduled on the uncordoned node"
@@ -4117,7 +4117,7 @@
           {
             "marker": "5.",
             "indent": 0,
-            "text": "Drain the worker node — handle DaemonSets and local data",
+            "text": "Drain one worker only on the disposable fixture, then upgrade it and uncordon it; record before/after versions, node Ready status, and workload rescheduling — handle DaemonSets and local data",
             "continuation": [],
             "children": []
           },
@@ -4315,7 +4315,7 @@
           {
             "marker": "c.",
             "indent": 3,
-            "text": "Run `kubeadm upgrade apply v1.35.x`",
+            "text": "On a disposable, supported multi-node kubeadm fixture, follow the owner-approved version-specific package/repository runbook and apply its compatible target (never hard-code a version)",
             "continuation": [],
             "children": []
           },
@@ -4344,7 +4344,7 @@
           {
             "marker": "a.",
             "indent": 3,
-            "text": "Drain the worker node",
+            "text": "Drain one worker only on the disposable fixture, then upgrade it and uncordon it; record before/after versions, node Ready status, and workload rescheduling",
             "continuation": [],
             "children": []
           },
@@ -4391,11 +4391,11 @@
       "Upgrade the control plane node:",
       "  Update the kubeadm package to the target version",
       "  Run `kubeadm upgrade plan` to see available upgrades",
-      "  Run `kubeadm upgrade apply v1.35.x`",
+      "  On a disposable, supported multi-node kubeadm fixture, follow the owner-approved version-specific package/repository runbook and apply its compatible target (never hard-code a version)",
       "  Upgrade kubelet and kubectl packages",
       "  Restart kubelet",
       "Upgrade a worker node:",
-      "  Drain the worker node",
+      "  Drain one worker only on the disposable fixture, then upgrade it and uncordon it; record before/after versions, node Ready status, and workload rescheduling",
       "  Update kubeadm, kubelet, kubectl packages on the worker",
       "  Run `kubeadm upgrade node`",
       "  Restart kubelet",
@@ -4435,7 +4435,7 @@
       "blocks": [
         {
           "lang": "bash",
-          "content": "# === CONTROL PLANE NODE ===\n\n# Check current version\nk get nodes\nkubeadm version\n\n# Update kubeadm (Ubuntu/Debian example)\nsudo apt-mark unhold kubeadm\nsudo apt-get update\nsudo apt-get install -y kubeadm=1.35.0-1.1\nsudo apt-mark hold kubeadm\n\n# Plan\nsudo kubeadm upgrade plan\n\n# Apply\nsudo kubeadm upgrade apply v1.35.0\n\n# Update kubelet + kubectl\nsudo apt-mark unhold kubelet kubectl\nsudo apt-get install -y kubelet=1.35.0-1.1 kubectl=1.35.0-1.1\nsudo apt-mark hold kubelet kubectl\n\n# Restart kubelet\nsudo systemctl daemon-reload\nsudo systemctl restart kubelet\n\n# Verify control plane\nk get nodes\n\n# === WORKER NODE (run from control plane, then SSH to worker) ===\n\n# From control plane: drain worker\nk drain worker-1 --ignore-daemonsets --delete-emptydir-data\n\n# SSH to worker node\nssh worker-1\n\n# Update packages on worker\nsudo apt-mark unhold kubeadm kubelet kubectl\nsudo apt-get update\nsudo apt-get install -y kubeadm=1.35.0-1.1 kubelet=1.35.0-1.1 kubectl=1.35.0-1.1\nsudo apt-mark hold kubeadm kubelet kubectl\n\n# Upgrade node config\nsudo kubeadm upgrade node\n\n# Restart kubelet\nsudo systemctl daemon-reload\nsudo systemctl restart kubelet\n\n# Exit back to control plane\nexit\n\n# Uncordon worker\nk uncordon worker-1\n\n# Verify\nk get nodes",
+          "content": "# === CONTROL PLANE NODE ===\n\n# Check current version\nk get nodes\nkubeadm version\n\n# Update kubeadm (Ubuntu/Debian example)\nsudo apt-mark unhold kubeadm\nsudo apt-get update\nsudo apt-get install -y kubeadm=<owner-approved-version>\nsudo apt-mark hold kubeadm\n\n# Plan\nsudo kubeadm upgrade plan\n\n# Apply\nsudo kubeadm upgrade apply <owner-approved-target>\n\n# Update kubelet + kubectl\nsudo apt-mark unhold kubelet kubectl\nsudo apt-get install -y kubelet=<owner-approved-version> kubectl=<owner-approved-version>\nsudo apt-mark hold kubelet kubectl\n\n# Restart kubelet\nsudo systemctl daemon-reload\nsudo systemctl restart kubelet\n\n# Verify control plane\nk get nodes\n\n# === WORKER NODE (run from control plane, then SSH to worker) ===\n\n# From control plane: drain worker\nk drain worker-1 --ignore-daemonsets --delete-emptydir-data\n\n# SSH to worker node\nssh worker-1\n\n# Update packages on worker\nsudo apt-mark unhold kubeadm kubelet kubectl\nsudo apt-get update\nsudo apt-get install -y kubeadm=<owner-approved-version> kubelet=1.35.0-1.1 kubectl=1.35.0-1.1\nsudo apt-mark hold kubeadm kubelet kubectl\n\n# Upgrade node config\nsudo kubeadm upgrade node\n\n# Restart kubelet\nsudo systemctl daemon-reload\nsudo systemctl restart kubelet\n\n# Exit back to control plane\nexit\n\n# Uncordon worker\nk uncordon worker-1\n\n# Verify\nk get nodes",
           "role": "solution",
           "section": "Solution"
         }
@@ -4599,7 +4599,7 @@
               {
                 "marker": "c.",
                 "indent": 3,
-                "text": "Run `kubeadm upgrade apply v1.35.x`",
+                "text": "On a disposable, supported multi-node kubeadm fixture, follow the owner-approved version-specific package/repository runbook and apply its compatible target (never hard-code a version)",
                 "continuation": [],
                 "children": []
               },
@@ -4628,7 +4628,7 @@
               {
                 "marker": "a.",
                 "indent": 3,
-                "text": "Drain the worker node",
+                "text": "Drain one worker only on the disposable fixture, then upgrade it and uncordon it; record before/after versions, node Ready status, and workload rescheduling",
                 "continuation": [],
                 "children": []
               },
@@ -4776,7 +4776,7 @@
           {
             "kind": "fence",
             "lang": "bash",
-            "content": "# === CONTROL PLANE NODE ===\n\n# Check current version\nk get nodes\nkubeadm version\n\n# Update kubeadm (Ubuntu/Debian example)\nsudo apt-mark unhold kubeadm\nsudo apt-get update\nsudo apt-get install -y kubeadm=1.35.0-1.1\nsudo apt-mark hold kubeadm\n\n# Plan\nsudo kubeadm upgrade plan\n\n# Apply\nsudo kubeadm upgrade apply v1.35.0\n\n# Update kubelet + kubectl\nsudo apt-mark unhold kubelet kubectl\nsudo apt-get install -y kubelet=1.35.0-1.1 kubectl=1.35.0-1.1\nsudo apt-mark hold kubelet kubectl\n\n# Restart kubelet\nsudo systemctl daemon-reload\nsudo systemctl restart kubelet\n\n# Verify control plane\nk get nodes\n\n# === WORKER NODE (run from control plane, then SSH to worker) ===\n\n# From control plane: drain worker\nk drain worker-1 --ignore-daemonsets --delete-emptydir-data\n\n# SSH to worker node\nssh worker-1\n\n# Update packages on worker\nsudo apt-mark unhold kubeadm kubelet kubectl\nsudo apt-get update\nsudo apt-get install -y kubeadm=1.35.0-1.1 kubelet=1.35.0-1.1 kubectl=1.35.0-1.1\nsudo apt-mark hold kubeadm kubelet kubectl\n\n# Upgrade node config\nsudo kubeadm upgrade node\n\n# Restart kubelet\nsudo systemctl daemon-reload\nsudo systemctl restart kubelet\n\n# Exit back to control plane\nexit\n\n# Uncordon worker\nk uncordon worker-1\n\n# Verify\nk get nodes",
+            "content": "# === CONTROL PLANE NODE ===\n\n# Check current version\nk get nodes\nkubeadm version\n\n# Update kubeadm (Ubuntu/Debian example)\nsudo apt-mark unhold kubeadm\nsudo apt-get update\nsudo apt-get install -y kubeadm=<owner-approved-version>\nsudo apt-mark hold kubeadm\n\n# Plan\nsudo kubeadm upgrade plan\n\n# Apply\nsudo kubeadm upgrade apply <owner-approved-target>\n\n# Update kubelet + kubectl\nsudo apt-mark unhold kubelet kubectl\nsudo apt-get install -y kubelet=<owner-approved-version> kubectl=<owner-approved-version>\nsudo apt-mark hold kubelet kubectl\n\n# Restart kubelet\nsudo systemctl daemon-reload\nsudo systemctl restart kubelet\n\n# Verify control plane\nk get nodes\n\n# === WORKER NODE (run from control plane, then SSH to worker) ===\n\n# From control plane: drain worker\nk drain worker-1 --ignore-daemonsets --delete-emptydir-data\n\n# SSH to worker node\nssh worker-1\n\n# Update packages on worker\nsudo apt-mark unhold kubeadm kubelet kubectl\nsudo apt-get update\nsudo apt-get install -y kubeadm=<owner-approved-version> kubelet=1.35.0-1.1 kubectl=1.35.0-1.1\nsudo apt-mark hold kubeadm kubelet kubectl\n\n# Upgrade node config\nsudo kubeadm upgrade node\n\n# Restart kubelet\nsudo systemctl daemon-reload\nsudo systemctl restart kubelet\n\n# Exit back to control plane\nexit\n\n# Uncordon worker\nk uncordon worker-1\n\n# Verify\nk get nodes",
             "line": 2
           },
           {
@@ -4893,7 +4893,7 @@
       {
         "marker": "1.",
         "indent": 0,
-        "text": "Find the static pod manifest directory on the node",
+        "text": "On a permitted disposable control-plane fixture, determine the manifest directory from kubelet configuration and record the path; otherwise stop with dependency unavailable",
         "continuation": [],
         "children": []
       },
@@ -4922,41 +4922,41 @@
       {
         "marker": "3.",
         "indent": 0,
-        "text": "Verify the static pod appears in `k get pods` (it will have the node name appended)",
+        "text": "Verify evidence: `kubectl get pods -A -o wide` shows a Ready mirror pod whose name starts `static-web-`; record its owner UID and node suffix",
         "continuation": [],
         "children": []
       },
       {
         "marker": "4.",
         "indent": 0,
-        "text": "Try to delete the static pod with `kubectl` — observe what happens",
+        "text": "Delete the recorded mirror pod by UID/name with kubectl, then bounded-poll until a replacement `static-web-` mirror pod appears; this is observation evidence, not cleanup",
         "continuation": [],
         "children": []
       },
       {
         "marker": "5.",
         "indent": 0,
-        "text": "Delete the static pod by removing the manifest file",
+        "text": "Remove only `static-web.yaml` from the recorded manifest path, then wait with bounded polling until its mirror pod is absent",
         "continuation": [],
         "children": []
       },
       {
         "marker": "6.",
         "indent": 0,
-        "text": "Verify the pod is gone",
+        "text": "Verify evidence: after removing only the recorded-path `static-web.yaml`, bounded-poll `kubectl get pods -A` until no `static-web-` mirror pod remains",
         "continuation": [],
         "children": []
       }
     ],
     "taskText": [
-      "Find the static pod manifest directory on the node",
+      "On a permitted disposable control-plane fixture, determine the manifest directory from kubelet configuration and record the path; otherwise stop with dependency unavailable",
       "Create a static pod manifest file for a pod named `static-web` with:",
       "  Image: `nginx:1.27`",
       "  Port: 80",
-      "Verify the static pod appears in `k get pods` (it will have the node name appended)",
-      "Try to delete the static pod with `kubectl` — observe what happens",
-      "Delete the static pod by removing the manifest file",
-      "Verify the pod is gone"
+      "Verify evidence: `kubectl get pods -A -o wide` shows a Ready mirror pod whose name starts `static-web-`; record its owner UID and node suffix",
+      "Delete the recorded mirror pod by UID/name with kubectl, then bounded-poll until a replacement `static-web-` mirror pod appears; this is observation evidence, not cleanup",
+      "Remove only `static-web.yaml` from the recorded manifest path, then wait with bounded polling until its mirror pod is absent",
+      "Verify evidence: after removing only the recorded-path `static-web.yaml`, bounded-poll `kubectl get pods -A` until no `static-web-` mirror pod remains"
     ],
     "hints": [
       {
@@ -5085,7 +5085,7 @@
           {
             "marker": "1.",
             "indent": 0,
-            "text": "Find the static pod manifest directory on the node",
+            "text": "On a permitted disposable control-plane fixture, determine the manifest directory from kubelet configuration and record the path; otherwise stop with dependency unavailable",
             "continuation": [],
             "children": []
           },
@@ -5114,28 +5114,28 @@
           {
             "marker": "3.",
             "indent": 0,
-            "text": "Verify the static pod appears in `k get pods` (it will have the node name appended)",
+            "text": "Verify evidence: `kubectl get pods -A -o wide` shows a Ready mirror pod whose name starts `static-web-`; record its owner UID and node suffix",
             "continuation": [],
             "children": []
           },
           {
             "marker": "4.",
             "indent": 0,
-            "text": "Try to delete the static pod with `kubectl` — observe what happens",
+            "text": "Delete the recorded mirror pod by UID/name with kubectl, then bounded-poll until a replacement `static-web-` mirror pod appears; this is observation evidence, not cleanup",
             "continuation": [],
             "children": []
           },
           {
             "marker": "5.",
             "indent": 0,
-            "text": "Delete the static pod by removing the manifest file",
+            "text": "Remove only `static-web.yaml` from the recorded manifest path, then wait with bounded polling until its mirror pod is absent",
             "continuation": [],
             "children": []
           },
           {
             "marker": "6.",
             "indent": 0,
-            "text": "Verify the pod is gone",
+            "text": "Verify evidence: after removing only the recorded-path `static-web.yaml`, bounded-poll `kubectl get pods -A` until no `static-web-` mirror pod remains",
             "continuation": [],
             "children": []
           }
@@ -6353,7 +6353,7 @@
       {
         "marker": "6.",
         "indent": 0,
-        "text": "Write a test file inside the mounted volume from the Pod",
+        "text": "Write a test file and verify its content after replacing the consumer pod as one evidence chain",
         "continuation": [],
         "children": []
       },
@@ -6367,7 +6367,7 @@
       {
         "marker": "8.",
         "indent": 0,
-        "text": "Delete the PVC and check PV status (should be **Released**, not Available, because policy is Retain)",
+        "text": "Delete consumer pods first, then the PVC; observe PV `Released`, and delete only the named fixture PV and disposable hostPath after verification",
         "continuation": [],
         "children": []
       }
@@ -6388,9 +6388,9 @@
       "Verify:",
       "  The PVC is **Bound** to the PV",
       "  The Pod is **Running** (not stuck Pending) — the consumer Pod proves the storage is actually usable",
-      "Write a test file inside the mounted volume from the Pod",
+      "Write a test file and verify its content after replacing the consumer pod as one evidence chain",
       "Delete the pod, create a new pod with the same PVC, and verify the file persists",
-      "Delete the PVC and check PV status (should be **Released**, not Available, because policy is Retain)"
+      "Delete consumer pods first, then the PVC; observe PV `Released`, and delete only the named fixture PV and disposable hostPath after verification"
     ],
     "hints": [
       {
@@ -6679,7 +6679,7 @@
           {
             "marker": "6.",
             "indent": 0,
-            "text": "Write a test file inside the mounted volume from the Pod",
+            "text": "Write a test file and verify its content after replacing the consumer pod as one evidence chain",
             "continuation": [],
             "children": []
           },
@@ -6693,7 +6693,7 @@
           {
             "marker": "8.",
             "indent": 0,
-            "text": "Delete the PVC and check PV status (should be **Released**, not Available, because policy is Retain)",
+            "text": "Delete consumer pods first, then the PVC; observe PV `Released`, and delete only the named fixture PV and disposable hostPath after verification",
             "continuation": [],
             "children": []
           }
@@ -8164,7 +8164,7 @@
       {
         "marker": "2.",
         "indent": 0,
-        "text": "Verify a GatewayClass exists in the cluster (depends on your CNI/controller)",
+        "text": "If the named required GatewayClass is absent, stop with dependency unavailable; otherwise record the class and use it",
         "continuation": [],
         "children": []
       },
@@ -8236,7 +8236,7 @@
       {
         "marker": "7.",
         "indent": 0,
-        "text": "Verify the Gateway status shows `Programmed: True`",
+        "text": "Wait for Gateway `Accepted=True` and `Programmed=True`, then verify HTTPRoute `Accepted=True` and `ResolvedRefs=True`; do not fetch dependencies during grading",
         "continuation": [],
         "children": []
       },
@@ -8250,7 +8250,7 @@
     ],
     "taskText": [
       "Create a namespace called `exercise-15`",
-      "Verify a GatewayClass exists in the cluster (depends on your CNI/controller)",
+      "If the named required GatewayClass is absent, stop with dependency unavailable; otherwise record the class and use it",
       "Create a Gateway named `web-gateway` in namespace `exercise-15`:",
       "  Reference the existing GatewayClass",
       "  Listen on port 80, protocol HTTP",
@@ -8260,7 +8260,7 @@
       "  References `web-gateway` as the parent",
       "  Matches path prefix `/`",
       "  Routes to `web-svc` on port 80",
-      "Verify the Gateway status shows `Programmed: True`",
+      "Wait for Gateway `Accepted=True` and `Programmed=True`, then verify HTTPRoute `Accepted=True` and `ResolvedRefs=True`; do not fetch dependencies during grading",
       "Verify the HTTPRoute is attached to the Gateway"
     ],
     "hints": [
@@ -8405,7 +8405,7 @@
           {
             "marker": "2.",
             "indent": 0,
-            "text": "Verify a GatewayClass exists in the cluster (depends on your CNI/controller)",
+            "text": "If the named required GatewayClass is absent, stop with dependency unavailable; otherwise record the class and use it",
             "continuation": [],
             "children": []
           },
@@ -8477,7 +8477,7 @@
           {
             "marker": "7.",
             "indent": 0,
-            "text": "Verify the Gateway status shows `Programmed: True`",
+            "text": "Wait for Gateway `Accepted=True` and `Programmed=True`, then verify HTTPRoute `Accepted=True` and `ResolvedRefs=True`; do not fetch dependencies during grading",
             "continuation": [],
             "children": []
           },
@@ -10154,7 +10154,7 @@
       {
         "marker": "4.",
         "indent": 0,
-        "text": "Download and install CRI-dockerd binary from GitHub releases",
+        "text": "Install the owner-provided checksummed CRI-dockerd artifact and record URL, digest, and version; if unavailable, stop with dependency unavailable (no grading-time fetch)",
         "continuation": [],
         "children": []
       },
@@ -10184,7 +10184,7 @@
       "Load the required kernel modules: `overlay` and `br_netfilter`",
       "Configure kernel networking parameters via sysctl",
       "Install Docker (required dependency for CRI-dockerd)",
-      "Download and install CRI-dockerd binary from GitHub releases",
+      "Install the owner-provided checksummed CRI-dockerd artifact and record URL, digest, and version; if unavailable, stop with dependency unavailable (no grading-time fetch)",
       "Create systemd service files for cri-docker.service and cri-docker.socket",
       "Enable and start the cri-docker services",
       "Verify the CRI-dockerd socket is listening at `/run/cri-dockerd.sock`"
@@ -10347,7 +10347,7 @@
           {
             "marker": "4.",
             "indent": 0,
-            "text": "Download and install CRI-dockerd binary from GitHub releases",
+            "text": "Install the owner-provided checksummed CRI-dockerd artifact and record URL, digest, and version; if unavailable, stop with dependency unavailable (no grading-time fetch)",
             "continuation": [],
             "children": []
           },
@@ -10663,7 +10663,7 @@
       {
         "marker": "6.",
         "indent": 0,
-        "text": "Verify the Ingress resource was created and has an address assigned",
+        "text": "If the named IngressClass/controller is absent, stop with dependency unavailable; verify the Ingress rules and ready Service endpoints. Treat address/path requests as optional evidence unless the fixture guarantees them",
         "continuation": [],
         "children": []
       },
@@ -10686,7 +10686,7 @@
       "  `/` traffic to `web-service:80`",
       "  `/api` traffic to `api-service:8080`",
       "  Default backend (no matching path) should point to `web-service`",
-      "Verify the Ingress resource was created and has an address assigned",
+      "If the named IngressClass/controller is absent, stop with dependency unavailable; verify the Ingress rules and ready Service endpoints. Treat address/path requests as optional evidence unless the fixture guarantees them",
       "Test path-based routing by describing the Ingress (check rules)"
     ],
     "hints": [
@@ -10939,7 +10939,7 @@
           {
             "marker": "6.",
             "indent": 0,
-            "text": "Verify the Ingress resource was created and has an address assigned",
+            "text": "If the named IngressClass/controller is absent, stop with dependency unavailable; verify the Ingress rules and ready Service endpoints. Treat address/path requests as optional evidence unless the fixture guarantees them",
             "continuation": [],
             "children": []
           },
@@ -11781,7 +11781,7 @@
       {
         "marker": "3.",
         "indent": 0,
-        "text": "Create a CronJob named `hourly-backup` that runs `backup-script.sh` every hour. Use the same busybox image. Let it keep 3 successful job histories (successfulJobsHistoryLimit=3).",
+        "text": "Create CronJob `hourly-backup` in `exercise-21` using `busybox:1.37`, command `sh -c 'echo backup-complete'`, schedule `*/5 * * * *`, and successfulJobsHistoryLimit=3; this self-contained command is the backup fixture",
         "continuation": [],
         "children": []
       },
@@ -11810,7 +11810,7 @@
     "taskText": [
       "Create a Job named `cleanup-job` that runs the image `busybox:1.37` with command `echo \"Cleanup complete\"`. Set it to run 3 times (completions=3) serially (parallelism=1).",
       "Verify the Job runs to completion (status should show 3/3). Check the pod logs.",
-      "Create a CronJob named `hourly-backup` that runs `backup-script.sh` every hour. Use the same busybox image. Let it keep 3 successful job histories (successfulJobsHistoryLimit=3).",
+      "Create CronJob `hourly-backup` in `exercise-21` using `busybox:1.37`, command `sh -c 'echo backup-complete'`, schedule `*/5 * * * *`, and successfulJobsHistoryLimit=3; this self-contained command is the backup fixture",
       "List CronJobs and check the next scheduled time.",
       "Manually trigger the CronJob once (create a Job from it).",
       "Verify the manual Job ran and logged output."
@@ -12011,7 +12011,7 @@
           {
             "marker": "3.",
             "indent": 0,
-            "text": "Create a CronJob named `hourly-backup` that runs `backup-script.sh` every hour. Use the same busybox image. Let it keep 3 successful job histories (successfulJobsHistoryLimit=3).",
+            "text": "Create CronJob `hourly-backup` in `exercise-21` using `busybox:1.37`, command `sh -c 'echo backup-complete'`, schedule `*/5 * * * *`, and successfulJobsHistoryLimit=3; this self-contained command is the backup fixture",
             "continuation": [],
             "children": []
           },
@@ -12424,7 +12424,7 @@
       {
         "marker": "6.",
         "indent": 0,
-        "text": "If possible, drain a node to trigger preemption and observe which pod gets evicted.",
+        "text": "Optional only: on an owner-provided oversubscribed disposable fixture, observe preemption; otherwise record dependency unavailable. Do not drain a node as a required step",
         "continuation": [],
         "children": []
       }
@@ -12435,7 +12435,7 @@
       "Create a Pod named `critical-app` using `nginx:1.28` and assign it to the `high-priority` class.",
       "Create a Pod named `background-job` using `busybox:1.37` to run `sleep 3600` and assign it to the `low-priority` class.",
       "Verify both pods are running. Check their priority values with `kubectl get pod -o json` and filter for `priority` and `priorityClassName`.",
-      "If possible, drain a node to trigger preemption and observe which pod gets evicted."
+      "Optional only: on an owner-provided oversubscribed disposable fixture, observe preemption; otherwise record dependency unavailable. Do not drain a node as a required step"
     ],
     "hints": [
       {
@@ -12661,7 +12661,7 @@
           {
             "marker": "6.",
             "indent": 0,
-            "text": "If possible, drain a node to trigger preemption and observe which pod gets evicted.",
+            "text": "Optional only: on an owner-provided oversubscribed disposable fixture, observe preemption; otherwise record dependency unavailable. Do not drain a node as a required step",
             "continuation": [],
             "children": []
           }
@@ -14820,7 +14820,7 @@
           {
             "marker": "-",
             "indent": 3,
-            "text": "Download from GitHub releases",
+            "text": "Use the owner-provided checksummed artifact and record provenance (URL, digest, version); do not fetch during grading",
             "continuation": [],
             "children": []
           },
@@ -14902,7 +14902,7 @@
     "taskText": [
       "SSH into a worker node",
       "Install cri-dockerd using the `.deb` package:",
-      "  Download from GitHub releases",
+      "  Use the owner-provided checksummed artifact and record provenance (URL, digest, version); do not fetch during grading",
       "  Install the package",
       "Configure system for cri-dockerd:",
       "  Enable IP forwarding using `sysctl`",
@@ -15044,7 +15044,7 @@
               {
                 "marker": "-",
                 "indent": 3,
-                "text": "Download from GitHub releases",
+                "text": "Use the owner-provided checksummed artifact and record provenance (URL, digest, version); do not fetch during grading",
                 "continuation": [],
                 "children": []
               },
@@ -15382,7 +15382,7 @@
           {
             "marker": "-",
             "indent": 3,
-            "text": "Apply operator manifest",
+            "text": "Use the owner-provided checksummed Tigera manifests and record their digest; require a disposable multi-node kubeadm cluster with CRDs and CNI-replacement authority. If any artifact, CRD, or prerequisite is absent, stop with dependency unavailable (never fetch during grading)",
             "continuation": [],
             "children": []
           },
@@ -15440,14 +15440,14 @@
           {
             "marker": "-",
             "indent": 3,
-            "text": "Nodes can ping each other",
+            "text": "Verify operator and Calico readiness, then test controlled cross-node pod connectivity and NetworkPolicy deny/allow in a disposable namespace",
             "continuation": [],
             "children": []
           },
           {
             "marker": "-",
             "indent": 3,
-            "text": "Pods on different nodes can communicate",
+            "text": "From named disposable pods `net-a` and `net-b`, verify controlled cross-node connectivity only after both are Ready; record dependency unavailable if a second node is absent",
             "continuation": [],
             "children": []
           }
@@ -15464,7 +15464,7 @@
     "taskText": [
       "Verify cluster CIDR from kube-controller-manager",
       "Install Tigera Operator:",
-      "  Apply operator manifest",
+      "  Use the owner-provided checksummed Tigera manifests and record their digest; require a disposable multi-node kubeadm cluster with CRDs and CNI-replacement authority. If any artifact, CRD, or prerequisite is absent, stop with dependency unavailable (never fetch during grading)",
       "  Wait for operator deployment",
       "Create custom resource for Calico configuration:",
       "  Set cluster CIDR matching kube-controller-manager",
@@ -15472,8 +15472,8 @@
       "Apply Calico installation manifest",
       "Wait for calico-system pods to be Ready",
       "Verify node networking is operational:",
-      "  Nodes can ping each other",
-      "  Pods on different nodes can communicate",
+      "  Verify operator and Calico readiness, then test controlled cross-node pod connectivity and NetworkPolicy deny/allow in a disposable namespace",
+      "  From named disposable pods `net-a` and `net-b`, verify controlled cross-node connectivity only after both are Ready; record dependency unavailable if a second node is absent",
       "Test NetworkPolicy blocking works"
     ],
     "hints": [
@@ -15505,7 +15505,7 @@
       "blocks": [
         {
           "lang": "bash",
-          "content": "# 1. Get cluster CIDR\nk describe cm kubeadm-config -n kube-system | grep -i cidr\n# Output: pod-network-cidr=10.244.0.0/16\n\n# 2. Download Tigera operator\ncurl https://raw.githubusercontent.com/projectcalico/calico/v3.28.0/manifests/tigera-operator.yaml -o tigera-operator.yaml\n\n# 3. Install operator\nk apply -f tigera-operator.yaml\n\n# 4. Wait for operator to be ready\nk wait --for=condition=available --timeout=300s deployment/tigera-operator -n tigera-operator\n\n# 5. Create Calico Installation resource with correct CIDR\ncat <<EOF | k apply -f -\napiVersion: operator.tigera.io/v1\nkind: Installation\nmetadata:\n  name: default\nspec:\n  calicoNetwork:\n    ipPools:\n    - blockSize: 26\n      cidr: 10.244.0.0/16  # Must match your cluster CIDR\n      encapsulation: VXLANCrossSubnet\n      natOutgoing: Enabled\n      nodeSelector: all()\n  variant: Calico\npointerSize: Felix\nEOF\n\n# 6. User custom resource (if needed)\n# Usually not needed unless Tigera docs specify\n\n# 7. Wait for Calico to be ready\nk wait --for=condition=available --timeout=300s deployment -n calico-system -l k8s-app=calico-node\n\n# 8. Check installation\nk get pods -n calico-system\n# Should show calico-node, calico-kube-controllers, calico-typha\n\n# 9. Test networking\nk run test1 --image=busybox:1.36 -- sleep 3600\nk run test2 --image=busybox:1.36 -- sleep 3600\n\n# Get IPs\nPOD1=$(k get pod test1 -o jsonpath='{.status.podIP}')\nPOD2=$(k get pod test2 -o jsonpath='{.status.podIP}')\n\n# Test connectivity\nk exec deploy/test1 -- ping -c 1 $POD2\n# Should succeed",
+          "content": "# 1. Get cluster CIDR\nk describe cm kubeadm-config -n kube-system | grep -i cidr\n# Output: pod-network-cidr=10.244.0.0/16\n\n# 2. Download Tigera operator\ncp /fixtures/tigera/v3.28.0/tigera-operator.yaml tigera-operator.yaml\n# Verify the owner-provided SHA-256 manifest digest before applying; never fetch during grading\n\n# 3. Install operator\nk apply -f tigera-operator.yaml\n\n# 4. Wait for operator to be ready\nk wait --for=condition=available --timeout=300s deployment/tigera-operator -n tigera-operator\n\n# 5. Create Calico Installation resource with correct CIDR\ncat <<EOF | k apply -f -\napiVersion: operator.tigera.io/v1\nkind: Installation\nmetadata:\n  name: default\nspec:\n  calicoNetwork:\n    ipPools:\n    - blockSize: 26\n      cidr: 10.244.0.0/16  # Must match your cluster CIDR\n      encapsulation: VXLANCrossSubnet\n      natOutgoing: Enabled\n      nodeSelector: all()\n  variant: Calico\npointerSize: Felix\nEOF\n\n# 6. User custom resource (if needed)\n# Usually not needed unless Tigera docs specify\n\n# 7. Wait for Calico to be ready\nk wait --for=condition=available --timeout=300s deployment -n calico-system -l k8s-app=calico-node\n\n# 8. Check installation\nk get pods -n calico-system\n# Should show calico-node, calico-kube-controllers, calico-typha\n\n# 9. Test networking\nk run test1 --image=busybox:1.36 -- sleep 3600\nk run test2 --image=busybox:1.36 -- sleep 3600\n\n# Get IPs\nPOD1=$(k get pod test1 -o jsonpath='{.status.podIP}')\nPOD2=$(k get pod test2 -o jsonpath='{.status.podIP}')\n\n# Test connectivity\nk exec deploy/test1 -- ping -c 1 $POD2\n# Should succeed",
           "role": "solution",
           "section": "Solution"
         }
@@ -15537,7 +15537,7 @@
     "verifyBlocks": [
       {
         "lang": "bash",
-        "content": "# Operator is running\nk get deployment -n tigera-operator\n\n# Calico system pods are Ready\nk get pods -n calico-system\n\n# Nodes have calico agents\nk get pods -n calico-system -l k8s-app=calico-node\n\n# Test pod networking (create pods on different nodes)\nk run pod1 --image=busybox:1.36 --rm -it -- sleep 3600\nk run pod2 --image=busybox:1.36 --rm -it -- sleep 3600\n# From pod1: ping pod2 IP (should succeed)\n\n# NetworkPolicy works\nk apply -f <networkpolicy>",
+        "content": "# Operator is running\nk get deployment -n tigera-operator\n\n# Calico system pods are Ready\nk get pods -n calico-system\n\n# Nodes have calico agents\nk get pods -n calico-system -l k8s-app=calico-node\n\n# Test pod networking (create pods on different nodes)\nk run pod1 --image=busybox:1.36 --rm -it -- sleep 3600\nk run pod2 --image=busybox:1.36 --rm -it -- sleep 3600\n# From pod1: ping pod2 IP (should succeed)\n\n# NetworkPolicy works\nk apply -f networkpolicy-deny.yaml\n# The owner-provided disposable fixture must define NetworkPolicy `deny-cross-node` in namespace `exercise-27`; do not fetch it during grading",
         "role": "verify",
         "section": "Verify"
       }
@@ -15649,7 +15649,7 @@
               {
                 "marker": "-",
                 "indent": 3,
-                "text": "Apply operator manifest",
+                "text": "Use the owner-provided checksummed Tigera manifests and record their digest; require a disposable multi-node kubeadm cluster with CRDs and CNI-replacement authority. If any artifact, CRD, or prerequisite is absent, stop with dependency unavailable (never fetch during grading)",
                 "continuation": [],
                 "children": []
               },
@@ -15707,14 +15707,14 @@
               {
                 "marker": "-",
                 "indent": 3,
-                "text": "Nodes can ping each other",
+                "text": "Verify operator and Calico readiness, then test controlled cross-node pod connectivity and NetworkPolicy deny/allow in a disposable namespace",
                 "continuation": [],
                 "children": []
               },
               {
                 "marker": "-",
                 "indent": 3,
-                "text": "Pods on different nodes can communicate",
+                "text": "From named disposable pods `net-a` and `net-b`, verify controlled cross-node connectivity only after both are Ready; record dependency unavailable if a second node is absent",
                 "continuation": [],
                 "children": []
               }
@@ -15855,7 +15855,7 @@
       {
         "kind": "fence",
         "lang": "bash",
-        "content": "# Operator is running\nk get deployment -n tigera-operator\n\n# Calico system pods are Ready\nk get pods -n calico-system\n\n# Nodes have calico agents\nk get pods -n calico-system -l k8s-app=calico-node\n\n# Test pod networking (create pods on different nodes)\nk run pod1 --image=busybox:1.36 --rm -it -- sleep 3600\nk run pod2 --image=busybox:1.36 --rm -it -- sleep 3600\n# From pod1: ping pod2 IP (should succeed)\n\n# NetworkPolicy works\nk apply -f <networkpolicy>",
+        "content": "# Operator is running\nk get deployment -n tigera-operator\n\n# Calico system pods are Ready\nk get pods -n calico-system\n\n# Nodes have calico agents\nk get pods -n calico-system -l k8s-app=calico-node\n\n# Test pod networking (create pods on different nodes)\nk run pod1 --image=busybox:1.36 --rm -it -- sleep 3600\nk run pod2 --image=busybox:1.36 --rm -it -- sleep 3600\n# From pod1: ping pod2 IP (should succeed)\n\n# NetworkPolicy works\nk apply -f networkpolicy-deny.yaml\n# The owner-provided disposable fixture must define NetworkPolicy `deny-cross-node` in namespace `exercise-27`; do not fetch it during grading",
         "line": 57
       },
       {
@@ -15877,7 +15877,7 @@
           {
             "kind": "fence",
             "lang": "bash",
-            "content": "# 1. Get cluster CIDR\nk describe cm kubeadm-config -n kube-system | grep -i cidr\n# Output: pod-network-cidr=10.244.0.0/16\n\n# 2. Download Tigera operator\ncurl https://raw.githubusercontent.com/projectcalico/calico/v3.28.0/manifests/tigera-operator.yaml -o tigera-operator.yaml\n\n# 3. Install operator\nk apply -f tigera-operator.yaml\n\n# 4. Wait for operator to be ready\nk wait --for=condition=available --timeout=300s deployment/tigera-operator -n tigera-operator\n\n# 5. Create Calico Installation resource with correct CIDR\ncat <<EOF | k apply -f -\napiVersion: operator.tigera.io/v1\nkind: Installation\nmetadata:\n  name: default\nspec:\n  calicoNetwork:\n    ipPools:\n    - blockSize: 26\n      cidr: 10.244.0.0/16  # Must match your cluster CIDR\n      encapsulation: VXLANCrossSubnet\n      natOutgoing: Enabled\n      nodeSelector: all()\n  variant: Calico\npointerSize: Felix\nEOF\n\n# 6. User custom resource (if needed)\n# Usually not needed unless Tigera docs specify\n\n# 7. Wait for Calico to be ready\nk wait --for=condition=available --timeout=300s deployment -n calico-system -l k8s-app=calico-node\n\n# 8. Check installation\nk get pods -n calico-system\n# Should show calico-node, calico-kube-controllers, calico-typha\n\n# 9. Test networking\nk run test1 --image=busybox:1.36 -- sleep 3600\nk run test2 --image=busybox:1.36 -- sleep 3600\n\n# Get IPs\nPOD1=$(k get pod test1 -o jsonpath='{.status.podIP}')\nPOD2=$(k get pod test2 -o jsonpath='{.status.podIP}')\n\n# Test connectivity\nk exec deploy/test1 -- ping -c 1 $POD2\n# Should succeed",
+            "content": "# 1. Get cluster CIDR\nk describe cm kubeadm-config -n kube-system | grep -i cidr\n# Output: pod-network-cidr=10.244.0.0/16\n\n# 2. Download Tigera operator\ncp /fixtures/tigera/v3.28.0/tigera-operator.yaml tigera-operator.yaml\n# Verify the owner-provided SHA-256 manifest digest before applying; never fetch during grading\n\n# 3. Install operator\nk apply -f tigera-operator.yaml\n\n# 4. Wait for operator to be ready\nk wait --for=condition=available --timeout=300s deployment/tigera-operator -n tigera-operator\n\n# 5. Create Calico Installation resource with correct CIDR\ncat <<EOF | k apply -f -\napiVersion: operator.tigera.io/v1\nkind: Installation\nmetadata:\n  name: default\nspec:\n  calicoNetwork:\n    ipPools:\n    - blockSize: 26\n      cidr: 10.244.0.0/16  # Must match your cluster CIDR\n      encapsulation: VXLANCrossSubnet\n      natOutgoing: Enabled\n      nodeSelector: all()\n  variant: Calico\npointerSize: Felix\nEOF\n\n# 6. User custom resource (if needed)\n# Usually not needed unless Tigera docs specify\n\n# 7. Wait for Calico to be ready\nk wait --for=condition=available --timeout=300s deployment -n calico-system -l k8s-app=calico-node\n\n# 8. Check installation\nk get pods -n calico-system\n# Should show calico-node, calico-kube-controllers, calico-typha\n\n# 9. Test networking\nk run test1 --image=busybox:1.36 -- sleep 3600\nk run test2 --image=busybox:1.36 -- sleep 3600\n\n# Get IPs\nPOD1=$(k get pod test1 -o jsonpath='{.status.podIP}')\nPOD2=$(k get pod test2 -o jsonpath='{.status.podIP}')\n\n# Test connectivity\nk exec deploy/test1 -- ping -c 1 $POD2\n# Should succeed",
             "line": 2
           },
           {
@@ -16874,7 +16874,7 @@
       {
         "marker": "3.",
         "indent": 0,
-        "text": "Find the error: incorrect etcd endpoint IP or port",
+        "text": "On the disposable control plane, compare the expected etcd URL from the etcd manifest with kube-apiserver `--etcd-servers`; use local manifest/log evidence and stop if the API is unavailable",
         "continuation": [],
         "children": []
       },
@@ -16888,7 +16888,7 @@
       {
         "marker": "5.",
         "indent": 0,
-        "text": "Edit `/etc/kubernetes/manifests/kube-apiserver.yaml`",
+        "text": "With a disposable snapshot/rollback available, edit only the fixture kube-apiserver manifest and preserve the expected etcd scheme/host/port",
         "continuation": [],
         "children": []
       },
@@ -16902,7 +16902,7 @@
       {
         "marker": "7.",
         "indent": 0,
-        "text": "Verify IP/port matches `/etc/kubernetes/manifests/etcd.yaml`",
+        "text": "Verify the exact endpoint matches the recorded etcd manifest, wait with bounded polling for `/readyz`, then verify `get nodes` and `get pods -A`",
         "continuation": [],
         "children": []
       },
@@ -16946,11 +16946,11 @@
     "taskText": [
       "Cluster is broken: API server won't start",
       "Check kube-apiserver pod logs",
-      "Find the error: incorrect etcd endpoint IP or port",
+      "On the disposable control plane, compare the expected etcd URL from the etcd manifest with kube-apiserver `--etcd-servers`; use local manifest/log evidence and stop if the API is unavailable",
       "SSH into control plane node",
-      "Edit `/etc/kubernetes/manifests/kube-apiserver.yaml`",
+      "With a disposable snapshot/rollback available, edit only the fixture kube-apiserver manifest and preserve the expected etcd scheme/host/port",
       "Correct the etcd endpoint in `--etcd-servers=` flag",
-      "Verify IP/port matches `/etc/kubernetes/manifests/etcd.yaml`",
+      "Verify the exact endpoint matches the recorded etcd manifest, wait with bounded polling for `/readyz`, then verify `get nodes` and `get pods -A`",
       "Save and wait for API server to restart",
       "Verify cluster is healthy:",
       "  `k get nodes` works",
@@ -17227,7 +17227,7 @@
           {
             "marker": "3.",
             "indent": 0,
-            "text": "Find the error: incorrect etcd endpoint IP or port",
+            "text": "On the disposable control plane, compare the expected etcd URL from the etcd manifest with kube-apiserver `--etcd-servers`; use local manifest/log evidence and stop if the API is unavailable",
             "continuation": [],
             "children": []
           },
@@ -17241,7 +17241,7 @@
           {
             "marker": "5.",
             "indent": 0,
-            "text": "Edit `/etc/kubernetes/manifests/kube-apiserver.yaml`",
+            "text": "With a disposable snapshot/rollback available, edit only the fixture kube-apiserver manifest and preserve the expected etcd scheme/host/port",
             "continuation": [],
             "children": []
           },
@@ -17255,7 +17255,7 @@
           {
             "marker": "7.",
             "indent": 0,
-            "text": "Verify IP/port matches `/etc/kubernetes/manifests/etcd.yaml`",
+            "text": "Verify the exact endpoint matches the recorded etcd manifest, wait with bounded polling for `/readyz`, then verify `get nodes` and `get pods -A`",
             "continuation": [],
             "children": []
           },
@@ -17537,14 +17537,14 @@
       {
         "marker": "1.",
         "indent": 0,
-        "text": "A service currently supports only TLS 1.3",
+        "text": "Use the supplied disposable fixture: namespace `exercise-30`, Deployment `tls-fixture`, Service `tls-fixture` on port 8443, ConfigMap `tls-fixture-config`, and SNI `tls-fixture.exercise-30.svc.cluster.local`; if any named object, certificate, or endpoint is absent, stop with dependency unavailable",
         "continuation": [],
         "children": []
       },
       {
         "marker": "2.",
         "indent": 0,
-        "text": "Add support for TLS 1.2 (make both available)",
+        "text": "Add TLS 1.2 while retaining TLS 1.3, restarting only the named fixture workload",
         "continuation": [],
         "children": []
       },
@@ -17573,14 +17573,14 @@
       {
         "marker": "4.",
         "indent": 0,
-        "text": "ConfigMap is mounted in Deployment as env var or config file",
+        "text": "Verify `tls-fixture-config` is mounted by Deployment `tls-fixture` as the fixture-defined environment variable or config file before editing",
         "continuation": [],
         "children": []
       },
       {
         "marker": "5.",
         "indent": 0,
-        "text": "Restart Deployment to apply changes",
+        "text": "Restart only Deployment `tls-fixture` in namespace `exercise-30`, then wait for its rollout to complete",
         "continuation": [],
         "children": []
       },
@@ -17593,14 +17593,14 @@
           {
             "marker": "-",
             "indent": 3,
-            "text": "Use `openssl s_client -connect <service> -tls1_2`",
+            "text": "Use `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_2` and require a successful exit with negotiated TLSv1.2",
             "continuation": [],
             "children": []
           },
           {
             "marker": "-",
             "indent": 3,
-            "text": "Or curl with explicit TLS 1.2",
+            "text": "Do not substitute an unspecified endpoint; curl is optional against `https://tls-fixture.exercise-30.svc.cluster.local:8443` only when the fixture supplies trusted certificate/SNI details",
             "continuation": [],
             "children": []
           }
@@ -17609,30 +17609,30 @@
       {
         "marker": "7.",
         "indent": 0,
-        "text": "Verify TLS 1.3 still works",
+        "text": "Verify the same named `tls-fixture` endpoint with `openssl s_client ... -tls1_3`; require successful exit and negotiated TLSv1.3",
         "continuation": [],
         "children": []
       }
     ],
     "taskText": [
-      "A service currently supports only TLS 1.3",
-      "Add support for TLS 1.2 (make both available)",
+      "Use the supplied disposable fixture: namespace `exercise-30`, Deployment `tls-fixture`, Service `tls-fixture` on port 8443, ConfigMap `tls-fixture-config`, and SNI `tls-fixture.exercise-30.svc.cluster.local`; if any named object, certificate, or endpoint is absent, stop with dependency unavailable",
+      "Add TLS 1.2 while retaining TLS 1.3, restarting only the named fixture workload",
       "Update configuration file or ConfigMap:",
       "  Add TLS 1.2 to supported protocols",
       "  Keep TLS 1.3 enabled",
-      "ConfigMap is mounted in Deployment as env var or config file",
-      "Restart Deployment to apply changes",
+      "Verify `tls-fixture-config` is mounted by Deployment `tls-fixture` as the fixture-defined environment variable or config file before editing",
+      "Restart only Deployment `tls-fixture` in namespace `exercise-30`, then wait for its rollout to complete",
       "Verify service accepts TLS 1.2 connections:",
-      "  Use `openssl s_client -connect <service> -tls1_2`",
-      "  Or curl with explicit TLS 1.2",
-      "Verify TLS 1.3 still works"
+      "  Use `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_2` and require a successful exit with negotiated TLSv1.2",
+      "  Do not substitute an unspecified endpoint; curl is optional against `https://tls-fixture.exercise-30.svc.cluster.local:8443` only when the fixture supplies trusted certificate/SNI details",
+      "Verify the same named `tls-fixture` endpoint with `openssl s_client ... -tls1_3`; require successful exit and negotiated TLSv1.3"
     ],
     "hints": [
       {
         "level": 1,
         "title": "Hint 1 — Getting started",
         "items": [
-          "Edit ConfigMap: `k edit cm <name>`",
+          "Edit ConfigMap: `k edit cm tls-fixture-config -n exercise-30`",
           "Find TLS setting (could be `tlsVersion`, `tls1.3Min`, etc.)",
           "After edit, restart pod: `k rollout restart deployment/<name>`"
         ],
@@ -17655,7 +17655,7 @@
       "blocks": [
         {
           "lang": "bash",
-          "content": "# 1. Find the service and ConfigMap\nk get svc --all-namespaces\nk get cm --all-namespaces\n\n# 2. Check current TLS config\nk get cm <name> -o yaml\n\n# 3. Edit ConfigMap to add TLS 1.2\nk edit cm <name>\n# Find line like: tls_min_version: \"1.3\"\n# Change to: supported_versions: [\"1.2\", \"1.3\"]\n# Or if format is different, add TLS 1.2\n\n# 4. Check if there's an env var that sets this\nk describe deployment <deployment>\n# Look for \"Environment:\" section\n\n# 5. If config is in file mount, edit ConfigMap\n# Then restart deployment\n\nk rollout restart deployment/<deployment>\n\n# 6. Wait for pod to be ready\nk rollout status deployment/<deployment>\n\n# 7. Portforward to test (if service is internal)\nk port-forward svc/<service> <local-port>:<remote-port> &\n\n# 8. Test TLS 1.2 connection\necho | openssl s_client -connect localhost:<port> -tls1_2 2>/dev/null | grep \"Protocol\"\n# Should show: Protocol  : TLSv1.2\n\n# 9. Test TLS 1.3 still works\necho | openssl s_client -connect localhost:<port> -tls1_3 2>/dev/null | grep \"Protocol\"\n# Should show: Protocol  : TLSv1.3\n\n# 10. Or use curl\ncurl -k --tlsv1.2 https://localhost:<port>\ncurl -k --tlsv1.3 https://localhost:<port>",
+          "content": "# 1. Find the service and ConfigMap\nk get svc --all-namespaces\nk get cm --all-namespaces\n\n# 2. Check current TLS config\nk get cm tls-fixture-config -n exercise-30 -o yaml\n\n# 3. Edit ConfigMap to add TLS 1.2\nk edit cm tls-fixture-config -n exercise-30\n# Find line like: tls_min_version: \"1.3\"\n# Change to: supported_versions: [\"1.2\", \"1.3\"]\n# Or if format is different, add TLS 1.2\n\n# 4. Check if there's an env var that sets this\nk describe deployment tls-fixture -n exercise-30\n# Look for \"Environment:\" section\n\n# 5. If config is in file mount, edit ConfigMap\n# Then restart deployment\n\nk rollout restart deployment/tls-fixture -n exercise-30\n\n# 6. Wait for pod to be ready\nk rollout status deployment/<deployment>\n\n# 7. Portforward to test (if service is internal)\nk port-forward -n exercise-30 svc/tls-fixture 8443:8443 &\n\n# 8. Test TLS 1.2 connection\necho | openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -tls1_2 2>/dev/null | grep \"Protocol\"\n# Should show: Protocol  : TLSv1.2\n\n# 9. Test TLS 1.3 still works\necho | openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -tls1_3 2>/dev/null | grep \"Protocol\"\n# Should show: Protocol  : TLSv1.3\n\n# 10. Or use curl\ncurl -k --tlsv1.2 https://tls-fixture.exercise-30.svc.cluster.local:8443\ncurl -k --tlsv1.3 https://tls-fixture.exercise-30.svc.cluster.local:8443",
           "role": "solution",
           "section": "Solution"
         }
@@ -17729,7 +17729,7 @@
     "verifyBlocks": [
       {
         "lang": "bash",
-        "content": "# ConfigMap has both TLS 1.2 and 1.3\nk get cm <name> -o yaml | grep -i tls\n\n# Deployment is running after restart\nk get deployment <name>\n\n# Service endpoint is responding\nk get svc <name> -o wide\n\n# Test TLS 1.2\necho | openssl s_client -connect <ip>:<port> -tls1_2 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.2\n\n# Test TLS 1.3\necho | openssl s_client -connect <ip>:<port> -tls1_3 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.3",
+        "content": "# ConfigMap has both TLS 1.2 and 1.3\nk get cm tls-fixture-config -n exercise-30 -o yaml | grep -i tls\n\n# Deployment is running after restart\nk get deployment <name>\n\n# Service endpoint is responding\nk get svc <name> -o wide\n\n# Test TLS 1.2\necho | openssl s_client -connect <ip>:<port> -tls1_2 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.2\n\n# Test TLS 1.3\necho | openssl s_client -connect <ip>:<port> -tls1_3 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.3",
         "role": "verify",
         "section": "Verify"
       }
@@ -17867,14 +17867,14 @@
           {
             "marker": "1.",
             "indent": 0,
-            "text": "A service currently supports only TLS 1.3",
+            "text": "Use the supplied disposable fixture: namespace `exercise-30`, Deployment `tls-fixture`, Service `tls-fixture` on port 8443, ConfigMap `tls-fixture-config`, and SNI `tls-fixture.exercise-30.svc.cluster.local`; if any named object, certificate, or endpoint is absent, stop with dependency unavailable",
             "continuation": [],
             "children": []
           },
           {
             "marker": "2.",
             "indent": 0,
-            "text": "Add support for TLS 1.2 (make both available)",
+            "text": "Add TLS 1.2 while retaining TLS 1.3, restarting only the named fixture workload",
             "continuation": [],
             "children": []
           },
@@ -17903,14 +17903,14 @@
           {
             "marker": "4.",
             "indent": 0,
-            "text": "ConfigMap is mounted in Deployment as env var or config file",
+            "text": "Verify `tls-fixture-config` is mounted by Deployment `tls-fixture` as the fixture-defined environment variable or config file before editing",
             "continuation": [],
             "children": []
           },
           {
             "marker": "5.",
             "indent": 0,
-            "text": "Restart Deployment to apply changes",
+            "text": "Restart only Deployment `tls-fixture` in namespace `exercise-30`, then wait for its rollout to complete",
             "continuation": [],
             "children": []
           },
@@ -17923,14 +17923,14 @@
               {
                 "marker": "-",
                 "indent": 3,
-                "text": "Use `openssl s_client -connect <service> -tls1_2`",
+                "text": "Use `openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -servername tls-fixture.exercise-30.svc.cluster.local -tls1_2` and require a successful exit with negotiated TLSv1.2",
                 "continuation": [],
                 "children": []
               },
               {
                 "marker": "-",
                 "indent": 3,
-                "text": "Or curl with explicit TLS 1.2",
+                "text": "Do not substitute an unspecified endpoint; curl is optional against `https://tls-fixture.exercise-30.svc.cluster.local:8443` only when the fixture supplies trusted certificate/SNI details",
                 "continuation": [],
                 "children": []
               }
@@ -17939,7 +17939,7 @@
           {
             "marker": "7.",
             "indent": 0,
-            "text": "Verify TLS 1.3 still works",
+            "text": "Verify the same named `tls-fixture` endpoint with `openssl s_client ... -tls1_3`; require successful exit and negotiated TLSv1.3",
             "continuation": [],
             "children": []
           }
@@ -18011,7 +18011,7 @@
               {
                 "marker": "-",
                 "indent": 0,
-                "text": "Edit ConfigMap: `k edit cm <name>`",
+                "text": "Edit ConfigMap: `k edit cm tls-fixture-config -n exercise-30`",
                 "continuation": [],
                 "children": []
               },
@@ -18103,7 +18103,7 @@
             "indent": 2,
             "text": "Secret: if using cert files",
             "continuation": [
-              "Always first: `k describe deployment <name>` to see where config comes from. Then `k get cm <name> -o yaml` or `k edit cm <name>` to modify it."
+              "Always first: `k describe deployment <name>` to see where config comes from. Then `k get cm tls-fixture-config -n exercise-30 -o yaml` or `k edit cm tls-fixture-config -n exercise-30` to modify it."
             ],
             "children": []
           }
@@ -18176,7 +18176,7 @@
       {
         "kind": "fence",
         "lang": "bash",
-        "content": "# ConfigMap has both TLS 1.2 and 1.3\nk get cm <name> -o yaml | grep -i tls\n\n# Deployment is running after restart\nk get deployment <name>\n\n# Service endpoint is responding\nk get svc <name> -o wide\n\n# Test TLS 1.2\necho | openssl s_client -connect <ip>:<port> -tls1_2 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.2\n\n# Test TLS 1.3\necho | openssl s_client -connect <ip>:<port> -tls1_3 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.3",
+        "content": "# ConfigMap has both TLS 1.2 and 1.3\nk get cm tls-fixture-config -n exercise-30 -o yaml | grep -i tls\n\n# Deployment is running after restart\nk get deployment <name>\n\n# Service endpoint is responding\nk get svc <name> -o wide\n\n# Test TLS 1.2\necho | openssl s_client -connect <ip>:<port> -tls1_2 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.2\n\n# Test TLS 1.3\necho | openssl s_client -connect <ip>:<port> -tls1_3 2>/dev/null | grep Protocol\n# Output: Protocol  : TLSv1.3",
         "line": 85
       },
       {
@@ -18198,7 +18198,7 @@
           {
             "kind": "fence",
             "lang": "bash",
-            "content": "# 1. Find the service and ConfigMap\nk get svc --all-namespaces\nk get cm --all-namespaces\n\n# 2. Check current TLS config\nk get cm <name> -o yaml\n\n# 3. Edit ConfigMap to add TLS 1.2\nk edit cm <name>\n# Find line like: tls_min_version: \"1.3\"\n# Change to: supported_versions: [\"1.2\", \"1.3\"]\n# Or if format is different, add TLS 1.2\n\n# 4. Check if there's an env var that sets this\nk describe deployment <deployment>\n# Look for \"Environment:\" section\n\n# 5. If config is in file mount, edit ConfigMap\n# Then restart deployment\n\nk rollout restart deployment/<deployment>\n\n# 6. Wait for pod to be ready\nk rollout status deployment/<deployment>\n\n# 7. Portforward to test (if service is internal)\nk port-forward svc/<service> <local-port>:<remote-port> &\n\n# 8. Test TLS 1.2 connection\necho | openssl s_client -connect localhost:<port> -tls1_2 2>/dev/null | grep \"Protocol\"\n# Should show: Protocol  : TLSv1.2\n\n# 9. Test TLS 1.3 still works\necho | openssl s_client -connect localhost:<port> -tls1_3 2>/dev/null | grep \"Protocol\"\n# Should show: Protocol  : TLSv1.3\n\n# 10. Or use curl\ncurl -k --tlsv1.2 https://localhost:<port>\ncurl -k --tlsv1.3 https://localhost:<port>",
+            "content": "# 1. Find the service and ConfigMap\nk get svc --all-namespaces\nk get cm --all-namespaces\n\n# 2. Check current TLS config\nk get cm tls-fixture-config -n exercise-30 -o yaml\n\n# 3. Edit ConfigMap to add TLS 1.2\nk edit cm tls-fixture-config -n exercise-30\n# Find line like: tls_min_version: \"1.3\"\n# Change to: supported_versions: [\"1.2\", \"1.3\"]\n# Or if format is different, add TLS 1.2\n\n# 4. Check if there's an env var that sets this\nk describe deployment tls-fixture -n exercise-30\n# Look for \"Environment:\" section\n\n# 5. If config is in file mount, edit ConfigMap\n# Then restart deployment\n\nk rollout restart deployment/tls-fixture -n exercise-30\n\n# 6. Wait for pod to be ready\nk rollout status deployment/<deployment>\n\n# 7. Portforward to test (if service is internal)\nk port-forward -n exercise-30 svc/tls-fixture 8443:8443 &\n\n# 8. Test TLS 1.2 connection\necho | openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -tls1_2 2>/dev/null | grep \"Protocol\"\n# Should show: Protocol  : TLSv1.2\n\n# 9. Test TLS 1.3 still works\necho | openssl s_client -connect tls-fixture.exercise-30.svc.cluster.local:8443 -tls1_3 2>/dev/null | grep \"Protocol\"\n# Should show: Protocol  : TLSv1.3\n\n# 10. Or use curl\ncurl -k --tlsv1.2 https://tls-fixture.exercise-30.svc.cluster.local:8443\ncurl -k --tlsv1.3 https://tls-fixture.exercise-30.svc.cluster.local:8443",
             "line": 2
           }
         ],
@@ -18295,7 +18295,7 @@
           {
             "marker": "-",
             "indent": 3,
-            "text": "Apply Argo CD manifests (WITHOUT CRDs if specified)",
+            "text": "Require a preloaded, checksummed Argo CD bundle and CRDs in the disposable cluster; record bundle version/digest. If CRDs are preinstalled, verify ownership and do not apply or delete them; never fetch during grading",
             "continuation": [],
             "children": []
           }
@@ -18317,7 +18317,7 @@
           {
             "marker": "-",
             "indent": 3,
-            "text": "Point to a Git repository",
+            "text": "Point to the learner-supplied local repository `/fixtures/argocd-example` and record its full 40-hex commit; stop with dependency unavailable if the path, commit, or `guestbook/` manifests are absent",
             "continuation": [],
             "children": []
           },
@@ -18331,7 +18331,7 @@
           {
             "marker": "-",
             "indent": 3,
-            "text": "Do NOT install CRDs — let Argo CD install them",
+            "text": "Use learner-supplied local Git fixture `/fixtures/argocd-example` at a full 40-hex immutable commit, containing `guestbook/` manifests and no external bases; target namespace `exercise-31`, and delete only that namespace and learner-created Application",
             "continuation": [],
             "children": []
           }
@@ -18376,12 +18376,12 @@
     "taskText": [
       "Install Argo CD in cluster:",
       "  Create `argocd` namespace",
-      "  Apply Argo CD manifests (WITHOUT CRDs if specified)",
+      "  Require a preloaded, checksummed Argo CD bundle and CRDs in the disposable cluster; record bundle version/digest. If CRDs are preinstalled, verify ownership and do not apply or delete them; never fetch during grading",
       "Generate Kubernetes manifest template:",
       "  Define an Application resource",
-      "  Point to a Git repository",
+      "  Point to the learner-supplied local repository `/fixtures/argocd-example` and record its full 40-hex commit; stop with dependency unavailable if the path, commit, or `guestbook/` manifests are absent",
       "  Specify deployment target namespace",
-      "  Do NOT install CRDs — let Argo CD install them",
+      "  Use learner-supplied local Git fixture `/fixtures/argocd-example` at a full 40-hex immutable commit, containing `guestbook/` manifests and no external bases; target namespace `exercise-31`, and delete only that namespace and learner-created Application",
       "Save generated Application manifest to file",
       "Verify Argo CD server is Running",
       "Apply the Application manifest",
@@ -18419,7 +18419,7 @@
       "blocks": [
         {
           "lang": "bash",
-          "content": "# 1. Create Argo CD namespace\nk create namespace argocd\n\n# 2. Install Argo CD (check https://argo-cd.readthedocs.io/en/stable/getting_started/)\n# Use specific version, e.g., v2.10.3\nk apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/v2.10.3/manifests/install.yaml\n\n# Note: Don't apply -f manifests/crds.yaml separately\n\n# 3. Wait for Argo CD to be ready\nk wait --for=condition=available --timeout=300s deployment/argocd-server -n argocd\n\n# 4. Create an Application manifest (GitOps)\ncat <<EOF > application.yaml\napiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: my-app\n  namespace: argocd\nspec:\n  project: default\n  source:\n    repoURL: https://github.com/argoproj/argocd-example-apps.git\n    targetRevision: HEAD\n    path: guestbook\n  destination:\n    server: https://kubernetes.default.svc\n    namespace: default\n  syncPolicy:\n    automated:\n      prune: true\n      selfHeal: true\n    syncOptions:\n      - CreateNamespace=true\nEOF\n\n# 5. Apply the Application\nk apply -f application.yaml\n\n# 6. Watch sync status\nk get application -n argocd -w\n\n# 7. Check deployment status\nk get pod -n default\n\n# 8. Verify resources created by Argo CD\nk get all -n default\n\n# 9. Access Argo CD UI (optional)\nk port-forward -n argocd svc/argocd-server 8080:443\n# Navigate to https://localhost:8080\n# Default password: admin / (stored in secret)\n# Get password: k get secret argocd-initial-admin-secret -n argocd -o jsonpath='{.data.password}' | base64 -d\n\n# 10. View application sync status\nk get application my-app -n argocd -o jsonpath='{.status.sync.status}'\n# Output: Synced",
+          "content": "# 1. Create Argo CD namespace\nk create namespace argocd\n\n# 2. Install Argo CD (check https://argo-cd.readthedocs.io/en/stable/getting_started/)\n# Use specific version, e.g., v2.10.3\nk apply -n argocd -f /fixtures/argocd/v2.10.3/manifests/install.yaml\n# Verify the preloaded bundle checksum before applying; never fetch during grading\n\n# Note: Don't apply -f manifests/crds.yaml separately\n\n# 3. Wait for Argo CD to be ready\nk wait --for=condition=available --timeout=300s deployment/argocd-server -n argocd\n\n# 4. Create an Application manifest (GitOps)\ncat <<EOF > application.yaml\napiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: my-app\n  namespace: argocd\nspec:\n  project: default\n  source:\n    repoURL: /fixtures/argocd-example\n    targetRevision: <full-40-hex-immutable-commit>\n    path: guestbook\n  destination:\n    server: https://kubernetes.default.svc\n    namespace: default\n  syncPolicy:\n    automated:\n      prune: true\n      selfHeal: true\n    syncOptions:\n      - CreateNamespace=true\nEOF\n\n# 5. Apply the Application\nk apply -f application.yaml\n\n# 6. Watch sync status\nk get application -n argocd -w\n\n# 7. Check deployment status\nk get pod -n default\n\n# 8. Verify resources created by Argo CD\nk get all -n default\n\n# 9. Access Argo CD UI (optional)\nk port-forward -n argocd svc/argocd-server 8080:443\n# Navigate to https://localhost:8080\n# Default password: admin / (stored in secret)\n# Get password: k get secret argocd-initial-admin-secret -n argocd -o jsonpath='{.data.password}' | base64 -d\n\n# 10. View application sync status\nk get application my-app -n argocd -o jsonpath='{.status.sync.status}'\n# Output: Synced",
           "role": "solution",
           "section": "Solution"
         }
@@ -18517,7 +18517,7 @@
               {
                 "marker": "-",
                 "indent": 3,
-                "text": "Apply Argo CD manifests (WITHOUT CRDs if specified)",
+                "text": "Require a preloaded, checksummed Argo CD bundle and CRDs in the disposable cluster; record bundle version/digest. If CRDs are preinstalled, verify ownership and do not apply or delete them; never fetch during grading",
                 "continuation": [],
                 "children": []
               }
@@ -18539,7 +18539,7 @@
               {
                 "marker": "-",
                 "indent": 3,
-                "text": "Point to a Git repository",
+                "text": "Point to the learner-supplied local repository `/fixtures/argocd-example` and record its full 40-hex commit; stop with dependency unavailable if the path, commit, or `guestbook/` manifests are absent",
                 "continuation": [],
                 "children": []
               },
@@ -18553,7 +18553,7 @@
               {
                 "marker": "-",
                 "indent": 3,
-                "text": "Do NOT install CRDs — let Argo CD install them",
+                "text": "Use learner-supplied local Git fixture `/fixtures/argocd-example` at a full 40-hex immutable commit, containing `guestbook/` manifests and no external bases; target namespace `exercise-31`, and delete only that namespace and learner-created Application",
                 "continuation": [],
                 "children": []
               }
@@ -18744,7 +18744,7 @@
           {
             "kind": "fence",
             "lang": "bash",
-            "content": "# 1. Create Argo CD namespace\nk create namespace argocd\n\n# 2. Install Argo CD (check https://argo-cd.readthedocs.io/en/stable/getting_started/)\n# Use specific version, e.g., v2.10.3\nk apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/v2.10.3/manifests/install.yaml\n\n# Note: Don't apply -f manifests/crds.yaml separately\n\n# 3. Wait for Argo CD to be ready\nk wait --for=condition=available --timeout=300s deployment/argocd-server -n argocd\n\n# 4. Create an Application manifest (GitOps)\ncat <<EOF > application.yaml\napiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: my-app\n  namespace: argocd\nspec:\n  project: default\n  source:\n    repoURL: https://github.com/argoproj/argocd-example-apps.git\n    targetRevision: HEAD\n    path: guestbook\n  destination:\n    server: https://kubernetes.default.svc\n    namespace: default\n  syncPolicy:\n    automated:\n      prune: true\n      selfHeal: true\n    syncOptions:\n      - CreateNamespace=true\nEOF\n\n# 5. Apply the Application\nk apply -f application.yaml\n\n# 6. Watch sync status\nk get application -n argocd -w\n\n# 7. Check deployment status\nk get pod -n default\n\n# 8. Verify resources created by Argo CD\nk get all -n default\n\n# 9. Access Argo CD UI (optional)\nk port-forward -n argocd svc/argocd-server 8080:443\n# Navigate to https://localhost:8080\n# Default password: admin / (stored in secret)\n# Get password: k get secret argocd-initial-admin-secret -n argocd -o jsonpath='{.data.password}' | base64 -d\n\n# 10. View application sync status\nk get application my-app -n argocd -o jsonpath='{.status.sync.status}'\n# Output: Synced",
+            "content": "# 1. Create Argo CD namespace\nk create namespace argocd\n\n# 2. Install Argo CD (check https://argo-cd.readthedocs.io/en/stable/getting_started/)\n# Use specific version, e.g., v2.10.3\nk apply -n argocd -f /fixtures/argocd/v2.10.3/manifests/install.yaml\n# Verify the preloaded bundle checksum before applying; never fetch during grading\n\n# Note: Don't apply -f manifests/crds.yaml separately\n\n# 3. Wait for Argo CD to be ready\nk wait --for=condition=available --timeout=300s deployment/argocd-server -n argocd\n\n# 4. Create an Application manifest (GitOps)\ncat <<EOF > application.yaml\napiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: my-app\n  namespace: argocd\nspec:\n  project: default\n  source:\n    repoURL: /fixtures/argocd-example\n    targetRevision: <full-40-hex-immutable-commit>\n    path: guestbook\n  destination:\n    server: https://kubernetes.default.svc\n    namespace: default\n  syncPolicy:\n    automated:\n      prune: true\n      selfHeal: true\n    syncOptions:\n      - CreateNamespace=true\nEOF\n\n# 5. Apply the Application\nk apply -f application.yaml\n\n# 6. Watch sync status\nk get application -n argocd -w\n\n# 7. Check deployment status\nk get pod -n default\n\n# 8. Verify resources created by Argo CD\nk get all -n default\n\n# 9. Access Argo CD UI (optional)\nk port-forward -n argocd svc/argocd-server 8080:443\n# Navigate to https://localhost:8080\n# Default password: admin / (stored in secret)\n# Get password: k get secret argocd-initial-admin-secret -n argocd -o jsonpath='{.data.password}' | base64 -d\n\n# 10. View application sync status\nk get application my-app -n argocd -o jsonpath='{.status.sync.status}'\n# Output: Synced",
             "line": 2
           },
           {
@@ -18881,7 +18881,7 @@
       {
         "marker": "4.",
         "indent": 0,
-        "text": "From `netcheck`, resolve `payments.exercise-32.svc.cluster.local` and make an HTTP request to the Service.",
+        "text": "From `netcheck`, resolve `payments.exercise-32.svc.cluster.local` and make an HTTP request; record which selector field caused the mismatch and how you would detect it",
         "continuation": [],
         "children": []
       }
@@ -18890,7 +18890,7 @@
       "Check the `payments` Service and its EndpointSlices. Find why it has no usable backends.",
       "Inspect the Service selector and the Deployment's Pod labels. Fix the Service without changing the Deployment.",
       "Confirm the EndpointSlices contain both ready Pod IPs.",
-      "From `netcheck`, resolve `payments.exercise-32.svc.cluster.local` and make an HTTP request to the Service."
+      "From `netcheck`, resolve `payments.exercise-32.svc.cluster.local` and make an HTTP request; record which selector field caused the mismatch and how you would detect it"
     ],
     "hints": [
       {
@@ -19065,7 +19065,7 @@
           {
             "marker": "4.",
             "indent": 0,
-            "text": "From `netcheck`, resolve `payments.exercise-32.svc.cluster.local` and make an HTTP request to the Service.",
+            "text": "From `netcheck`, resolve `payments.exercise-32.svc.cluster.local` and make an HTTP request; record which selector field caused the mismatch and how you would detect it",
             "continuation": [],
             "children": []
           }
@@ -19378,7 +19378,7 @@
       {
         "marker": "5.",
         "indent": 0,
-        "text": "Test the Service from inside the cluster and, if the lab network permits, through `<node-ip>:30080`.",
+        "text": "Test the Service from inside the cluster; the `<node-ip>:30080` request is optional when the lab network permits. Explain why named `targetPort` resolves to the container port",
         "continuation": [],
         "children": []
       }
@@ -19395,7 +19395,7 @@
       "  Target port: named port `web`",
       "  NodePort: `30080`",
       "Verify the rollout completes and the Service endpoints contain both ready Pod IPs.",
-      "Test the Service from inside the cluster and, if the lab network permits, through `<node-ip>:30080`."
+      "Test the Service from inside the cluster; the `<node-ip>:30080` request is optional when the lab network permits. Explain why named `targetPort` resolves to the container port"
     ],
     "hints": [
       {
@@ -19672,7 +19672,7 @@
           {
             "marker": "5.",
             "indent": 0,
-            "text": "Test the Service from inside the cluster and, if the lab network permits, through `<node-ip>:30080`.",
+            "text": "Test the Service from inside the cluster; the `<node-ip>:30080` request is optional when the lab network permits. Explain why named `targetPort` resolves to the container port",
             "continuation": [],
             "children": []
           }
@@ -19886,7 +19886,7 @@
       {
         "marker": "1.",
         "indent": 0,
-        "text": "Find the CRD named `databases.platform.example`.",
+        "text": "Find the fixture-owned CRD named `databases.platform.example`; if it is not preinstalled, create only the explicitly-owned fixture CRD",
         "continuation": [],
         "children": []
       },
@@ -19965,13 +19965,13 @@
       {
         "marker": "6.",
         "indent": 0,
-        "text": "Verify the resource through the CRD API and delete it.",
+        "text": "Verify the resource through the CRD API, record which fields are discovery versus schema, then delete only the exercise namespace and explicitly-created fixture CRD (never a pre-existing CRD)",
         "continuation": [],
         "children": []
       }
     ],
     "taskText": [
-      "Find the CRD named `databases.platform.example`.",
+      "Find the fixture-owned CRD named `databases.platform.example`; if it is not preinstalled, create only the explicitly-owned fixture CRD",
       "Confirm its group, scope, served version, resource name, and short name.",
       "Use `kubectl api-resources` to confirm the resource is visible.",
       "Use `kubectl explain` to inspect:",
@@ -19982,7 +19982,7 @@
       "  `engine: postgres`",
       "  `replicas: 2`",
       "  `storage: 10Gi`",
-      "Verify the resource through the CRD API and delete it."
+      "Verify the resource through the CRD API, record which fields are discovery versus schema, then delete only the exercise namespace and explicitly-created fixture CRD (never a pre-existing CRD)"
     ],
     "hints": [
       {
@@ -20167,7 +20167,7 @@
           {
             "marker": "1.",
             "indent": 0,
-            "text": "Find the CRD named `databases.platform.example`.",
+            "text": "Find the fixture-owned CRD named `databases.platform.example`; if it is not preinstalled, create only the explicitly-owned fixture CRD",
             "continuation": [],
             "children": []
           },
@@ -20246,7 +20246,7 @@
           {
             "marker": "6.",
             "indent": 0,
-            "text": "Verify the resource through the CRD API and delete it.",
+            "text": "Verify the resource through the CRD API, record which fields are discovery versus schema, then delete only the exercise namespace and explicitly-created fixture CRD (never a pre-existing CRD)",
             "continuation": [],
             "children": []
           }
