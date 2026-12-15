@@ -19,12 +19,13 @@ ticket_response="$(curl --fail --silent --show-error --request POST \
   --cookie "cka_session=${WSS_SESSION_COOKIE}" \
   --header "Origin: ${WSS_ORIGIN}" --header "Referer: ${WSS_REFERER}" \
   --header 'Accept: application/json' "$WSS_TICKET_URL")"
-ticket="$(jq -er '.ticket // empty' <<<"$ticket_response")" || { echo 'ticket endpoint did not return JSON with a ticket'; exit 1; }
-ticket_session="$(jq -er '.sessionId // .session // empty' <<<"$ticket_response")" || { echo 'ticket endpoint did not return its session binding'; exit 1; }
-[[ "$ticket_session" == "${WSS_SESSION_ID:-}" && -n "${WSS_SESSION_ID:-}" ]] || { echo 'WSS ticket is not bound to the expected session'; exit 1; }
+[[ "$(jq -er 'type == "object" and (keys | sort) == ["ticket"] and (.ticket | type == "string" and length > 0)' <<<"$ticket_response")" == true ]] || { echo 'ticket endpoint contract is exactly JSON {ticket}'; exit 1; }
+ticket="$(jq -er '.ticket' <<<"$ticket_response")"
 [[ "$ticket" != *$'\n'* && "$ticket" != *$'\r'* ]] || { echo 'WSS ticket contains an invalid newline'; exit 1; }
-printf '%s\n' "$ticket" | timeout 10 websocat -t \
+first_frame="$(jq -cn --arg ticket "$ticket" '{type:"ticket",ticket:$ticket}')"
+printf '%s\n' "$first_frame" | timeout 10 websocat -t \
   --header="Origin: ${WSS_ORIGIN}" --header="Referer: ${WSS_REFERER}" \
+  --header="Cookie: cka_session=${WSS_SESSION_COOKIE}" \
   "$WSS_SMOKE_URL" >/dev/null
 echo 'Authenticated WSS smoke passed with a single-use terminal ticket.'
 echo 'Post-deploy health, auth, and job gates passed.'

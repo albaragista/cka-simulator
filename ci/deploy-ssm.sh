@@ -2,10 +2,15 @@
 set -euo pipefail
 
 # These values are centrally managed pipeline policy, never caller-provided equality checks.
-readonly ALLOWED_DOCUMENT='CKA-Simulator-Deploy'
-readonly ALLOWED_TARGETS='i-0123456789abcdef0'
-readonly ALLOWED_ACCOUNT='000000000000'
-readonly ALLOWED_REGION='us-east-1'
+: "${ALLOWED_SSM_DOCUMENT:?ALLOWED_SSM_DOCUMENT policy is required}"
+: "${ALLOWED_SSM_TARGETS:?ALLOWED_SSM_TARGETS policy is required}"
+: "${ALLOWED_AWS_ACCOUNT_ID:?ALLOWED_AWS_ACCOUNT_ID policy is required}"
+: "${ALLOWED_AWS_REGION:?ALLOWED_AWS_REGION policy is required}"
+: "${ARTIFACT_PROVENANCE_FILE:?ARTIFACT_PROVENANCE_FILE is required}"
+readonly ALLOWED_DOCUMENT="$ALLOWED_SSM_DOCUMENT"
+readonly ALLOWED_TARGETS="$ALLOWED_SSM_TARGETS"
+readonly ALLOWED_ACCOUNT="$ALLOWED_AWS_ACCOUNT_ID"
+readonly ALLOWED_REGION="$ALLOWED_AWS_REGION"
 : "${SSM_DOCUMENT_NAME:?SSM_DOCUMENT_NAME is required}"
 : "${SSM_INSTANCE_IDS:?SSM_INSTANCE_IDS is required}"
 : "${SSM_COMMANDS:?SSM_COMMANDS is required}"
@@ -15,6 +20,7 @@ readonly ALLOWED_REGION='us-east-1'
 [[ "$SSM_INSTANCE_IDS" == "$ALLOWED_TARGETS" ]] || { echo 'SSM targets are not approved'; exit 1; }
 [[ "${AWS_ACCOUNT_ID:-}" == "$ALLOWED_ACCOUNT" && "${AWS_REGION:-}" == "$ALLOWED_REGION" ]] || { echo 'AWS account or region is not approved'; exit 1; }
 [[ "$SSM_COMMANDS" == 'cka-simulator-deploy --artifact-digest sha256:'* ]] || { echo 'SSM command is not the approved deploy form'; exit 1; }
+[[ ! "$ALLOWED_DOCUMENT" =~ ^(CHANGE_ME|REPLACE_ME|TODO)$ && ! "$ALLOWED_TARGETS" =~ ^(CHANGE_ME|REPLACE_ME|TODO)$ && ! "$ALLOWED_ACCOUNT" =~ ^(CHANGE_ME|REPLACE_ME|TODO)$ && ! "$ALLOWED_REGION" =~ ^(CHANGE_ME|REPLACE_ME|TODO)$ ]] || { echo 'SSM policy contains an unapproved placeholder'; exit 1; }
 
 approved_ref_count=0
 if [[ -n "${APPROVED_DEPLOY_COMMIT_SHA:-}" ]]; then
@@ -24,7 +30,13 @@ if [[ -n "${APPROVED_DEPLOY_COMMIT_SHA:-}" ]]; then
 fi
 if [[ -n "${APPROVED_ARTIFACT_DIGEST:-}" ]]; then
   [[ "$APPROVED_ARTIFACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'APPROVED_ARTIFACT_DIGEST must be an immutable sha256 digest'; exit 1; }
-  [[ "$SSM_COMMANDS" == "cka-simulator-deploy --artifact-digest $APPROVED_ARTIFACT_DIGEST" ]] || { echo 'artifact provenance does not match approved digest'; exit 1; }
+  command -v jq >/dev/null 2>&1 || { echo 'jq is required for immutable provenance validation'; exit 1; }
+  [[ -s "$ARTIFACT_PROVENANCE_FILE" ]] || { echo 'immutable artifact provenance is missing'; exit 1; }
+  provenance_digest="$(jq -er '.artifactDigest' "$ARTIFACT_PROVENANCE_FILE")" || { echo 'provenance has no artifactDigest'; exit 1; }
+  provenance_sha="$(jq -er '.commitSha' "$ARTIFACT_PROVENANCE_FILE")" || { echo 'provenance has no commitSha'; exit 1; }
+  [[ "$provenance_digest" == "$APPROVED_ARTIFACT_DIGEST" ]] || { echo 'provenance digest does not match approved digest'; exit 1; }
+  [[ "$provenance_sha" =~ ^[0-9a-f]{40}$ && "$provenance_sha" == "$GIT_COMMIT" ]] || { echo 'provenance commit SHA is not bound to GIT_COMMIT'; exit 1; }
+  [[ "$SSM_COMMANDS" == "cka-simulator-deploy --artifact-digest $APPROVED_ARTIFACT_DIGEST" ]] || { echo 'artifact digest is not the approved deploy argument'; exit 1; }
   approved_ref_count=$((approved_ref_count + 1))
 fi
 (( approved_ref_count > 0 )) || { echo 'an approved commit SHA or artifact digest is required'; exit 1; }
