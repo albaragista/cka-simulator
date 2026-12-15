@@ -456,7 +456,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const message = error instanceof Error ? error.message : String(error);
       if (message === 'job_not_found' || message === 'ownership_mismatch') return reply.code(404).send({ error: message });
       if (message === 'idempotency_conflict' || message === 'environment_mismatch') return reply.code(409).send({ error: message });
-      if (message === 'replayed_or_expired' || message === 'invalid_signature') return reply.code(401).send({ error: message });
+      if (message === 'replayed_or_expired' || message === 'invalid_signature' || message === 'invalid_audience' || message === 'invalid_key_id') return reply.code(401).send({ error: message });
       if (message === 'invalid_terminal_ticket') return reply.code(409).send({ error: message });
       if (message.startsWith('invalid_transition:')) return reply.code(409).send({ error: 'invalid_state', detail: message });
       return reply.code(400).send({ error: message });

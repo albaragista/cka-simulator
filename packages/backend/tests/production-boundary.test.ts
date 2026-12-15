@@ -26,6 +26,9 @@ test('signed envelopes reject replay, expiry, and tampering', () => {
   assert.deepEqual(verifier.verify(envelope, 1050), { jobId: 'j' }); assert.throws(() => verifier.verify(envelope, 1050));
   assert.throws(() => new EnvelopeVerifier('secret', 10).verify(signEnvelope({ x: 1 }, 'secret', 1000, 'x'), 1011));
   const bad = { ...signEnvelope({ x: 1 }, 'secret', 1000, 'b'), payload: { x: 2 } }; assert.throws(() => new EnvelopeVerifier('secret').verify(bad, 1000));
+  assert.throws(() => new EnvelopeVerifier('secret').verify(signEnvelope({ x: 1 }, 'secret', 1000, 'a', 'wrong'), 1000), /invalid_audience/);
+  assert.throws(() => new EnvelopeVerifier('secret', 100, undefined, 'n', 'cka-runner', 'configured').verify(signEnvelope({ x: 1 }, 'secret', 1000, 'k', 'cka-runner', 'other'), 1000), /invalid_key_id/);
+  assert.throws(() => new EnvelopeVerifier('secret', 100, undefined, 'n', 'cka-runner', 'current', {}, true), /durable_nonce_store_required/);
 });
 
 test('signed envelope replay remains rejected after verifier/store restart', () => {

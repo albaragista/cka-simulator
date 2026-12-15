@@ -50,19 +50,24 @@ export class DurableJobStore implements JobStore {
   }
 }
 
-export interface SignedEnvelope<T> { payload: T; timestamp: number; nonce: string; signature: string; }
-export function signEnvelope<T>(payload: T, secret: string, now = Date.now(), nonce = randomBytes(16).toString('hex')): SignedEnvelope<T> {
-  const body = `${now}.${nonce}.${JSON.stringify(payload)}`;
-  return { payload, timestamp: now, nonce, signature: createHmac('sha256', secret).update(body).digest('hex') };
+export interface SignedEnvelope<T> { payload: T; timestamp: number; nonce: string; audience: string; keyId: string; signature: string; }
+export function signEnvelope<T>(payload: T, secret: string, now = Date.now(), nonce = randomBytes(16).toString('hex'), audience = 'cka-runner', keyId = 'current'): SignedEnvelope<T> {
+  const body = `${now}.${nonce}.${audience}.${keyId}.${JSON.stringify(payload)}`;
+  return { payload, timestamp: now, nonce, audience, keyId, signature: createHmac('sha256', secret).update(body).digest('hex') };
 }
 export class EnvelopeVerifier {
   private seen = new Set<string>();
-  private readonly secret: string; private readonly ttlMs: number; private readonly store?: Store; private readonly key: string;
-  constructor(secret: string, ttlMs = 60_000, store?: Store, key = 'production:envelope-nonces') { this.secret = secret; this.ttlMs = ttlMs; this.store = store; this.key = key; }
+  private readonly secrets: Map<string, string>; private readonly ttlMs: number; private readonly store?: Store; private readonly key: string; private readonly audience: string;
+  constructor(secret: string, ttlMs = 60_000, store?: Store, key = 'production:envelope-nonces', audience = 'cka-runner', keyId = 'current', previousSecrets: Record<string, string> = {}, requireDurable = false) {
+    if (requireDurable && !store) throw new Error('durable_nonce_store_required');
+    this.secrets = new Map(Object.entries({ ...previousSecrets, [keyId]: secret })); this.ttlMs = ttlMs; this.store = store; this.key = key; this.audience = audience;
+  }
   verify<T>(envelope: SignedEnvelope<T>, now = Date.now()): T {
     if (Math.abs(now - envelope.timestamp) > this.ttlMs) throw new Error('replayed_or_expired');
-    const body = `${envelope.timestamp}.${envelope.nonce}.${JSON.stringify(envelope.payload)}`;
-    const expected = createHmac('sha256', this.secret).update(body).digest(); const supplied = Buffer.from(envelope.signature, 'hex');
+    if (envelope.audience !== this.audience) throw new Error('invalid_audience');
+    const secret = this.secrets.get(envelope.keyId); if (!secret) throw new Error('invalid_key_id');
+    const body = `${envelope.timestamp}.${envelope.nonce}.${envelope.audience}.${envelope.keyId}.${JSON.stringify(envelope.payload)}`;
+    const expected = createHmac('sha256', secret).update(body).digest(); const supplied = Buffer.from(envelope.signature, 'hex');
     if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) throw new Error('invalid_signature');
     if (this.store) {
       this.store.updateLearnerState(this.key, (current: Record<string, number> | null) => {
@@ -114,7 +119,7 @@ export class TerminalTicketStore {
 
 export class DurableTerminalTicketStore extends TerminalTicketStore {
   private readonly durable?: Store;
-  constructor(durable?: Store) { super(); this.durable = durable; }
+  constructor(durable?: Store, requireDurable = false) { super(); if (requireDurable && !durable) throw new Error('durable_ticket_store_required'); this.durable = durable; }
   issue(accountId: string, sessionId: string, ttlMs = 30_000, now = Date.now()) { if (!this.durable) return super.issue(accountId, sessionId, ttlMs, now); const ticket = randomBytes(32).toString('base64url'); this.durable.updateLearnerState('production:tickets', (rows: Array<{ ticket: string; accountId: string; sessionId: string; expiresAt: number }> | null) => [...(rows ?? []), { ticket, accountId, sessionId, expiresAt: now + ttlMs }]); return ticket; }
   redeem(ticket: string, accountId: string, sessionId: string, now = Date.now()) { if (!this.durable) return super.redeem(ticket, accountId, sessionId, now); let result: { accountId: string; sessionId: string } | undefined; this.durable.updateLearnerState('production:tickets', (rows: Array<{ ticket: string; accountId: string; sessionId: string; expiresAt: number }> | null) => { const all = rows ?? []; const i = all.findIndex((r) => r.ticket === ticket); const record = i < 0 ? undefined : all[i]; if (!record || record.expiresAt < now || record.accountId !== accountId || record.sessionId !== sessionId) throw new Error('invalid_terminal_ticket'); all.splice(i, 1); result = { accountId, sessionId }; return all; }); return result!; }
 }

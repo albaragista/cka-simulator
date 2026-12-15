@@ -54,6 +54,10 @@ export function createMainServer(options: MainServerOptions = {}) {
 
   const productionEnabled = options.productionBoundary ?? process.env.CKA_PRODUCTION_BOUNDARY === 'true';
 
+  if (process.env.NODE_ENV === 'production' && !productionEnabled) {
+    throw new Error('Production requires CKA_PRODUCTION_BOUNDARY=true');
+  }
+
   if (productionEnabled) {
     requireProductionAdapter();
   }
@@ -66,9 +70,9 @@ export function createMainServer(options: MainServerOptions = {}) {
     logger: options.logger ?? true,
     productionBoundary: productionEnabled ? {
       jobs: new DurableJobStore(store),
-      runnerVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_RUNNER_SIGNING_SECRET', process.env.CKA_RUNNER_SIGNING_SECRET), 60_000, store, 'production:runner-nonces'),
-      callbackVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_CALLBACK_SIGNING_SECRET', process.env.CKA_CALLBACK_SIGNING_SECRET), 60_000, store, 'production:callback-nonces'),
-      tickets: new DurableTerminalTicketStore(store),
+      runnerVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_RUNNER_SIGNING_SECRET', process.env.CKA_RUNNER_SIGNING_SECRET), 60_000, store, 'production:runner-nonces', 'cka-runner', process.env.CKA_RUNNER_KEY_ID ?? 'current', {}, true),
+      callbackVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_CALLBACK_SIGNING_SECRET', process.env.CKA_CALLBACK_SIGNING_SECRET), 60_000, store, 'production:callback-nonces', 'cka-callback', process.env.CKA_CALLBACK_KEY_ID ?? 'current', {}, true),
+      tickets: new DurableTerminalTicketStore(store, true),
       environment: 'production',
     } : undefined,
   });
