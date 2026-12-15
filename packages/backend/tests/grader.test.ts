@@ -14,6 +14,7 @@ import { AUTHORED_CHECK_SETS, AUTHORED_EXERCISE_NUMBERS } from '../src/grader/ch
 import { AUTHORED_EXAM_CHECK_SETS, authoredExamCheckSet } from '../src/grader/exam-checks.ts';
 import { examTaskChecks } from '../src/grader/exam-task-checks.ts';
 import { authoredCheckSet, checkSetFor, deriveChecks, labTaskChecks } from '../src/grader/registry.ts';
+import { loadContent } from '../src/content.ts';
 import type { Check, CheckSet, ClusterClient, CommandResult } from '../src/grader/types.ts';
 
 // ---------------------------------------------------------------------------
@@ -226,12 +227,31 @@ test('deriveChecks skips non-shell code blocks and caps the number of checks', (
   assert.equal(set.checks[0]!.script, 'k get pod p0');
 });
 
+test('derived custom-column pod checks require a matching data row', async () => {
+  const command = 'kubectl get pods -A -l app=static-web -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,NODE:.spec.nodeName';
+  const set = deriveChecks(exerciseWith(10, [command]));
+  assert.equal(set.checks.length, 1);
+
+  const header = 'NAME                 UID                 NODE\n';
+  const noPod = await runSingleCheck(set.checks[0]!, fakeClient({ [command]: header }));
+  assert.equal(noPod.passed, false);
+
+  const headerOnlyWithWhitespace = await runSingleCheck(set.checks[0]!, fakeClient({ [command]: `  ${header}  ` }));
+  assert.equal(headerOnlyWithWhitespace.passed, false);
+
+  const actualPod = await runSingleCheck(
+    set.checks[0]!,
+    fakeClient({ [command]: `${header}static-web-node01   1234   node01\n` }),
+  );
+  assert.equal(actualPod.passed, true);
+});
+
 // ---------------------------------------------------------------------------
 // Authored set integrity
 // ---------------------------------------------------------------------------
 
 test('authored sets are well formed', () => {
-  assert.deepEqual(AUTHORED_EXERCISE_NUMBERS, [1, 3, 4, 5, 6, 12, 32]);
+  assert.deepEqual(AUTHORED_EXERCISE_NUMBERS, [1, 3, 4, 5, 6, 12, 17, 18, 32]);
   for (const set of AUTHORED_CHECK_SETS) {
     assert.equal(set.source, 'authored');
     assert.ok(set.checks.length > 0, `exercise ${set.exerciseNumber} has checks`);
@@ -328,6 +348,18 @@ test('labTaskChecks maps a lab\u2019s check set to rows in order', () => {
   const rows = labTaskChecks(exercise);
   assert.deepEqual(rows.map((row) => row.check.id), set.checks.map((check) => check.id));
   assert.deepEqual(rows.map((row) => row.title), set.checks.map((check) => check.title));
+});
+
+test('every approved lab exposes at least one actionable checklist row', () => {
+  const exercises = loadContent().exercises;
+  const empty = exercises.filter((exercise) => labTaskChecks(exercise).length === 0).map((exercise) => exercise.number);
+  assert.deepEqual(empty, []);
+  assert.equal(labTaskChecks(exercises.find((exercise) => exercise.number === 10)!).length, 1);
+  assert.equal(labTaskChecks(exercises.find((exercise) => exercise.number === 17)!).length, 1);
+  const lab18Rows = labTaskChecks(exercises.find((exercise) => exercise.number === 18)!);
+  assert.equal(lab18Rows.length, 2);
+  assert.deepEqual(lab18Rows.map((row) => row.check.id), ['18-overlay-module', '18-br-netfilter-module']);
+  assert.deepEqual(lab18Rows.map((row) => row.check.script), ['lsmod | grep overlay', 'lsmod | grep br_netfilter']);
 });
 
 test('runSingleCheck reports pass and fail against a fake client', async () => {

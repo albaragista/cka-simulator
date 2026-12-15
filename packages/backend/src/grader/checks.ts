@@ -8,7 +8,7 @@
  *
  * Coverage is deliberately partial and reported as such (`checkSetFor` falls
  * back to `deriveChecks` for labs without an authored set). Labs with an
- * authored set here: 01, 03, 04, 05, 06, 12, 32.
+ * authored set here: 01, 03, 04, 05, 06, 12, 17, 18, 32.
  */
 
 import type { Check, CheckSet, Expectation } from './types.ts';
@@ -271,6 +271,23 @@ const exercise12: Check[] = [
 ];
 
 // ---------------------------------------------------------------------------
+// 17 — kubectl debug (Troubleshooting)
+// ---------------------------------------------------------------------------
+
+const exercise17: Check[] = [
+  check('17-namespace', 'Namespace exercise-17 exists', ['get', 'namespace', ns(17)], { kind: 'exit-zero' }),
+];
+
+// ---------------------------------------------------------------------------
+// 18 — CRI-dockerd setup (Cluster Architecture)
+// ---------------------------------------------------------------------------
+
+const exercise18: Check[] = [
+  scriptCheck('18-overlay-module', 'Kernel module overlay is loaded', 'lsmod | grep overlay', { kind: 'exit-zero' }),
+  scriptCheck('18-br-netfilter-module', 'Kernel module br_netfilter is loaded', 'lsmod | grep br_netfilter', { kind: 'exit-zero' }),
+];
+
+// ---------------------------------------------------------------------------
 // 32 — Service with no endpoints (Services & Networking)
 // ---------------------------------------------------------------------------
 
@@ -305,6 +322,8 @@ export const AUTHORED_CHECK_SETS: CheckSet[] = [
   { exerciseNumber: 5, source: 'authored', checks: exercise05 },
   { exerciseNumber: 6, source: 'authored', checks: exercise06 },
   { exerciseNumber: 12, source: 'authored', checks: exercise12 },
+  { exerciseNumber: 17, source: 'authored', checks: exercise17 },
+  { exerciseNumber: 18, source: 'authored', checks: exercise18 },
   { exerciseNumber: 32, source: 'authored', checks: exercise32 },
 ];
 
