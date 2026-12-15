@@ -7,7 +7,7 @@ import { sha256Hex } from '../src/crypto.ts';
 import { loadContent } from '../src/content.ts';
 import { buildServer } from '../src/server.ts';
 import { openStore } from '../src/store.ts';
-import { EnvelopeVerifier, InMemoryJobStore, TerminalTicketStore, isOwnedSession, signEnvelope } from '../src/productionBoundary.ts';
+import { EnvelopeVerifier, InMemoryJobStore, TerminalTicketStore, isOwnedSession, signEnvelope, requireProductionAdapter, requireStrongSecret } from '../src/productionBoundary.ts';
 
 test('terminal issuance requires an explicitly owned durable session', () => {
   assert.equal(isOwnedSession(undefined, 'acct'), false);
@@ -26,6 +26,19 @@ test('signed envelopes reject replay, expiry, and tampering', () => {
   assert.deepEqual(verifier.verify(envelope, 1050), { jobId: 'j' }); assert.throws(() => verifier.verify(envelope, 1050));
   assert.throws(() => new EnvelopeVerifier('secret', 10).verify(signEnvelope({ x: 1 }, 'secret', 1000, 'x'), 1011));
   const bad = { ...signEnvelope({ x: 1 }, 'secret', 1000, 'b'), payload: { x: 2 } }; assert.throws(() => new EnvelopeVerifier('secret').verify(bad, 1000));
+});
+
+test('signed envelope replay remains rejected after verifier/store restart', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cka-envelope-')); const path = join(dir, 'test.db');
+  const envelope = signEnvelope({ jobId: 'restart' }, 'a'.repeat(32), 1000, 'durable-nonce');
+  const first = openStore(path); new EnvelopeVerifier('a'.repeat(32), 100, first, 'test:nonces').verify(envelope, 1050); first.close();
+  const second = openStore(path); assert.throws(() => new EnvelopeVerifier('a'.repeat(32), 100, second, 'test:nonces').verify(envelope, 1050), /replayed_or_expired/); second.close();
+});
+
+test('production configuration fails closed and rejects weak signing secrets', () => {
+  assert.throws(() => requireStrongSecret('CKA_RUNNER_SIGNING_SECRET', undefined));
+  assert.throws(() => requireProductionAdapter({ CKA_STORAGE_ADAPTER: 'sqlite' }), /neon/);
+  assert.doesNotThrow(() => requireProductionAdapter({ CKA_STORAGE_ADAPTER: 'neon', NEON_DATABASE_URL_PRODUCTION: 'postgres://configured' }));
 });
 test('terminal ticket is account/session-bound and single use', () => {
   const store = new TerminalTicketStore(); const ticket = store.issue('a', 's', 100, 10); assert.deepEqual(store.redeem(ticket, 'a', 's', 20), { accountId: 'a', sessionId: 's' }); assert.throws(() => store.redeem(ticket, 'a', 's', 20));

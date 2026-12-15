@@ -57,14 +57,38 @@ export function signEnvelope<T>(payload: T, secret: string, now = Date.now(), no
 }
 export class EnvelopeVerifier {
   private seen = new Set<string>();
-  private readonly secret: string; private readonly ttlMs: number;
-  constructor(secret: string, ttlMs = 60_000) { this.secret = secret; this.ttlMs = ttlMs; }
+  private readonly secret: string; private readonly ttlMs: number; private readonly store?: Store; private readonly key: string;
+  constructor(secret: string, ttlMs = 60_000, store?: Store, key = 'production:envelope-nonces') { this.secret = secret; this.ttlMs = ttlMs; this.store = store; this.key = key; }
   verify<T>(envelope: SignedEnvelope<T>, now = Date.now()): T {
-    if (Math.abs(now - envelope.timestamp) > this.ttlMs || this.seen.has(envelope.nonce)) throw new Error('replayed_or_expired');
+    if (Math.abs(now - envelope.timestamp) > this.ttlMs) throw new Error('replayed_or_expired');
     const body = `${envelope.timestamp}.${envelope.nonce}.${JSON.stringify(envelope.payload)}`;
     const expected = createHmac('sha256', this.secret).update(body).digest(); const supplied = Buffer.from(envelope.signature, 'hex');
     if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) throw new Error('invalid_signature');
-    this.seen.add(envelope.nonce); return envelope.payload;
+    if (this.store) {
+      this.store.updateLearnerState(this.key, (current: Record<string, number> | null) => {
+        const active = Object.fromEntries(Object.entries(current ?? {}).filter(([, expires]) => expires > now));
+        if (active[envelope.nonce]) throw new Error('replayed_or_expired');
+        active[envelope.nonce] = envelope.timestamp + this.ttlMs;
+        return active;
+      });
+    } else {
+      if (this.seen.has(envelope.nonce)) throw new Error('replayed_or_expired');
+      this.seen.add(envelope.nonce);
+    }
+    return envelope.payload;
+  }
+}
+
+export function requireStrongSecret(name: string, value: string | undefined): string {
+  if (!value || value.length < 32 || /^(runner|callback|changeme|secret|default)$/i.test(value)) {
+    throw new Error(`${name} must be configured with a strong secret (at least 32 characters)`);
+  }
+  return value;
+}
+
+export function requireProductionAdapter(env: NodeJS.ProcessEnv = process.env): void {
+  if (env.CKA_STORAGE_ADAPTER !== 'neon' || !env.NEON_DATABASE_URL_PRODUCTION) {
+    throw new Error('Production requires CKA_STORAGE_ADAPTER=neon and NEON_DATABASE_URL_PRODUCTION');
   }
 }
 
