@@ -1,0 +1,22 @@
+[Unit]
+Description=CKA Simulator API
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cka
+Group=cka
+WorkingDirectory=/opt/cka-simulator
+EnvironmentFile=/etc/cka-simulator/cka.env
+ExecStart=/usr/bin/node --experimental-strip-types packages/backend/src/cli.ts serve
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/cka-simulator
+
+[Install]
+WantedBy=multi-user.target
