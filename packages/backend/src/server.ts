@@ -61,6 +61,7 @@ import {
   computeScorePredictionFromStore,
   parseTargetScoreQuery,
 } from './scorePrediction.ts';
+import { EnvelopeVerifier, InMemoryJobStore, TerminalTicketStore, assertJobOwner, isOwnedSession, type Environment, type SignedEnvelope } from './productionBoundary.ts';
 
 export interface ServerDeps {
   content: ContentBundle;
@@ -80,6 +81,14 @@ export interface ServerDeps {
   /** Optional clock override for auth/sync timestamps in tests. */
   authNow?: () => Date;
   logger?: boolean;
+  /** Production boundary adapters; omitted by Preview and unit fixtures. */
+  productionBoundary?: {
+    jobs: InMemoryJobStore;
+    runnerVerifier: EnvelopeVerifier;
+    callbackVerifier: EnvelopeVerifier;
+    tickets: TerminalTicketStore;
+    environment?: Environment;
+  };
 }
 
 function exerciseSummary(exercise: ContentBundle['exercises'][number]) {
@@ -432,6 +441,73 @@ function suggestionFor(
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
   const app = Fastify({ logger: deps.logger ?? false });
+
+  // The production runner boundary is deliberately opt-in: Preview and all
+  // existing mock fixtures retain their local session behavior.
+  const boundary = deps.productionBoundary;
+  if (boundary) {
+    const account = (request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply) => {
+      if (!deps.store) { reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); return null; }
+      const auth = resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime());
+      if (!auth) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+      return auth.account.id;
+    };
+    const boundaryError = (error: unknown, reply: import('fastify').FastifyReply) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message === 'job_not_found' || message === 'ownership_mismatch') return reply.code(404).send({ error: message });
+      if (message === 'replayed_or_expired' || message === 'invalid_signature') return reply.code(401).send({ error: message });
+      if (message === 'invalid_terminal_ticket') return reply.code(409).send({ error: message });
+      if (message.startsWith('invalid_transition:')) return reply.code(409).send({ error: 'invalid_state', detail: message });
+      return reply.code(400).send({ error: message });
+    };
+
+    app.post<{ Body: { sessionId?: string; idempotencyKey?: string; environment?: Environment } }>('/api/production/jobs', async (request, reply) => {
+      const accountId = account(request, reply); if (!accountId) return;
+      const { sessionId, idempotencyKey, environment = boundary.environment ?? 'production' } = request.body ?? {};
+      if (!sessionId || !idempotencyKey || (environment !== 'production' && environment !== 'preview')) return reply.code(400).send({ error: 'invalid_submission' });
+      const result = boundary.jobs.create(accountId, sessionId, environment, idempotencyKey);
+      return reply.code(result.created ? 202 : 200).send({ job: result.job, created: result.created });
+    });
+
+    app.post<{ Params: { id: string }; Body: SignedEnvelope<{ jobId: string; accountId: string; sessionId: string; environment: Environment }> }>('/api/runner/jobs/:id', async (request, reply) => {
+      try {
+        const payload = boundary.runnerVerifier.verify(request.body);
+        if (payload.jobId !== request.params.id) return reply.code(400).send({ error: 'job_id_mismatch' });
+        const job = boundary.jobs.get(payload.jobId, payload.accountId);
+        if (!job) return reply.code(404).send({ error: 'job_not_found' });
+        assertJobOwner(job, payload.accountId, payload.sessionId);
+        return { job };
+      } catch (error) { return boundaryError(error, reply); }
+    });
+
+    app.post<{ Body: SignedEnvelope<{ jobId: string; accountId: string; sessionId: string; environment: Environment; state: Exclude<import('./productionBoundary.ts').JobState, 'queued'> }> }>('/api/runner/callback', async (request, reply) => {
+      try {
+        const payload = boundary.callbackVerifier.verify(request.body);
+        const job = boundary.jobs.get(payload.jobId, payload.accountId);
+        if (!job) return reply.code(404).send({ error: 'job_not_found' });
+        assertJobOwner(job, payload.accountId, payload.sessionId);
+        return { job: boundary.jobs.transition(payload.jobId, payload.accountId, payload.state) };
+      } catch (error) { return boundaryError(error, reply); }
+    });
+
+    const issueTerminalTicket = async (request: import('fastify').FastifyRequest<{ Params: { id: string }; Body: { sessionId?: string } }>, reply: import('fastify').FastifyReply) => {
+      if (!enforceLocalCsrf(request, reply)) return;
+      const accountId = account(request, reply); if (!accountId) return;
+      const sessionId = request.params.id;
+      const session = deps.sessions.get(sessionId);
+      const durable = deps.store?.getSession(sessionId);
+      if (!session || !isOwnedSession(durable, accountId)) return reply.code(404).send({ error: 'session_not_found' });
+      return reply.code(201).send({ ticket: boundary.tickets.issue(accountId, sessionId) });
+    };
+    app.post<{ Params: { id: string }; Body: { sessionId?: string } }>('/api/sessions/:id/terminal-ticket', issueTerminalTicket);
+    app.post<{ Params: { id: string }; Body: { sessionId?: string } }>('/api/production/sessions/:id/terminal-ticket', issueTerminalTicket);
+    app.post<{ Body: { ticket?: string; sessionId?: string } }>('/api/production/terminal-ticket/redeem', async (request, reply) => {
+      const accountId = account(request, reply); if (!accountId) return;
+      if (!request.body?.ticket || !request.body.sessionId) return reply.code(400).send({ error: 'invalid_terminal_ticket' });
+      try { return { attachment: boundary.tickets.redeem(request.body.ticket, accountId, request.body.sessionId) }; }
+      catch (error) { return boundaryError(error, reply); }
+    });
+  }
 
   // Planner and prediction data is account-owned. Keep the existing durable
   // store API while namespacing learner-state keys by the authenticated account.
@@ -1699,8 +1775,31 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const url = new URL(request.url ?? '/', 'http://localhost');
     const sessionId = url.searchParams.get('session') ?? '';
     const session = deps.sessions.get(sessionId);
-    if (url.pathname !== '/ws/terminal' || !session || session.status === 'paused') {
+    if (url.pathname !== '/ws/terminal' || !session || session.status !== 'running') {
       socket.destroy();
+      return;
+    }
+    if (boundary) {
+      const headers = request.headers;
+      if (!isAllowedCsrfOrigin(headers, new Set(resolveAuthConfig(deps.authEnv).allowedOrigins))) { socket.destroy(); return; }
+      const auth = deps.store && resolveAuthenticatedAccount({ headers } as import('fastify').FastifyRequest, deps.store, (deps.authNow ?? (() => new Date()))().getTime());
+      if (!auth) { socket.destroy(); return; }
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        let first = true;
+        const reject = () => { ws.close(1008, 'invalid terminal ticket'); };
+        const onMessage = (data: import('ws').RawData) => {
+          if (!first) return;
+          first = false;
+          try {
+            const frame = JSON.parse(data.toString()) as { type?: string; ticket?: string };
+            if (frame.type !== 'ticket' || typeof frame.ticket !== 'string' || frame.ticket.length === 0) return reject();
+            boundary.tickets.redeem(frame.ticket, auth.account.id, sessionId);
+            ws.off('message', onMessage);
+            void openTerminal(ws, session);
+          } catch { reject(); }
+        };
+        ws.on('message', onMessage);
+      });
       return;
     }
     wss.handleUpgrade(request, socket, head, (ws) => {
