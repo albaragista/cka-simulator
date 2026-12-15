@@ -19,7 +19,7 @@ import { buildServer } from './server.ts';
 import { SessionManager } from './sessions.ts';
 import { createProcessRunner } from './shell.ts';
 import { openStore } from './store.ts';
-import { DurableJobStore, DurableTerminalTicketStore, EnvelopeVerifier, requireProductionAdapter, requireStrongSecret } from './productionBoundary.ts';
+import { DurableJobStore, DurableTerminalTicketStore, EnvelopeVerifier, InMemoryJobStore, TerminalTicketStore, requireProductionAdapter, requireStrongSecret } from './productionBoundary.ts';
 
 const PORT = Number(process.env.PORT ?? 5174);
 const HOST = process.env.HOST ?? '127.0.0.1';
@@ -53,6 +53,10 @@ export function createMainServer(options: MainServerOptions = {}) {
   });
 
   const productionEnabled = options.productionBoundary ?? process.env.CKA_PRODUCTION_BOUNDARY === 'true';
+  const previewEnabled = !productionEnabled && process.env.CKA_ENVIRONMENT === 'preview';
+  if (previewEnabled && process.env.CKA_PREVIEW_MOCK_RUNNER !== 'true') {
+    throw new Error('Preview requires CKA_PREVIEW_MOCK_RUNNER=true');
+  }
 
   if (process.env.NODE_ENV === 'production' && !productionEnabled) {
     throw new Error('Production requires CKA_PRODUCTION_BOUNDARY=true');
@@ -70,10 +74,16 @@ export function createMainServer(options: MainServerOptions = {}) {
     logger: options.logger ?? true,
     productionBoundary: productionEnabled ? {
       jobs: new DurableJobStore(store),
-      runnerVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_RUNNER_SIGNING_SECRET', process.env.CKA_RUNNER_SIGNING_SECRET), 60_000, store, 'production:runner-nonces', 'cka-runner', process.env.CKA_RUNNER_KEY_ID ?? 'current', {}, true),
-      callbackVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_CALLBACK_SIGNING_SECRET', process.env.CKA_CALLBACK_SIGNING_SECRET), 60_000, store, 'production:callback-nonces', 'cka-callback', process.env.CKA_CALLBACK_KEY_ID ?? 'current', {}, true),
+      runnerVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_RUNNER_SIGNING_SECRET', process.env.CKA_RUNNER_SIGNING_SECRET), 60_000, store, 'production:runner-nonces', 'cka-runner', process.env.CKA_RUNNER_KEY_ID ?? 'current', {}, true, 'production'),
+      callbackVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_CALLBACK_SIGNING_SECRET', process.env.CKA_CALLBACK_SIGNING_SECRET), 60_000, store, 'production:callback-nonces', 'cka-callback', process.env.CKA_CALLBACK_KEY_ID ?? 'current', {}, true, 'production'),
       tickets: new DurableTerminalTicketStore(store, true),
       environment: 'production',
+    } : previewEnabled ? {
+      jobs: new InMemoryJobStore(),
+      runnerVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_PREVIEW_RUNNER_SIGNING_SECRET', process.env.CKA_PREVIEW_RUNNER_SIGNING_SECRET), 60_000, undefined, 'preview:runner-nonces', 'cka-runner', process.env.CKA_PREVIEW_RUNNER_KEY_ID ?? 'current', {}, false, 'preview'),
+      callbackVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_PREVIEW_CALLBACK_SIGNING_SECRET', process.env.CKA_PREVIEW_CALLBACK_SIGNING_SECRET), 60_000, undefined, 'preview:callback-nonces', 'cka-callback', process.env.CKA_PREVIEW_CALLBACK_KEY_ID ?? 'current', {}, false, 'preview'),
+      tickets: new TerminalTicketStore(),
+      environment: 'preview',
     } : undefined,
   });
 

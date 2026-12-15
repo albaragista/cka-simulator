@@ -2,6 +2,9 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import type { Store } from './store.ts';
 
 export type Environment = 'production' | 'preview';
+export function environmentAudience(audience: string, environment: Environment): string {
+  return `${audience}:${environment}`;
+}
 export type JobState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 
 export interface NeonNamespace { environment: Environment; databaseUrlEnv: string; schema: string; }
@@ -58,9 +61,9 @@ export function signEnvelope<T>(payload: T, secret: string, now = Date.now(), no
 export class EnvelopeVerifier {
   private seen = new Set<string>();
   private readonly secrets: Map<string, string>; private readonly ttlMs: number; private readonly store?: Store; private readonly key: string; private readonly audience: string;
-  constructor(secret: string, ttlMs = 60_000, store?: Store, key = 'production:envelope-nonces', audience = 'cka-runner', keyId = 'current', previousSecrets: Record<string, string> = {}, requireDurable = false) {
+  constructor(secret: string, ttlMs = 60_000, store?: Store, key = 'production:envelope-nonces', audience = 'cka-runner', keyId = 'current', previousSecrets: Record<string, string> = {}, requireDurable = false, environment?: Environment) {
     if (requireDurable && !store) throw new Error('durable_nonce_store_required');
-    this.secrets = new Map(Object.entries({ ...previousSecrets, [keyId]: secret })); this.ttlMs = ttlMs; this.store = store; this.key = key; this.audience = audience;
+    this.secrets = new Map(Object.entries({ ...previousSecrets, [keyId]: secret })); this.ttlMs = ttlMs; this.store = store; this.key = key; this.audience = environment ? environmentAudience(audience, environment) : audience;
   }
   verify<T>(envelope: SignedEnvelope<T>, now = Date.now()): T {
     if (Math.abs(now - envelope.timestamp) > this.ttlMs) throw new Error('replayed_or_expired');
