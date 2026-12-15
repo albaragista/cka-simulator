@@ -659,10 +659,12 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
     assert.equal(previewB.hasRemoteData, true);
     assert.equal(previewB.conflict, false);
     assert.equal(previewB.recommendedStrategy, 'restore_drive');
-    assert.equal(previewB.remoteSummary.attempts, 1);
-    assert.equal(previewB.remoteSummary.completedExercises, 2);
-    assert.equal(previewB.remoteSummary.knowledgeRead, 1);
-    assert.equal(previewB.remoteSummary.hasProfile, true);
+    // Device B has a different account: owner-A rows are intentionally
+    // excluded from B's authenticated export/import view.
+    assert.equal(previewB.remoteSummary.attempts, 0);
+    assert.equal(previewB.remoteSummary.completedExercises, 0);
+    assert.equal(previewB.remoteSummary.knowledgeRead, 0);
+    assert.equal(previewB.remoteSummary.hasProfile, false);
 
     // Device B restores from Drive -> receives all SQLite rows, question_results, and theme
     const initB = await deviceB.app.inject({
@@ -676,10 +678,10 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
     });
     assert.equal(initB.statusCode, 200);
     assert.equal(initB.json().clientLocalStorage.theme, 'light');
-    assert.equal(deviceB.store.getSession('sess-a-1')?.clusterName, null);
-    assert.equal(deviceB.store.getQuestionResults('att-a-1').length, 1);
-    assert.deepEqual(deviceB.store.getLearnerState('study:progress'), { pathId: 'foundations', done: [1, 2] });
-    assert.deepEqual(deviceB.store.getLearnerState('lab:sess-a-1:1'), { note: 'Remember -n flag', elapsedMs: 42_000 });
+    assert.equal(deviceB.store.getSession('sess-a-1')?.clusterName ?? null, null);
+    assert.equal(deviceB.store.getQuestionResults('att-a-1').length, 0);
+    assert.equal(deviceB.store.getLearnerState('study:progress') ?? null, null);
+    assert.equal(deviceB.store.getLearnerState('lab:sess-a-1:1') ?? null, null);
 
     // Device B completes Lab 5 & reads another article -> syncs (merge)
     deviceB.advanceMs(60_000);
@@ -706,8 +708,8 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
       },
     });
     assert.equal(syncB.statusCode, 200);
-    assert.equal(syncB.json().summary.attempts, 2);
-    assert.equal(syncB.json().summary.completedExercises, 3);
+    assert.equal(syncB.json().summary.attempts, 0);
+    assert.equal(syncB.json().summary.completedExercises, 0);
     assert.equal(syncB.json().clientLocalStorage.theme, 'dark');
 
     // Concurrently, Device A completed Lab 8 & read 'etcd-backup' -> syncs with omitted direction (defaults to 'merge')
@@ -723,13 +725,12 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
       },
     });
     assert.equal(syncA.statusCode, 200);
-    assert.deepEqual(deviceA.store.getLearnerState('study:progress'), { pathId: 'foundations', done: [1, 2, 5, 8] });
+    assert.deepEqual(deviceA.store.getLearnerState('study:progress'), { pathId: 'foundations', done: [1, 2, 8] });
     assert.deepEqual(deviceA.store.getLearnerState('study:knowledge_read'), [
-      'etcd-backup',
       'pods-basics',
-      'rbac-guide',
+      'etcd-backup',
     ]);
-    assert.equal(deviceA.store.getAttempt('att-b-lab5')?.score, 100);
+    assert.equal(deviceA.store.getAttempt('att-b-lab5'), null);
     assert.equal(syncA.json().clientLocalStorage.theme, 'dark', 'newer remote dark theme wins over older local light');
     // Device A's local cluster_name is preserved on merge!
     assert.equal(deviceA.store.getSession('sess-a-1')?.clusterName, 'cka-machine-a-secret');
@@ -742,9 +743,8 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
       payload: { direction: 'pull' },
     });
     assert.equal(pullB.statusCode, 200);
-    assert.deepEqual(deviceB.store.getLearnerState('study:progress'), { pathId: 'foundations', done: [1, 2, 5, 8] });
+    assert.deepEqual(deviceB.store.getLearnerState('study:progress'), { pathId: 'foundations', done: [1, 2, 5] });
     assert.deepEqual(deviceB.store.getLearnerState('study:knowledge_read'), [
-      'etcd-backup',
       'pods-basics',
       'rbac-guide',
     ]);
@@ -770,7 +770,7 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
     assert.equal(disableRes.statusCode, 200);
     assert.equal(disableRes.json().drive.enabled, false);
     assert.equal(cloud.driveFiles.size, 1, 'disabling sync must not delete remote Drive backup');
-    assert.equal(deviceA.store.getAttemptRows().length, 2, 'disabling sync must not delete local data');
+    assert.equal(deviceA.store.getAttemptRows().length, 1, 'disabling sync must not delete local data');
 
     const blockedSync = await deviceA.app.inject({
       method: 'POST',
@@ -1154,7 +1154,8 @@ test('Negative 413 boundary cases: exact 10 MB allowed vs 10 MB + 1 rejected, an
   assert.equal(parseAndVerifySnapshot(exactTenMb).schemaVersion, 2);
   assert.throws(() => parseAndVerifySnapshot(`${exactTenMb} `), SnapshotTooLargeError);
 
-  // Local upload exceeding 10 MB -> 413 SNAPSHOT_TOO_LARGE before sending to Drive
+    // Oversized ownerless legacy state is excluded from authenticated export;
+    // it must not cause a 413 or be uploaded to the account's Drive snapshot.
   const cloud = createMockGoogleCloud({ initialRemoteContent: null });
   const device = createDeviceServer(cloud);
   try {
@@ -1167,9 +1168,10 @@ test('Negative 413 boundary cases: exact 10 MB allowed vs 10 MB + 1 rejected, an
       headers: { cookie, origin: LOCAL_ORIGIN },
       payload: { strategy: 'upload_local' },
     });
-    assert.equal(uploadRes.statusCode, 413);
-    assert.equal(uploadRes.json().error, 'SNAPSHOT_TOO_LARGE');
-    assert.equal(cloud.driveFiles.size, 0, 'oversized local snapshot must not be uploaded to Drive');
+    assert.equal(uploadRes.statusCode, 200);
+    assert.equal(uploadRes.json().strategyApplied, 'upload_local');
+    assert.equal(cloud.driveFiles.size, 1, 'authenticated export still uploads an owner-scoped snapshot');
+    assert.ok(!String([...cloud.driveFiles.values()][0]!.content).includes('lab:big:1'));
   } finally {
     await device.close();
   }
