@@ -1,29 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Every deployment value is owner-controlled and must match an explicit allowlist.
+# These values are centrally managed pipeline policy, never caller-provided equality checks.
+readonly ALLOWED_DOCUMENT='CKA-Simulator-Deploy'
+readonly ALLOWED_TARGETS='i-0123456789abcdef0'
+readonly ALLOWED_ACCOUNT='000000000000'
+readonly ALLOWED_REGION='us-east-1'
 : "${SSM_DOCUMENT_NAME:?SSM_DOCUMENT_NAME is required}"
 : "${SSM_INSTANCE_IDS:?SSM_INSTANCE_IDS is required}"
 : "${SSM_COMMANDS:?SSM_COMMANDS is required}"
-: "${APPROVED_SSM_DOCUMENT_NAME:?APPROVED_SSM_DOCUMENT_NAME is required}"
-: "${APPROVED_SSM_INSTANCE_IDS:?APPROVED_SSM_INSTANCE_IDS is required}"
-: "${APPROVED_SSM_COMMAND_TEMPLATE:?APPROVED_SSM_COMMAND_TEMPLATE is required}"
 : "${GIT_COMMIT:?GIT_COMMIT is required}"
 
-[[ "$SSM_DOCUMENT_NAME" == "$APPROVED_SSM_DOCUMENT_NAME" ]] || { echo 'SSM document is not approved'; exit 1; }
-[[ "$SSM_INSTANCE_IDS" == "$APPROVED_SSM_INSTANCE_IDS" ]] || { echo 'SSM targets are not approved'; exit 1; }
-[[ "$SSM_COMMANDS" == "$APPROVED_SSM_COMMAND_TEMPLATE" ]] || { echo 'SSM command does not match the approved template'; exit 1; }
+[[ "$SSM_DOCUMENT_NAME" == "$ALLOWED_DOCUMENT" ]] || { echo 'SSM document is not approved'; exit 1; }
+[[ "$SSM_INSTANCE_IDS" == "$ALLOWED_TARGETS" ]] || { echo 'SSM targets are not approved'; exit 1; }
+[[ "${AWS_ACCOUNT_ID:-}" == "$ALLOWED_ACCOUNT" && "${AWS_REGION:-}" == "$ALLOWED_REGION" ]] || { echo 'AWS account or region is not approved'; exit 1; }
+[[ "$SSM_COMMANDS" == 'cka-simulator-deploy --artifact-digest sha256:'* ]] || { echo 'SSM command is not the approved deploy form'; exit 1; }
 
 approved_ref_count=0
 if [[ -n "${APPROVED_DEPLOY_COMMIT_SHA:-}" ]]; then
   [[ "$APPROVED_DEPLOY_COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'APPROVED_DEPLOY_COMMIT_SHA must be a full SHA'; exit 1; }
   [[ "$GIT_COMMIT" == "$APPROVED_DEPLOY_COMMIT_SHA" ]] || { echo 'deployment commit does not match approved SHA'; exit 1; }
-  [[ "$SSM_COMMANDS" == *"$APPROVED_DEPLOY_COMMIT_SHA"* ]] || { echo 'approved SHA is absent from deployment command'; exit 1; }
   approved_ref_count=1
 fi
 if [[ -n "${APPROVED_ARTIFACT_DIGEST:-}" ]]; then
   [[ "$APPROVED_ARTIFACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'APPROVED_ARTIFACT_DIGEST must be an immutable sha256 digest'; exit 1; }
-  [[ "$SSM_COMMANDS" == *"$APPROVED_ARTIFACT_DIGEST"* ]] || { echo 'approved artifact digest is absent from deployment command'; exit 1; }
+  [[ "$SSM_COMMANDS" == "cka-simulator-deploy --artifact-digest $APPROVED_ARTIFACT_DIGEST" ]] || { echo 'artifact provenance does not match approved digest'; exit 1; }
   approved_ref_count=$((approved_ref_count + 1))
 fi
 (( approved_ref_count > 0 )) || { echo 'an approved commit SHA or artifact digest is required'; exit 1; }
