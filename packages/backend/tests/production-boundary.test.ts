@@ -7,7 +7,7 @@ import { sha256Hex } from '../src/crypto.ts';
 import { loadContent } from '../src/content.ts';
 import { buildServer } from '../src/server.ts';
 import { openStore } from '../src/store.ts';
-import { EnvelopeVerifier, InMemoryJobStore, TerminalTicketStore, isOwnedSession, signEnvelope, requireProductionAdapter, requireStrongSecret } from '../src/productionBoundary.ts';
+import { EnvelopeVerifier, InMemoryJobStore, TerminalTicketStore, environmentAudience, isOwnedSession, signEnvelope, requireProductionAdapter, requireStrongSecret } from '../src/productionBoundary.ts';
 
 test('terminal issuance requires an explicitly owned durable session', () => {
   assert.equal(isOwnedSession(undefined, 'acct'), false);
@@ -29,6 +29,14 @@ test('signed envelopes reject replay, expiry, and tampering', () => {
   assert.throws(() => new EnvelopeVerifier('secret').verify(signEnvelope({ x: 1 }, 'secret', 1000, 'a', 'wrong'), 1000), /invalid_audience/);
   assert.throws(() => new EnvelopeVerifier('secret', 100, undefined, 'n', 'cka-runner', 'configured').verify(signEnvelope({ x: 1 }, 'secret', 1000, 'k', 'cka-runner', 'other'), 1000), /invalid_key_id/);
   assert.throws(() => new EnvelopeVerifier('secret', 100, undefined, 'n', 'cka-runner', 'current', {}, true), /durable_nonce_store_required/);
+});
+
+test('signed runner envelopes bind the cryptographic audience to the environment', () => {
+  const preview = new EnvelopeVerifier('a'.repeat(32), 100, undefined, 'n', 'cka-runner', 'current', {}, false, 'preview');
+  const productionEnvelope = signEnvelope({ jobId: 'j', environment: 'production' }, 'a'.repeat(32), 1000, 'cross', environmentAudience('cka-runner', 'production'));
+  assert.throws(() => preview.verify(productionEnvelope, 1000), /invalid_audience/);
+  const previewEnvelope = signEnvelope({ jobId: 'j', environment: 'preview' }, 'a'.repeat(32), 1000, 'preview', environmentAudience('cka-runner', 'preview'));
+  assert.deepEqual(preview.verify(previewEnvelope, 1000).environment, 'preview');
 });
 
 test('signed envelope replay remains rejected after verifier/store restart', () => {
