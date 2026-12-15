@@ -9,7 +9,9 @@ The bootstrap installs Docker/Compose, kind, kubectl, Node.js 22, and creates
 the unprivileged `cka` service account. The firewall defaults to deny inbound,
 permits public TCP 80 and 443, and permits SSH only from `ADMIN_CIDR`; it does
 not expose Docker 2375/2376 or Kubernetes control-plane ports. The API binds to
-127.0.0.1 and Nginx is the HTTPS reverse proxy. Enable the unit with:
+127.0.0.1 and Nginx is the HTTPS reverse proxy. The example environment enables
+`CKA_PUBLIC_MODE=true` for this proxy deployment; it does not make the backend
+publicly bindable. Enable the unit with:
 
 ```sh
 sudo install -m 0644 infra/hetzner/cka-simulator.service /etc/systemd/system/
@@ -40,3 +42,22 @@ back up their contents separately if one is attached.
 Before handoff, run `nginx -t`, `bash -n infra/hetzner/bootstrap-ubuntu.sh`,
 `bash -n infra/hetzner/backup-sqlite.sh`, and `systemd-analyze verify` on the
 installed unit. No secrets belong in Git.
+
+The bootstrap fails closed unless `NODE_SOURCE_SETUP_SHA256` is supplied for
+the reviewed `NODE_SOURCE_SETUP_VERSION` script and `HELM_SHA256` is supplied
+for the pinned `HELM_VERSION` tarball. Obtain both digests from vendor release
+artifacts during review and pass them only through the protected invocation
+environment; do not commit them or use floating installer scripts.
+
+Backups are API-host-only: they cover the SQLite database on this host, not
+frontend assets, DNS, TLS state, or lab-volume contents. Frontend hosting, DNS, TLS termination, and SPA
+routing are separate deployment responsibilities and are not configured here.
+Create the private backup bucket outside this repository with versioning,
+default encryption, a retention lifecycle, and a deny-delete policy for the
+backup identity. Grant that least-privilege identity only object put/get/list
+on the backup prefix; keep bucket administration separate. The backup script
+uploads a SHA-256 sidecar. A restore must download both objects, run
+`sha256sum --check`, then run `sqlite3 restored.db 'PRAGMA integrity_check;'`.
+Perform and record restore tests before production use and after retention or
+key-policy changes. Credentials and `BACKUP_OBJECT_URI` belong in the
+protected timer environment or instance role, never in Git.

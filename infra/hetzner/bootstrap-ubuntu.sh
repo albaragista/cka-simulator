@@ -6,6 +6,10 @@ set -Eeuo pipefail
 SERVICE_USER="${SERVICE_USER:-cka}"
 APP_DIR="${APP_DIR:-/opt/cka-simulator}"
 ADMIN_CIDR="${ADMIN_CIDR:?Set ADMIN_CIDR to the owner/admin public IP or CIDR (for example 203.0.113.10/32)}"
+NODE_SOURCE_SETUP_VERSION="${NODE_SOURCE_SETUP_VERSION:-22.x}"
+: "${NODE_SOURCE_SETUP_SHA256:?Set NODE_SOURCE_SETUP_SHA256 to the SHA-256 of the pinned NodeSource setup script}"
+HELM_VERSION="${HELM_VERSION:-v3.17.3}"
+: "${HELM_SHA256:?Set HELM_SHA256 to the SHA-256 of the pinned Helm tarball}"
 
 if [[ "${EUID}" -ne 0 ]]; then echo "run as root" >&2; exit 1; fi
 if [[ -z "${ADMIN_CIDR}" || "${ADMIN_CIDR}" == "0.0.0.0/0" ]]; then echo "refusing unrestricted SSH" >&2; exit 1; fi
@@ -29,15 +33,28 @@ apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin do
 systemctl enable --now docker
 
 # Node.js 22 LTS, kind, and kubectl are installed system-wide for the service.
-curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+node_setup="$(mktemp)"
+trap 'rm -f "${node_setup}"' EXIT
+curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "https://deb.nodesource.com/setup_${NODE_SOURCE_SETUP_VERSION}" -o "${node_setup}"
+echo "${NODE_SOURCE_SETUP_SHA256}  ${node_setup}" | sha256sum --check --status
+bash "${node_setup}"
 apt-get install -y nodejs
-curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+node --version | grep -Eq '^v22\.'
+helm_tmp="$(mktemp -d)"
+trap 'rm -rf "${helm_tmp}"' EXIT
+curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o "${helm_tmp}/helm.tgz"
+echo "${HELM_SHA256}  ${helm_tmp}/helm.tgz" | sha256sum --check --status
+tar -xzf "${helm_tmp}/helm.tgz" -C "${helm_tmp}"
+install -m 0755 "${helm_tmp}/linux-amd64/helm" /usr/local/bin/helm
+helm version --short | grep -F "v${HELM_VERSION#v}" >/dev/null
 curl -fsSL -o /usr/local/bin/kind https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64
 echo "$(curl -fsSL https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64.sha256sum)  /usr/local/bin/kind" | sha256sum -c -
 chmod 0755 /usr/local/bin/kind
 curl -fsSL -o /usr/local/bin/kubectl https://dl.k8s.io/release/v1.33.3/bin/linux/amd64/kubectl
 echo "$(curl -fsSL https://dl.k8s.io/release/v1.33.3/bin/linux/amd64/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum -c -
 chmod 0755 /usr/local/bin/kubectl
+kind version
+kubectl version --client=true --output=yaml
 
 install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${APP_DIR}" /var/lib/cka-simulator /var/lib/cka-simulator/work
 install -d -m 0750 -o root -g "${SERVICE_USER}" /etc/cka-simulator
