@@ -337,7 +337,10 @@ test('every approved lab exposes at least one actionable checklist row', () => {
   assert.deepEqual(empty, []);
   assert.equal(labTaskChecks(exercises.find((exercise) => exercise.number === 10)!).length, 1);
   assert.equal(labTaskChecks(exercises.find((exercise) => exercise.number === 17)!).length, 1);
-  assert.equal(labTaskChecks(exercises.find((exercise) => exercise.number === 18)!).length, 1);
+  const lab18Rows = labTaskChecks(exercises.find((exercise) => exercise.number === 18)!);
+  assert.equal(lab18Rows.length, 2);
+  assert.deepEqual(lab18Rows.map((row) => row.check.id), ['18-overlay-module', '18-br-netfilter-module']);
+  assert.deepEqual(lab18Rows.map((row) => row.check.script), ['lsmod | grep overlay', 'lsmod | grep br_netfilter']);
 });
 
 test('runSingleCheck reports pass and fail against a fake client', async () => {

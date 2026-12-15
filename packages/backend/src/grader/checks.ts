@@ -284,6 +284,7 @@ const exercise17: Check[] = [
 
 const exercise18: Check[] = [
   scriptCheck('18-overlay-module', 'Kernel module overlay is loaded', 'lsmod | grep overlay', { kind: 'exit-zero' }),
+  scriptCheck('18-br-netfilter-module', 'Kernel module br_netfilter is loaded', 'lsmod | grep br_netfilter', { kind: 'exit-zero' }),
 ];
 
 // ---------------------------------------------------------------------------
