@@ -29,6 +29,15 @@ RUN npm ci
 # Stage 3: Build @cka/web static production bundle
 # -----------------------------------------------------------------------------
 FROM deps AS web-build
+# Vercel's Docker builder supplies system variables as build arguments; export
+# them in the build stage so Vite can resolve preview same-origin endpoints.
+# Production still fails closed in vite.config.ts when these are absent.
+ARG VERCEL_ENV
+ARG VERCEL_URL
+ARG VERCEL_BRANCH_URL
+ENV VERCEL_ENV=${VERCEL_ENV} \
+    VERCEL_URL=${VERCEL_URL} \
+    VERCEL_BRANCH_URL=${VERCEL_BRANCH_URL}
 COPY tsconfig.json ./
 COPY packages/content packages/content
 COPY apps/web apps/web
