@@ -24,7 +24,15 @@ const BACKEND = process.env.CKA_BACKEND ?? 'http://127.0.0.1:5174';
 
 export default defineConfig(({ mode }) => {
   const env = { ...process.env };
-  validateBuildEndpointConfig(env, mode === 'production');
+  // Vercel preview deployments have a stable HTTPS URL supplied by Vercel,
+  // but do not necessarily have the production backend secrets configured.
+  // Point previews at their own origin so same-origin routing still works;
+  // production builds continue to require explicit endpoint configuration.
+  const vercelPreview = env.VERCEL_ENV === 'preview' && env.VERCEL_URL;
+  const previewApi = vercelPreview && !env.VITE_API_BASE_URL ? `https://${env.VERCEL_URL}` : env.VITE_API_BASE_URL;
+  const previewWs = vercelPreview && !env.VITE_WS_BASE_URL ? `wss://${env.VERCEL_URL}` : env.VITE_WS_BASE_URL;
+  const buildEnv = { ...env, VITE_API_BASE_URL: previewApi, VITE_WS_BASE_URL: previewWs };
+  validateBuildEndpointConfig(buildEnv, mode === 'production');
   return {
   plugins: [react(), tailwindcss()],
   server: {
@@ -40,6 +48,10 @@ export default defineConfig(({ mode }) => {
   build: {
     outDir: 'dist',
     sourcemap: true,
+  },
+  define: {
+    'import.meta.env.VITE_API_BASE_URL': JSON.stringify(previewApi),
+    'import.meta.env.VITE_WS_BASE_URL': JSON.stringify(previewWs),
   },
   };
 });
