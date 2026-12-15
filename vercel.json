@@ -1,9 +1,0 @@
-{
-  "$schema": "https://openapi.vercel.sh/vercel.json",
-  "build": {
-    "env": {
-      "VITE_API_BASE_URL": "https://$VERCEL_URL",
-      "VITE_WS_BASE_URL": "wss://$VERCEL_URL"
-    }
-  }
-}

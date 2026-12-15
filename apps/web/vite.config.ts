@@ -15,25 +15,6 @@ export function validateBuildEndpointConfig(env: Record<string, string | undefin
   }
 }
 
-export function isVercelPreviewBuild(env: Record<string, string | undefined>): boolean {
-  // Only an explicit preview environment may relax production validation.
-  return env.VERCEL_ENV === 'preview';
-}
-
-export function resolveBuildEndpoints(env: Record<string, string | undefined>): {
-  api?: string;
-  ws?: string;
-  preview: boolean;
-} {
-  const preview = isVercelPreviewBuild(env);
-  const previewHost = env.VERCEL_URL || env.VERCEL_BRANCH_URL;
-  return {
-    api: preview && !env.VITE_API_BASE_URL && previewHost ? `https://${previewHost}` : env.VITE_API_BASE_URL,
-    ws: preview && !env.VITE_WS_BASE_URL && previewHost ? `wss://${previewHost}` : env.VITE_WS_BASE_URL,
-    preview,
-  };
-}
-
 /**
  * The UI talks to the backend on 127.0.0.1:5174. Proxying in dev keeps the
  * frontend origin-clean (no CORS) and lets the terminal take the same
@@ -47,11 +28,10 @@ export default defineConfig(({ mode }) => {
   // but do not necessarily have the production backend secrets configured.
   // Point previews at their own origin so same-origin routing still works;
   // production builds continue to require explicit endpoint configuration.
-  const { api: previewApi, ws: previewWs, preview: vercelPreview } = resolveBuildEndpoints(env);
-  const buildEnv = { ...env, VITE_API_BASE_URL: previewApi, VITE_WS_BASE_URL: previewWs };
-  // Preview bundles can use same-origin defaults when Vercel's URL is not
-  // forwarded through a wrapper; deployed production still fails closed.
-  validateBuildEndpointConfig(buildEnv, mode === 'production' && !vercelPreview);
+  // VERCEL_URL is never treated as an API origin. Preview and Production both
+  // require owner-supplied backend origins made available to the Docker build.
+  const buildEnv = { ...env };
+  validateBuildEndpointConfig(buildEnv, mode === 'production');
   return {
   plugins: [react(), tailwindcss()],
   server: {
@@ -69,8 +49,8 @@ export default defineConfig(({ mode }) => {
     sourcemap: true,
   },
   define: {
-    'import.meta.env.VITE_API_BASE_URL': JSON.stringify(previewApi),
-    'import.meta.env.VITE_WS_BASE_URL': JSON.stringify(previewWs),
+    'import.meta.env.VITE_API_BASE_URL': JSON.stringify(buildEnv.VITE_API_BASE_URL),
+    'import.meta.env.VITE_WS_BASE_URL': JSON.stringify(buildEnv.VITE_WS_BASE_URL),
   },
   };
 });
