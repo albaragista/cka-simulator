@@ -1,0 +1,7 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Sid":"AllowBackupEncrypt","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::ACCOUNT_ID:role/cka-backup"},"Action":["kms:Encrypt","kms:GenerateDataKey"],"Resource":"*"},
+    {"Sid":"AllowRestoreDecrypt","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::ACCOUNT_ID:role/cka-restore"},"Action":["kms:Decrypt","kms:DescribeKey"],"Resource":"*"}
+  ]
+}

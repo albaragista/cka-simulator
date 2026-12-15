@@ -6,6 +6,7 @@ set -Eeuo pipefail
 SERVICE_USER="${SERVICE_USER:-cka}"
 APP_DIR="${APP_DIR:-/opt/cka-simulator}"
 ADMIN_CIDR="${ADMIN_CIDR:?Set ADMIN_CIDR to the owner/admin public IP or CIDR (for example 203.0.113.10/32)}"
+NGINX_SERVER_NAME="${NGINX_SERVER_NAME:?Set NGINX_SERVER_NAME before configuring nginx}"
 NODE_SOURCE_SETUP_VERSION="${NODE_SOURCE_SETUP_VERSION:-22.x}"
 : "${NODE_SOURCE_SETUP_SHA256:?Set NODE_SOURCE_SETUP_SHA256 to the SHA-256 of the pinned NodeSource setup script}"
 HELM_VERSION="${HELM_VERSION:-v3.17.3}"
@@ -16,7 +17,7 @@ if [[ -z "${ADMIN_CIDR}" || "${ADMIN_CIDR}" == "0.0.0.0/0" ]]; then echo "refusi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl git jq sqlite3 ufw gnupg
+apt-get install -y --no-install-recommends ca-certificates curl git jq sqlite3 ufw gnupg nginx awscli
 
 if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
   useradd --create-home --shell /usr/sbin/nologin "${SERVICE_USER}"
@@ -25,7 +26,12 @@ fi
 # Docker's upstream repository; the service user is deliberately not granted
 # docker-group access because Docker is root-equivalent.
 install -m 0755 -d /etc/apt/keyrings
-curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+docker_key_tmp="$(mktemp)"
+trap 'rm -f "${docker_key_tmp}"' EXIT
+curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 https://download.docker.com/linux/ubuntu/gpg -o "${docker_key_tmp}"
+docker_fingerprint="$(gpg --show-keys --with-colons "${docker_key_tmp}" | awk -F: '$1 == "fpr" {print $10; exit}')"
+[[ "${docker_fingerprint}" == "9DC858229FC7DD38854AE2D88D81803C0EBFCD88" ]] || { echo "unexpected Docker signing-key fingerprint: ${docker_fingerprint}" >&2; exit 1; }
+gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg "${docker_key_tmp}"
 chmod a+r /etc/apt/keyrings/docker.gpg
 echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu noble stable" >/etc/apt/sources.list.d/docker.list
 apt-get update
@@ -67,4 +73,17 @@ ufw allow 80/tcp
 ufw allow 443/tcp
 ufw --force enable
 
-echo "Bootstrap complete. Copy the app, install infra/hetzner/cka-simulator.service and nginx-https.conf, then configure /etc/cka-simulator/cka.env."
+# Install the reviewed reverse-proxy configuration. Certificates are managed
+# separately; enable the site only once the certificate files exist.
+install -m 0644 "${APP_DIR}/infra/hetzner/nginx-https.conf" /etc/nginx/sites-available/cka-simulator
+sed -i "s/YOUR_HOSTNAME\.example/${NGINX_SERVER_NAME}/g" /etc/nginx/sites-available/cka-simulator
+ln -sfn /etc/nginx/sites-available/cka-simulator /etc/nginx/sites-enabled/cka-simulator
+rm -f /etc/nginx/sites-enabled/default
+if [[ -f "/etc/letsencrypt/live/${NGINX_SERVER_NAME}/fullchain.pem" && -f "/etc/letsencrypt/live/${NGINX_SERVER_NAME}/privkey.pem" ]]; then
+  nginx -t
+  systemctl enable --now nginx
+else
+  echo "nginx configured but not started: install TLS files for ${NGINX_SERVER_NAME} first" >&2
+fi
+
+echo "Bootstrap complete. Install the service unit, configure /etc/cka-simulator/cka.env, and obtain TLS certificates before starting nginx."

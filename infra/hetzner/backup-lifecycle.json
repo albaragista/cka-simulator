@@ -1,0 +1,1 @@
+{"Rules":[{"ID":"retain-30-days","Status":"Enabled","Filter":{"Prefix":"CKA_PREFIX/"},"Expiration":{"Days":30},"NoncurrentVersionExpiration":{"NoncurrentDays":30}}]}

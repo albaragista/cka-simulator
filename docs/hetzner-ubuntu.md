@@ -2,10 +2,10 @@
 
 This is a reviewable host recipe; it does not create a Hetzner server, volume,
 DNS record, certificate, or object-storage bucket. Start with a fresh Ubuntu
-24.04 server and run `sudo ADMIN_CIDR=x.x.x.x/32 infra/hetzner/bootstrap-ubuntu.sh`.
+24.04 server and run `sudo ADMIN_CIDR=x.x.x.x/32 NGINX_SERVER_NAME=host.example infra/hetzner/bootstrap-ubuntu.sh`.
 Replace every `YOUR_HOSTNAME.example` placeholder before enabling Nginx.
 
-The bootstrap installs Docker/Compose, kind, kubectl, Node.js 22, and creates
+The bootstrap installs Docker/Compose, Nginx, AWS CLI, kind, kubectl, Node.js 22, and creates
 the unprivileged `cka` service account. The firewall defaults to deny inbound,
 permits public TCP 80 and 443, and permits SSH only from `ADMIN_CIDR`; it does
 not expose Docker 2375/2376 or Kubernetes control-plane ports. The API binds to
@@ -21,7 +21,7 @@ curl --fail https://YOUR_HOSTNAME.example/api/health
 sudo systemctl is-active cka-simulator
 ```
 
-Set all values in `cka.env` before starting. `GOOGLE_REDIRECT_URI` must exactly
+Set all values in `cka.env` before starting; replace the example email with a real owner address and keep both allowlist variables nonempty. `GOOGLE_REDIRECT_URI` must exactly
 match the Google OAuth web-client callback and `CKA_ALLOWED_ORIGINS` must contain
 the HTTPS origin (no path). The host URL, Google client values, and email
 allowlist values remain deployment inputs. Generate the token key with
@@ -34,8 +34,22 @@ SQLite lives at `CKA_DB_PATH` and lab data at `CKA_WORK_DIR`, both on the
 persistent host filesystem. Schedule `backup-sqlite.sh` from a protected root
 timer and provide `BACKUP_OBJECT_URI`; it uses SQLite's online `.backup`, then
 uploads the compressed copy to object storage. Configure object-storage
-credentials via an instance role or secret store, never this repository. Test a
-restore with `sqlite3 restored.db 'PRAGMA integrity_check;'` before relying on it.
+credentials via an instance role or secret store, never this repository. Restore
+with the checked-in helper, which downloads both objects, verifies the checksum,
+decompresses into a new file, runs SQLite integrity checks, and refuses to
+overwrite an existing destination:
+
+```sh
+sudo install -m 0750 infra/hetzner/restore-sqlite.sh /usr/local/sbin/cka-restore-sqlite
+sudo -u cka env BACKUP_OBJECT_URI=s3://bucket/prefix BACKUP_NAME=simulator-YYYYMMDDTHHMMSSZ.db.gz \
+  RESTORE_DB_PATH=/var/lib/cka-simulator/restored.db /usr/local/sbin/cka-restore-sqlite
+sudo systemctl stop cka-simulator
+sudo install -o cka -g cka -m 0600 /var/lib/cka-simulator/restored.db /var/lib/cka-simulator/simulator.db
+sudo systemctl start cka-simulator
+curl --fail https://YOUR_HOSTNAME.example/api/health
+```
+
+The restore role is separately authorized for read and KMS decrypt only.
 Hetzner Volumes are intentionally excluded from server snapshots and backups;
 back up their contents separately if one is attached.
 
