@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { validateBuildEndpointConfig } from '../vite.config.ts';
+import { isVercelPreviewBuild, validateBuildEndpointConfig } from '../vite.config.ts';
 
 test('production builds require secure endpoint values that Vite injects', () => {
   assert.doesNotThrow(() => validateBuildEndpointConfig({
@@ -20,5 +20,12 @@ test('production builds require secure endpoint values that Vite injects', () =>
 });
 
 test('development config retains same-origin defaults', () => {
+  assert.doesNotThrow(() => validateBuildEndpointConfig({}, false));
+});
+
+test('Vercel preview builds remain same-origin when wrapper drops preview URL', () => {
+  assert.equal(isVercelPreviewBuild({ VERCEL: '1' }), true);
+  assert.equal(isVercelPreviewBuild({ VERCEL_ENV: 'preview' }), true);
+  assert.equal(isVercelPreviewBuild({ VERCEL: '1', VERCEL_ENV: 'production' }), false);
   assert.doesNotThrow(() => validateBuildEndpointConfig({}, false));
 });

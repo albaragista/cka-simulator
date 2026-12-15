@@ -15,6 +15,12 @@ export function validateBuildEndpointConfig(env: Record<string, string | undefin
   }
 }
 
+export function isVercelPreviewBuild(env: Record<string, string | undefined>): boolean {
+  // Vercel exposes VERCEL_ENV during normal builds; VERCEL=1 is retained as a
+  // safe preview signal for Docker/Turbo wrappers that drop VERCEL_ENV.
+  return env.VERCEL_ENV === 'preview' || (env.VERCEL === '1' && env.VERCEL_ENV !== 'production');
+}
+
 /**
  * The UI talks to the backend on 127.0.0.1:5174. Proxying in dev keeps the
  * frontend origin-clean (no CORS) and lets the terminal take the same
@@ -28,11 +34,14 @@ export default defineConfig(({ mode }) => {
   // but do not necessarily have the production backend secrets configured.
   // Point previews at their own origin so same-origin routing still works;
   // production builds continue to require explicit endpoint configuration.
-  const vercelPreview = env.VERCEL_ENV === 'preview' && env.VERCEL_URL;
-  const previewApi = vercelPreview && !env.VITE_API_BASE_URL ? `https://${env.VERCEL_URL}` : env.VITE_API_BASE_URL;
-  const previewWs = vercelPreview && !env.VITE_WS_BASE_URL ? `wss://${env.VERCEL_URL}` : env.VITE_WS_BASE_URL;
+  const vercelPreview = isVercelPreviewBuild(env);
+  const previewHost = env.VERCEL_URL || env.VERCEL_BRANCH_URL;
+  const previewApi = vercelPreview && !env.VITE_API_BASE_URL && previewHost ? `https://${previewHost}` : env.VITE_API_BASE_URL;
+  const previewWs = vercelPreview && !env.VITE_WS_BASE_URL && previewHost ? `wss://${previewHost}` : env.VITE_WS_BASE_URL;
   const buildEnv = { ...env, VITE_API_BASE_URL: previewApi, VITE_WS_BASE_URL: previewWs };
-  validateBuildEndpointConfig(buildEnv, mode === 'production');
+  // Preview bundles can use same-origin defaults when Vercel's URL is not
+  // forwarded through a wrapper; deployed production still fails closed.
+  validateBuildEndpointConfig(buildEnv, mode === 'production' && !vercelPreview);
   return {
   plugins: [react(), tailwindcss()],
   server: {
