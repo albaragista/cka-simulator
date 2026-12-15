@@ -1191,10 +1191,15 @@ test('GET /api/study/paths lists the five pre-built paths with focus domains + t
 });
 
 test('GET /api/study/plan lays out a specific path and auto-picks the best fit', async () => {
-  const { app } = await testServer();
+  const dir = mkdtempSync(join(tmpdir(), 'cka-study-plan-'));
+  const store = openStore(join(dir, 'test.db'));
+  const { app } = await testServer(undefined, store);
+  const authHeaders = confirmedAuthHeaders(store);
   try {
     // Ask for a concrete path by id.
-    const specific = await app.inject({ method: 'GET', url: '/api/study/plan?pathId=path-1' });
+    const unauthenticated = await app.inject({ method: 'GET', url: '/api/study/plan?pathId=path-1' });
+    assert.equal(unauthenticated.statusCode, 401);
+    const specific = await app.inject({ method: 'GET', url: '/api/study/plan?pathId=path-1', headers: authHeaders });
     assert.equal(specific.statusCode, 200);
     const plan = specific.json() as {
       pathId: string;
@@ -1207,14 +1212,14 @@ test('GET /api/study/plan lays out a specific path and auto-picks the best fit',
     assert.ok(['ready', 'borderline', 'not-ready', 'unknown'].includes(plan.readiness));
 
     // No pathId → the engine auto-picks a path (unknown profile → foundations).
-    const auto = await app.inject({ method: 'GET', url: '/api/study/plan' });
+    const auto = await app.inject({ method: 'GET', url: '/api/study/plan', headers: authHeaders });
     assert.equal(auto.statusCode, 200);
     const autoPlan = auto.json() as { pathId: string; segments: unknown[] };
     assert.equal(autoPlan.pathId, 'path-1');
     assert.ok(autoPlan.segments.length > 0);
 
     // Unknown path id → 404.
-    const missing = await app.inject({ method: 'GET', url: '/api/study/plan?pathId=nope' });
+    const missing = await app.inject({ method: 'GET', url: '/api/study/plan?pathId=nope', headers: authHeaders });
     assert.equal(missing.statusCode, 404);
   } finally {
     await app.close();

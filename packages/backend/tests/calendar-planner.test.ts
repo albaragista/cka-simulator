@@ -404,6 +404,38 @@ test('planner and prediction require auth and isolate two authenticated accounts
   }
 });
 
+test('study plan isolates accounts and never adopts ambiguous v1 ownerless profile state', async () => {
+  const h = makeTestServer();
+  const alice = h.account('plan-alice');
+  const bob = h.account('plan-bob');
+  const headers = (cookie: string) => ({ cookie });
+  try {
+    // A legacy v1 row is deliberately left ownerless. It must not become the
+    // profile of either account merely because they are authenticated.
+    h.store.setLearnerState('study:profile', { domainScores: { storage: 10 }, hoursRemaining: 1 });
+    const legacyIgnored = await h.app.inject({ method: 'GET', url: '/api/study/plan?pathId=path-1', headers: headers(alice.cookie) });
+    assert.equal(legacyIgnored.statusCode, 200);
+    assert.equal(legacyIgnored.json().readiness, 'unknown');
+
+    const aliceProfile = await h.app.inject({ method: 'PUT', url: '/api/study/profile', headers: { ...headers(alice.cookie), origin: LOCAL_ORIGIN }, payload: { domainScores: { storage: 10 }, hoursRemaining: 1 } });
+    assert.equal(aliceProfile.statusCode, 200);
+    const alicePlan = await h.app.inject({ method: 'GET', url: '/api/study/plan?pathId=path-1', headers: headers(alice.cookie) });
+    const bobPlan = await h.app.inject({ method: 'GET', url: '/api/study/plan?pathId=path-1', headers: headers(bob.cookie) });
+    assert.notEqual(alicePlan.json().readiness, bobPlan.json().readiness);
+    assert.equal(bobPlan.json().readiness, 'unknown');
+
+    // A newer scoped row for Bob wins within Bob's namespace and still cannot
+    // affect Alice's already-scoped plan.
+    await h.app.inject({ method: 'PUT', url: '/api/study/profile', headers: { ...headers(bob.cookie), origin: LOCAL_ORIGIN }, payload: { domainScores: { storage: 1 }, hoursRemaining: 100 } });
+    const aliceAfter = await h.app.inject({ method: 'GET', url: '/api/study/plan?pathId=path-1', headers: headers(alice.cookie) });
+    const bobAfter = await h.app.inject({ method: 'GET', url: '/api/study/plan?pathId=path-1', headers: headers(bob.cookie) });
+    assert.equal(aliceAfter.json().readiness, alicePlan.json().readiness);
+    assert.notEqual(bobAfter.json().readiness, aliceAfter.json().readiness);
+  } finally {
+    await h.close();
+  }
+});
+
 // ============================================================================
 // 4. Snapshot validation & Smart Merge for study:exam_calendar
 // ============================================================================
