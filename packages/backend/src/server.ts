@@ -61,7 +61,7 @@ import {
   computeScorePredictionFromStore,
   parseTargetScoreQuery,
 } from './scorePrediction.ts';
-import { EnvelopeVerifier, InMemoryJobStore, TerminalTicketStore, assertJobOwner, isOwnedSession, type Environment, type SignedEnvelope } from './productionBoundary.ts';
+import { EnvelopeVerifier, InMemoryJobStore, TerminalTicketStore, assertJobOwner, isOwnedSession, type Environment, type SignedEnvelope, type JobStore } from './productionBoundary.ts';
 
 export interface ServerDeps {
   content: ContentBundle;
@@ -83,7 +83,7 @@ export interface ServerDeps {
   logger?: boolean;
   /** Production boundary adapters; omitted by Preview and unit fixtures. */
   productionBoundary?: {
-    jobs: InMemoryJobStore;
+    jobs: JobStore;
     runnerVerifier: EnvelopeVerifier;
     callbackVerifier: EnvelopeVerifier;
     tickets: TerminalTicketStore;
@@ -455,6 +455,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const boundaryError = (error: unknown, reply: import('fastify').FastifyReply) => {
       const message = error instanceof Error ? error.message : String(error);
       if (message === 'job_not_found' || message === 'ownership_mismatch') return reply.code(404).send({ error: message });
+      if (message === 'idempotency_conflict' || message === 'environment_mismatch') return reply.code(409).send({ error: message });
       if (message === 'replayed_or_expired' || message === 'invalid_signature') return reply.code(401).send({ error: message });
       if (message === 'invalid_terminal_ticket') return reply.code(409).send({ error: message });
       if (message.startsWith('invalid_transition:')) return reply.code(409).send({ error: 'invalid_state', detail: message });
@@ -465,8 +466,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const accountId = account(request, reply); if (!accountId) return;
       const { sessionId, idempotencyKey, environment = boundary.environment ?? 'production' } = request.body ?? {};
       if (!sessionId || !idempotencyKey || (environment !== 'production' && environment !== 'preview')) return reply.code(400).send({ error: 'invalid_submission' });
-      const result = boundary.jobs.create(accountId, sessionId, environment, idempotencyKey);
-      return reply.code(result.created ? 202 : 200).send({ job: result.job, created: result.created });
+      if (boundary.environment && environment !== boundary.environment) return reply.code(409).send({ error: 'environment_mismatch' });
+      const session = deps.store?.getSession(sessionId);
+      if (!isOwnedSession(session, accountId)) return reply.code(404).send({ error: 'session_not_found' });
+      const fingerprint = JSON.stringify({ sessionId, environment });
+      try { const result = boundary.jobs.create(accountId, sessionId, environment, idempotencyKey, Date.now(), fingerprint); return reply.code(result.created ? 202 : 200).send({ job: result.job, created: result.created }); }
+      catch (error) { return boundaryError(error, reply); }
     });
 
     app.post<{ Params: { id: string }; Body: SignedEnvelope<{ jobId: string; accountId: string; sessionId: string; environment: Environment }> }>('/api/runner/jobs/:id', async (request, reply) => {
@@ -476,6 +481,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         const job = boundary.jobs.get(payload.jobId, payload.accountId);
         if (!job) return reply.code(404).send({ error: 'job_not_found' });
         assertJobOwner(job, payload.accountId, payload.sessionId);
+        if (payload.environment !== job.environment) return reply.code(409).send({ error: 'environment_mismatch' });
         return { job };
       } catch (error) { return boundaryError(error, reply); }
     });
@@ -486,6 +492,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         const job = boundary.jobs.get(payload.jobId, payload.accountId);
         if (!job) return reply.code(404).send({ error: 'job_not_found' });
         assertJobOwner(job, payload.accountId, payload.sessionId);
+        if (payload.environment !== job.environment) return reply.code(409).send({ error: 'environment_mismatch' });
         return { job: boundary.jobs.transition(payload.jobId, payload.accountId, payload.state) };
       } catch (error) { return boundaryError(error, reply); }
     });
