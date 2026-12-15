@@ -499,6 +499,7 @@ test('verifyGoogleIdToken verifies RSA JWKS signature and strictly validates iss
     aud: clientId,
     sub: 'google-sub-42',
     email: 'learner@example.com',
+    email_verified: true,
     name: 'CKA Learner',
     picture: 'https://lh3.googleusercontent.com/pic.png',
     nonce: expectedNonce,
@@ -523,6 +524,7 @@ test('verifyGoogleIdToken verifies RSA JWKS signature and strictly validates iss
   assert.deepEqual(claims, {
     sub: 'google-sub-42',
     email: 'learner@example.com',
+    emailVerified: true,
     name: 'CKA Learner',
     picture: 'https://lh3.googleusercontent.com/pic.png',
   });

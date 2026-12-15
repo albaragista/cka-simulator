@@ -123,6 +123,7 @@ function createMockGoogleCloud(opts: MockGoogleCloudOptions = {}) {
       aud: opts.overrideIdTokenAud ?? clientId,
       sub: params.sub,
       email: params.email,
+      email_verified: true,
       name: 'QA Learner',
       picture: 'https://lh3.googleusercontent.com/qa.png',
       nonce: opts.overrideIdTokenNonce ?? params.nonce,

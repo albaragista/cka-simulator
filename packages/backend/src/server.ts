@@ -82,6 +82,9 @@ export interface ServerDeps {
   logger?: boolean;
 }
 
+export const TERMINAL_MAX_CONNECTIONS_PER_SESSION = 4;
+export const TERMINAL_MAX_MESSAGES_PER_CONNECTION = 64;
+
 function exerciseSummary(exercise: ContentBundle['exercises'][number]) {
   return {
     number: exercise.number,
@@ -432,6 +435,17 @@ function suggestionFor(
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
   const app = Fastify({ logger: deps.logger ?? false });
+
+  // Public binds require a browser session on every application API. Local
+  // loopback development retains the historical unauthenticated behavior.
+  const bindHost = process.env.HOST ?? '127.0.0.1';
+  const publicBind = process.env.CKA_PUBLIC_MODE === 'true' || bindHost === '0.0.0.0' || bindHost === '::';
+  app.addHook('onRequest', async (request, reply) => {
+    if (!publicBind || !request.url.startsWith('/api/') || request.url.startsWith('/api/auth/')) return;
+    if (!deps.store || !resolveAuthenticatedAccount(request, deps.store, Date.now())) {
+      return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+    }
+  });
 
   // Planner and prediction data is account-owned. Keep the existing durable
   // store API while namespacing learner-state keys by the authenticated account.
@@ -1656,6 +1670,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   // ---- Terminal WebSocket -------------------------------------------------
   const wss = new WebSocketServer({ noServer: true });
   const activePtys = new Map<string, Set<PtyProcessLike>>();
+  const activeTerminalConnections = new Map<string, number>();
 
   const openTerminal = async (socket: WebSocket, session: Session): Promise<void> => {
     const untrack = deps.sessions.attachSocket(session.id, socket);
@@ -1664,7 +1679,17 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const terminalSocket: TerminalSocket = {
       send: (data) => socket.send(data),
       close: () => socket.close(),
-      onMessage: (handler) => socket.on('message', (data) => handler(data.toString())),
+      onMessage: (handler) => {
+        let messages = 0;
+        socket.on('message', (data) => {
+          messages += 1;
+          if (messages > TERMINAL_MAX_MESSAGES_PER_CONNECTION) {
+            socket.close(1008, 'terminal message limit exceeded');
+            return;
+          }
+          handler(data.toString());
+        });
+      },
       onClose: (handler) => socket.on('close', handler),
     };
 
@@ -1699,11 +1724,27 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const url = new URL(request.url ?? '/', 'http://localhost');
     const sessionId = url.searchParams.get('session') ?? '';
     const session = deps.sessions.get(sessionId);
-    if (url.pathname !== '/ws/terminal' || !session || session.status === 'paused') {
+    const config = resolveAuthConfig(deps.authEnv ?? process.env);
+    const origin = request.headers.origin;
+    const originAllowed = !publicBind || (typeof origin === 'string' && config.allowedOrigins.has(origin));
+    const cookies = parseCookies(request.headers.cookie);
+    const rawToken = cookies[SESSION_COOKIE_NAME];
+    const auth = deps.store && rawToken
+      ? resolveAuthenticatedAccount({ headers: request.headers } as import('fastify').FastifyRequest, deps.store, Date.now())
+      : null;
+    const owner = session && deps.store ? deps.store.getSession(session.id)?.accountId : undefined;
+    const connectionCount = session ? (activeTerminalConnections.get(session.id) ?? 0) : 0;
+    if (url.pathname !== '/ws/terminal' || !session || session.status === 'paused' || !originAllowed || (publicBind && (!auth || (owner && owner !== auth.account.id))) || connectionCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION) {
       socket.destroy();
       return;
     }
+    activeTerminalConnections.set(session.id, connectionCount + 1);
     wss.handleUpgrade(request, socket, head, (ws) => {
+      ws.once('close', () => {
+        const count = activeTerminalConnections.get(session.id) ?? 1;
+        if (count <= 1) activeTerminalConnections.delete(session.id);
+        else activeTerminalConnections.set(session.id, count - 1);
+      });
       void openTerminal(ws, session);
     });
   });

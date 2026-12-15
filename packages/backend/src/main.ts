@@ -11,7 +11,7 @@
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import type { AuthEnvInput } from './auth/google.ts';
+import { resolveAuthConfig, type AuthEnvInput } from './auth/google.ts';
 import { createClusterClient } from './cluster/client.ts';
 import { ClusterManager } from './cluster/kind.ts';
 import { defaultContentDir, loadContent, REPO_ROOT } from './content.ts';
@@ -31,6 +31,12 @@ export interface MainServerOptions {
 }
 
 export function createMainServer(options: MainServerOptions = {}) {
+  const host = process.env.HOST ?? '127.0.0.1';
+  const authConfig = resolveAuthConfig(options.authEnv ?? process.env);
+  const loopback = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+  if (!loopback && authConfig.allowedEmails.size === 0) {
+    throw new Error('CKA_AUTH_ALLOWED_EMAILS is required when binding the server publicly');
+  }
   const content = loadContent(defaultContentDir());
   const runner = createProcessRunner();
   const workDir = options.workDir ?? process.env.CKA_WORK_DIR ?? join(REPO_ROOT, '.cka', 'sessions');
