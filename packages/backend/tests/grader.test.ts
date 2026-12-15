@@ -227,6 +227,25 @@ test('deriveChecks skips non-shell code blocks and caps the number of checks', (
   assert.equal(set.checks[0]!.script, 'k get pod p0');
 });
 
+test('derived custom-column pod checks require a matching data row', async () => {
+  const command = 'kubectl get pods -A -l app=static-web -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,NODE:.spec.nodeName';
+  const set = deriveChecks(exerciseWith(10, [command]));
+  assert.equal(set.checks.length, 1);
+
+  const header = 'NAME                 UID                 NODE\n';
+  const noPod = await runSingleCheck(set.checks[0]!, fakeClient({ [command]: header }));
+  assert.equal(noPod.passed, false);
+
+  const headerOnlyWithWhitespace = await runSingleCheck(set.checks[0]!, fakeClient({ [command]: `  ${header}  ` }));
+  assert.equal(headerOnlyWithWhitespace.passed, false);
+
+  const actualPod = await runSingleCheck(
+    set.checks[0]!,
+    fakeClient({ [command]: `${header}static-web-node01   1234   node01\n` }),
+  );
+  assert.equal(actualPod.passed, true);
+});
+
 // ---------------------------------------------------------------------------
 // Authored set integrity
 // ---------------------------------------------------------------------------

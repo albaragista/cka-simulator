@@ -34,6 +34,18 @@ const UNSAFE = /[|&;<>()`$]|\b(if|then|else|for|while|do|done|echo|exit)\b/;
 /** How many derived checks a single lab may contribute. */
 const MAX_DERIVED = 8;
 
+/** A custom-columns pod listing must contain a data row, not just its header. */
+function expectationFor(command: string): Check['expect'] {
+  if (/^(?:kubectl|k)\s+get\s+pods\b[^\n]*\s-l\s+[^\n]*\s-o\s+custom-columns=/i.test(command)) {
+    return {
+      kind: 'matches',
+      pattern: '^(?!NAME\\s+UID\\s+NODE\\s*$)\\S+\\s+\\S+\\s+\\S+\\s*$|\\n(?!NAME\\s+UID\\s+NODE\\s*$)\\S+\\s+\\S+\\s+\\S+\\s*(?:\\n|$)',
+      flags: 'm',
+    };
+  }
+  return { kind: 'exit-zero' };
+}
+
 function candidateCommands(exercise: DerivableExercise): string[] {
   const seen = new Set<string>();
   const commands: string[] = [];
@@ -65,7 +77,7 @@ export function deriveChecks(exercise: DerivableExercise): CheckSet {
     title: `Verify step ${index + 1}: ${command}`,
     args: [],
     script: command,
-    expect: { kind: 'exit-zero' },
+    expect: expectationFor(command),
     hint: 'Derived from the lab\u2019s "## Verify" section; run it by hand if it fails.',
   }));
   return { exerciseNumber: exercise.number, source: 'derived', checks };
