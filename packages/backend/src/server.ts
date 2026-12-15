@@ -84,6 +84,7 @@ export interface ServerDeps {
 
 export const TERMINAL_MAX_CONNECTIONS_PER_SESSION = 4;
 export const TERMINAL_MAX_MESSAGES_PER_CONNECTION = 64;
+export const TERMINAL_MAX_PAYLOAD_BYTES = 64 * 1024;
 
 function exerciseSummary(exercise: ContentBundle['exercises'][number]) {
   return {
@@ -438,8 +439,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   // Public binds require a browser session on every application API. Local
   // loopback development retains the historical unauthenticated behavior.
-  const bindHost = process.env.HOST ?? '127.0.0.1';
-  const publicBind = process.env.CKA_PUBLIC_MODE === 'true' || bindHost === '0.0.0.0' || bindHost === '::';
+  const publicBind = process.env.CKA_PUBLIC_MODE === 'true';
   app.addHook('onRequest', async (request, reply) => {
     if (!publicBind || !request.url.startsWith('/api/') || request.url.startsWith('/api/auth/')) return;
     if (!deps.store || !resolveAuthenticatedAccount(request, deps.store, Date.now())) {
@@ -1668,7 +1668,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   // ---- Terminal WebSocket -------------------------------------------------
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: TERMINAL_MAX_PAYLOAD_BYTES });
   const activePtys = new Map<string, Set<PtyProcessLike>>();
   const activeTerminalConnections = new Map<string, number>();
 
@@ -1687,7 +1687,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             socket.close(1008, 'terminal message limit exceeded');
             return;
           }
-          handler(data.toString());
+          const payload = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
+          const bytes = payload.byteLength;
+          if (bytes > TERMINAL_MAX_PAYLOAD_BYTES) {
+            socket.close(1009, 'terminal payload too large');
+            return;
+          }
+          handler(payload.toString());
         });
       },
       onClose: (handler) => socket.on('close', handler),
@@ -1726,15 +1732,15 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const session = deps.sessions.get(sessionId);
     const config = resolveAuthConfig(deps.authEnv ?? process.env);
     const origin = request.headers.origin;
-    const originAllowed = !publicBind || (typeof origin === 'string' && config.allowedOrigins.has(origin));
+    const originAllowed = !publicBind || (typeof origin === 'string' && origin.startsWith('https://') && config.allowedOrigins.has(origin));
     const cookies = parseCookies(request.headers.cookie);
     const rawToken = cookies[SESSION_COOKIE_NAME];
     const auth = deps.store && rawToken
       ? resolveAuthenticatedAccount({ headers: request.headers } as import('fastify').FastifyRequest, deps.store, Date.now())
       : null;
-    const owner = session && deps.store ? deps.store.getSession(session.id)?.accountId : undefined;
+    const owner = session && deps.store ? deps.store.getSession(session.id)?.accountId : null;
     const connectionCount = session ? (activeTerminalConnections.get(session.id) ?? 0) : 0;
-    if (url.pathname !== '/ws/terminal' || !session || session.status === 'paused' || !originAllowed || (publicBind && (!auth || (owner && owner !== auth.account.id))) || connectionCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION) {
+    if (url.pathname !== '/ws/terminal' || !session || session.status === 'paused' || !originAllowed || (publicBind && (!auth || owner !== auth.account.id)) || connectionCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION) {
       socket.destroy();
       return;
     }

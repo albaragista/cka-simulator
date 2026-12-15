@@ -520,8 +520,7 @@ export function registerAuthAndSyncRoutes(
     async (request, reply) => {
       reply.header('cache-control', 'no-store');
       const config = getConfig();
-      const forwarded = request.headers['x-forwarded-for'];
-      const ip = (typeof forwarded === 'string' ? forwarded.split(',')[0]?.trim() : '') || request.ip || 'unknown';
+      const ip = request.raw.socket.remoteAddress || 'unknown';
       if (!oauthLimiter.allow(`start:${ip}`, OAUTH_START_LIMIT, getNow().getTime())) {
         return reply.code(429).send({ error: 'RATE_LIMITED', message: 'Too many OAuth requests.' });
       }
@@ -582,8 +581,7 @@ export function registerAuthAndSyncRoutes(
   }>('/api/auth/google/callback', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
-      const forwarded = request.headers['x-forwarded-for'];
-      const ip = (typeof forwarded === 'string' ? forwarded.split(',')[0]?.trim() : '') || request.ip || 'unknown';
+      const ip = request.raw.socket.remoteAddress || 'unknown';
       if (!oauthLimiter.allow(`callback:${ip}`, OAUTH_CALLBACK_LIMIT, getNow().getTime())) {
         return reply.redirect('/?auth=error&reason=rate_limited', 302);
       }

@@ -83,13 +83,13 @@ function parseHttpUrl(raw: string | undefined): URL | null {
 
 function parseAllowedOrigins(raw: string | undefined, redirectUrl: URL | null): Set<string> {
   const origins = new Set<string>();
-  if (redirectUrl) {
+  if (redirectUrl && redirectUrl.protocol === 'https:') {
     origins.add(redirectUrl.origin);
   }
   if (typeof raw === 'string' && raw.trim()) {
     for (const part of raw.split(',')) {
       const parsed = parseHttpUrl(part);
-      if (parsed) origins.add(parsed.origin);
+      if (parsed && parsed.protocol === 'https:') origins.add(parsed.origin);
     }
   }
   return origins;
