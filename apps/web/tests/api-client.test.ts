@@ -12,6 +12,10 @@ import {
   listSessions,
   pauseSession,
   resumeSession,
+  requestTerminalTicket,
+  runtimeEnvironment,
+  runtimeOrigin,
+  terminalUrl,
   verifyTask,
 } from '../src/lib/api.ts';
 
@@ -30,6 +34,27 @@ function stubFetch(response: Response): { calls: FetchArgs[]; restore: () => voi
 function jsonResponse(body: unknown, status: number, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 }
+
+test('runtime routing separates production, preview, and rejects unknown origins', () => {
+  assert.equal(runtimeOrigin('https://cka-simulator.duckdns.org'), 'https://cka-simulator.duckdns.org');
+  assert.equal(runtimeEnvironment('https://cka-sigma.vercel.app'), 'preview');
+  assert.equal(runtimeEnvironment('https://v0-cka-simulator.vercel.app'), 'preview');
+  assert.throws(() => runtimeOrigin('https://evil.example'), /Unsupported frontend origin/);
+});
+
+test('terminal ticket uses the owned-session API and never leaks into URL or storage', async () => {
+  const stub = stubFetch(jsonResponse({ ticket: 'one-use-secret' }, 200));
+  try {
+    const result = await requestTerminalTicket('owned/session');
+    assert.equal(result.ticket, 'one-use-secret');
+    assert.equal(stub.calls[0]![0], '/api/sessions/owned%2Fsession/terminal-ticket');
+    assert.equal(stub.calls[0]![1]!.credentials, 'include');
+    assert.equal(terminalUrl('owned/session', 'https://cka-simulator.duckdns.org'), 'wss://cka-simulator.duckdns.org/ws/terminal?session=owned%2Fsession');
+    assert.equal(terminalUrl('owned/session', 'https://cka-simulator.duckdns.org').includes('one-use-secret'), false);
+  } finally {
+    stub.restore();
+  }
+});
 
 test('a restart-flagged 404 raises sessionsLost', async () => {
   const stub = stubFetch(jsonResponse({ error: 'session not found' }, 404, { 'x-sessions-since-restart': '2026-01-01T00:00:00.000Z' }));

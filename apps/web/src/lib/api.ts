@@ -66,7 +66,7 @@ export class ApiRequestError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
+  const response = await fetch(apiUrl(path), {
     credentials: 'include',
     headers: init?.body ? { 'content-type': 'application/json' } : undefined,
     ...init,
@@ -113,6 +113,55 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return payload as T;
+}
+
+const PRODUCTION_ORIGIN = 'https://cka-simulator.duckdns.org';
+const PREVIEW_ORIGINS = new Set([
+  'https://cka-sigma.vercel.app',
+  'https://v0-cka-simulator.vercel.app',
+]);
+
+function browserOrigin(): string {
+  return typeof window === 'undefined' ? 'http://localhost:5173' : window.location.origin;
+}
+
+export type WebRuntime = 'production' | 'preview' | 'local';
+
+/** Resolve the only API origins the frontend is allowed to use. */
+export function runtimeOrigin(currentOrigin = browserOrigin()): string {
+  const origin = currentOrigin.replace(/\/$/, '');
+  if (origin === PRODUCTION_ORIGIN) return PRODUCTION_ORIGIN;
+  if (PREVIEW_ORIGINS.has(origin)) return origin;
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return origin;
+  throw new Error(`Unsupported frontend origin: ${origin}`);
+}
+
+export function runtimeEnvironment(currentOrigin = browserOrigin()): WebRuntime {
+  const origin = runtimeOrigin(currentOrigin);
+  if (origin === PRODUCTION_ORIGIN) return 'production';
+  if (PREVIEW_ORIGINS.has(origin)) return 'preview';
+  return 'local';
+}
+
+export function apiUrl(path: string, currentOrigin = browserOrigin()): string {
+  const base = runtimeOrigin(currentOrigin);
+  if (runtimeEnvironment(currentOrigin) === 'local') return path.startsWith('/') ? path : `/${path}`;
+  return `${base}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+export interface TerminalTicketResponse {
+  ticket: string;
+}
+
+/** Request a one-use ticket for an owned session; the ticket is never persisted. */
+export function requestTerminalTicket(sessionId: string): Promise<TerminalTicketResponse> {
+  return request<TerminalTicketResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/terminal-ticket`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ runner: runtimeEnvironment() === 'preview' ? 'mock' : 'production' }),
+    },
+  );
 }
 
 export function listMockExams(): Promise<MockExamSummary[]> {
@@ -276,9 +325,12 @@ export function getSubmittedExam(id: string): Promise<SubmitExamResult> {
 }
 
 /** WebSocket URL for the interactive terminal of a session. */
-export function terminalUrl(sessionId: string): string {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws/terminal?session=${encodeURIComponent(sessionId)}`;
+export function terminalUrl(sessionId: string, currentOrigin = browserOrigin()): string {
+  const origin = new URL(runtimeOrigin(currentOrigin));
+  origin.protocol = origin.protocol === 'https:' ? 'wss:' : 'ws:';
+  origin.pathname = '/ws/terminal';
+  origin.search = `?session=${encodeURIComponent(sessionId)}`;
+  return origin.toString();
 }
 
 export function listExercises(): Promise<ExerciseSummary[]> {
