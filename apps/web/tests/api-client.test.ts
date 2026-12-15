@@ -8,10 +8,13 @@ import assert from 'node:assert/strict';
 
 import {
   ApiRequestError,
+  apiUrl,
   getSession,
+  joinBaseUrl,
   listSessions,
   pauseSession,
   resumeSession,
+  terminalUrl,
   verifyTask,
 } from '../src/lib/api.ts';
 
@@ -65,6 +68,34 @@ test('a successful read returns the payload', async () => {
     assert.equal(stub.calls[0]![0], '/api/sessions/s1');
   } finally {
     stub.restore();
+  }
+});
+
+test('URL configuration preserves same-origin defaults and joins configured origins safely', () => {
+  assert.equal(apiUrl('/api/sessions'), '/api/sessions');
+  assert.equal(joinBaseUrl('https://api.example.test/', '/api/sessions'), 'https://api.example.test/api/sessions');
+  assert.equal(terminalUrl('s/1', 'wss://socket.example.test/'), 'wss://socket.example.test/ws/terminal?session=s%2F1');
+});
+
+test('REST requests include credentials and convert network failures to actionable errors', async () => {
+  const original = globalThis.fetch;
+  let requestInit: RequestInit | undefined;
+  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+    requestInit = init;
+    throw new TypeError('secret internal detail');
+  }) as typeof fetch;
+  try {
+    await assert.rejects(listSessions(), (error: unknown) => {
+      assert.ok(error instanceof ApiRequestError);
+      assert.equal(error.status, 0);
+      assert.equal(error.code, 'NETWORK_ERROR');
+      assert.match(error.message, /Unable to reach the API/);
+      assert.doesNotMatch(error.message, /secret internal detail/);
+      return true;
+    });
+    assert.equal(requestInit?.credentials, 'include');
+  } finally {
+    globalThis.fetch = original;
   }
 });
 

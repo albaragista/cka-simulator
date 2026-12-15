@@ -65,12 +65,45 @@ export class ApiRequestError extends Error {
   }
 }
 
+type RuntimeEnv = { VITE_API_BASE_URL?: string; VITE_WS_BASE_URL?: string };
+
+function runtimeEnv(): RuntimeEnv {
+  return (import.meta as ImportMeta & { env?: RuntimeEnv }).env ?? {};
+}
+
+/** Join a configured origin/path without introducing duplicate slashes. */
+export function joinBaseUrl(base: string, path: string): string {
+  if (!base) return path;
+  return `${base.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`;
+}
+
+function apiBaseUrl(): string {
+  return runtimeEnv().VITE_API_BASE_URL?.trim() ?? '';
+}
+
+function wsBaseUrl(): string {
+  const configured = runtimeEnv().VITE_WS_BASE_URL?.trim();
+  if (configured) return configured;
+  if (typeof window === 'undefined') return '';
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return protocol + '//' + window.location.host;
+}
+
+export function apiUrl(path: string, base = apiBaseUrl()): string {
+  return joinBaseUrl(base, path);
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
-    credentials: 'include',
-    headers: init?.body ? { 'content-type': 'application/json' } : undefined,
-    ...init,
-  });
+  let response: Response;
+  try {
+    response = await fetch(apiUrl(path), {
+      credentials: 'include',
+      headers: init?.body ? { 'content-type': 'application/json' } : undefined,
+      ...init,
+    });
+  } catch {
+    throw new ApiRequestError('Unable to reach the API. Check your connection or API URL configuration and try again.', 0, 'NETWORK_ERROR');
+  }
 
   const text = await response.text();
   let payload: unknown = null;
@@ -276,9 +309,8 @@ export function getSubmittedExam(id: string): Promise<SubmitExamResult> {
 }
 
 /** WebSocket URL for the interactive terminal of a session. */
-export function terminalUrl(sessionId: string): string {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws/terminal?session=${encodeURIComponent(sessionId)}`;
+export function terminalUrl(sessionId: string, base = wsBaseUrl()): string {
+  return `${joinBaseUrl(base, '/ws/terminal')}?session=${encodeURIComponent(sessionId)}`;
 }
 
 export function listExercises(): Promise<ExerciseSummary[]> {
