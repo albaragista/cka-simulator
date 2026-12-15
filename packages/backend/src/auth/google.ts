@@ -37,6 +37,7 @@ export interface AuthEnvInput {
   CKA_SYNC_DEBOUNCE_MS?: string;
   CKA_ALLOWED_ORIGINS?: string;
   CKA_AUTH_ALLOWED_EMAILS?: string;
+  CKA_PUBLIC_MODE?: string;
 }
 
 export interface ConfiguredAuthConfig {

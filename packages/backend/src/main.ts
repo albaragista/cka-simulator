@@ -31,11 +31,11 @@ export interface MainServerOptions {
 }
 
 export function createMainServer(options: MainServerOptions = {}) {
-  const host = process.env.HOST ?? '127.0.0.1';
-  const authConfig = resolveAuthConfig(options.authEnv ?? process.env);
-  const loopback = host === '127.0.0.1' || host === '::1' || host === 'localhost';
-  if (!loopback && authConfig.allowedEmails.size === 0) {
-    throw new Error('CKA_AUTH_ALLOWED_EMAILS is required when binding the server publicly');
+  const authEnv = options.authEnv ?? process.env;
+  const authConfig = resolveAuthConfig(authEnv);
+  const publicMode = authEnv.CKA_PUBLIC_MODE === 'true';
+  if (publicMode && authConfig.allowedEmails.size === 0) {
+    throw new Error('CKA_AUTH_ALLOWED_EMAILS is required when CKA_PUBLIC_MODE=true');
   }
   const content = loadContent(defaultContentDir());
   const runner = createProcessRunner();

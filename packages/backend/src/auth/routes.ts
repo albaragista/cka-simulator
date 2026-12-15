@@ -634,9 +634,8 @@ export function registerAuthAndSyncRoutes(
         fetchFn,
         jwksCache,
       });
-      // Loopback development may omit the allowlist; public startup rejects
-      // that configuration before serving requests.
-      if (!claims.emailVerified || (config.allowedEmails.size > 0 && !config.allowedEmails.has(claims.email))) {
+      const publicMode = (deps.authEnv ?? process.env).CKA_PUBLIC_MODE === 'true';
+      if (!claims.emailVerified || (publicMode && !config.allowedEmails.has(claims.email))) {
         return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=not_allowed'), 302);
       }
 

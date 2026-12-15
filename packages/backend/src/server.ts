@@ -439,7 +439,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   // Public binds require a browser session on every application API. Local
   // loopback development retains the historical unauthenticated behavior.
-  const publicBind = process.env.CKA_PUBLIC_MODE === 'true';
+  const publicBind = (deps.authEnv ?? process.env).CKA_PUBLIC_MODE === 'true';
   app.addHook('onRequest', async (request, reply) => {
     if (!publicBind || !request.url.startsWith('/api/') || request.url.startsWith('/api/auth/')) return;
     if (!deps.store || !resolveAuthenticatedAccount(request, deps.store, Date.now())) {
