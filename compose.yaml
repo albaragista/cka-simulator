@@ -13,6 +13,11 @@ services:
       - no-new-privileges:true
     environment:
       NODE_ENV: production
+      # Compose is private-development only: ports below are loopback-bound.
+      # Keep the explicit gate so an operator cannot accidentally turn this
+      # stack into a public deployment without opting into both controls.
+      CKA_PUBLIC_MODE: ${CKA_PUBLIC_MODE:?Set CKA_PUBLIC_MODE=false for private Compose or true only with an email allowlist}
+      CKA_AUTH_ALLOWED_EMAILS: ${CKA_AUTH_ALLOWED_EMAILS:?Set a non-empty allowlist before starting Compose}
       HOST: 0.0.0.0
       PORT: "5174"
       CKA_DB_PATH: /app/.cka/simulator.db
