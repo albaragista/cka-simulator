@@ -26,7 +26,7 @@ pipeline {
       post { always { sh 'docker image rm cka-simulator-backend:ci-${BUILD_TAG} cka-simulator-web:ci-${BUILD_TAG} >/dev/null 2>&1 || true' } }
     }
     stage('Post-deploy smoke gates (opt-in)') {
-      when { expression { env.POST_DEPLOY_SMOKE == 'true' } }
+      when { expression { env.DEPLOY_ENV == 'production' || env.POST_DEPLOY_SMOKE == 'true' } }
       steps { sh './ci/post-deploy-smoke.sh' }
     }
     stage('Development preview mock-runner smoke') {

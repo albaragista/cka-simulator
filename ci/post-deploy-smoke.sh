@@ -8,6 +8,15 @@ set -euo pipefail
 : "${WSS_SESSION_COOKIE:?WSS_SESSION_COOKIE is required}"
 : "${WSS_ORIGIN:?WSS_ORIGIN is required}"
 : "${WSS_REFERER:?WSS_REFERER is required}"
+: "${DEPLOY_ENV:=production}"
+
+if [[ "${POST_DEPLOY_SMOKE:-false}" != true && "$DEPLOY_ENV" != production && "${OWNER_APPROVED_NONPROD_SMOKE_SKIP:-false}" == true ]]; then
+  echo 'Owner-approved non-production smoke exception accepted.'
+  exit 0
+fi
+if [[ "${POST_DEPLOY_SMOKE:-false}" != true ]]; then
+  echo 'POST_DEPLOY_SMOKE must be true for promotion'; exit 1
+fi
 
 curl --fail --silent --show-error "$APP_BASE_URL/api/health" >/dev/null
 curl --fail --silent --show-error "$AUTH_SMOKE_URL" >/dev/null
