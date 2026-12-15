@@ -22,6 +22,8 @@ const CURRENT_VERSION = 3;
 
 /** A graded attempt stored in history (exam or exercise). */
 export interface AttemptRow {
+  /** Optional portable ownership metadata; legacy rows are unowned. */
+  accountId?: string | null;
   id: string;
   sessionId: string | null;
   kind: 'exam' | 'exercise';
@@ -86,6 +88,7 @@ export interface SessionFilter {
 
 /** One `learner_state` row; `value` is the raw JSON string. */
 export interface LearnerStateRow {
+  accountId?: string | null;
   key: string;
   value: string;
   updatedAt: string;
@@ -165,6 +168,7 @@ export interface UpsertAuthAccountInput {
 /** Payload for transactional snapshot restore/merge into local SQLite. */
 export interface ApplySyncedDataInput {
   mode: 'replace' | 'merge';
+  accountId?: string;
   sessions: Array<Omit<SessionRow, 'clusterName'>>;
   attempts: AttemptRow[];
   questionResults: QuestionResultRow[];
@@ -1011,17 +1015,23 @@ function makeStore(db: DatabaseSync, path: string): Store {
         }
 
         // Clear synced tables in FK-safe order. Auth/sync tables are never touched.
-        db.exec('DELETE FROM question_results');
-        db.exec('DELETE FROM attempts');
-        db.exec('DELETE FROM sessions');
-        db.exec(
-          `DELETE FROM learner_state WHERE key LIKE 'study:%' OR key LIKE 'lab:%' OR key LIKE 'session:title:%'`,
-        );
+        if (input.accountId) {
+          db.prepare(`DELETE FROM question_results WHERE attempt_id IN
+            (SELECT id FROM attempts WHERE json_extract(detail, '$.accountId') = ?)`).run(input.accountId);
+          db.prepare(`DELETE FROM attempts WHERE json_extract(detail, '$.accountId') = ?`).run(input.accountId);
+          db.prepare('DELETE FROM sessions WHERE account_id = ?').run(input.accountId);
+          db.prepare(`DELETE FROM learner_state WHERE key LIKE ?`).run(`account:${input.accountId}:%`);
+        } else {
+          db.exec('DELETE FROM question_results');
+          db.exec('DELETE FROM attempts');
+          db.exec('DELETE FROM sessions');
+          db.exec(`DELETE FROM learner_state WHERE key LIKE 'study:%' OR key LIKE 'lab:%' OR key LIKE 'session:title:%'`);
+        }
 
         for (const s of input.sessions) {
           q.insertSession.run(
             s.id,
-            null,
+            input.accountId ?? s.accountId ?? null,
             s.kind,
             val(s.examId),
             val(s.exerciseNumber),
@@ -1048,7 +1058,7 @@ function makeStore(db: DatabaseSync, path: string): Store {
             val(a.durationMs),
             val(a.startedAt),
             a.submittedAt,
-            JSON.stringify(a.detail),
+            JSON.stringify(input.accountId ? { ...(a.detail as object), accountId: input.accountId } : a.detail),
           );
         }
 
@@ -1066,7 +1076,12 @@ function makeStore(db: DatabaseSync, path: string): Store {
         }
 
         for (const ls of input.learnerState) {
-          q.setLearnerState.run(ls.key, ls.value, ls.updatedAt);
+          // Imported snapshots are always namespaced to the authenticated account.
+          // This also binds v1 (ownerless) learner_state rows without making an
+          // ambiguous legacy row appear globally owned.
+          const key = input.accountId && !ls.key.startsWith(`account:${input.accountId}:`)
+            ? `account:${input.accountId}:${ls.key}` : ls.key;
+          q.setLearnerState.run(key, ls.value, ls.updatedAt);
         }
 
         db.exec('COMMIT');

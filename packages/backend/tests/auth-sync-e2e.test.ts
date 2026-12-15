@@ -1151,7 +1151,7 @@ test('Negative 413 boundary cases: exact 10 MB allowed vs 10 MB + 1 rejected, an
   const rawBase = JSON.stringify(baseSnap);
   const exactTenMb = rawBase + ' '.repeat(MAX_SNAPSHOT_BYTES - Buffer.byteLength(rawBase, 'utf8'));
   assert.equal(Buffer.byteLength(exactTenMb, 'utf8'), MAX_SNAPSHOT_BYTES);
-  assert.equal(parseAndVerifySnapshot(exactTenMb).schemaVersion, 1);
+  assert.equal(parseAndVerifySnapshot(exactTenMb).schemaVersion, 2);
   assert.throws(() => parseAndVerifySnapshot(`${exactTenMb} `), SnapshotTooLargeError);
 
   // Local upload exceeding 10 MB -> 413 SNAPSHOT_TOO_LARGE before sending to Drive
