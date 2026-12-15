@@ -67,6 +67,29 @@ export class ApiRequestError extends Error {
 
 type RuntimeEnv = { VITE_API_BASE_URL?: string; VITE_WS_BASE_URL?: string };
 
+export function validateBaseUrl(value: string, kind: 'api' | 'ws'): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`Invalid ${kind.toUpperCase()} base URL configuration.`);
+  }
+  const expectedProtocol = kind === 'api' ? 'https:' : 'wss:';
+  if (url.protocol !== expectedProtocol || !url.hostname || url.username || url.password || url.search || url.hash) {
+    throw new Error(`${kind.toUpperCase()} base URL must use ${expectedProtocol.slice(0, -1).toUpperCase()} and contain no credentials, query, or fragment.`);
+  }
+  return value.trim().replace(/\/+$/, '');
+}
+
+export function configuredBaseUrl(value: string | undefined, kind: 'api' | 'ws', production: boolean): string {
+  const trimmed = value?.trim();
+  if (!trimmed) {
+    if (production) throw new Error(`Missing production ${kind.toUpperCase()} base URL configuration.`);
+    return '';
+  }
+  return validateBaseUrl(trimmed, kind);
+}
+
 function runtimeEnv(): RuntimeEnv {
   return (import.meta as ImportMeta & { env?: RuntimeEnv }).env ?? {};
 }
@@ -78,11 +101,11 @@ export function joinBaseUrl(base: string, path: string): string {
 }
 
 function apiBaseUrl(): string {
-  return runtimeEnv().VITE_API_BASE_URL?.trim() ?? '';
+  return configuredBaseUrl(runtimeEnv().VITE_API_BASE_URL, 'api', Boolean(import.meta.env?.PROD));
 }
 
 function wsBaseUrl(): string {
-  const configured = runtimeEnv().VITE_WS_BASE_URL?.trim();
+  const configured = configuredBaseUrl(runtimeEnv().VITE_WS_BASE_URL, 'ws', Boolean(import.meta.env?.PROD));
   if (configured) return configured;
   if (typeof window === 'undefined') return '';
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';

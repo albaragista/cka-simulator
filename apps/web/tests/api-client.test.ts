@@ -9,12 +9,14 @@ import assert from 'node:assert/strict';
 import {
   ApiRequestError,
   apiUrl,
+  configuredBaseUrl,
   getSession,
   joinBaseUrl,
   listSessions,
   pauseSession,
   resumeSession,
   terminalUrl,
+  validateBaseUrl,
   verifyTask,
 } from '../src/lib/api.ts';
 
@@ -75,6 +77,16 @@ test('URL configuration preserves same-origin defaults and joins configured orig
   assert.equal(apiUrl('/api/sessions'), '/api/sessions');
   assert.equal(joinBaseUrl('https://api.example.test/', '/api/sessions'), 'https://api.example.test/api/sessions');
   assert.equal(terminalUrl('s/1', 'wss://socket.example.test/'), 'wss://socket.example.test/ws/terminal?session=s%2F1');
+});
+
+test('production endpoint configuration requires HTTPS/WSS and never falls back to localhost', () => {
+  assert.equal(configuredBaseUrl('https://api.example.test///', 'api', true), 'https://api.example.test');
+  assert.equal(configuredBaseUrl('wss://api.example.test/', 'ws', true), 'wss://api.example.test');
+  assert.throws(() => validateBaseUrl('http://api.example.test', 'api'), /HTTPS/);
+  assert.throws(() => validateBaseUrl('ws://api.example.test', 'ws'), /WSS/);
+  assert.throws(() => configuredBaseUrl(undefined, 'api', true), /Missing production/);
+  assert.throws(() => configuredBaseUrl('not-a-url', 'ws', true), /Invalid/);
+  assert.equal(configuredBaseUrl(undefined, 'api', false), '');
 });
 
 test('REST requests include credentials and convert network failures to actionable errors', async () => {
