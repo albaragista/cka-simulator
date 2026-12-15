@@ -8,4 +8,5 @@ test ! -e .env || { echo 'Refusing to validate a real .env in CI workspace'; exi
 grep -q '^CKA_TOKEN_ENCRYPTION_KEY=' .env.example
 grep -q '^CKA_ALLOWED_ORIGINS=' .env.example
 grep -q 'COPY --from=web-build' Dockerfile
+test -s vendor/CKA-Certified-Kubernetes-Administrator/cheatsheet/cka-cheatsheet.md
 echo 'Shell syntax, environment template, and Docker build configuration are valid.'

@@ -36,4 +36,12 @@ deployment or recovery actions.
 
 The Jenkins post-deploy smoke stage is opt-in only (`POST_DEPLOY_SMOKE=true`)
 and requires the exact `APP_BASE_URL`, `AUTH_SMOKE_URL`, `JOB_SMOKE_URL`, and
-`WSS_SMOKE_URL` aliases. It contains no deployment credentials or defaults.
+`WSS_SMOKE_URL` aliases. Authenticated WSS coverage additionally requires
+`WSS_TICKET_URL` and `WSS_TICKET_TOKEN`; the ticket is fetched with a POST and
+sent as the first WebSocket frame. If both are absent, WSS authenticated
+coverage is explicitly skipped; partial configuration fails closed. Empty
+stdin is never treated as authenticated coverage. The content submodule is
+initialized by Jenkins and must provide
+`vendor/CKA-Certified-Kubernetes-Administrator/cheatsheet/cka-cheatsheet.md`,
+which reconciles the `/api/docs/cheatsheet/cka-cheatsheet.md` fixture instead
+of weakening the 404 check. It contains no deployment credentials or defaults.

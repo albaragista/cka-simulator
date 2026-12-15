@@ -4,6 +4,9 @@ pipeline {
   environment { NODE_VERSION = '22.15.0'; DOCKER_BUILDKIT = '1'; GITLEAKS_VERSION = 'v8.24.2' }
   stages {
     stage('Tooling') { steps { sh 'node --version; npm --version; docker version --format "{{.Server.Version}}"' } }
+    stage('Initialize content fixture') {
+      steps { sh 'git submodule update --init --recursive'; sh 'test -s vendor/CKA-Certified-Kubernetes-Administrator/cheatsheet/cka-cheatsheet.md' }
+    }
     stage('Secret and config validation') {
       steps {
         sh './ci/validate-shell-config.sh'
@@ -30,9 +33,9 @@ pipeline {
       when { branch 'development' }
       steps { sh './ci/preview-mock-runner-smoke.sh' }
     }
-    stage('Protected development-to-main owner gate') {
-      when { branch 'main' }
-      steps { input message: 'Owner approval: promote the reviewed development build?', submitter: 'cka-simulator-owners' }
+    stage('Protected owner approval before development promotion') {
+      when { branch 'development' }
+      steps { input message: 'Owner approval: promote this validated development build to main?', submitter: 'cka-simulator-owners' }
     }
     stage('AWS SSM deploy from main (explicit opt-in)') {
       when { allOf { branch 'main'; environment name: 'ENABLE_SSM_DEPLOY', value: 'true' } }
