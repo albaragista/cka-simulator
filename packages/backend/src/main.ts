@@ -19,6 +19,7 @@ import { buildServer } from './server.ts';
 import { SessionManager } from './sessions.ts';
 import { createProcessRunner } from './shell.ts';
 import { openStore } from './store.ts';
+import { DurableJobStore, DurableTerminalTicketStore, EnvelopeVerifier, requireProductionAdapter, requireStrongSecret } from './productionBoundary.ts';
 
 const PORT = Number(process.env.PORT ?? 5174);
 const HOST = process.env.HOST ?? '127.0.0.1';
@@ -28,6 +29,7 @@ export interface MainServerOptions {
   workDir?: string;
   logger?: boolean;
   authEnv?: AuthEnvInput;
+  productionBoundary?: boolean;
 }
 
 export function createMainServer(options: MainServerOptions = {}) {
@@ -50,12 +52,25 @@ export function createMainServer(options: MainServerOptions = {}) {
     store,
   });
 
+  const productionEnabled = options.productionBoundary ?? process.env.CKA_PRODUCTION_BOUNDARY === 'true';
+
+  if (productionEnabled) {
+    requireProductionAdapter();
+  }
+
   const app = buildServer({
     content,
     sessions,
     store,
     authEnv: options.authEnv,
     logger: options.logger ?? true,
+    productionBoundary: productionEnabled ? {
+      jobs: new DurableJobStore(store),
+      runnerVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_RUNNER_SIGNING_SECRET', process.env.CKA_RUNNER_SIGNING_SECRET), 60_000, store, 'production:runner-nonces'),
+      callbackVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_CALLBACK_SIGNING_SECRET', process.env.CKA_CALLBACK_SIGNING_SECRET), 60_000, store, 'production:callback-nonces'),
+      tickets: new DurableTerminalTicketStore(store),
+      environment: 'production',
+    } : undefined,
   });
 
   app.addHook('onClose', async () => {
