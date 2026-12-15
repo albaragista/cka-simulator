@@ -15,7 +15,7 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     host: '127.0.0.1',
-    allowedHosts: ['host.docker.internal'],
+    allowedHosts: ['host.docker.internal', '.vercel.run'],
     proxy: {
       '/api': { target: BACKEND, changeOrigin: true },
       '/ws': { target: BACKEND, ws: true, changeOrigin: true },
