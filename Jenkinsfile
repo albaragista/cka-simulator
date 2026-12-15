@@ -25,10 +25,6 @@ pipeline {
       }
       post { always { sh 'docker image rm cka-simulator-backend:ci-${BUILD_TAG} cka-simulator-web:ci-${BUILD_TAG} >/dev/null 2>&1 || true' } }
     }
-    stage('Post-deploy smoke gates (opt-in)') {
-      when { expression { env.DEPLOY_ENV == 'production' || env.POST_DEPLOY_SMOKE == 'true' } }
-      steps { sh './ci/post-deploy-smoke.sh' }
-    }
     stage('Development preview mock-runner smoke') {
       when { branch 'development' }
       steps { sh './ci/preview-mock-runner-smoke.sh' }
@@ -40,6 +36,10 @@ pipeline {
     stage('AWS SSM deploy from main (explicit opt-in)') {
       when { allOf { branch 'main'; environment name: 'ENABLE_SSM_DEPLOY', value: 'true' } }
       steps { sh './ci/deploy-ssm.sh' }
+    }
+    stage('Post-deploy smoke gates (mandatory for production)') {
+      when { expression { env.DEPLOY_ENV == 'production' || env.POST_DEPLOY_SMOKE == 'true' } }
+      steps { sh './ci/post-deploy-smoke.sh' }
     }
   }
   post { always { deleteDir() } }

@@ -9,6 +9,8 @@ set -euo pipefail
 : "${WSS_ORIGIN:?WSS_ORIGIN is required}"
 : "${WSS_REFERER:?WSS_REFERER is required}"
 : "${DEPLOY_ENV:=production}"
+: "${DEPLOY_ATTESTATION_FILE:=.ci/deployed-release.json}"
+: "${GIT_COMMIT:?GIT_COMMIT is required to bind smoke to the deployed release}"
 
 if [[ "${POST_DEPLOY_SMOKE:-false}" != true && "$DEPLOY_ENV" != production && "${OWNER_APPROVED_NONPROD_SMOKE_SKIP:-false}" == true ]]; then
   echo 'Owner-approved non-production smoke exception accepted.'
@@ -17,6 +19,14 @@ fi
 if [[ "${POST_DEPLOY_SMOKE:-false}" != true ]]; then
   echo 'POST_DEPLOY_SMOKE must be true for promotion'; exit 1
 fi
+
+command -v jq >/dev/null 2>&1 || { echo 'jq is required for deployment attestation'; exit 1; }
+[[ -s "$DEPLOY_ATTESTATION_FILE" ]] || { echo 'post-deploy smoke requires an SSM deployment attestation'; exit 1; }
+jq -e --arg sha "$GIT_COMMIT" --arg digest "${APPROVED_ARTIFACT_DIGEST:-}" \
+  'type == "object" and (.commandId|type == "string" and length > 0) and
+   (.instanceIds|type == "array" and length > 0 and all(.[]; type == "string" and length > 0)) and
+   .commitSha == $sha and ($digest == "" or .artifactDigest == $digest)' \
+  "$DEPLOY_ATTESTATION_FILE" >/dev/null || { echo 'smoke release does not match deployed attestation'; exit 1; }
 
 curl --fail --silent --show-error "$APP_BASE_URL/api/health" >/dev/null
 curl --fail --silent --show-error "$AUTH_SMOKE_URL" >/dev/null

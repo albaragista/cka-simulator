@@ -16,6 +16,7 @@ readonly ALLOWED_REGION="$ALLOWED_AWS_REGION"
 : "${SSM_COMMANDS:?SSM_COMMANDS is required}"
 : "${GIT_COMMIT:?GIT_COMMIT is required}"
 : "${DEPLOY_ENV:=non-production}"
+: "${DEPLOY_ATTESTATION_FILE:=.ci/deployed-release.json}"
 
 [[ "$SSM_DOCUMENT_NAME" == "$ALLOWED_DOCUMENT" ]] || { echo 'SSM document is not approved'; exit 1; }
 [[ "$SSM_INSTANCE_IDS" == "$ALLOWED_TARGETS" ]] || { echo 'SSM targets are not approved'; exit 1; }
@@ -66,3 +67,12 @@ for target in "${targets[@]}"; do
     sleep "$poll_seconds"
   done
 done
+
+# The smoke gate consumes this attestation. It binds the tested release to the
+# exact SSM command, approved instance set, commit, and immutable artifact.
+command -v jq >/dev/null 2>&1 || { echo 'jq is required for deployment attestation'; exit 1; }
+mkdir -p "$(dirname "$DEPLOY_ATTESTATION_FILE")"
+jq -cn --arg commandId "$command_id" --arg instances "$SSM_INSTANCE_IDS" \
+  --arg commit "$GIT_COMMIT" --arg digest "${APPROVED_ARTIFACT_DIGEST:-}" \
+  '{commandId:$commandId,instanceIds:($instances|split(",")),commitSha:$commit,artifactDigest:$digest}' \
+  > "$DEPLOY_ATTESTATION_FILE"
