@@ -2,7 +2,7 @@ import { useEffect, useRef, type RefObject } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 
-import { requestTerminalTicket, terminalUrl } from '../lib/api.ts';
+import { requestTerminalTicket, terminalTicketFrame, terminalUrl } from '../lib/api.ts';
 
 export type TerminalStatus = 'connecting' | 'open' | 'closed' | 'error';
 
@@ -95,7 +95,7 @@ export function useTerminalSession(
         socket = new WebSocket(terminalUrl(sessionId));
         socket.onopen = () => {
           // The one-use ticket is sent in the first frame, never in the URL.
-          socket?.send(JSON.stringify({ type: 'ticket', ticket }));
+          socket?.send(terminalTicketFrame(ticket));
           statusRef.current?.('open');
           refit();
           send({ type: 'resize', cols: term.cols, rows: term.rows });

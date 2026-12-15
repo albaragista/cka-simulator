@@ -115,6 +115,42 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return payload as T;
 }
 
+type RuntimeEnv = { VITE_API_BASE_URL?: string; VITE_WS_BASE_URL?: string };
+
+export function validateBaseUrl(value: string, kind: 'api' | 'ws'): string {
+  let url: URL;
+  try { url = new URL(value); } catch { throw new Error(`Invalid ${kind.toUpperCase()} base URL configuration.`); }
+  const protocol = kind === 'api' ? 'https:' : 'wss:';
+  if (url.protocol !== protocol || !url.hostname || url.username || url.password || url.search || url.hash) {
+    throw new Error(`${kind.toUpperCase()} base URL must use ${protocol.slice(0, -1).toUpperCase()} and contain no credentials, query, or fragment.`);
+  }
+  return value.trim().replace(/\/+$/, '');
+}
+
+export function configuredBaseUrl(value: string | undefined, kind: 'api' | 'ws', production: boolean): string {
+  const trimmed = value?.trim();
+  if (!trimmed) {
+    if (production) throw new Error(`Missing production ${kind.toUpperCase()} base URL configuration.`);
+    return '';
+  }
+  return validateBaseUrl(trimmed, kind);
+}
+
+function runtimeEnv(): RuntimeEnv {
+  return (import.meta as ImportMeta & { env?: RuntimeEnv }).env ?? {};
+}
+
+function configuredApiBase(): string {
+  return configuredBaseUrl(runtimeEnv().VITE_API_BASE_URL, 'api', Boolean(import.meta.env?.PROD));
+}
+
+function configuredWsBase(): string {
+  const configured = configuredBaseUrl(runtimeEnv().VITE_WS_BASE_URL, 'ws', Boolean(import.meta.env?.PROD));
+  if (configured) return configured;
+  if (typeof window === 'undefined') return '';
+  return `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
+}
+
 const PRODUCTION_ORIGIN = 'https://cka-simulator.duckdns.org';
 const PREVIEW_ORIGINS = new Set([
   'https://cka-sigma.vercel.app',
@@ -144,7 +180,7 @@ export function runtimeEnvironment(currentOrigin = browserOrigin()): WebRuntime 
 }
 
 export function apiUrl(path: string, currentOrigin = browserOrigin()): string {
-  const base = runtimeOrigin(currentOrigin);
+  const base = configuredApiBase() || (runtimeEnvironment(currentOrigin) === 'local' ? '' : runtimeOrigin(currentOrigin));
   if (runtimeEnvironment(currentOrigin) === 'local') return path.startsWith('/') ? path : `/${path}`;
   return `${base}${path.startsWith('/') ? path : `/${path}`}`;
 }
@@ -153,10 +189,16 @@ export interface TerminalTicketResponse {
   ticket: string;
 }
 
+/** First WebSocket frame: ticket only, before any resize/input frames. */
+export function terminalTicketFrame(ticket: string): string {
+  if (!ticket) throw new Error('Terminal ticket is required');
+  return JSON.stringify({ type: 'ticket', ticket });
+}
+
 /** Request a one-use ticket for an owned session; the ticket is never persisted. */
 export function requestTerminalTicket(sessionId: string): Promise<TerminalTicketResponse> {
   return request<TerminalTicketResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/terminal-ticket`,
+    `/api/production/sessions/${encodeURIComponent(sessionId)}/terminal-ticket`,
     {
       method: 'POST',
       body: JSON.stringify({ runner: runtimeEnvironment() === 'preview' ? 'mock' : 'production' }),
@@ -326,11 +368,8 @@ export function getSubmittedExam(id: string): Promise<SubmitExamResult> {
 
 /** WebSocket URL for the interactive terminal of a session. */
 export function terminalUrl(sessionId: string, currentOrigin = browserOrigin()): string {
-  const origin = new URL(runtimeOrigin(currentOrigin));
-  origin.protocol = origin.protocol === 'https:' ? 'wss:' : 'ws:';
-  origin.pathname = '/ws/terminal';
-  origin.search = `?session=${encodeURIComponent(sessionId)}`;
-  return origin.toString();
+  const base = configuredWsBase() || (runtimeEnvironment(currentOrigin) === 'local' ? `${currentOrigin.replace(/^http/, 'ws')}` : runtimeOrigin(currentOrigin).replace(/^http/, 'ws'));
+  return `${base}/ws/terminal?session=${encodeURIComponent(sessionId)}`;
 }
 
 export function listExercises(): Promise<ExerciseSummary[]> {

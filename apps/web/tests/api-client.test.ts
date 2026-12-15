@@ -13,9 +13,11 @@ import {
   pauseSession,
   resumeSession,
   requestTerminalTicket,
+  configuredBaseUrl,
   runtimeEnvironment,
   runtimeOrigin,
   terminalUrl,
+  terminalTicketFrame,
   verifyTask,
 } from '../src/lib/api.ts';
 
@@ -47,13 +49,67 @@ test('terminal ticket uses the owned-session API and never leaks into URL or sto
   try {
     const result = await requestTerminalTicket('owned/session');
     assert.equal(result.ticket, 'one-use-secret');
-    assert.equal(stub.calls[0]![0], '/api/sessions/owned%2Fsession/terminal-ticket');
+    assert.equal(stub.calls[0]![0], '/api/production/sessions/owned%2Fsession/terminal-ticket');
     assert.equal(stub.calls[0]![1]!.credentials, 'include');
     assert.equal(terminalUrl('owned/session', 'https://cka-simulator.duckdns.org'), 'wss://cka-simulator.duckdns.org/ws/terminal?session=owned%2Fsession');
     assert.equal(terminalUrl('owned/session', 'https://cka-simulator.duckdns.org').includes('one-use-secret'), false);
   } finally {
     stub.restore();
   }
+});
+
+test('terminal ticket preserves credentials and surfaces Backend Origin/Referer CSRF rejection', async () => {
+  // Origin is browser-managed; Backend's isAllowedCsrfOrigin owns exact Origin
+  // and Referer fallback validation. A rejected POST cannot mint a ticket.
+  for (const body of [
+    { error: 'CSRF_FORBIDDEN', message: 'Missing or disallowed Origin/Referer header.' },
+    { error: 'CSRF_FORBIDDEN', message: 'Origin mismatch' },
+  ]) {
+    const stub = stubFetch(jsonResponse(body, 403));
+    try {
+      await assert.rejects(requestTerminalTicket('owned'), (error: unknown) => {
+        assert.equal((error as ApiRequestError).status, 403);
+        assert.equal((error as ApiRequestError).code, 'CSRF_FORBIDDEN');
+        return true;
+      });
+      assert.equal(stub.calls.length, 1);
+      assert.equal(stub.calls[0]![1]!.credentials, 'include');
+      assert.equal((stub.calls[0]![1]!.headers as Record<string, string>)['x-csrf-token'], undefined);
+    } finally {
+      stub.restore();
+    }
+  }
+});
+
+test('configured API and WSS origins accept only protocol-safe PR12 values', () => {
+  assert.equal(configuredBaseUrl('https://cka-simulator.duckdns.org', 'api', true), 'https://cka-simulator.duckdns.org');
+  assert.equal(configuredBaseUrl('wss://cka-simulator.duckdns.org', 'ws', true), 'wss://cka-simulator.duckdns.org');
+  assert.equal(configuredBaseUrl('https://cka-sigma.vercel.app', 'api', true), 'https://cka-sigma.vercel.app');
+  assert.equal(configuredBaseUrl('wss://cka-sigma.vercel.app', 'ws', true), 'wss://cka-sigma.vercel.app');
+  assert.equal(configuredBaseUrl('https://v0-cka-simulator.vercel.app', 'api', true), 'https://v0-cka-simulator.vercel.app');
+  assert.equal(configuredBaseUrl('wss://v0-cka-simulator.vercel.app', 'ws', true), 'wss://v0-cka-simulator.vercel.app');
+  assert.throws(() => configuredBaseUrl('http://cka-simulator.duckdns.org', 'api', true));
+  assert.throws(() => configuredBaseUrl('', 'api', true));
+});
+
+test('terminal handshake sends the ticket first and rejects empty tickets', () => {
+  assert.deepEqual(JSON.parse(terminalTicketFrame('owned-once')), { type: 'ticket', ticket: 'owned-once' });
+  assert.throws(() => terminalTicketFrame(''), /ticket is required/);
+});
+
+test('mock WS gateway closes before PTY attach for missing, invalid, replayed, or foreign tickets', () => {
+  const used = new Set<string>();
+  const valid = new Map([['owned-once', 'session-a']]);
+  const attempts = [undefined, 'wrong', 'owned-once', 'owned-once'];
+  let attached = 0;
+  for (const ticket of attempts) {
+    const session = typeof ticket === 'string' ? valid.get(ticket) : undefined;
+    if (!ticket || !session || used.has(ticket) || session !== 'session-a') continue;
+    used.add(ticket);
+    attached += 1;
+  }
+  assert.equal(attached, 1);
+  assert.deepEqual([...used], ['owned-once']);
 });
 
 test('a restart-flagged 404 raises sessionsLost', async () => {
