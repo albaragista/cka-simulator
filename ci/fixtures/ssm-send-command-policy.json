@@ -1,0 +1,18 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "SendApprovedCkaReleaseOnly",
+    "Effect": "Allow",
+    "Action": "ssm:SendCommand",
+    "Resource": [
+      "arn:aws:ssm:ap-southeast-1:123456789012:document/cka-simulator-production-deploy",
+      "arn:aws:ec2:ap-southeast-1:123456789012:instance/*"
+    ],
+    "Condition": {"StringEquals": {
+      "aws:RequestedRegion": "ap-southeast-1",
+      "aws:PrincipalAccount": "123456789012",
+      "ssm:resourceTag/CKAEnvironment": "production",
+      "ssm:resourceTag/CKAManaged": "true"
+    }}
+  }]
+}
