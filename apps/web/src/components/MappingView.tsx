@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { getMappingReport } from '../lib/api.ts';
 import { domainName } from '../lib/domains.ts';
+import { formatOfficialWeightPercent } from '../lib/scorePrediction.ts';
 import { PAGE_SIZE, Pagination, paginateSlice } from './Pagination.tsx';
 import type { DomainId, MappingReport } from '../lib/types.ts';
 
@@ -123,7 +124,7 @@ export function MappingView({ onStartLab, onStartMock }: MappingViewProps) {
             <option value="all">All domains</option>
             {domains.map((d) => (
               <option key={d.domain} value={d.domain}>
-                {domainName(d.domain)} ({d.officialWeight}%)
+                {domainName(d.domain)} ({formatOfficialWeightPercent(d.officialWeight)}%)
               </option>
             ))}
           </select>
@@ -161,7 +162,7 @@ export function MappingView({ onStartLab, onStartMock }: MappingViewProps) {
                       {paged.map(({ dom, topic, item }) => (
                         <tr key={`${dom.domain}-${item.id}`} className="hover:bg-slate-800/30">
                           <td className="px-4 py-2 text-slate-300">
-                            {domainName(dom.domain)} <span className="text-slate-500">({dom.officialWeight}%)</span>
+                            {domainName(dom.domain)} <span className="text-slate-500">({formatOfficialWeightPercent(dom.officialWeight)}%)</span>
                           </td>
                           <td className="px-4 py-2 text-slate-300">{topic}</td>
                           <td className="px-4 py-2">
