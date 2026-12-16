@@ -38,6 +38,10 @@ export interface AuthEnvInput {
   CKA_ALLOWED_ORIGINS?: string;
   CKA_AUTH_ALLOWED_EMAILS?: string;
   CKA_PUBLIC_MODE?: string;
+  CKA_ENVIRONMENT?: string;
+  VERCEL_ENV?: string;
+  VERCEL_URL?: string;
+  VERCEL_BRANCH_URL?: string;
 }
 
 export interface ConfiguredAuthConfig {
@@ -71,27 +75,165 @@ function parseSyncDebounceMs(raw: string | undefined): number {
   return n;
 }
 
+const PRODUCTION_ORIGIN = 'https://cka-simulator.duckdns.org';
+const STRICT_DNS_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const IPV4_LITERAL_RE = /^\d+(?:\.\d+)+$/;
+
+function isLoopbackOrLocalHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower === '127.0.0.1' ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower === '[::1]' ||
+    lower.startsWith('127.')
+  );
+}
+
+/**
+ * Strictly parse a single HTTP(S) URL.
+ * Rejects comma-delimited lists, any whitespace, control characters, wildcards,
+ * userinfo, fragments, and multiple embedded URLs so malformed values like
+ * `http://127.0.0.1:5173/cb,https://...` fail closed instead of being glued
+ * onto a URL pathname by WHATWG `URL`.
+ */
 function parseHttpUrl(raw: string | undefined): URL | null {
-  if (typeof raw !== 'string' || !raw.trim()) return null;
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  if (
+    raw.includes(',') ||
+    /\s/.test(raw) ||
+    /[\x00-\x1f\x7f]/.test(raw) ||
+    raw.includes('*') ||
+    raw.includes(';') ||
+    raw.includes('|') ||
+    raw.includes('\\')
+  ) {
+    return null;
+  }
+  const firstScheme = raw.indexOf('://');
+  if (firstScheme === -1 || firstScheme !== raw.lastIndexOf('://')) {
+    return null;
+  }
   try {
-    const url = new URL(raw.trim());
+    const url = new URL(raw);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (!url.hostname || url.username || url.password || url.hash) return null;
+    if (/https?:\/\//i.test(url.pathname) || /https?:\/\//i.test(url.search)) return null;
     return url;
   } catch {
     return null;
   }
 }
 
-function parseAllowedOrigins(raw: string | undefined, redirectUrl: URL | null): Set<string> {
+/**
+ * Strictly validate a Vercel preview hostname (`VERCEL_URL` / `VERCEL_BRANCH_URL`)
+ * and normalize it to `https://<hostname>`.
+ * Rejects schemes, paths, ports, userinfo, wildcards, whitespace, localhost/loopback,
+ * IP literals, and the Production origin.
+ */
+export function parseVercelPreviewOrigin(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed !== raw) return null;
+  if (
+    trimmed.includes('://') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes(':') ||
+    trimmed.includes('@') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#') ||
+    trimmed.includes('*') ||
+    trimmed.includes(',') ||
+    /\s/.test(trimmed) ||
+    /[\x00-\x1f\x7f]/.test(trimmed)
+  ) {
+    return null;
+  }
+  if (!STRICT_DNS_HOST_RE.test(trimmed) || IPV4_LITERAL_RE.test(trimmed)) {
+    return null;
+  }
+  const lower = trimmed.toLowerCase();
+  if (isLoopbackOrLocalHost(lower)) return null;
+  let url: URL;
+  try {
+    url = new URL(`https://${lower}`);
+  } catch {
+    return null;
+  }
+  if (
+    url.protocol !== 'https:' ||
+    url.port !== '' ||
+    url.username !== '' ||
+    url.password !== '' ||
+    url.pathname !== '/' ||
+    url.search !== '' ||
+    url.hash !== '' ||
+    url.hostname !== lower ||
+    isLoopbackOrLocalHost(url.hostname) ||
+    url.origin === PRODUCTION_ORIGIN
+  ) {
+    return null;
+  }
+  return url.origin;
+}
+
+/**
+ * Strictly validate an `https://` origin entry for Preview HTML meta injection.
+ * Rejects non-HTTPS, paths/query/hash/userinfo, wildcards, localhost/loopback,
+ * and Production origin.
+ */
+function parseStrictHttpsPreviewOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = parseHttpUrl(trimmed);
+  if (!parsed || parsed.protocol !== 'https:') return null;
+  if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return null;
+  if (isLoopbackOrLocalHost(parsed.hostname) || parsed.origin === PRODUCTION_ORIGIN) return null;
+  return parsed.origin;
+}
+
+/**
+ * Return the sorted, deduplicated list of validated Preview origins safe to
+ * embed in `<meta name="cka-preview-origins">`.
+ * Returns an empty array outside `CKA_ENVIRONMENT === 'preview'`.
+ */
+export function resolveSanitizedPreviewOrigins(env: AuthEnvInput = process.env): string[] {
+  if (env.CKA_ENVIRONMENT !== 'preview') return [];
+  const origins = new Set<string>();
+  if (typeof env.CKA_ALLOWED_ORIGINS === 'string' && env.CKA_ALLOWED_ORIGINS.trim()) {
+    for (const part of env.CKA_ALLOWED_ORIGINS.split(',')) {
+      const valid = parseStrictHttpsPreviewOrigin(part);
+      if (valid) origins.add(valid);
+    }
+  }
+  if (env.VERCEL_ENV === 'preview') {
+    const vercelOrigin = parseVercelPreviewOrigin(env.VERCEL_URL);
+    if (vercelOrigin) origins.add(vercelOrigin);
+    const branchOrigin = parseVercelPreviewOrigin(env.VERCEL_BRANCH_URL);
+    if (branchOrigin) origins.add(branchOrigin);
+  }
+  return [...origins].sort();
+}
+
+function parseAllowedOrigins(env: AuthEnvInput, redirectUrl: URL | null): Set<string> {
   const origins = new Set<string>();
   if (redirectUrl && redirectUrl.protocol === 'https:') {
     origins.add(redirectUrl.origin);
   }
-  if (typeof raw === 'string' && raw.trim()) {
-    for (const part of raw.split(',')) {
-      const parsed = parseHttpUrl(part);
+  if (typeof env.CKA_ALLOWED_ORIGINS === 'string' && env.CKA_ALLOWED_ORIGINS.trim()) {
+    for (const part of env.CKA_ALLOWED_ORIGINS.split(',')) {
+      const parsed = parseHttpUrl(part.trim());
       if (parsed && parsed.protocol === 'https:') origins.add(parsed.origin);
     }
+  }
+  if (env.CKA_ENVIRONMENT === 'preview' && env.VERCEL_ENV === 'preview') {
+    const vercelOrigin = parseVercelPreviewOrigin(env.VERCEL_URL);
+    if (vercelOrigin) origins.add(vercelOrigin);
+    const branchOrigin = parseVercelPreviewOrigin(env.VERCEL_BRANCH_URL);
+    if (branchOrigin) origins.add(branchOrigin);
   }
   return origins;
 }
@@ -103,7 +245,7 @@ function parseAllowedOrigins(raw: string | undefined, redirectUrl: URL | null): 
 export function resolveAuthConfig(env: AuthEnvInput = process.env): AuthConfig {
   const syncDebounceMs = parseSyncDebounceMs(env.CKA_SYNC_DEBOUNCE_MS);
   const redirectUrl = parseHttpUrl(env.GOOGLE_REDIRECT_URI);
-  const allowedOrigins = parseAllowedOrigins(env.CKA_ALLOWED_ORIGINS, redirectUrl);
+  const allowedOrigins = parseAllowedOrigins(env, redirectUrl);
   const allowedEmails = parseAllowedEmails(env.CKA_AUTH_ALLOWED_EMAILS);
 
   const clientId = env.GOOGLE_CLIENT_ID?.trim() ?? '';
@@ -550,4 +692,26 @@ export function isAllowedCsrfOrigin(
   }
 
   return false;
+}
+
+/**
+ * Strictly resolve an allowed CORS `Origin` header value against `allowedOrigins`.
+ * Never returns `*`; rejects missing, `null`, malformed, path-bearing, or unlisted origins.
+ */
+export function resolveAllowedCorsOrigin(
+  headers: IncomingHttpHeaders,
+  allowedOrigins: ReadonlySet<string> = new Set(),
+): string | null {
+  const rawOrigin = Array.isArray(headers.origin) ? headers.origin[0] : headers.origin;
+  if (typeof rawOrigin !== 'string' || rawOrigin.trim().length === 0) return null;
+  const trimmed = rawOrigin.trim();
+  if (trimmed === 'null' || trimmed === '*' || /\s/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.origin !== trimmed) return null;
+    if (!allowedOrigins.has(parsed.origin)) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
 }

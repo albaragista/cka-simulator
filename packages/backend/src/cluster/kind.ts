@@ -35,6 +35,19 @@ export interface ClusterHandle {
   kubeconfig: string;
 }
 
+export interface ClusterManagerLike {
+  contextFor(name: string): string;
+  kubeconfigFor(name: string): string;
+  list(): Promise<string[]>;
+  exists(name: string): Promise<boolean>;
+  create(name: string): Promise<ClusterHandle>;
+  delete(name: string): Promise<void>;
+  checkPrerequisites?(): Promise<{ id: string; label: string; ok: boolean; detail: string }[]>;
+  containerState?(name: string): Promise<'running' | 'stopped' | 'missing'>;
+  stop?(name: string): Promise<void>;
+  start?(name: string, kubeconfig?: string): Promise<void>;
+}
+
 export interface ClusterManagerOptions {
   runner: CommandRunner;
   /** Directory holding per-session kubeconfigs. */

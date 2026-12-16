@@ -135,6 +135,8 @@ export interface RuntimeEnv {
   VITE_ALLOWED_PREVIEW_ORIGINS?: string;
   VITE_VERCEL_URL?: string;
   VITE_VERCEL_BRANCH_URL?: string;
+  /** Optional override for `<meta name="cka-preview-origins" content="...">` in tests. */
+  META_ALLOWED_PREVIEW_ORIGINS?: string;
 }
 
 const PRODUCTION_ORIGIN = 'https://cka-simulator.duckdns.org';
@@ -240,6 +242,15 @@ function normalizeVercelPreviewOrigin(raw: string | undefined, sourceLabel: stri
   return validatePreviewOrigin(`https://${trimmed}`, sourceLabel);
 }
 
+function readPreviewOriginsMeta(): string | undefined {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+    return undefined;
+  }
+  const meta = document.querySelector('meta[name="cka-preview-origins"]');
+  const content = meta?.getAttribute('content')?.trim();
+  return content || undefined;
+}
+
 function resolveAllowedPreviewOrigins(env: RuntimeEnv): Set<string> {
   const allowed = new Set<string>(STATIC_PREVIEW_ORIGINS);
   const configured = env.VITE_ALLOWED_PREVIEW_ORIGINS;
@@ -248,6 +259,17 @@ function resolveAllowedPreviewOrigins(env: RuntimeEnv): Set<string> {
       const entry = part.trim();
       if (!entry) continue;
       allowed.add(validatePreviewOrigin(entry, 'VITE_ALLOWED_PREVIEW_ORIGINS'));
+    }
+  }
+  const metaOrigins =
+    env.META_ALLOWED_PREVIEW_ORIGINS !== undefined
+      ? env.META_ALLOWED_PREVIEW_ORIGINS
+      : readPreviewOriginsMeta();
+  if (metaOrigins !== undefined && metaOrigins.trim().length > 0) {
+    for (const part of metaOrigins.split(',')) {
+      const entry = part.trim();
+      if (!entry) continue;
+      allowed.add(validatePreviewOrigin(entry, 'meta[name="cka-preview-origins"]'));
     }
   }
   const vercelUrl = normalizeVercelPreviewOrigin(env.VITE_VERCEL_URL, 'VITE_VERCEL_URL');

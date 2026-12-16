@@ -7,7 +7,7 @@
 
 import { randomUUID } from 'node:crypto';
 
-import type { ClusterHandle, ClusterManager } from './cluster/kind.ts';
+import type { ClusterHandle, ClusterManagerLike } from './cluster/kind.ts';
 import { sessionClusterName } from './cluster/kind.ts';
 import type { ContentBundle } from './content.ts';
 import { startExam, pauseExam, resumeExam, type ExamState } from './exam.ts';
@@ -81,13 +81,15 @@ export interface CreateSessionOptions {
 }
 
 export interface SessionManagerDeps {
-  clusters: ClusterManager;
+  clusters: ClusterManagerLike;
   content: ContentBundle;
   makeClient: (handle: ClusterHandle) => ClusterClient;
   newId?: () => string;
   now?: () => Date;
   /** Durable store; when absent (tests) sessions stay in-memory only. */
   store?: Store;
+  /** When true (Preview mock mode), compute virtual workspace paths without mkdirSync on disk. */
+  virtualWorkspace?: boolean;
 }
 
 export class SessionManager {
@@ -186,7 +188,7 @@ export class SessionManager {
     };
     if (options.exam) {
       session.pendingExam = { ...options.exam };
-      session.workspaceDir = ensureMockWorkspace(resolveWorkspaceRoot(), options.exam.examId, startedAt);
+      session.workspaceDir = this.workspaceForMock(options.exam.examId, startedAt);
       session.prep = {
         status: 'running',
         startedAt: this.now().toISOString(),
@@ -203,7 +205,7 @@ export class SessionManager {
       session.exerciseNumber = options.exerciseNumber;
       session.workspaceDir = this.workspaceForExercise(options.exerciseNumber);
     } else if (!options.exam) {
-      session.workspaceDir = ensureBlankWorkspace(resolveWorkspaceRoot(), id);
+      session.workspaceDir = this.workspaceForBlank(id);
     }
     if (options.planPath && options.planPath.length > 0) {
       session.planPath = [...options.planPath];
@@ -319,7 +321,7 @@ export class SessionManager {
       workspaceDir:
         row.exerciseNumber !== null
           ? this.workspaceForExercise(row.exerciseNumber)
-          : ensureBlankWorkspace(resolveWorkspaceRoot(), row.id),
+          : this.workspaceForBlank(row.id),
       ...(row.exerciseNumber !== null ? { exerciseNumber: row.exerciseNumber } : {}),
     };
     this.sessions.set(row.id, session);
@@ -334,7 +336,25 @@ export class SessionManager {
    */
   private workspaceForExercise(exerciseNumber: number): string {
     const ex = this.deps.content?.exercises?.find((e) => e.number === exerciseNumber);
+    if (this.deps.virtualWorkspace) {
+      const num = String(exerciseNumber).padStart(2, '0');
+      return `/preview-workspace/lab-${num}`;
+    }
     return ensureLabWorkspace(resolveWorkspaceRoot(), exerciseNumber, ex?.title ?? `lab-${exerciseNumber}`);
+  }
+
+  private workspaceForMock(examId: string, startedAt: Date): string {
+    if (this.deps.virtualWorkspace) {
+      return `/preview-workspace/mock-exam/${examId}`;
+    }
+    return ensureMockWorkspace(resolveWorkspaceRoot(), examId, startedAt);
+  }
+
+  private workspaceForBlank(id: string): string {
+    if (this.deps.virtualWorkspace) {
+      return `/preview-workspace/blank-${id.slice(0, 8)}`;
+    }
+    return ensureBlankWorkspace(resolveWorkspaceRoot(), id);
   }
 
   setExercise(id: string, exerciseNumber: number): Session | null {
@@ -511,7 +531,7 @@ export class SessionManager {
       cluster: handle,
       client: this.deps.makeClient(handle),
       title,
-      workspaceDir: ensureBlankWorkspace(resolveWorkspaceRoot(), id),
+      workspaceDir: this.workspaceForBlank(id),
     };
     this.sessions.set(id, session);
     this.deps.store?.createSession({
@@ -599,7 +619,7 @@ export class SessionManager {
       cluster,
       client: this.deps.makeClient(cluster),
       title,
-      workspaceDir: ensureBlankWorkspace(resolveWorkspaceRoot(), id),
+      workspaceDir: this.workspaceForBlank(id),
     };
     this.sessions.set(id, session);
     this.deps.store?.createSession({
