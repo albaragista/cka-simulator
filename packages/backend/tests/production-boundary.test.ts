@@ -31,12 +31,13 @@ test('signed envelopes reject replay, expiry, and tampering', () => {
   assert.throws(() => new EnvelopeVerifier('secret', 100, undefined, 'n', 'cka-runner', 'current', {}, true), /durable_nonce_store_required/);
 });
 
-test('signed runner envelopes bind the cryptographic audience to the environment', () => {
+test('signed runner envelopes bind the cryptographic audience to the environment', async () => {
   const preview = new EnvelopeVerifier('a'.repeat(32), 100, undefined, 'n', 'cka-runner', 'current', {}, false, 'preview');
   const productionEnvelope = signEnvelope({ jobId: 'j', environment: 'production' }, 'a'.repeat(32), 1000, 'cross', environmentAudience('cka-runner', 'production'));
   assert.throws(() => preview.verify(productionEnvelope, 1000), /invalid_audience/);
   const previewEnvelope = signEnvelope({ jobId: 'j', environment: 'preview' }, 'a'.repeat(32), 1000, 'preview', environmentAudience('cka-runner', 'preview'));
-  assert.deepEqual(preview.verify(previewEnvelope, 1000).environment, 'preview');
+  const verified = await preview.verify(previewEnvelope, 1000);
+  assert.equal(verified.environment, 'preview');
 });
 
 test('signed envelope replay remains rejected after verifier/store restart', () => {
@@ -49,7 +50,11 @@ test('signed envelope replay remains rejected after verifier/store restart', () 
 test('production configuration fails closed and rejects weak signing secrets', () => {
   assert.throws(() => requireStrongSecret('CKA_RUNNER_SIGNING_SECRET', undefined));
   assert.throws(() => requireProductionAdapter({ CKA_STORAGE_ADAPTER: 'sqlite' }), /neon/);
-  assert.doesNotThrow(() => requireProductionAdapter({ CKA_STORAGE_ADAPTER: 'neon', NEON_DATABASE_URL_PRODUCTION: 'postgres://configured' }));
+  assert.throws(() => requireProductionAdapter({ CKA_STORAGE_ADAPTER: 'neon', NEON_DATABASE_URL_PRODUCTION: 'postgres://configured' }), /database name/);
+  assert.doesNotThrow(() => requireProductionAdapter({
+    CKA_STORAGE_ADAPTER: 'neon',
+    NEON_DATABASE_URL_PRODUCTION: 'postgres://ep-prod-123.ap-southeast-1.aws.neon.tech/neondb?sslmode=require',
+  }));
 });
 test('terminal ticket is account/session-bound and single use', () => {
   const store = new TerminalTicketStore(); const ticket = store.issue('a', 's', 100, 10); assert.deepEqual(store.redeem(ticket, 'a', 's', 20), { accountId: 'a', sessionId: 's' }); assert.throws(() => store.redeem(ticket, 'a', 's', 20));

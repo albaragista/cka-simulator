@@ -61,13 +61,24 @@ import {
   computeScorePredictionFromStore,
   parseTargetScoreQuery,
 } from './scorePrediction.ts';
-import { EnvelopeVerifier, InMemoryJobStore, TerminalTicketStore, assertJobOwner, isOwnedSession, type Environment, type SignedEnvelope, type JobStore } from './productionBoundary.ts';
+import {
+  assertJobOwner,
+  isOwnedSession,
+  type Environment,
+  type EnvelopeVerifierLike,
+  type JobStore,
+  type SignedEnvelope,
+  type TerminalTicketAdapter,
+} from './productionBoundary.ts';
+import type { NeonStoreSync } from './neonBoundary.ts';
 
 export interface ServerDeps {
   content: ContentBundle;
   sessions: SessionManager;
   /** Durable store; when absent (tests) history endpoints return empty. */
   store?: Store;
+  /** Optional Neon lazy hydration + transactional write-through controller. */
+  neonStoreSync?: NeonStoreSync;
   /** Overridable so tests need no native PTY. */
   createPty?: (shell: TerminalShell) => Promise<PtyProcessLike>;
   /** kubectl bound into the terminal; from the client wiring. */
@@ -81,12 +92,12 @@ export interface ServerDeps {
   /** Optional clock override for auth/sync timestamps in tests. */
   authNow?: () => Date;
   logger?: boolean;
-  /** Production boundary adapters; omitted by Preview and unit fixtures. */
+  /** Production/Preview runner boundary adapters; omitted by local dev and unit fixtures. */
   productionBoundary?: {
     jobs: JobStore;
-    runnerVerifier: EnvelopeVerifier;
-    callbackVerifier: EnvelopeVerifier;
-    tickets: TerminalTicketStore;
+    runnerVerifier: EnvelopeVerifierLike;
+    callbackVerifier: EnvelopeVerifierLike;
+    tickets: TerminalTicketAdapter;
     environment?: Environment;
   };
 }
@@ -443,28 +454,61 @@ function suggestionFor(
   return `Scored ${report.score}/100. Review the question's task steps and the expected state.`;
 }
 
+function isHealthPath(rawUrl: string): boolean {
+  const path = rawUrl.split('?', 1)[0];
+  return path === '/health' || path === '/ready' || path === '/api/health';
+}
+
 export function buildServer(deps: ServerDeps): FastifyInstance {
   const app = Fastify({ logger: deps.logger ?? false });
 
   // Public binds require a browser session on every application API. Local
   // loopback development retains the historical unauthenticated behavior.
   const publicBind = (deps.authEnv ?? process.env).CKA_PUBLIC_MODE === 'true';
+  const isAllowedAccountEmail = (email: string): boolean => {
+    const config = resolveAuthConfig(deps.authEnv ?? process.env);
+    if (publicBind || config.allowedEmails.size > 0) {
+      return config.allowedEmails.has(email.trim().toLowerCase());
+    }
+    return true;
+  };
+
   app.addHook('onRequest', async (request, reply) => {
+    // Health and readiness probes stay strictly lightweight: zero Postgres queries,
+    // zero pool initialization, and no browser session requirement so Neon Free
+    // auto-suspends cleanly during idle periods.
+    if (isHealthPath(request.url)) return;
+    if (deps.neonStoreSync) {
+      await deps.neonStoreSync.ensureHydrated();
+    }
     if (!publicBind || !request.url.startsWith('/api/') || request.url.startsWith('/api/auth/')) return;
     if (deps.productionBoundary && request.url.startsWith('/api/runner/')) return;
-    if (!deps.store || !resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())) {
+    const auth = deps.store
+      ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())
+      : null;
+    if (!auth || !isAllowedAccountEmail(auth.account.email)) {
       return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
     }
   });
 
-  // The production runner boundary is deliberately opt-in: Preview and all
+  if (deps.neonStoreSync) {
+    const storeSync = deps.neonStoreSync;
+    app.addHook('onSend', async (request, _reply, payload) => {
+      if (!isHealthPath(request.url) && storeSync.isDirty()) {
+        await storeSync.flush();
+      }
+      return payload;
+    });
+  }
+
+  // The production/preview runner boundary is deliberately opt-in: local dev and
   // existing mock fixtures retain their local session behavior.
   const boundary = deps.productionBoundary;
   if (boundary) {
     const account = (request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply) => {
       if (!deps.store) { reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); return null; }
       const auth = resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime());
-      if (!auth) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+      if (!auth || !isAllowedAccountEmail(auth.account.email)) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
       return auth.account.id;
     };
     const boundaryError = (error: unknown, reply: import('fastify').FastifyReply) => {
@@ -478,22 +522,26 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     };
 
     app.post<{ Body: { sessionId?: string; idempotencyKey?: string; environment?: Environment } }>('/api/production/jobs', async (request, reply) => {
-      const accountId = account(request, reply); if (!accountId) return;
+      const accountId = account(request, reply); if (!accountId) return reply;
       const { sessionId, idempotencyKey, environment = boundary.environment ?? 'production' } = request.body ?? {};
       if (!sessionId || !idempotencyKey || (environment !== 'production' && environment !== 'preview')) return reply.code(400).send({ error: 'invalid_submission' });
       if (boundary.environment && environment !== boundary.environment) return reply.code(409).send({ error: 'environment_mismatch' });
       const session = deps.store?.getSession(sessionId);
       if (!isOwnedSession(session, accountId)) return reply.code(404).send({ error: 'session_not_found' });
       const fingerprint = JSON.stringify({ sessionId, environment });
-      try { const result = boundary.jobs.create(accountId, sessionId, environment, idempotencyKey, Date.now(), fingerprint); return reply.code(result.created ? 202 : 200).send({ job: result.job, created: result.created }); }
-      catch (error) { return boundaryError(error, reply); }
+      try {
+        const result = await boundary.jobs.create(accountId, sessionId, environment, idempotencyKey, Date.now(), fingerprint);
+        return reply.code(result.created ? 202 : 200).send({ job: result.job, created: result.created });
+      } catch (error) {
+        return boundaryError(error, reply);
+      }
     });
 
     app.post<{ Params: { id: string }; Body: SignedEnvelope<{ jobId: string; accountId: string; sessionId: string; environment: Environment }> }>('/api/runner/jobs/:id', async (request, reply) => {
       try {
-        const payload = boundary.runnerVerifier.verify(request.body);
+        const payload = await boundary.runnerVerifier.verify(request.body);
         if (payload.jobId !== request.params.id) return reply.code(400).send({ error: 'job_id_mismatch' });
-        const job = boundary.jobs.get(payload.jobId, payload.accountId);
+        const job = await boundary.jobs.get(payload.jobId, payload.accountId);
         if (!job) return reply.code(404).send({ error: 'job_not_found' });
         assertJobOwner(job, payload.accountId, payload.sessionId);
         if (payload.environment !== job.environment) return reply.code(409).send({ error: 'environment_mismatch' });
@@ -503,30 +551,30 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
     app.post<{ Body: SignedEnvelope<{ jobId: string; accountId: string; sessionId: string; environment: Environment; state: Exclude<import('./productionBoundary.ts').JobState, 'queued'> }> }>('/api/runner/callback', async (request, reply) => {
       try {
-        const payload = boundary.callbackVerifier.verify(request.body);
-        const job = boundary.jobs.get(payload.jobId, payload.accountId);
+        const payload = await boundary.callbackVerifier.verify(request.body);
+        const job = await boundary.jobs.get(payload.jobId, payload.accountId);
         if (!job) return reply.code(404).send({ error: 'job_not_found' });
         assertJobOwner(job, payload.accountId, payload.sessionId);
         if (payload.environment !== job.environment) return reply.code(409).send({ error: 'environment_mismatch' });
-        return { job: boundary.jobs.transition(payload.jobId, payload.accountId, payload.state) };
+        return { job: await boundary.jobs.transition(payload.jobId, payload.accountId, payload.state) };
       } catch (error) { return boundaryError(error, reply); }
     });
 
     const issueTerminalTicket = async (request: import('fastify').FastifyRequest<{ Params: { id: string }; Body: { sessionId?: string } }>, reply: import('fastify').FastifyReply) => {
-      if (!enforceLocalCsrf(request, reply)) return;
-      const accountId = account(request, reply); if (!accountId) return;
+      if (!enforceLocalCsrf(request, reply)) return reply;
+      const accountId = account(request, reply); if (!accountId) return reply;
       const sessionId = request.params.id;
       const session = deps.sessions.get(sessionId);
       const durable = deps.store?.getSession(sessionId);
       if (!session || !isOwnedSession(durable, accountId)) return reply.code(404).send({ error: 'session_not_found' });
-      return reply.code(201).send({ ticket: boundary.tickets.issue(accountId, sessionId) });
+      return reply.code(201).send({ ticket: await boundary.tickets.issue(accountId, sessionId) });
     };
     app.post<{ Params: { id: string }; Body: { sessionId?: string } }>('/api/sessions/:id/terminal-ticket', issueTerminalTicket);
     app.post<{ Params: { id: string }; Body: { sessionId?: string } }>('/api/production/sessions/:id/terminal-ticket', issueTerminalTicket);
     app.post<{ Body: { ticket?: string; sessionId?: string } }>('/api/production/terminal-ticket/redeem', async (request, reply) => {
-      const accountId = account(request, reply); if (!accountId) return;
+      const accountId = account(request, reply); if (!accountId) return reply;
       if (!request.body?.ticket || !request.body.sessionId) return reply.code(400).send({ error: 'invalid_terminal_ticket' });
-      try { return { attachment: boundary.tickets.redeem(request.body.ticket, accountId, request.body.sessionId) }; }
+      try { return { attachment: await boundary.tickets.redeem(request.body.ticket, accountId, request.body.sessionId) }; }
       catch (error) { return boundaryError(error, reply); }
     });
   }
@@ -539,7 +587,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return null;
     }
     const auth = resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime());
-    if (!auth) {
+    if (!auth || !isAllowedAccountEmail(auth.account.email)) {
       reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
       return null;
     }
@@ -610,7 +658,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get<{ Querystring: { kind?: 'exam' | 'exercise' } }>('/api/history', async (request, reply) => {
     if (!deps.store) return [];
     const account = requireStudyAccount(request, reply);
-    if (!account) return [];
+    if (!account) return reply;
     const kind = request.query?.kind === 'exam' || request.query?.kind === 'exercise'
       ? request.query.kind
       : undefined;
@@ -631,7 +679,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get<{ Params: { id: string } }>('/api/history/:id', async (request, reply) => {
     if (!deps.store) return reply.code(404).send({ error: 'store not configured' });
     const account = requireStudyAccount(request, reply);
-    if (!account) return;
+    if (!account) return reply;
     const scoped = accountStore(account.id);
     const attempt = scoped.getAttempt(request.params.id);
     if (!attempt) return reply.code(404).send({ error: 'attempt not found' });
@@ -786,9 +834,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     '/api/admin/reset',
     async (request, reply) => {
       if (!deps.store) return reply.code(503).send({ error: 'store not configured' });
-      if (!enforceLocalCsrf(request, reply)) return;
+      if (!enforceLocalCsrf(request, reply)) return reply;
       const account = requireStudyAccount(request, reply);
-      if (!account) return;
+      if (!account) return reply;
       const body = request.body ?? {};
       const requested: import('./store.ts').ResetScope[] = body.scopes ?? (body.scope ? [body.scope] : ['all']);
       const clearingSessions = requested.includes('sessions') || requested.includes('all');
@@ -916,7 +964,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     // Plan selection/readiness is account-owned just like profile and progress.
     // Never fall back to the ownerless v1 row: it cannot be attributed safely
     // when more than one authenticated account uses this store.
-    const account = requireStudyAccount(request, reply); if (!account) return;
+    const account = requireStudyAccount(request, reply); if (!account) return reply;
     const profile = accountStore(account.id).getLearnerState<LearnerProfile>('study:profile') ?? {};
     const paths = deps.content.strategyPlan.paths;
     const requested = request.query?.pathId
@@ -935,12 +983,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** The learner profile (domain scores, hours remaining) from `learner_state`. */
   app.get('/api/study/profile', async (request, reply) => {
-    const account = requireStudyAccount(request, reply); if (!account) return;
+    const account = requireStudyAccount(request, reply); if (!account) return reply;
     return { profile: accountStore(account.id).getLearnerState<LearnerProfile>('study:profile') ?? {} };
   });
 
   app.put<{ Body: LearnerProfile }>('/api/study/profile', async (request, reply) => {
-    const account = requireStudyAccount(request, reply); if (!account) return;
+    const account = requireStudyAccount(request, reply); if (!account) return reply;
     const body = request.body ?? {};
     const profile: LearnerProfile = {};
     if (body.domainScores && typeof body.domainScores === 'object') profile.domainScores = body.domainScores;
@@ -953,12 +1001,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Path progress: the chosen path + which exercises are checked off. */
   app.get('/api/study/progress', async (request, reply) => {
-    const account = requireStudyAccount(request, reply); if (!account) return;
+    const account = requireStudyAccount(request, reply); if (!account) return reply;
     return { progress: accountStore(account.id).getLearnerState<StudyProgress>('study:progress') ?? { pathId: null, done: [] } };
   });
 
   app.put<{ Body: StudyProgress }>('/api/study/progress', async (request, reply) => {
-    const account = requireStudyAccount(request, reply); if (!account) return;
+    const account = requireStudyAccount(request, reply); if (!account) return reply;
     const body = request.body ?? {};
     const progress: StudyProgress = {
       pathId: typeof body.pathId === 'string' ? body.pathId : null,
@@ -1032,7 +1080,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Body: { deltaMs?: unknown; entryId?: unknown; day?: unknown } }>(
     '/api/study/knowledge-time/tick',
     async (request, reply) => {
-      if (!enforceLocalCsrf(request, reply)) return;
+      if (!enforceLocalCsrf(request, reply)) return reply;
 
       const body =
         request.body && typeof request.body === 'object' && !Array.isArray(request.body)
@@ -1100,7 +1148,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.patch<{ Body: { idleTimeoutMs?: unknown } }>(
     '/api/study/knowledge-time/settings',
     async (request, reply) => {
-      if (!enforceLocalCsrf(request, reply)) return;
+      if (!enforceLocalCsrf(request, reply)) return reply;
 
       const body =
         request.body && typeof request.body === 'object' && !Array.isArray(request.body)
@@ -1134,7 +1182,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     '/api/study/calendar-planner',
     async (request, reply) => {
       const account = requireStudyAccount(request, reply);
-      if (!account) return;
+      if (!account) return reply;
       const scoped = accountStore(account.id);
       const rawMode = request.query?.coverageMode;
       let coverageModeOverride: CoverageMode | undefined;
@@ -1158,8 +1206,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   app.put<{ Body: unknown }>('/api/study/calendar-planner', async (request, reply) => {
     const account = requireStudyAccount(request, reply);
-    if (!account) return;
-    if (!enforceLocalCsrf(request, reply)) return;
+    if (!account) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
     const scoped = accountStore(account.id);
 
     const now = knowledgeNow();
@@ -1207,7 +1255,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     '/api/study/score-prediction',
     async (request, reply) => {
       const account = requireStudyAccount(request, reply);
-      if (!account) return;
+      if (!account) return reply;
       const scoped = accountStore(account.id);
       const rawTarget = request.query?.targetScore;
       let targetScore: number | undefined;
@@ -1232,6 +1280,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   const createPty = deps.createPty ?? defaultCreatePty;
 
+  app.get('/health', async () => ({ ok: true, status: 'ok' }));
+  app.get('/ready', async () => ({ ok: true, status: 'ready' }));
   app.get('/api/health', async () => ({ ok: true, exercises: deps.content.exercises.length }));
 
   app.get('/api/prerequisites', async () => {
@@ -1756,7 +1806,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   const activePtys = new Map<string, Set<PtyProcessLike>>();
   const activeTerminalConnections = new Map<string, number>();
 
-  const openTerminal = async (socket: WebSocket, session: Session): Promise<void> => {
+  const openTerminal = async (socket: WebSocket, session: Session, initialMessages = 0): Promise<void> => {
     const untrack = deps.sessions.attachSocket(session.id, socket);
     socket.on('close', untrack);
 
@@ -1764,7 +1814,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       send: (data) => socket.send(data),
       close: () => socket.close(),
       onMessage: (handler) => {
-        let messages = 0;
+        let messages = initialMessages;
         socket.on('message', (data) => {
           messages += 1;
           if (messages > TERMINAL_MAX_MESSAGES_PER_CONNECTION) {
@@ -1811,69 +1861,138 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   };
 
   app.server.on('upgrade', (request, socket, head) => {
-    const url = new URL(request.url ?? '/', 'http://localhost');
-    const sessionId = url.searchParams.get('session') ?? '';
-    const session = deps.sessions.get(sessionId);
-    const config = resolveAuthConfig(deps.authEnv ?? process.env);
-    const origin = request.headers.origin;
-    const originAllowed = !publicBind || (typeof origin === 'string' && origin.startsWith('https://') && config.allowedOrigins.has(origin));
-    const cookies = parseCookies(request.headers.cookie);
-    const rawToken = cookies[SESSION_COOKIE_NAME];
-    const nowMs = (deps.authNow ?? (() => new Date()))().getTime();
-    const auth = deps.store && rawToken
-      ? resolveAuthenticatedAccount({ headers: request.headers } as import('fastify').FastifyRequest, deps.store, nowMs)
-      : null;
-    const owner = session && deps.store ? deps.store.getSession(session.id)?.accountId : null;
-    const connectionCount = session ? (activeTerminalConnections.get(session.id) ?? 0) : 0;
-    const statusOk = boundary ? session?.status === 'running' : session?.status !== 'paused';
-    const boundaryOriginOk = !boundary || isAllowedCsrfOrigin(request.headers, config.allowedOrigins);
-    const requireAuth = publicBind || Boolean(boundary);
-    if (
-      url.pathname !== '/ws/terminal' ||
-      !session ||
-      !statusOk ||
-      !originAllowed ||
-      !boundaryOriginOk ||
-      (requireAuth && (!auth || owner !== auth.account.id)) ||
-      connectionCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION
-    ) {
-      socket.destroy();
-      return;
-    }
-    activeTerminalConnections.set(session.id, connectionCount + 1);
-    const releaseConnectionSlot = () => {
-      const count = activeTerminalConnections.get(session.id) ?? 1;
-      if (count <= 1) activeTerminalConnections.delete(session.id);
-      else activeTerminalConnections.set(session.id, count - 1);
-    };
-    if (boundary && auth) {
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        ws.once('close', releaseConnectionSlot);
-        let first = true;
-        const reject = () => { ws.close(1008, 'invalid terminal ticket'); };
-        const onMessage = (data: import('ws').RawData) => {
-          if (!first) return;
-          first = false;
-          try {
-            const frame = JSON.parse(data.toString()) as { type?: string; ticket?: string };
-            if (frame.type !== 'ticket' || typeof frame.ticket !== 'string' || frame.ticket.length === 0) return reject();
-            boundary.tickets.redeem(frame.ticket, auth.account.id, sessionId);
-            ws.off('message', onMessage);
-            void openTerminal(ws, session);
-          } catch { reject(); }
-        };
-        ws.on('message', onMessage);
-      });
-      return;
-    }
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      ws.once('close', () => {
+    void (async () => {
+      const url = new URL(request.url ?? '/', 'http://localhost');
+      const sessionId = url.searchParams.get('session') ?? '';
+      const session = deps.sessions.get(sessionId);
+      const statusOk = boundary ? session?.status === 'running' : session?.status !== 'paused';
+      if (url.pathname !== '/ws/terminal' || !session || !statusOk) {
+        socket.destroy();
+        return;
+      }
+
+      if (deps.neonStoreSync) {
+        try {
+          await deps.neonStoreSync.ensureHydrated();
+        } catch {
+          socket.destroy();
+          return;
+        }
+        if (socket.destroyed) return;
+      }
+
+      const config = resolveAuthConfig(deps.authEnv ?? process.env);
+      const origin = request.headers.origin;
+      const originAllowed = !publicBind || (typeof origin === 'string' && origin.startsWith('https://') && config.allowedOrigins.has(origin));
+      const boundaryOriginOk = !boundary || isAllowedCsrfOrigin(request.headers, config.allowedOrigins);
+      const cookies = parseCookies(request.headers.cookie);
+      const rawToken = cookies[SESSION_COOKIE_NAME];
+      const nowMs = (deps.authNow ?? (() => new Date()))().getTime();
+      const auth = deps.store && rawToken
+        ? resolveAuthenticatedAccount({ headers: request.headers } as import('fastify').FastifyRequest, deps.store, nowMs)
+        : null;
+      const owner = session && deps.store ? deps.store.getSession(session.id)?.accountId : null;
+      const requireAuth = publicBind || Boolean(boundary);
+      const authOk = !requireAuth || (Boolean(auth) && isAllowedAccountEmail(auth!.account.email) && isOwnedSession({ accountId: owner }, auth!.account.id));
+      const connectionCount = activeTerminalConnections.get(session.id) ?? 0;
+
+      if (!originAllowed || !boundaryOriginOk || !authOk || connectionCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION) {
+        socket.destroy();
+        return;
+      }
+
+      if (deps.neonStoreSync?.isDirty()) {
+        try {
+          await deps.neonStoreSync.flush();
+        } catch {
+          socket.destroy();
+          return;
+        }
+        if (socket.destroyed) return;
+      }
+
+      // Re-check connection cap synchronously right before claiming the slot.
+      const currentCount = activeTerminalConnections.get(session.id) ?? 0;
+      if (currentCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION) {
+        socket.destroy();
+        return;
+      }
+      activeTerminalConnections.set(session.id, currentCount + 1);
+      let slotReleased = false;
+      const releaseConnectionSlot = () => {
+        if (slotReleased) return;
+        slotReleased = true;
         const count = activeTerminalConnections.get(session.id) ?? 1;
         if (count <= 1) activeTerminalConnections.delete(session.id);
         else activeTerminalConnections.set(session.id, count - 1);
+      };
+      socket.once('close', releaseConnectionSlot);
+
+      if (boundary && auth) {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          let closed = false;
+          let handshakeStarted = false;
+          ws.once('close', () => {
+            closed = true;
+            releaseConnectionSlot();
+          });
+          const reject = (code = 1008, reason = 'invalid terminal ticket') => {
+            ws.off('message', onMessage);
+            if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+              ws.close(code, reason);
+            }
+          };
+          const onMessage = (data: import('ws').RawData) => {
+            const payload = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
+            if (payload.byteLength > TERMINAL_MAX_PAYLOAD_BYTES) {
+              reject(1009, 'terminal payload too large');
+              return;
+            }
+            // Reject any additional frames arriving while single-use ticket redemption is pending.
+            if (handshakeStarted) {
+              reject();
+              return;
+            }
+            handshakeStarted = true;
+            let frame: { type?: string; ticket?: string };
+            try {
+              frame = JSON.parse(payload.toString()) as { type?: string; ticket?: string };
+            } catch {
+              reject();
+              return;
+            }
+            if (frame.type !== 'ticket' || typeof frame.ticket !== 'string' || frame.ticket.length === 0) {
+              reject();
+              return;
+            }
+            void (async () => {
+              try {
+                await boundary.tickets.redeem(
+                  frame.ticket!,
+                  auth.account.id,
+                  sessionId,
+                  (deps.authNow ?? (() => new Date()))().getTime(),
+                );
+              } catch {
+                reject();
+                return;
+              }
+              if (closed || ws.readyState !== ws.OPEN) return;
+              ws.off('message', onMessage);
+              // Count the ticket frame toward the per-connection message cap.
+              void openTerminal(ws, session, 1);
+            })();
+          };
+          ws.on('message', onMessage);
+        });
+        return;
+      }
+
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        ws.once('close', releaseConnectionSlot);
+        void openTerminal(ws, session, 0);
       });
-      void openTerminal(ws, session);
-    });
+    })();
   });
 
   app.addHook('onClose', async () => {

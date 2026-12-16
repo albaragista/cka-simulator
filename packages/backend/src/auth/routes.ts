@@ -696,7 +696,7 @@ export function registerAuthAndSyncRoutes(
   app.post('/api/auth/logout', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
-    if (!enforceCsrf(request, reply, config)) return;
+    if (!enforceCsrf(request, reply, config)) return reply;
 
     const cookies = parseCookies(request.headers.cookie);
     const rawToken = cookies[SESSION_COOKIE_NAME];
@@ -731,7 +731,7 @@ export function registerAuthAndSyncRoutes(
     reply.header('cache-control', 'no-store');
     const config = getConfig();
     const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
-    if (!ctx) return;
+    if (!ctx) return reply;
 
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
@@ -803,9 +803,9 @@ export function registerAuthAndSyncRoutes(
   }>('/api/sync/drive/init', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
-    if (!enforceCsrf(request, reply, config)) return;
+    if (!enforceCsrf(request, reply, config)) return reply;
     const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
-    if (!ctx) return;
+    if (!ctx) return reply;
 
     const body = request.body ?? {};
     const strategy = body.strategy;
@@ -956,9 +956,9 @@ export function registerAuthAndSyncRoutes(
   }>('/api/sync/drive/sync', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
-    if (!enforceCsrf(request, reply, config)) return;
+    if (!enforceCsrf(request, reply, config)) return reply;
     const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
-    if (!ctx) return;
+    if (!ctx) return reply;
 
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
@@ -1109,9 +1109,9 @@ export function registerAuthAndSyncRoutes(
   }>('/api/sync/drive/settings', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
-    if (!enforceCsrf(request, reply, config)) return;
+    if (!enforceCsrf(request, reply, config)) return reply;
     const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: false });
-    if (!ctx) return;
+    if (!ctx) return reply;
 
     const body = request.body ?? {};
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
@@ -1149,9 +1149,9 @@ export function registerAuthAndSyncRoutes(
   app.delete('/api/sync/drive/remote', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
-    if (!enforceCsrf(request, reply, config)) return;
+    if (!enforceCsrf(request, reply, config)) return reply;
     const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
-    if (!ctx) return;
+    if (!ctx) return reply;
 
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();

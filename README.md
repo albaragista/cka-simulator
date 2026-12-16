@@ -78,8 +78,31 @@ immutable `artifactDigest` matching owner-approved `GIT_COMMIT` and
 insufficient. Missing, cross-origin, unauthenticated, redirected, or mismatched
 identity fails closed.
 
-## Deployment boundary note
+## Deployment boundary and Neon PostgreSQL persistence (Option B)
 
-Production and Preview runner envelopes are cryptographically audience-bound (`cka-runner:<environment>` and `cka-callback:<environment>`), and Preview must explicitly opt into its isolated mock runner with `CKA_ENVIRONMENT=preview` and `CKA_PREVIEW_MOCK_RUNNER=true`. Preview uses separate signing credentials, in-memory jobs, and ticket-gated WebSockets; it never enables the production adapter or production credentials/endpoints.
+`cka-simulator` uses **Option B (Neon PostgreSQL)** via a pure-JS `pg` adapter (`CKA_STORAGE_ADAPTER=neon`) for Production and Preview durable state, while local development (`./run.sh`, unset/`sqlite` adapter) remains on local SQLite with zero Neon credentials required.
 
-The true Neon adapter and durable production persistence remain a separate blocker. They require an approved provider contract and integration access; this repository intentionally does not invent a Neon schema, transaction implementation, migration, or deployment.
+### Two separate Neon Free projects (mandatory isolation)
+
+Production and Preview **must** use two completely separate Neon Free projects provisioned in the matching AWS region so each environment gets its own 100 CU-hours/month + 1 GB quota and strict credential/data isolation:
+
+- **Production (AWS EC2)**: set `CKA_PRODUCTION_BOUNDARY=true`, `CKA_STORAGE_ADAPTER=neon`, and `NEON_DATABASE_URL_PRODUCTION` (schema `cka_production`), plus strong (>=32-char) `CKA_RUNNER_SIGNING_SECRET` and `CKA_CALLBACK_SIGNING_SECRET`.
+- **Preview (Vercel Preview)**: set `CKA_ENVIRONMENT=preview`, `CKA_PREVIEW_MOCK_RUNNER=true`, and isolated Preview signing credentials (`CKA_PREVIEW_RUNNER_SIGNING_SECRET`, `CKA_PREVIEW_CALLBACK_SIGNING_SECRET`). Enable Neon persistence with `CKA_STORAGE_ADAPTER=neon` and `NEON_DATABASE_URL_PREVIEW` (schema `cka_preview`).
+- **Fail-closed startup checks**:
+  - Neon connection URLs must use `postgres://` or `postgresql://` with a non-empty database name and enforced TLS (`sslmode=require`, `sslmode=verify-full`, `ssl=true`, or `.neon.tech` without disabled TLS; `sslmode=disable`/`allow`/`prefer` and SQLite paths are rejected).
+  - If both `NEON_DATABASE_URL_PRODUCTION` and `NEON_DATABASE_URL_PREVIEW` are set and resolve to the same Neon project/database (including direct vs `-pooler` endpoints), startup fails closed.
+  - Production never falls back to local disk SQLite or in-memory boundary stores.
+
+### Cryptographic runner boundaries & idempotent DDL
+
+- Production and Preview runner/callback envelopes are cryptographically audience-bound (`cka-runner:<environment>` and `cka-callback:<environment>`), with replay nonces persisted durably in `<schema>.boundary_nonces`.
+- Single-use terminal tickets (`POST /api/sessions/:id/terminal-ticket` and `POST /api/production/sessions/:id/terminal-ticket`, TTL <= 30s) store only SHA-256 hashes (`ticket_hash`) in `<schema>.boundary_terminal_tickets` and are redeemed atomically via `DELETE ... RETURNING` on the first `/ws/terminal` frame.
+- Idempotent DDL lives in [001_neon_boundary.sql](packages/backend/migrations/001_neon_boundary.sql) and is also bootstrapped lazily on the first actual database operation.
+
+### Lightweight `/health`, `/ready`, `/api/health` and Neon auto-suspend
+
+Neon Free suspends idle compute after 5 minutes of inactivity. To preserve the 100 CU-hours/month Free Tier quota:
+
+- `GET /health`, `GET /ready`, and `GET /api/health` are strictly lightweight probes that execute **zero** PostgreSQL queries and **never** instantiate a `pg.Pool`.
+- The Neon `pg.Pool` is created lazily on the first actual database operation with `min: 0`, short `idleTimeoutMillis` (default `10000` ms via `CKA_PG_IDLE_TIMEOUT_MS`, capped `<= 30000` ms), `max: 5` (`CKA_PG_POOL_MAX`), `connectionTimeoutMillis: 5000` (`CKA_PG_CONNECTION_TIMEOUT_MS`), and `allowExitOnIdle: true`.
+- Expired nonces and terminal tickets are pruned opportunistically during write operations (`consume`, `issue`) with zero `setInterval`/cron DB polling so idle instances issue zero queries and let Neon auto-suspend cleanly.

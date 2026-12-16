@@ -3,9 +3,9 @@
  *
  *   node --experimental-strip-types packages/backend/src/main.ts
  *
- * Loads the content bundle, opens the durable SQLite store, wires a session
- * manager around kind and listens on localhost. `docker compose up` will run
- * this once the compose file lands.
+ * Loads the content bundle, opens the durable store (local SQLite in development
+ * or lazy Neon PostgreSQL in Production/Preview), wires a session manager around
+ * kind, and listens on localhost.
  */
 
 import { join, resolve } from 'node:path';
@@ -15,11 +15,23 @@ import { resolveAuthConfig, type AuthEnvInput } from './auth/google.ts';
 import { createClusterClient } from './cluster/client.ts';
 import { ClusterManager } from './cluster/kind.ts';
 import { defaultContentDir, loadContent, REPO_ROOT } from './content.ts';
-import { buildServer } from './server.ts';
+import {
+  createNeonEnvironmentAdapter,
+  type NeonEnvironmentAdapter,
+  type PgPoolLike,
+} from './neonBoundary.ts';
+import {
+  EnvelopeVerifier,
+  InMemoryJobStore,
+  TerminalTicketStore,
+  assertSeparateNeonProjects,
+  requireNeonAdapter,
+  requireStrongSecret,
+} from './productionBoundary.ts';
+import { buildServer, type ServerDeps } from './server.ts';
 import { SessionManager } from './sessions.ts';
 import { createProcessRunner } from './shell.ts';
-import { openStore } from './store.ts';
-import { DurableJobStore, DurableTerminalTicketStore, EnvelopeVerifier, InMemoryJobStore, TerminalTicketStore, requireProductionAdapter, requireStrongSecret } from './productionBoundary.ts';
+import { openStore, type Store } from './store.ts';
 
 const PORT = Number(process.env.PORT ?? 5174);
 const HOST = process.env.HOST ?? '127.0.0.1';
@@ -30,23 +42,171 @@ export interface MainServerOptions {
   logger?: boolean;
   authEnv?: AuthEnvInput;
   productionBoundary?: boolean;
+  /** Optional runtime environment override for isolated tests (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv;
+  /** Optional lazy Postgres pool factory override for tests (invoked only on first DB query). */
+  neonPoolFactory?: () => PgPoolLike;
 }
 
 export function createMainServer(options: MainServerOptions = {}) {
-  const authEnv = options.authEnv ?? process.env;
+  const runtimeEnv = options.env ?? process.env;
+  const authEnv = options.authEnv ?? runtimeEnv;
   const authConfig = resolveAuthConfig(authEnv);
   const publicMode = authEnv.CKA_PUBLIC_MODE === 'true';
   if (publicMode && authConfig.allowedEmails.size === 0) {
     throw new Error('CKA_AUTH_ALLOWED_EMAILS is required when CKA_PUBLIC_MODE=true');
   }
+
+  const productionEnabled = options.productionBoundary ?? runtimeEnv.CKA_PRODUCTION_BOUNDARY === 'true';
+  const previewEnabled = !productionEnabled && runtimeEnv.CKA_ENVIRONMENT === 'preview';
+  if (previewEnabled && runtimeEnv.CKA_PREVIEW_MOCK_RUNNER !== 'true') {
+    throw new Error('Preview requires CKA_PREVIEW_MOCK_RUNNER=true');
+  }
+
+  if (runtimeEnv.NODE_ENV === 'production' && !productionEnabled) {
+    throw new Error('Production requires CKA_PRODUCTION_BOUNDARY=true');
+  }
+
+  // Always enforce 2-project isolation whenever both Neon URLs are present.
+  assertSeparateNeonProjects(runtimeEnv);
+
+  let neonAdapter: NeonEnvironmentAdapter | undefined;
+  let productionBoundary: ServerDeps['productionBoundary'];
+
+  if (productionEnabled) {
+    const neonConfig = requireNeonAdapter('production', runtimeEnv);
+    const runnerSecret = requireStrongSecret('CKA_RUNNER_SIGNING_SECRET', runtimeEnv.CKA_RUNNER_SIGNING_SECRET);
+    const callbackSecret = requireStrongSecret('CKA_CALLBACK_SIGNING_SECRET', runtimeEnv.CKA_CALLBACK_SIGNING_SECRET);
+    neonAdapter = createNeonEnvironmentAdapter({
+      environment: 'production',
+      connectionString: neonConfig.connectionString,
+      schema: neonConfig.schema,
+      env: runtimeEnv,
+      poolFactory: options.neonPoolFactory,
+    });
+    productionBoundary = {
+      jobs: neonAdapter.jobs,
+      runnerVerifier: new EnvelopeVerifier(
+        runnerSecret,
+        60_000,
+        neonAdapter.nonces,
+        'production:runner-nonces',
+        'cka-runner',
+        runtimeEnv.CKA_RUNNER_KEY_ID ?? 'current',
+        {},
+        true,
+        'production',
+      ),
+      callbackVerifier: new EnvelopeVerifier(
+        callbackSecret,
+        60_000,
+        neonAdapter.nonces,
+        'production:callback-nonces',
+        'cka-callback',
+        runtimeEnv.CKA_CALLBACK_KEY_ID ?? 'current',
+        {},
+        true,
+        'production',
+      ),
+      tickets: neonAdapter.tickets,
+      environment: 'production',
+    };
+  } else if (previewEnabled) {
+    const previewRunnerSecret = requireStrongSecret(
+      'CKA_PREVIEW_RUNNER_SIGNING_SECRET',
+      runtimeEnv.CKA_PREVIEW_RUNNER_SIGNING_SECRET,
+    );
+    const previewCallbackSecret = requireStrongSecret(
+      'CKA_PREVIEW_CALLBACK_SIGNING_SECRET',
+      runtimeEnv.CKA_PREVIEW_CALLBACK_SIGNING_SECRET,
+    );
+
+    const previewAdapter = (runtimeEnv.CKA_STORAGE_ADAPTER ?? '').trim();
+    if (previewAdapter === 'neon') {
+      const neonConfig = requireNeonAdapter('preview', runtimeEnv);
+      neonAdapter = createNeonEnvironmentAdapter({
+        environment: 'preview',
+        connectionString: neonConfig.connectionString,
+        schema: neonConfig.schema,
+        env: runtimeEnv,
+        poolFactory: options.neonPoolFactory,
+      });
+      productionBoundary = {
+        jobs: neonAdapter.jobs,
+        runnerVerifier: new EnvelopeVerifier(
+          previewRunnerSecret,
+          60_000,
+          neonAdapter.nonces,
+          'preview:runner-nonces',
+          'cka-runner',
+          runtimeEnv.CKA_PREVIEW_RUNNER_KEY_ID ?? 'current',
+          {},
+          true,
+          'preview',
+        ),
+        callbackVerifier: new EnvelopeVerifier(
+          previewCallbackSecret,
+          60_000,
+          neonAdapter.nonces,
+          'preview:callback-nonces',
+          'cka-callback',
+          runtimeEnv.CKA_PREVIEW_CALLBACK_KEY_ID ?? 'current',
+          {},
+          true,
+          'preview',
+        ),
+        tickets: neonAdapter.tickets,
+        environment: 'preview',
+      };
+    } else if (previewAdapter !== '' && previewAdapter !== 'sqlite' && previewAdapter !== 'memory') {
+      throw new Error(`Unsupported CKA_STORAGE_ADAPTER for preview: ${previewAdapter}`);
+    } else {
+      productionBoundary = {
+        jobs: new InMemoryJobStore(),
+        runnerVerifier: new EnvelopeVerifier(
+          previewRunnerSecret,
+          60_000,
+          undefined,
+          'preview:runner-nonces',
+          'cka-runner',
+          runtimeEnv.CKA_PREVIEW_RUNNER_KEY_ID ?? 'current',
+          {},
+          false,
+          'preview',
+        ),
+        callbackVerifier: new EnvelopeVerifier(
+          previewCallbackSecret,
+          60_000,
+          undefined,
+          'preview:callback-nonces',
+          'cka-callback',
+          runtimeEnv.CKA_PREVIEW_CALLBACK_KEY_ID ?? 'current',
+          {},
+          false,
+          'preview',
+        ),
+        tickets: new TerminalTicketStore(),
+        environment: 'preview',
+      };
+    }
+  } else if (runtimeEnv.CKA_STORAGE_ADAPTER === 'neon') {
+    throw new Error('CKA_STORAGE_ADAPTER=neon requires CKA_PRODUCTION_BOUNDARY=true or CKA_ENVIRONMENT=preview');
+  }
+
   const content = loadContent(defaultContentDir());
   const runner = createProcessRunner();
-  const workDir = options.workDir ?? process.env.CKA_WORK_DIR ?? join(REPO_ROOT, '.cka', 'sessions');
+  const workDir = options.workDir ?? runtimeEnv.CKA_WORK_DIR ?? join(REPO_ROOT, '.cka', 'sessions');
 
-  const store = openStore(options.dbPath);
-  const interrupted = store.sweepInterrupted(new Date().toISOString());
-  if (interrupted.length > 0) {
-    console.log(`Marked ${interrupted.length} interrupted session(s) from a previous run.`);
+  let store: Store;
+  if (neonAdapter) {
+    // Under Neon mode, never open a local disk SQLite file and never query Postgres at boot.
+    store = neonAdapter.store;
+  } else {
+    store = openStore(options.dbPath);
+    const interrupted = store.sweepInterrupted(new Date().toISOString());
+    if (interrupted.length > 0) {
+      console.log(`Marked ${interrupted.length} interrupted session(s) from a previous run.`);
+    }
   }
 
   const clusters = new ClusterManager({ runner, workDir });
@@ -58,46 +218,24 @@ export function createMainServer(options: MainServerOptions = {}) {
     store,
   });
 
-  const productionEnabled = options.productionBoundary ?? process.env.CKA_PRODUCTION_BOUNDARY === 'true';
-  const previewEnabled = !productionEnabled && process.env.CKA_ENVIRONMENT === 'preview';
-  if (previewEnabled && process.env.CKA_PREVIEW_MOCK_RUNNER !== 'true') {
-    throw new Error('Preview requires CKA_PREVIEW_MOCK_RUNNER=true');
-  }
-
-  if (process.env.NODE_ENV === 'production' && !productionEnabled) {
-    throw new Error('Production requires CKA_PRODUCTION_BOUNDARY=true');
-  }
-
-  if (productionEnabled) {
-    requireProductionAdapter();
-  }
-
   const app = buildServer({
     content,
     sessions,
     store,
-    authEnv: options.authEnv,
+    neonStoreSync: neonAdapter?.storeSync,
+    authEnv,
     logger: options.logger ?? true,
-    productionBoundary: productionEnabled ? {
-      jobs: new DurableJobStore(store),
-      runnerVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_RUNNER_SIGNING_SECRET', process.env.CKA_RUNNER_SIGNING_SECRET), 60_000, store, 'production:runner-nonces', 'cka-runner', process.env.CKA_RUNNER_KEY_ID ?? 'current', {}, true, 'production'),
-      callbackVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_CALLBACK_SIGNING_SECRET', process.env.CKA_CALLBACK_SIGNING_SECRET), 60_000, store, 'production:callback-nonces', 'cka-callback', process.env.CKA_CALLBACK_KEY_ID ?? 'current', {}, true, 'production'),
-      tickets: new DurableTerminalTicketStore(store, true),
-      environment: 'production',
-    } : previewEnabled ? {
-      jobs: new InMemoryJobStore(),
-      runnerVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_PREVIEW_RUNNER_SIGNING_SECRET', process.env.CKA_PREVIEW_RUNNER_SIGNING_SECRET), 60_000, undefined, 'preview:runner-nonces', 'cka-runner', process.env.CKA_PREVIEW_RUNNER_KEY_ID ?? 'current', {}, false, 'preview'),
-      callbackVerifier: new EnvelopeVerifier(requireStrongSecret('CKA_PREVIEW_CALLBACK_SIGNING_SECRET', process.env.CKA_PREVIEW_CALLBACK_SIGNING_SECRET), 60_000, undefined, 'preview:callback-nonces', 'cka-callback', process.env.CKA_PREVIEW_CALLBACK_KEY_ID ?? 'current', {}, false, 'preview'),
-      tickets: new TerminalTicketStore(),
-      environment: 'preview',
-    } : undefined,
+    productionBoundary,
   });
 
   app.addHook('onClose', async () => {
     store.close();
+    if (neonAdapter) {
+      await neonAdapter.pool.end();
+    }
   });
 
-  return { app, store, sessions };
+  return { app, store, sessions, neonPool: neonAdapter?.pool };
 }
 
 async function main(): Promise<void> {
