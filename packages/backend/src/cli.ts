@@ -1,16 +1,17 @@
 /**
  * CLI runner for backend services (mock exam / exercise server).
+ *
+ * Delegates directly to `createMainServer()` so `npm run serve`, `Dockerfile`,
+ * and `main.ts` share one single fail-closed bootstrap path (auth allowlist,
+ * Neon boundary, single-use terminal tickets, and zero-DB `/health` startup).
  */
-import { ClusterManager } from './cluster/kind.ts';
-import { createClusterClient } from './cluster/client.ts';
-import { loadContent } from './content.ts';
-import { SessionManager } from './sessions.ts';
-import { buildServer } from './server.ts';
-import { openStore } from './store.ts';
-import { createProcessRunner, type CommandRunner } from './shell.ts';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { createMainServer, type MainServerOptions } from './main.ts';
+import { createProcessRunner, type CommandRunner } from './shell.ts';
 
 /**
  * kubectl for this machine. The first PATH hit can be a foreign-arch binary
@@ -18,7 +19,10 @@ import { delimiter, join } from 'node:path';
  * from argv and "cannot execute binary file" in the shell, so probe `version`
  * and fall through to the next match. `CKA_KUBECTL` overrides detection.
  */
-async function detectKubectl(runner: CommandRunner): Promise<string | undefined> {
+export async function detectKubectl(
+  runner: CommandRunner,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | undefined> {
   const isRunnable = async (binary: string) => {
     const result = await runner
       .run(binary, ['version', '--client'], { timeoutMs: 4000 })
@@ -26,7 +30,7 @@ async function detectKubectl(runner: CommandRunner): Promise<string | undefined>
     return result.code === 0;
   };
 
-  const override = process.env.CKA_KUBECTL;
+  const override = env.CKA_KUBECTL;
   if (override) {
     if (await isRunnable(override)) return override;
     console.warn(`CKA_KUBECTL=${override} is not runnable; falling back to PATH detection.`);
@@ -35,8 +39,14 @@ async function detectKubectl(runner: CommandRunner): Promise<string | undefined>
   // Common install locations that a non-login shell (IDE, launchd, npm script)
   // may not have on PATH.
   const home = homedir();
-  const extraDirs = ['/opt/homebrew/bin', '/usr/local/bin', join(home, '.local', 'bin'), join(home, 'bin'), join(home, '.cka-simulator', 'bin')];
-  const dirs = [...(process.env.PATH ?? '').split(delimiter), ...extraDirs].filter(Boolean);
+  const extraDirs = [
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    join(home, '.local', 'bin'),
+    join(home, 'bin'),
+    join(home, '.cka-simulator', 'bin'),
+  ];
+  const dirs = [...(env.PATH ?? '').split(delimiter), ...extraDirs].filter(Boolean);
 
   const seen = new Set<string>();
   const unrunnable: string[] = [];
@@ -63,6 +73,40 @@ async function detectKubectl(runner: CommandRunner): Promise<string | undefined>
   return undefined;
 }
 
+export interface CliServeOptions extends MainServerOptions {
+  /** Skip probing PATH for `kubectl` (useful in isolated tests). */
+  skipKubectlDetection?: boolean;
+}
+
+/**
+ * Bootstrap the backend server for `cli.ts serve` through `createMainServer()`.
+ */
+export async function createCliServer(options: CliServeOptions = {}) {
+  const runtimeEnv = options.env ?? process.env;
+  const runner = options.runner ?? createProcessRunner();
+  const kubectl =
+    options.kubectlBinary !== undefined
+      ? options.kubectlBinary
+      : options.skipKubectlDetection
+        ? undefined
+        : await detectKubectl(runner, runtimeEnv);
+
+  if (kubectl) {
+    console.log(`Using kubectl ${kubectl}`);
+  }
+
+  const workDir = options.workDir ?? runtimeEnv.CKA_WORK_DIR ?? join(homedir(), '.cka-simulator', 'kubeconfigs');
+
+  return createMainServer({
+    ...options,
+    env: runtimeEnv,
+    runner,
+    kubectlBinary: kubectl,
+    workDir,
+    logger: options.logger ?? false,
+  });
+}
+
 async function main() {
   const command = process.argv[2] ?? 'serve';
   if (command !== 'serve') {
@@ -74,44 +118,32 @@ async function main() {
   const host = process.env.HOST ?? '127.0.0.1';
 
   console.log('Loading content bundle...');
-  const content = loadContent();
+  const { app } = await createCliServer();
 
-  const runner = createProcessRunner();
-  const kubectl = await detectKubectl(runner);
-  if (kubectl) console.log(`Using kubectl ${kubectl}`);
-
-  // Durable state (sessions, exam history, learner progress). Any session that
-  // was mid-flight when the previous process died is marked `interrupted` —
-  // its cluster is gone, so a reconnecting client is offered a restart.
-  const store = openStore();
-  const interrupted = store.sweepInterrupted(new Date().toISOString());
-  if (interrupted.length > 0) {
-    console.log(`Marked ${interrupted.length} interrupted session(s) from a previous run.`);
-  }
-
-  const workDir = join(homedir(), '.cka-simulator', 'kubeconfigs');
-  const clusters = new ClusterManager({ runner, workDir, kubectlBinary: kubectl });
-  const sessions = new SessionManager({
-    clusters,
-    content,
-    makeClient: (handle) =>
-      createClusterClient({ runner, kubeconfig: handle.kubeconfig, clusterName: handle.name, kubectlBinary: kubectl }),
-    store,
-  });
-
-  const app = buildServer({ content, sessions, store, kubectlBinary: kubectl, logger: false });
-
-  app.addHook('onClose', async () => {
-    store.close();
-  });
+  const shutdown = async () => {
+    await app.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 
   try {
     await app.listen({ port, host });
     console.log(`Backend server listening at http://${host}:${port}`);
   } catch (err) {
+    await app.close();
     console.error(err);
     process.exit(1);
   }
 }
 
-void main();
+const isEntrypoint =
+  typeof process.argv[1] === 'string' &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isEntrypoint) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
 
@@ -6,6 +7,7 @@ import {
   JOB_STATE_TRANSITIONS,
   MAX_TERMINAL_TICKET_TTL_MS,
   neonNamespaces,
+  parseNeonDatabaseUrl,
   type Environment,
   type Job,
   type JobState,
@@ -17,6 +19,7 @@ import {
 import {
   openStore,
   type ApplySyncedDataInput,
+  type OAuthStateRow,
   type ResetScope,
   type Store,
 } from './store.ts';
@@ -76,13 +79,32 @@ export interface NeonPoolConfig {
   ssl: { rejectUnauthorized: true };
 }
 
+const TLS_QUERY_PARAMS_TO_STRIP = new Set(['sslmode', 'ssl', 'uselibpqcompat']);
+
 export function buildNeonPoolConfig(
   connectionString: string,
   env: NodeJS.ProcessEnv = process.env,
 ): NeonPoolConfig {
+  // Validate TLS requirements before constructing pg config (rejects sslmode=no-verify,
+  // ssl=false, uselibpqcompat=true without verify-full, etc.).
+  const parsed = parseNeonDatabaseUrl('NEON_DATABASE_URL', connectionString);
+
+  // Strip sslmode, ssl, and uselibpqcompat from connectionString so pg-connection-string
+  // can never override the explicit `ssl: { rejectUnauthorized: true }` option.
+  const sanitizedUrl = new URL(parsed.connectionString);
+  const keysToDelete: string[] = [];
+  for (const key of sanitizedUrl.searchParams.keys()) {
+    if (TLS_QUERY_PARAMS_TO_STRIP.has(key.trim().toLowerCase())) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    sanitizedUrl.searchParams.delete(key);
+  }
+
   const requestedIdle = parsePositiveInt(env.CKA_PG_IDLE_TIMEOUT_MS, DEFAULT_PG_IDLE_TIMEOUT_MS);
   return {
-    connectionString,
+    connectionString: sanitizedUrl.toString(),
     min: 0,
     max: parsePositiveInt(env.CKA_PG_POOL_MAX, DEFAULT_PG_POOL_MAX),
     idleTimeoutMillis: Math.min(MAX_PG_IDLE_TIMEOUT_MS, requestedIdle),
@@ -595,17 +617,32 @@ export class NeonTerminalTicketStore implements TerminalTicketAdapter {
 interface SqlWriteOp {
   sql: string;
   params: unknown[];
+  requireRowCount?: number;
+}
+
+export interface NeonRequestContext {
+  inner: Store | null;
+  ops: SqlWriteOp[];
+  hydrated: boolean;
+  hydratingPromise: Promise<void> | null;
+  closed: boolean;
 }
 
 export interface NeonStoreSync {
-  ensureHydrated(): Promise<void>;
-  isDirty(): boolean;
-  flush(): Promise<void>;
+  createRequestContext(): NeonRequestContext;
+  runWithContext<T>(ctx: NeonRequestContext, fn: () => T): T;
+  runWithRequest<T>(fn: () => Promise<T>): Promise<T>;
+  ensureHydrated(ctx?: NeonRequestContext): Promise<void>;
+  isDirty(ctx?: NeonRequestContext): boolean;
+  flush(ctx?: NeonRequestContext): Promise<void>;
+  disposeContext(ctx: NeonRequestContext): void;
+  consumeOAuthStateAtomic(state: string, nowIso: string): Promise<OAuthStateRow | null>;
 }
 
 /**
- * Neon-backed `Store`: uses an in-memory `:memory:` SQLite working copy (zero disk `.db` files)
- * lazily hydrated from Neon PostgreSQL on the first non-health request, and writes every mutation
+ * Neon-backed `Store`: binds every HTTP request / WS upgrade via `AsyncLocalStorage` to an
+ * isolated per-request ephemeral `:memory:` SQLite snapshot (zero disk `.db` files, zero
+ * cross-request stale caching, and zero shared `pendingOps` poisoning) and commits mutations
  * transactionally to Neon PostgreSQL via parameterized SQL statements.
  */
 export function createNeonBackedStore(
@@ -615,19 +652,56 @@ export function createNeonBackedStore(
 ): { store: Store; sync: NeonStoreSync } {
   const schema = assertAllowedNeonSchema(rawSchema);
   const s = `"${schema}"`;
-  const inner = openStore(':memory:');
-  let hydrated = false;
-  let hydratingPromise: Promise<void> | null = null;
-  let flushingPromise: Promise<void> | null = null;
-  let pendingOps: SqlWriteOp[] = [];
+  const als = new AsyncLocalStorage<NeonRequestContext>();
+  let fallbackCtx: NeonRequestContext | null = null;
 
-  const enqueue = (sql: string, params: unknown[] = []): void => {
-    pendingOps.push({ sql, params });
+  const createRequestContext = (): NeonRequestContext => ({
+    inner: null,
+    ops: [],
+    hydrated: false,
+    hydratingPromise: null,
+    closed: false,
+  });
+
+  const getActiveContext = (): NeonRequestContext => {
+    const scoped = als.getStore();
+    if (scoped) return scoped;
+    if (!fallbackCtx || fallbackCtx.closed) {
+      fallbackCtx = createRequestContext();
+    }
+    return fallbackCtx;
+  };
+
+  const getInner = (ctx: NeonRequestContext = getActiveContext()): Store => {
+    if (ctx.closed) {
+      throw new Error('neon_store_context_closed');
+    }
+    if (!ctx.inner) {
+      ctx.inner = openStore(':memory:');
+    }
+    return ctx.inner;
+  };
+
+  const disposeContext = (ctx: NeonRequestContext): void => {
+    ctx.closed = true;
+    ctx.ops = [];
+    ctx.hydrated = false;
+    ctx.hydratingPromise = null;
+    if (ctx.inner) {
+      const innerToClose = ctx.inner;
+      ctx.inner = null;
+      innerToClose.close();
+    }
+  };
+
+  const enqueue = (sql: string, params: unknown[] = [], opts?: { requireRowCount?: number }): void => {
+    const ctx = getActiveContext();
+    ctx.ops.push({ sql, params, requireRowCount: opts?.requireRowCount });
   };
 
   const val = <T>(v: T | null | undefined): T | null => (v === undefined || v === null ? null : v);
 
-  const hydrateFromNeon = async (): Promise<void> => {
+  const hydrateContextFromNeon = async (ctx: NeonRequestContext): Promise<void> => {
     await bootstrapper.ensureReady();
     const [
       authAccounts,
@@ -649,7 +723,10 @@ export function createNeonBackedStore(
       pool.query(`SELECT * FROM ${s}."learner_state"`),
     ]);
 
-    const db = inner.db;
+    if (ctx.closed) return;
+
+    const fresh = openStore(':memory:');
+    const db = fresh.db;
     db.exec('BEGIN IMMEDIATE');
     try {
       const upsertAuthAccount = db.prepare(
@@ -788,79 +865,144 @@ export function createNeonBackedStore(
       }
 
       db.exec('COMMIT');
-      hydrated = true;
     } catch (err) {
       try {
         db.exec('ROLLBACK');
       } catch {
         // Ignore rollback failure.
       }
+      fresh.close();
       throw err;
+    }
+
+    if (ctx.closed) {
+      fresh.close();
+      return;
+    }
+
+    const previous = ctx.inner;
+    ctx.inner = fresh;
+    ctx.hydrated = true;
+    if (previous) {
+      previous.close();
+    }
+  };
+
+  const flushContext = async (ctx: NeonRequestContext): Promise<void> => {
+    if (ctx.ops.length === 0) return;
+    // Drain ops before executing so a failed transaction never poisons subsequent requests.
+    const ops = ctx.ops;
+    ctx.ops = [];
+    await bootstrapper.ensureReady();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const op of ops) {
+        const res = await client.query(op.sql, op.params);
+        if (op.requireRowCount !== undefined) {
+          const affected = res.rowCount ?? res.rows.length;
+          if (affected !== op.requireRowCount) {
+            throw new Error('neon_atomic_conflict');
+          }
+        }
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
+    } finally {
+      client.release();
     }
   };
 
   const sync: NeonStoreSync = {
-    async ensureHydrated(): Promise<void> {
-      if (hydrated) return;
-      if (!hydratingPromise) {
-        hydratingPromise = hydrateFromNeon().catch((err) => {
-          hydratingPromise = null;
-          throw err;
-        });
-      }
-      await hydratingPromise;
+    createRequestContext,
+    runWithContext<T>(ctx: NeonRequestContext, fn: () => T): T {
+      return als.run(ctx, fn);
     },
-    isDirty(): boolean {
-      return pendingOps.length > 0;
-    },
-    async flush(): Promise<void> {
-      const runFlush = async (): Promise<void> => {
-        while (pendingOps.length > 0) {
-          const ops = pendingOps;
-          pendingOps = [];
-          await bootstrapper.ensureReady();
-          const client = await pool.connect();
-          try {
-            await client.query('BEGIN');
-            for (const op of ops) {
-              await client.query(op.sql, op.params);
-            }
-            await client.query('COMMIT');
-          } catch (err) {
-            try {
-              await client.query('ROLLBACK');
-            } catch {
-              // Ignore rollback failure.
-            }
-            pendingOps = [...ops, ...pendingOps];
-            throw err;
-          } finally {
-            client.release();
-          }
+    async runWithRequest<T>(fn: () => Promise<T>): Promise<T> {
+      const ctx = createRequestContext();
+      return als.run(ctx, async () => {
+        try {
+          return await fn();
+        } finally {
+          disposeContext(ctx);
         }
-      };
-
-      if (flushingPromise) {
-        await flushingPromise;
-        if (pendingOps.length === 0) return;
-      }
-      const next = runFlush().finally(() => {
-        if (flushingPromise === next) flushingPromise = null;
       });
-      flushingPromise = next;
-      await next;
+    },
+    async ensureHydrated(explicitCtx?: NeonRequestContext): Promise<void> {
+      const scoped = explicitCtx ?? als.getStore();
+      if (scoped) {
+        if (scoped.hydrated) return;
+        if (!scoped.hydratingPromise) {
+          scoped.hydratingPromise = hydrateContextFromNeon(scoped).finally(() => {
+            scoped.hydratingPromise = null;
+          });
+        }
+        await scoped.hydratingPromise;
+        return;
+      }
+      // Outside an HTTP/WS request scope, always reload fresh state from Neon so direct
+      // test/CLI reads never observe stale cached rows across sync boundaries.
+      const ctx = getActiveContext();
+      await hydrateContextFromNeon(ctx);
+    },
+    isDirty(explicitCtx?: NeonRequestContext): boolean {
+      const ctx = explicitCtx ?? als.getStore() ?? fallbackCtx;
+      return ctx !== null && ctx.ops.length > 0;
+    },
+    async flush(explicitCtx?: NeonRequestContext): Promise<void> {
+      const ctx = explicitCtx ?? als.getStore() ?? fallbackCtx;
+      if (!ctx) return;
+      await flushContext(ctx);
+    },
+    disposeContext,
+    async consumeOAuthStateAtomic(state: string, nowIso: string): Promise<OAuthStateRow | null> {
+      await bootstrapper.ensureReady();
+      const res = await pool.query<{
+        state: string;
+        code_verifier: string;
+        nonce: string;
+        requested_scope: string;
+        return_to: string;
+        expires_at: string;
+      }>(
+        `DELETE FROM ${s}."oauth_states"
+         WHERE state = $1 AND expires_at > $2
+         RETURNING state, code_verifier, nonce, requested_scope, return_to, expires_at`,
+        [state, nowIso],
+      );
+      await pool.query(`DELETE FROM ${s}."oauth_states" WHERE expires_at <= $1`, [nowIso]);
+      const row = res.rows[0];
+      if (!row) return null;
+      const scoped = als.getStore();
+      if (scoped?.inner) {
+        scoped.inner.consumeOAuthState(state, nowIso);
+      }
+      return {
+        state: row.state,
+        codeVerifier: row.code_verifier,
+        nonce: row.nonce,
+        requestedScope: row.requested_scope === 'drive' ? 'drive' : 'profile',
+        returnTo: row.return_to,
+        expiresAt: row.expires_at,
+      };
     },
   };
 
   const store: Store = {
     get db() {
-      return inner.db;
+      return getInner().db;
     },
     path: `neon:${schema}`,
 
     createSession(row) {
       const updatedAt = row.updatedAt ?? new Date().toISOString();
-      inner.createSession({ ...row, updatedAt });
+      getInner().createSession({ ...row, updatedAt });
       enqueue(
         `INSERT INTO ${s}."sessions" (id, account_id, kind, exam_id, exercise_number, status, cluster_name, created_at, started_at, finished_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
@@ -892,7 +1034,7 @@ export function createNeonBackedStore(
 
     updateSessionStatus(id, status, when) {
       const at = when ?? new Date().toISOString();
-      inner.updateSessionStatus(id, status, at);
+      getInner().updateSessionStatus(id, status, at);
       if (status === 'running') {
         enqueue(
           `UPDATE ${s}."sessions" SET status = $1, started_at = COALESCE(started_at, $2), updated_at = $3 WHERE id = $4`,
@@ -908,7 +1050,7 @@ export function createNeonBackedStore(
 
     updateSessionExercise(id, exerciseNumber, when) {
       const at = when ?? new Date().toISOString();
-      inner.updateSessionExercise(id, exerciseNumber, at);
+      getInner().updateSessionExercise(id, exerciseNumber, at);
       enqueue(
         `UPDATE ${s}."sessions" SET exercise_number = $1, updated_at = $2 WHERE id = $3`,
         [exerciseNumber, at, id],
@@ -917,20 +1059,20 @@ export function createNeonBackedStore(
 
     markSessionFinished(id, status, when) {
       const at = when ?? new Date().toISOString();
-      inner.markSessionFinished(id, status, at);
+      getInner().markSessionFinished(id, status, at);
       enqueue(
         `UPDATE ${s}."sessions" SET status = $1, finished_at = $2, updated_at = $3 WHERE id = $4`,
         [status, at, at, id],
       );
     },
 
-    getSession: (id) => inner.getSession(id),
-    listSessions: (filter) => inner.listSessions(filter),
-    sessionExistsPaused: (exerciseNumber) => inner.sessionExistsPaused(exerciseNumber),
-    countPaused: () => inner.countPaused(),
+    getSession: (id) => getInner().getSession(id),
+    listSessions: (filter) => getInner().listSessions(filter),
+    sessionExistsPaused: (exerciseNumber) => getInner().sessionExistsPaused(exerciseNumber),
+    countPaused: () => getInner().countPaused(),
 
     sweepInterrupted(when) {
-      const ids = inner.sweepInterrupted(when);
+      const ids = getInner().sweepInterrupted(when);
       if (ids.length > 0) {
         enqueue(
           `UPDATE ${s}."sessions" SET status = 'interrupted', updated_at = $1 WHERE status IN ('running', 'preparing')`,
@@ -940,11 +1082,11 @@ export function createNeonBackedStore(
       return ids;
     },
 
-    getUsageRows: () => inner.getUsageRows(),
-    getAttemptRows: () => inner.getAttemptRows(),
+    getUsageRows: () => getInner().getUsageRows(),
+    getAttemptRows: () => getInner().getAttemptRows(),
 
     insertAttempt(row) {
-      const id = inner.insertAttempt(row);
+      const id = getInner().insertAttempt(row);
       enqueue(
         `INSERT INTO ${s}."attempts" (id, session_id, kind, exam_id, exercise_number, title, domain, score, passed, duration_ms, started_at, submitted_at, detail)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
@@ -969,7 +1111,7 @@ export function createNeonBackedStore(
     },
 
     insertQuestionResults(attemptId, results) {
-      inner.insertQuestionResults(attemptId, results);
+      getInner().insertQuestionResults(attemptId, results);
       for (const r of results) {
         enqueue(
           `INSERT INTO ${s}."question_results" (attempt_id, question_number, awarded, points, score, passed, report, suggestion)
@@ -995,16 +1137,16 @@ export function createNeonBackedStore(
       }
     },
 
-    listAttempts: (kind) => inner.listAttempts(kind),
-    getAttempt: (id) => inner.getAttempt(id),
-    getQuestionResults: (attemptId) => inner.getQuestionResults(attemptId),
-    getAllQuestionResults: () => inner.getAllQuestionResults(),
+    listAttempts: (kind) => getInner().listAttempts(kind),
+    getAttempt: (id) => getInner().getAttempt(id),
+    getQuestionResults: (attemptId) => getInner().getQuestionResults(attemptId),
+    getAllQuestionResults: () => getInner().getAllQuestionResults(),
 
-    getLearnerState: <T>(key: string) => inner.getLearnerState<T>(key),
+    getLearnerState: <T>(key: string) => getInner().getLearnerState<T>(key),
 
     setLearnerState(key, value, updatedAt) {
       const at = updatedAt ?? new Date().toISOString();
-      inner.setLearnerState(key, value, at);
+      getInner().setLearnerState(key, value, at);
       enqueue(
         `INSERT INTO ${s}."learner_state" (key, value, updated_at)
          VALUES ($1, $2, $3)
@@ -1015,7 +1157,7 @@ export function createNeonBackedStore(
 
     updateLearnerState<T>(key: string, updater: (current: T | null) => T, updatedAt?: string): T {
       const at = updatedAt ?? new Date().toISOString();
-      const next = inner.updateLearnerState(key, updater, at);
+      const next = getInner().updateLearnerState(key, updater, at);
       enqueue(
         `INSERT INTO ${s}."learner_state" (key, value, updated_at)
          VALUES ($1, $2, $3)
@@ -1025,15 +1167,15 @@ export function createNeonBackedStore(
       return next;
     },
 
-    labKeyRows: (prefix) => inner.labKeyRows(prefix),
+    labKeyRows: (prefix) => getInner().labKeyRows(prefix),
 
     deleteLabKeys(prefix) {
-      inner.deleteLabKeys(prefix);
+      getInner().deleteLabKeys(prefix);
       enqueue(`DELETE FROM ${s}."learner_state" WHERE key LIKE $1`, [`${prefix}%`]);
     },
 
     createOAuthState(row) {
-      inner.createOAuthState(row);
+      getInner().createOAuthState(row);
       enqueue(
         `INSERT INTO ${s}."oauth_states" (state, code_verifier, nonce, requested_scope, return_to, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6)
@@ -1048,20 +1190,26 @@ export function createNeonBackedStore(
     },
 
     consumeOAuthState(state, nowIso) {
-      const res = inner.consumeOAuthState(state, nowIso);
-      enqueue(`DELETE FROM ${s}."oauth_states" WHERE state = $1`, [state]);
+      const res = getInner().consumeOAuthState(state, nowIso);
+      if (res) {
+        enqueue(
+          `DELETE FROM ${s}."oauth_states" WHERE state = $1 AND expires_at > $2 RETURNING state`,
+          [state, nowIso],
+          { requireRowCount: 1 },
+        );
+      }
       enqueue(`DELETE FROM ${s}."oauth_states" WHERE expires_at <= $1`, [nowIso]);
       return res;
     },
 
     pruneExpiredOAuthStates(nowIso) {
-      const n = inner.pruneExpiredOAuthStates(nowIso);
+      const n = getInner().pruneExpiredOAuthStates(nowIso);
       enqueue(`DELETE FROM ${s}."oauth_states" WHERE expires_at <= $1`, [nowIso]);
       return n;
     },
 
     upsertAuthAccount(input) {
-      const row = inner.upsertAuthAccount(input);
+      const row = getInner().upsertAuthAccount(input);
       enqueue(
         `INSERT INTO ${s}."auth_accounts" (id, provider, provider_sub, email, name, picture_url, scopes, access_token_enc, refresh_token_enc, token_expires_at, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
@@ -1092,11 +1240,11 @@ export function createNeonBackedStore(
       return row;
     },
 
-    getAuthAccount: (id) => inner.getAuthAccount(id),
+    getAuthAccount: (id) => getInner().getAuthAccount(id),
 
     updateAuthAccountTokens(id, tokens) {
       const at = tokens.updatedAt ?? new Date().toISOString();
-      inner.updateAuthAccountTokens(id, { ...tokens, updatedAt: at });
+      getInner().updateAuthAccountTokens(id, { ...tokens, updatedAt: at });
       enqueue(
         `UPDATE ${s}."auth_accounts"
          SET access_token_enc = $1,
@@ -1110,7 +1258,7 @@ export function createNeonBackedStore(
     },
 
     createAuthSession(row) {
-      inner.createAuthSession(row);
+      getInner().createAuthSession(row);
       enqueue(
         `INSERT INTO ${s}."auth_sessions" (id, account_id, expires_at, created_at, last_seen_at)
          VALUES ($1, $2, $3, $4, $5)
@@ -1122,15 +1270,15 @@ export function createNeonBackedStore(
       );
     },
 
-    getAuthSession: (idHash) => inner.getAuthSession(idHash),
+    getAuthSession: (idHash) => getInner().getAuthSession(idHash),
 
     touchAuthSession(idHash, lastSeenAt) {
-      inner.touchAuthSession(idHash, lastSeenAt);
+      getInner().touchAuthSession(idHash, lastSeenAt);
       enqueue(`UPDATE ${s}."auth_sessions" SET last_seen_at = $1 WHERE id = $2`, [lastSeenAt, idHash]);
     },
 
     deleteAuthSession(idHash) {
-      const deleted = inner.deleteAuthSession(idHash);
+      const deleted = getInner().deleteAuthSession(idHash);
       if (deleted) {
         enqueue(`DELETE FROM ${s}."auth_sessions" WHERE id = $1`, [idHash]);
       }
@@ -1138,16 +1286,16 @@ export function createNeonBackedStore(
     },
 
     pruneExpiredAuthSessions(nowIso) {
-      const n = inner.pruneExpiredAuthSessions(nowIso);
+      const n = getInner().pruneExpiredAuthSessions(nowIso);
       enqueue(`DELETE FROM ${s}."auth_sessions" WHERE expires_at <= $1`, [nowIso]);
       return n;
     },
 
-    getSyncState: (accountId) => inner.getSyncState(accountId),
+    getSyncState: (accountId) => getInner().getSyncState(accountId),
 
     ensureSyncState(accountId, nowIso) {
       const at = nowIso ?? new Date().toISOString();
-      const row = inner.ensureSyncState(accountId, at);
+      const row = getInner().ensureSyncState(accountId, at);
       enqueue(
         `INSERT INTO ${s}."sync_state" (account_id, drive_enabled, auto_sync, drive_file_id, last_synced_at, last_snapshot_sha256, last_status, last_error, updated_at)
          VALUES ($1, 0, 1, NULL, NULL, NULL, 'idle', NULL, $2)
@@ -1158,7 +1306,7 @@ export function createNeonBackedStore(
     },
 
     upsertSyncState(accountId, patch) {
-      const row = inner.upsertSyncState(accountId, patch);
+      const row = getInner().upsertSyncState(accountId, patch);
       enqueue(
         `INSERT INTO ${s}."sync_state" (account_id, drive_enabled, auto_sync, drive_file_id, last_synced_at, last_snapshot_sha256, last_status, last_error, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -1187,23 +1335,54 @@ export function createNeonBackedStore(
     },
 
     applySyncedData(input: ApplySyncedDataInput) {
-      inner.applySyncedData(input);
-      enqueue(`DELETE FROM ${s}."question_results"`);
-      enqueue(`DELETE FROM ${s}."attempts"`);
-      enqueue(`DELETE FROM ${s}."sessions"`);
-      enqueue(
-        `DELETE FROM ${s}."learner_state" WHERE key LIKE 'study:%' OR key LIKE 'lab:%' OR key LIKE 'session:title:%'`,
-      );
+      const currentInner = getInner();
+      // Preserve local machine-specific cluster_name in merge mode (scoped to input.accountId when provided).
+      const localClusterNames = new Map<string, string>();
+      if (input.mode === 'merge') {
+        for (const existing of currentInner.listSessions()) {
+          if (existing.clusterName !== null && (!input.accountId || existing.accountId === input.accountId)) {
+            localClusterNames.set(existing.id, existing.clusterName);
+          }
+        }
+      }
+
+      // Execute local SQLite transaction first so any constraint/FK failure rolls back before queuing Postgres ops.
+      currentInner.applySyncedData(input);
+
+      if (input.accountId) {
+        enqueue(
+          `DELETE FROM ${s}."question_results" WHERE attempt_id IN (SELECT id FROM ${s}."attempts" WHERE (detail::jsonb ->> 'accountId') = $1)`,
+          [input.accountId],
+        );
+        enqueue(
+          `DELETE FROM ${s}."attempts" WHERE (detail::jsonb ->> 'accountId') = $1`,
+          [input.accountId],
+        );
+        enqueue(`DELETE FROM ${s}."sessions" WHERE account_id = $1`, [input.accountId]);
+        enqueue(`DELETE FROM ${s}."learner_state" WHERE key LIKE $1`, [`account:${input.accountId}:%`]);
+      } else {
+        enqueue(`DELETE FROM ${s}."question_results"`);
+        enqueue(`DELETE FROM ${s}."attempts"`);
+        enqueue(`DELETE FROM ${s}."sessions"`);
+        enqueue(
+          `DELETE FROM ${s}."learner_state" WHERE key LIKE 'study:%' OR key LIKE 'lab:%' OR key LIKE 'session:title:%'`,
+        );
+      }
+
       for (const sess of input.sessions) {
+        const accountId = input.accountId ?? sess.accountId ?? null;
+        const clusterName = input.mode === 'merge' ? (localClusterNames.get(sess.id) ?? null) : null;
         enqueue(
           `INSERT INTO ${s}."sessions" (id, account_id, kind, exam_id, exercise_number, status, cluster_name, created_at, started_at, finished_at, updated_at)
-           VALUES ($1, NULL, $2, $3, $4, $5, NULL, $6, $7, $8, $9)`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
           [
             sess.id,
+            val(accountId),
             sess.kind,
             val(sess.examId),
             val(sess.exerciseNumber),
             sess.status,
+            val(clusterName),
             sess.createdAt,
             val(sess.startedAt),
             val(sess.finishedAt),
@@ -1211,7 +1390,9 @@ export function createNeonBackedStore(
           ],
         );
       }
+
       for (const a of input.attempts) {
+        const detail = input.accountId ? { ...(a.detail as object), accountId: input.accountId } : a.detail;
         enqueue(
           `INSERT INTO ${s}."attempts" (id, session_id, kind, exam_id, exercise_number, title, domain, score, passed, duration_ms, started_at, submitted_at, detail)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
@@ -1228,10 +1409,11 @@ export function createNeonBackedStore(
             val(a.durationMs),
             val(a.startedAt),
             a.submittedAt,
-            JSON.stringify(a.detail),
+            JSON.stringify(detail),
           ],
         );
       }
+
       for (const qr of input.questionResults) {
         enqueue(
           `INSERT INTO ${s}."question_results" (attempt_id, question_number, awarded, points, score, passed, report, suggestion)
@@ -1248,18 +1430,23 @@ export function createNeonBackedStore(
           ],
         );
       }
+
       for (const ls of input.learnerState) {
+        const key =
+          input.accountId && !ls.key.startsWith(`account:${input.accountId}:`)
+            ? `account:${input.accountId}:${ls.key}`
+            : ls.key;
         enqueue(
           `INSERT INTO ${s}."learner_state" (key, value, updated_at)
            VALUES ($1, $2, $3)
            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-          [ls.key, ls.value, ls.updatedAt],
+          [key, ls.value, ls.updatedAt],
         );
       }
     },
 
     resetState<T extends ResetScope>(scope: T | T[]) {
-      const result = inner.resetState(scope);
+      const result = getInner().resetState(scope);
       const scopes: ResetScope[] = scope === 'all' ? ['all'] : Array.isArray(scope) ? [...scope] : [scope];
       for (const next of scopes) {
         if (next === 'plan') {
@@ -1281,7 +1468,7 @@ export function createNeonBackedStore(
     },
 
     resetStateForAccount(accountId, scope) {
-      const result = inner.resetStateForAccount(accountId, scope);
+      const result = getInner().resetStateForAccount(accountId, scope);
       const scopes: ResetScope[] = scope === 'all' ? ['all'] : Array.isArray(scope) ? [...scope] : [scope];
       const prefix = `account:${accountId}:`;
       for (const next of scopes) {
@@ -1317,8 +1504,18 @@ export function createNeonBackedStore(
       return result;
     },
 
-    listActivityDays: () => inner.listActivityDays(),
-    close: () => inner.close(),
+    listActivityDays: () => getInner().listActivityDays(),
+    close() {
+      const active = als.getStore();
+      if (active) {
+        disposeContext(active);
+        return;
+      }
+      if (fallbackCtx) {
+        disposeContext(fallbackCtx);
+        fallbackCtx = null;
+      }
+    },
   };
 
   return { store, sync };

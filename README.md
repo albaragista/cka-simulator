@@ -89,20 +89,21 @@ Production and Preview **must** use two completely separate Neon Free projects p
 - **Production (AWS EC2)**: set `CKA_PRODUCTION_BOUNDARY=true`, `CKA_STORAGE_ADAPTER=neon`, and `NEON_DATABASE_URL_PRODUCTION` (schema `cka_production`), plus strong (>=32-char) `CKA_RUNNER_SIGNING_SECRET` and `CKA_CALLBACK_SIGNING_SECRET`.
 - **Preview (Vercel Preview)**: set `CKA_ENVIRONMENT=preview`, `CKA_PREVIEW_MOCK_RUNNER=true`, and isolated Preview signing credentials (`CKA_PREVIEW_RUNNER_SIGNING_SECRET`, `CKA_PREVIEW_CALLBACK_SIGNING_SECRET`). Enable Neon persistence with `CKA_STORAGE_ADAPTER=neon` and `NEON_DATABASE_URL_PREVIEW` (schema `cka_preview`).
 - **Fail-closed startup checks**:
-  - Neon connection URLs must use `postgres://` or `postgresql://` with a non-empty database name and enforced TLS (`sslmode=require`, `sslmode=verify-full`, `ssl=true`, or `.neon.tech` without disabled TLS; `sslmode=disable`/`allow`/`prefer` and SQLite paths are rejected).
-  - If both `NEON_DATABASE_URL_PRODUCTION` and `NEON_DATABASE_URL_PREVIEW` are set and resolve to the same Neon project/database (including direct vs `-pooler` endpoints), startup fails closed.
-  - Production never falls back to local disk SQLite or in-memory boundary stores.
+  - Neon connection URLs must use `postgres://` or `postgresql://` with a non-empty database name and enforced TLS (`sslmode=require`, `sslmode=verify-ca`, `sslmode=verify-full`, `ssl=true`, or `.neon.tech` without downgrade params; `sslmode=no-verify`/`disable`/`allow`/`prefer`, `ssl=false`, `uselibpqcompat=true` without `sslmode=verify-full`, and SQLite paths are rejected).
+  - If both `NEON_DATABASE_URL_PRODUCTION` and `NEON_DATABASE_URL_PREVIEW` are set and resolve to the same Neon compute host/project (including direct vs `-pooler` endpoints or different database names on the same compute host), startup fails closed.
+  - Runner and callback signing secrets must be strong (>=32 chars) and strictly distinct both within each environment and across Production vs Preview.
+  - Production never falls back to local disk SQLite or in-memory boundary stores. Both `cli.ts serve` and `main.ts` share the same fail-closed `createMainServer()` bootstrap path.
 
 ### Cryptographic runner boundaries & idempotent DDL
 
 - Production and Preview runner/callback envelopes are cryptographically audience-bound (`cka-runner:<environment>` and `cka-callback:<environment>`), with replay nonces persisted durably in `<schema>.boundary_nonces`.
-- Single-use terminal tickets (`POST /api/sessions/:id/terminal-ticket` and `POST /api/production/sessions/:id/terminal-ticket`, TTL <= 30s) store only SHA-256 hashes (`ticket_hash`) in `<schema>.boundary_terminal_tickets` and are redeemed atomically via `DELETE ... RETURNING` on the first `/ws/terminal` frame.
-- Idempotent DDL lives in [001_neon_boundary.sql](packages/backend/migrations/001_neon_boundary.sql) and is also bootstrapped lazily on the first actual database operation.
+- Single-use terminal tickets (`POST /api/sessions/:id/terminal-ticket` and `POST /api/production/sessions/:id/terminal-ticket`, TTL <= 30s) store only SHA-256 hashes (`ticket_hash`) in `<schema>.boundary_terminal_tickets` and are redeemed atomically via `DELETE ... RETURNING` on the first `/ws/terminal` frame (with a bounded 5s ticket handshake timeout).
+- Single-schema idempotent DDL migrations live in [001_neon_preview.sql](packages/backend/migrations/001_neon_preview.sql) (`cka_preview` only) and [001_neon_production.sql](packages/backend/migrations/001_neon_production.sql) (`cka_production` only), and schemas are also bootstrapped lazily on the first actual database operation.
 
 ### Lightweight `/health`, `/ready`, `/api/health` and Neon auto-suspend
 
 Neon Free suspends idle compute after 5 minutes of inactivity. To preserve the 100 CU-hours/month Free Tier quota:
 
-- `GET /health`, `GET /ready`, and `GET /api/health` are strictly lightweight probes that execute **zero** PostgreSQL queries and **never** instantiate a `pg.Pool`.
-- The Neon `pg.Pool` is created lazily on the first actual database operation with `min: 0`, short `idleTimeoutMillis` (default `10000` ms via `CKA_PG_IDLE_TIMEOUT_MS`, capped `<= 30000` ms), `max: 5` (`CKA_PG_POOL_MAX`), `connectionTimeoutMillis: 5000` (`CKA_PG_CONNECTION_TIMEOUT_MS`), and `allowExitOnIdle: true`.
+- `GET /health`, `GET /ready`, `GET /api/health`, `GET /api/ready`, non-API static paths, bad-HMAC runner requests, missing/disallowed CSRF Origin requests, and unauthenticated requests without a `cka_session` cookie execute **zero** PostgreSQL queries and **never** instantiate a `pg.Pool`.
+- The Neon `pg.Pool` is created lazily on the first actual database operation with `min: 0`, short `idleTimeoutMillis` (default `10000` ms via `CKA_PG_IDLE_TIMEOUT_MS`, capped `<= 30000` ms), `max: 5` (`CKA_PG_POOL_MAX`), `connectionTimeoutMillis: 5000` (`CKA_PG_CONNECTION_TIMEOUT_MS`), `allowExitOnIdle: true`, and strict `ssl: { rejectUnauthorized: true }` (with query-string `sslmode`/`ssl`/`uselibpqcompat` stripped before passing to `pg`).
 - Expired nonces and terminal tickets are pruned opportunistically during write operations (`consume`, `issue`) with zero `setInterval`/cron DB polling so idle instances issue zero queries and let Neon auto-suspend cleanly.

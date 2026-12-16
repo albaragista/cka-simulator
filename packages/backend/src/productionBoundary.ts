@@ -20,13 +20,13 @@ export const neonNamespaces: Record<Environment, NeonNamespace> = {
 };
 
 const VALID_TLS_SSLMODES = new Set(['require', 'verify-ca', 'verify-full']);
-const DISALLOWED_SSLMODES = new Set(['disable', 'allow', 'prefer']);
-const VALID_SSL_TRUE = new Set(['true', '1', 'require']);
-const DISALLOWED_SSL_FALSE = new Set(['false', '0', 'disable']);
+const VALID_SSL_TRUE = new Set(['true', '1']);
+const TRUTHY_LIBPQ_COMPAT = new Set(['', 'true', '1', 'yes', 'on']);
 
 export interface ParsedNeonDatabaseUrl {
   connectionString: string;
   hostname: string;
+  normalizedHost: string;
   database: string;
   normalizedTarget: string;
 }
@@ -35,7 +35,8 @@ export interface ParsedNeonDatabaseUrl {
  * Strictly validate a Neon PostgreSQL connection string:
  * - Must use `postgres://` or `postgresql://` (rejects SQLite paths, `file:`, `:memory:`).
  * - Must include a non-empty hostname and non-empty database name.
- * - Must enforce TLS (`sslmode=require|verify-ca|verify-full`, `ssl=true`, or `.neon.tech` host without disabled TLS).
+ * - Must enforce TLS (`sslmode=require|verify-ca|verify-full`, `ssl=true|1`, or `.neon.tech` host without downgrade params).
+ * - Explicitly rejects `sslmode=no-verify|disable|allow|prefer`, `ssl=false|0`, and `uselibpqcompat=true` unless `sslmode=verify-full`.
  */
 export function parseNeonDatabaseUrl(envVarName: string, raw: string | undefined): ParsedNeonDatabaseUrl {
   const trimmed = typeof raw === 'string' ? raw.trim() : '';
@@ -67,38 +68,66 @@ export function parseNeonDatabaseUrl(envVarName: string, raw: string | undefined
     throw new Error(`${envVarName} must include a non-empty database name`);
   }
 
-  const sslmode = (url.searchParams.get('sslmode') ?? '').trim().toLowerCase();
-  const sslParam = (url.searchParams.get('ssl') ?? '').trim().toLowerCase();
+  let sslmode = '';
+  let hasValidSslMode = false;
+  let hasValidSslTrue = false;
+  let hasTruthyLibpqCompat = false;
 
-  if ((sslmode && DISALLOWED_SSLMODES.has(sslmode)) || (sslParam && DISALLOWED_SSL_FALSE.has(sslParam))) {
-    throw new Error(`${envVarName} must enforce TLS (sslmode=disable/allow/prefer and ssl=false are forbidden)`);
+  for (const [rawKey, rawValue] of url.searchParams.entries()) {
+    const key = rawKey.trim().toLowerCase();
+    const value = rawValue.trim().toLowerCase();
+    if (key === 'sslmode') {
+      if (!VALID_TLS_SSLMODES.has(value)) {
+        throw new Error(
+          `${envVarName} must enforce TLS (sslmode=${value || '<empty>'} is forbidden; use require, verify-ca, or verify-full)`,
+        );
+      }
+      sslmode = value;
+      hasValidSslMode = true;
+    } else if (key === 'ssl') {
+      if (!VALID_SSL_TRUE.has(value)) {
+        throw new Error(
+          `${envVarName} must enforce TLS (ssl=${value || '<empty>'} is forbidden; use true or 1)`,
+        );
+      }
+      hasValidSslTrue = true;
+    } else if (key === 'uselibpqcompat') {
+      if (TRUTHY_LIBPQ_COMPAT.has(value)) {
+        hasTruthyLibpqCompat = true;
+      }
+    }
+  }
+
+  if (hasTruthyLibpqCompat && sslmode !== 'verify-full') {
+    throw new Error(
+      `${envVarName} must enforce TLS (uselibpqcompat=true is forbidden unless sslmode=verify-full)`,
+    );
   }
 
   const isNeonHost = hostname.endsWith('.neon.tech');
-  const tlsEnforced =
-    (sslmode.length > 0 && VALID_TLS_SSLMODES.has(sslmode)) ||
-    (sslParam.length > 0 && VALID_SSL_TRUE.has(sslParam)) ||
-    isNeonHost;
+  const tlsEnforced = hasValidSslMode || hasValidSslTrue || isNeonHost;
 
   if (!tlsEnforced) {
     throw new Error(`${envVarName} must enforce TLS (set sslmode=require|verify-full or ssl=true)`);
   }
 
-  // Normalize Neon pooler vs direct endpoint hostnames so sharing one Neon project
-  // across NEON_DATABASE_URL_PRODUCTION and NEON_DATABASE_URL_PREVIEW is always caught.
-  const normalizedHost = hostname.replace(/^([^.]+)-pooler\./, '$1.');
-  const normalizedTarget = `${normalizedHost}/${database}`;
+  // Normalize Neon pooler vs direct endpoint hostnames so sharing one Neon compute/project
+  // across NEON_DATABASE_URL_PRODUCTION and NEON_DATABASE_URL_PREVIEW is always caught,
+  // even if different database names are used on the same compute host.
+  const normalizedHost = hostname.replace(/-pooler(?=\.)/, '');
+  const normalizedTarget = normalizedHost;
 
   return {
     connectionString: trimmed,
     hostname,
+    normalizedHost,
     database,
     normalizedTarget,
   };
 }
 
 /**
- * Fail closed if Production and Preview point to the same Neon project/database.
+ * Fail closed if Production and Preview point to the same Neon compute host/project.
  */
 export function assertSeparateNeonProjects(env: NodeJS.ProcessEnv = process.env): void {
   const prodRaw = env.NEON_DATABASE_URL_PRODUCTION?.trim();
@@ -107,7 +136,7 @@ export function assertSeparateNeonProjects(env: NodeJS.ProcessEnv = process.env)
 
   const prod = parseNeonDatabaseUrl('NEON_DATABASE_URL_PRODUCTION', prodRaw);
   const preview = parseNeonDatabaseUrl('NEON_DATABASE_URL_PREVIEW', previewRaw);
-  if (prod.normalizedTarget === preview.normalizedTarget) {
+  if (prod.normalizedHost === preview.normalizedHost) {
     throw new Error(
       'NEON_DATABASE_URL_PRODUCTION and NEON_DATABASE_URL_PREVIEW must reference two separate Neon projects/databases',
     );
@@ -325,11 +354,35 @@ export class EnvelopeVerifier implements EnvelopeVerifierLike {
   }
 
   verify<T>(envelope: SignedEnvelope<T>, now = Date.now()): T | Promise<T> {
+    if (
+      envelope === null ||
+      typeof envelope !== 'object' ||
+      typeof envelope.timestamp !== 'number' ||
+      !Number.isFinite(envelope.timestamp) ||
+      typeof now !== 'number' ||
+      !Number.isFinite(now) ||
+      typeof envelope.nonce !== 'string' ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(envelope.nonce) ||
+      typeof envelope.audience !== 'string' ||
+      !/^[A-Za-z0-9:_-]{1,64}$/.test(envelope.audience) ||
+      typeof envelope.keyId !== 'string' ||
+      !/^[A-Za-z0-9_-]{1,64}$/.test(envelope.keyId) ||
+      typeof envelope.signature !== 'string' ||
+      !/^[0-9a-f]{64}$/i.test(envelope.signature) ||
+      !('payload' in envelope) ||
+      envelope.payload === undefined
+    ) {
+      throw new Error('invalid_envelope');
+    }
+    const serializedPayload = JSON.stringify(envelope.payload);
+    if (serializedPayload === undefined) {
+      throw new Error('invalid_envelope');
+    }
     if (Math.abs(now - envelope.timestamp) > this.ttlMs) throw new Error('replayed_or_expired');
     if (envelope.audience !== this.audience) throw new Error('invalid_audience');
     const secret = this.secrets.get(envelope.keyId);
     if (!secret) throw new Error('invalid_key_id');
-    const body = `${envelope.timestamp}.${envelope.nonce}.${envelope.audience}.${envelope.keyId}.${JSON.stringify(envelope.payload)}`;
+    const body = `${envelope.timestamp}.${envelope.nonce}.${envelope.audience}.${envelope.keyId}.${serializedPayload}`;
     const expected = createHmac('sha256', secret).update(body).digest();
     const supplied = Buffer.from(envelope.signature, 'hex');
     if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) throw new Error('invalid_signature');
@@ -360,6 +413,34 @@ export function requireStrongSecret(name: string, value: string | undefined): st
     throw new Error(`${name} must be configured with a strong secret (at least 32 characters)`);
   }
   return value;
+}
+
+/**
+ * Fail closed if runner and callback signing secrets are identical within an environment,
+ * or if any Production signing secret matches any Preview signing secret.
+ */
+export function assertDistinctSigningSecrets(env: NodeJS.ProcessEnv = process.env): void {
+  const prodRunner = env.CKA_RUNNER_SIGNING_SECRET?.trim() ?? '';
+  const prodCallback = env.CKA_CALLBACK_SIGNING_SECRET?.trim() ?? '';
+  const previewRunner = env.CKA_PREVIEW_RUNNER_SIGNING_SECRET?.trim() ?? '';
+  const previewCallback = env.CKA_PREVIEW_CALLBACK_SIGNING_SECRET?.trim() ?? '';
+
+  if (prodRunner && prodCallback && prodRunner === prodCallback) {
+    throw new Error('CKA_RUNNER_SIGNING_SECRET and CKA_CALLBACK_SIGNING_SECRET must be distinct');
+  }
+  if (previewRunner && previewCallback && previewRunner === previewCallback) {
+    throw new Error('CKA_PREVIEW_RUNNER_SIGNING_SECRET and CKA_PREVIEW_CALLBACK_SIGNING_SECRET must be distinct');
+  }
+
+  const prodSecrets = [prodRunner, prodCallback].filter(Boolean);
+  const previewSecrets = [previewRunner, previewCallback].filter(Boolean);
+  for (const prodSecret of prodSecrets) {
+    for (const previewSecret of previewSecrets) {
+      if (prodSecret === previewSecret) {
+        throw new Error('Production and Preview signing secrets must be distinct');
+      }
+    }
+  }
 }
 
 export function requireProductionAdapter(env: NodeJS.ProcessEnv = process.env): void {

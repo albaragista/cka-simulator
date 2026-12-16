@@ -24,13 +24,14 @@ import {
   EnvelopeVerifier,
   InMemoryJobStore,
   TerminalTicketStore,
+  assertDistinctSigningSecrets,
   assertSeparateNeonProjects,
   requireNeonAdapter,
   requireStrongSecret,
 } from './productionBoundary.ts';
 import { buildServer, type ServerDeps } from './server.ts';
 import { SessionManager } from './sessions.ts';
-import { createProcessRunner } from './shell.ts';
+import { createProcessRunner, type CommandRunner } from './shell.ts';
 import { openStore, type Store } from './store.ts';
 
 const PORT = Number(process.env.PORT ?? 5174);
@@ -39,6 +40,9 @@ const HOST = process.env.HOST ?? '127.0.0.1';
 export interface MainServerOptions {
   dbPath?: string;
   workDir?: string;
+  contentDir?: string;
+  kubectlBinary?: string;
+  runner?: CommandRunner;
   logger?: boolean;
   authEnv?: AuthEnvInput;
   productionBoundary?: boolean;
@@ -46,6 +50,8 @@ export interface MainServerOptions {
   env?: NodeJS.ProcessEnv;
   /** Optional lazy Postgres pool factory override for tests (invoked only on first DB query). */
   neonPoolFactory?: () => PgPoolLike;
+  /** Optional terminal ticket WS handshake timeout override (ms) for tests. */
+  terminalTicketHandshakeTimeoutMs?: number;
 }
 
 export function createMainServer(options: MainServerOptions = {}) {
@@ -63,12 +69,17 @@ export function createMainServer(options: MainServerOptions = {}) {
     throw new Error('Preview requires CKA_PREVIEW_MOCK_RUNNER=true');
   }
 
-  if (runtimeEnv.NODE_ENV === 'production' && !productionEnabled) {
+  if (runtimeEnv.CKA_ENVIRONMENT === 'production' && !productionEnabled) {
     throw new Error('Production requires CKA_PRODUCTION_BOUNDARY=true');
   }
 
-  // Always enforce 2-project isolation whenever both Neon URLs are present.
+  if (publicMode && runtimeEnv.NODE_ENV === 'production' && !productionEnabled) {
+    throw new Error('Production public mode requires CKA_PRODUCTION_BOUNDARY=true and CKA_STORAGE_ADAPTER=neon');
+  }
+
+  // Always enforce 2-project isolation and distinct signing secrets whenever configured.
   assertSeparateNeonProjects(runtimeEnv);
+  assertDistinctSigningSecrets(runtimeEnv);
 
   let neonAdapter: NeonEnvironmentAdapter | undefined;
   let productionBoundary: ServerDeps['productionBoundary'];
@@ -193,8 +204,8 @@ export function createMainServer(options: MainServerOptions = {}) {
     throw new Error('CKA_STORAGE_ADAPTER=neon requires CKA_PRODUCTION_BOUNDARY=true or CKA_ENVIRONMENT=preview');
   }
 
-  const content = loadContent(defaultContentDir());
-  const runner = createProcessRunner();
+  const content = loadContent(options.contentDir ?? defaultContentDir());
+  const runner = options.runner ?? createProcessRunner();
   const workDir = options.workDir ?? runtimeEnv.CKA_WORK_DIR ?? join(REPO_ROOT, '.cka', 'sessions');
 
   let store: Store;
@@ -202,19 +213,24 @@ export function createMainServer(options: MainServerOptions = {}) {
     // Under Neon mode, never open a local disk SQLite file and never query Postgres at boot.
     store = neonAdapter.store;
   } else {
-    store = openStore(options.dbPath);
+    store = openStore(options.dbPath ?? runtimeEnv.CKA_DB_PATH);
     const interrupted = store.sweepInterrupted(new Date().toISOString());
     if (interrupted.length > 0) {
       console.log(`Marked ${interrupted.length} interrupted session(s) from a previous run.`);
     }
   }
 
-  const clusters = new ClusterManager({ runner, workDir });
+  const clusters = new ClusterManager({ runner, workDir, kubectlBinary: options.kubectlBinary });
   const sessions = new SessionManager({
     clusters,
     content,
     makeClient: (handle) =>
-      createClusterClient({ runner, kubeconfig: handle.kubeconfig, clusterName: handle.name }),
+      createClusterClient({
+        runner,
+        kubeconfig: handle.kubeconfig,
+        clusterName: handle.name,
+        kubectlBinary: options.kubectlBinary,
+      }),
     store,
   });
 
@@ -223,9 +239,11 @@ export function createMainServer(options: MainServerOptions = {}) {
     sessions,
     store,
     neonStoreSync: neonAdapter?.storeSync,
+    kubectlBinary: options.kubectlBinary,
     authEnv,
     logger: options.logger ?? true,
     productionBoundary,
+    terminalTicketHandshakeTimeoutMs: options.terminalTicketHandshakeTimeoutMs,
   });
 
   app.addHook('onClose', async () => {
@@ -235,7 +253,7 @@ export function createMainServer(options: MainServerOptions = {}) {
     }
   });
 
-  return { app, store, sessions, neonPool: neonAdapter?.pool };
+  return { app, store, sessions, neonPool: neonAdapter?.pool, neonStoreSync: neonAdapter?.storeSync, productionBoundary };
 }
 
 async function main(): Promise<void> {
