@@ -655,7 +655,7 @@ test('parseAndVerifySnapshot enforces 10 MB limit, schemaVersion, checksum, dang
   assert.equal(snap.data.sessions[0]!.status, 'interrupted');
 
   const verified = parseAndVerifySnapshot(JSON.stringify(snap));
-  assert.equal(verified.schemaVersion, 1);
+  assert.equal(verified.schemaVersion, 2);
   assert.equal(verified.checksumSha256, snap.checksumSha256);
 
   // 10 MB limit enforced before parsing
@@ -664,7 +664,7 @@ test('parseAndVerifySnapshot enforces 10 MB limit, schemaVersion, checksum, dang
 
   // Bad schemaVersion
   assert.throws(
-    () => parseAndVerifySnapshot(JSON.stringify({ ...snap, schemaVersion: 2 })),
+    () => parseAndVerifySnapshot(JSON.stringify({ ...snap, schemaVersion: 3 })),
     SnapshotCorruptError,
   );
 

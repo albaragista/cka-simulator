@@ -144,10 +144,18 @@ function applySnapshotToStore(
   store: Store,
   mode: 'replace' | 'merge',
   data: SyncSnapshotData,
+  accountId?: string,
 ): void {
   try {
+    if (accountId) {
+      const foreign = [...data.sessions, ...data.attempts, ...data.learnerState].find(
+        (row) => row.accountId !== undefined && row.accountId !== null && row.accountId !== accountId,
+      );
+      if (foreign) throw new SnapshotCorruptError('Remote snapshot contains rows owned by another account.');
+    }
     store.applySyncedData({
       mode,
+      accountId,
       sessions: data.sessions,
       attempts: data.attempts,
       questionResults: data.questionResults,
@@ -807,7 +815,7 @@ export function registerAuthAndSyncRoutes(
           });
 
           if (strategy === 'upload_local') {
-            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage);
+            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id);
             const snapshot = buildSnapshot(localData, nowIso);
             const uploaded = await uploadDriveSnapshot({
               accessToken,
@@ -836,7 +844,7 @@ export function registerAuthAndSyncRoutes(
             if (!remoteSnapshot) {
               return null;
             }
-            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data);
+            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data, ctx.account.id);
             return {
               driveFileId: existingFile.id,
               checksumSha256: remoteSnapshot.checksumSha256,
@@ -845,7 +853,7 @@ export function registerAuthAndSyncRoutes(
           }
 
           // strategy === 'merge'
-          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage);
+          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id);
           let mergedData: SyncSnapshotData = localData;
           if (existingFile) {
             const remoteSnapshot = await downloadDriveSnapshot({
@@ -870,7 +878,7 @@ export function registerAuthAndSyncRoutes(
             timeoutMs: driveTimeoutMs,
           });
 
-          applySnapshotToStore(ctx.store, 'merge', mergedData);
+            applySnapshotToStore(ctx.store, 'merge', mergedData, ctx.account.id);
           return {
             driveFileId: uploaded.id,
             checksumSha256: mergedSnapshot.checksumSha256,
@@ -967,7 +975,7 @@ export function registerAuthAndSyncRoutes(
           });
 
           if (direction === 'push') {
-            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage);
+            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id);
             const snapshot = buildSnapshot(localData, nowIso);
             const uploaded = await uploadDriveSnapshot({
               accessToken,
@@ -992,7 +1000,7 @@ export function registerAuthAndSyncRoutes(
               timeoutMs: driveTimeoutMs,
             });
             if (!remoteSnapshot) return null;
-            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data);
+            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data, ctx.account.id);
             return {
               driveFileId: existingFile.id,
               checksumSha256: remoteSnapshot.checksumSha256,
@@ -1001,7 +1009,7 @@ export function registerAuthAndSyncRoutes(
           }
 
           // direction === 'merge'
-          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage);
+          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id);
           let mergedData: SyncSnapshotData = localData;
           if (existingFile) {
             const remoteSnapshot = await downloadDriveSnapshot({
@@ -1026,7 +1034,7 @@ export function registerAuthAndSyncRoutes(
             timeoutMs: driveTimeoutMs,
           });
 
-          applySnapshotToStore(ctx.store, 'merge', mergedData);
+            applySnapshotToStore(ctx.store, 'merge', mergedData, ctx.account.id);
           return {
             driveFileId: uploaded.id,
             checksumSha256: mergedSnapshot.checksumSha256,

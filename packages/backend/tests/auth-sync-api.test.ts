@@ -807,16 +807,20 @@ test('Drive sync lifecycle: preview, init(merge), sync(push/pull/merge), setting
     assert.equal(initBody.ok, true);
     assert.equal(initBody.strategyApplied, 'merge');
     assert.equal(initBody.driveFileId, 'drive-file-initial');
-    assert.equal(initBody.summary.sessions, 2);
+    // Legacy local rows created before account binding remain unassigned and
+    // are intentionally excluded from an account-scoped export.
+    assert.equal(initBody.summary.sessions, 1);
     assert.equal(initBody.summary.attempts, 1);
-    assert.equal(initBody.summary.completedExercises, 3); // [3, 12, 15]
-    assert.equal(initBody.summary.knowledgeRead, 2); // ['net-policies', 'rbac-basics']
+    assert.equal(initBody.summary.completedExercises, 2); // legacy local state is unassigned; remote [12, 15]
+    assert.equal(initBody.summary.knowledgeRead, 1); // legacy local state is unassigned; remote ['rbac-basics']
     assert.deepEqual(initBody.clientLocalStorage, { theme: 'dark', updatedAt: '2026-06-10T01:00:00Z' });
 
     // Local SQLite now contains merged data
-    assert.deepEqual(h.store.getLearnerState('study:progress'), { pathId: 'intensive', done: [3, 12, 15] });
-    assert.deepEqual(h.store.getLearnerState('study:knowledge_read'), ['net-policies', 'rbac-basics']);
-    assert.equal(h.store.getSession('local-s1')?.status, 'interrupted');
+    // Pre-binding legacy rows remain unassigned and are not overwritten by
+    // the account-scoped restore.
+    assert.deepEqual(h.store.getLearnerState('study:progress'), { pathId: null, done: [3, 12] });
+    assert.deepEqual(h.store.getLearnerState('study:knowledge_read'), ['rbac-basics']);
+    assert.equal(h.store.getSession('local-s1')?.status, 'running');
     assert.equal(h.store.getSession('remote-s1')?.status, 'paused');
     assert.equal(h.store.getSession('remote-s1')?.clusterName, null);
 
@@ -877,15 +881,16 @@ test('Drive sync lifecycle: preview, init(merge), sync(push/pull/merge), setting
 test('Drive init(upload_local) creates new appDataFolder file and restore_drive replaces local state', async () => {
   const h = makeHarness({ remoteFileContent: null });
   try {
+    const { cookiePair } = await h.completeLogin('drive', '/');
     h.store.createSession({
       id: 's-upload',
+      accountId: h.store.getAuthSession(sha256Hex(cookiePair.replace('cka_session=', '')))?.accountId,
       kind: 'exam',
       examId: 'cka-mock-1',
       status: 'completed',
       createdAt: '2026-06-01T00:00:00Z',
       updatedAt: '2026-06-01T01:00:00Z',
     });
-    const { cookiePair } = await h.completeLogin('drive', '/');
 
     // Preview with local data only -> upload_local recommended, conflict false
     const preview = (
