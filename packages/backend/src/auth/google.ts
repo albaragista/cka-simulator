@@ -36,6 +36,8 @@ export interface AuthEnvInput {
   CKA_TOKEN_ENCRYPTION_KEY?: string;
   CKA_SYNC_DEBOUNCE_MS?: string;
   CKA_ALLOWED_ORIGINS?: string;
+  CKA_AUTH_ALLOWED_EMAILS?: string;
+  CKA_PUBLIC_MODE?: string;
 }
 
 export interface ConfiguredAuthConfig {
@@ -46,12 +48,18 @@ export interface ConfiguredAuthConfig {
   encryptionKey: Buffer;
   syncDebounceMs: number;
   allowedOrigins: Set<string>;
+  allowedEmails: Set<string>;
 }
 
 export interface UnconfiguredAuthConfig {
   configured: false;
   syncDebounceMs: number;
   allowedOrigins: Set<string>;
+  allowedEmails: Set<string>;
+}
+
+export function parseAllowedEmails(raw: string | undefined): Set<string> {
+  return new Set((raw ?? '').split(',').map((email) => email.trim().toLowerCase()).filter(Boolean));
 }
 
 export type AuthConfig = ConfiguredAuthConfig | UnconfiguredAuthConfig;
@@ -76,13 +84,13 @@ function parseHttpUrl(raw: string | undefined): URL | null {
 
 function parseAllowedOrigins(raw: string | undefined, redirectUrl: URL | null): Set<string> {
   const origins = new Set<string>();
-  if (redirectUrl) {
+  if (redirectUrl && redirectUrl.protocol === 'https:') {
     origins.add(redirectUrl.origin);
   }
   if (typeof raw === 'string' && raw.trim()) {
     for (const part of raw.split(',')) {
       const parsed = parseHttpUrl(part);
-      if (parsed) origins.add(parsed.origin);
+      if (parsed && parsed.protocol === 'https:') origins.add(parsed.origin);
     }
   }
   return origins;
@@ -96,13 +104,14 @@ export function resolveAuthConfig(env: AuthEnvInput = process.env): AuthConfig {
   const syncDebounceMs = parseSyncDebounceMs(env.CKA_SYNC_DEBOUNCE_MS);
   const redirectUrl = parseHttpUrl(env.GOOGLE_REDIRECT_URI);
   const allowedOrigins = parseAllowedOrigins(env.CKA_ALLOWED_ORIGINS, redirectUrl);
+  const allowedEmails = parseAllowedEmails(env.CKA_AUTH_ALLOWED_EMAILS);
 
   const clientId = env.GOOGLE_CLIENT_ID?.trim() ?? '';
   const clientSecret = env.GOOGLE_CLIENT_SECRET?.trim() ?? '';
   const encryptionKey = parseEncryptionKey(env.CKA_TOKEN_ENCRYPTION_KEY);
 
   if (!clientId || !clientSecret || !redirectUrl || !encryptionKey) {
-    return { configured: false, syncDebounceMs, allowedOrigins };
+    return { configured: false, syncDebounceMs, allowedOrigins, allowedEmails };
   }
 
   return {
@@ -113,6 +122,7 @@ export function resolveAuthConfig(env: AuthEnvInput = process.env): AuthConfig {
     encryptionKey,
     syncDebounceMs,
     allowedOrigins,
+    allowedEmails,
   };
 }
 
@@ -337,6 +347,7 @@ export interface VerifiedGoogleClaims {
   email: string;
   name: string | null;
   picture: string | null;
+  emailVerified: boolean;
 }
 
 const JWT_ALG_SPEC: Record<string, { digest: string; isEc: boolean }> = {
@@ -438,8 +449,8 @@ export async function verifyGoogleIdToken(params: {
   }
 
   const sub = typeof payload.sub === 'string' ? payload.sub.trim() : '';
-  const email = typeof payload.email === 'string' ? payload.email.trim() : '';
-  if (!sub || !email) {
+  const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+  if (!sub || !email || payload.email_verified !== true) {
     throw new Error('ID token missing required sub or email claim');
   }
 
@@ -448,6 +459,7 @@ export async function verifyGoogleIdToken(params: {
     email,
     name: typeof payload.name === 'string' && payload.name.trim() ? payload.name.trim() : null,
     picture: typeof payload.picture === 'string' && payload.picture.trim() ? payload.picture.trim() : null,
+    emailVerified: true,
   };
 }
 

@@ -65,6 +65,24 @@ export interface AuthSyncRouteDeps {
   now?: () => Date;
 }
 
+export const OAUTH_START_LIMIT = 10;
+export const OAUTH_CALLBACK_LIMIT = 20;
+export const OAUTH_WINDOW_MS = 60_000;
+
+class FixedWindowLimiter {
+  private readonly buckets = new Map<string, { start: number; count: number }>();
+  allow(key: string, limit: number, now: number): boolean {
+    const prior = this.buckets.get(key);
+    if (!prior || now - prior.start >= OAUTH_WINDOW_MS) {
+      this.buckets.set(key, { start: now, count: 1 });
+      return true;
+    }
+    if (prior.count >= limit) return false;
+    prior.count += 1;
+    return true;
+  }
+}
+
 class TokenExpiredError extends Error {
   constructor(message = 'Google access token expired; please sign in again.') {
     super(message);
@@ -410,6 +428,7 @@ export function registerAuthAndSyncRoutes(
   const driveTimeoutMs = deps.driveTimeoutMs;
   const getNow = () => (deps.now ? deps.now() : new Date());
   const getConfig = (): AuthConfig => resolveAuthConfig(deps.authEnv ?? process.env);
+  const oauthLimiter = new FixedWindowLimiter();
 
   function enforceCsrf(request: FastifyRequest, reply: FastifyReply, config: AuthConfig): boolean {
     if (!isAllowedCsrfOrigin(request.headers, config.allowedOrigins)) {
@@ -501,6 +520,10 @@ export function registerAuthAndSyncRoutes(
     async (request, reply) => {
       reply.header('cache-control', 'no-store');
       const config = getConfig();
+      const ip = request.raw.socket.remoteAddress || 'unknown';
+      if (!oauthLimiter.allow(`start:${ip}`, OAUTH_START_LIMIT, getNow().getTime())) {
+        return reply.code(429).send({ error: 'RATE_LIMITED', message: 'Too many OAuth requests.' });
+      }
       if (!deps.store || !config.configured) {
         return reply.code(503).send({
           error: 'OAUTH_NOT_CONFIGURED',
@@ -558,6 +581,10 @@ export function registerAuthAndSyncRoutes(
   }>('/api/auth/google/callback', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
+      const ip = request.raw.socket.remoteAddress || 'unknown';
+      if (!oauthLimiter.allow(`callback:${ip}`, OAUTH_CALLBACK_LIMIT, getNow().getTime())) {
+        return reply.redirect('/?auth=error&reason=rate_limited', 302);
+      }
     if (!deps.store || !config.configured) {
       return reply.redirect('/?auth=error&reason=exchange_failed', 302);
     }
@@ -607,6 +634,10 @@ export function registerAuthAndSyncRoutes(
         fetchFn,
         jwksCache,
       });
+      const publicMode = (deps.authEnv ?? process.env).CKA_PUBLIC_MODE === 'true';
+      if (!claims.emailVerified || (publicMode && !config.allowedEmails.has(claims.email))) {
+        return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=not_allowed'), 302);
+      }
 
       const accessTokenEnc = encryptToken(tokenRes.accessToken, config.encryptionKey);
       const refreshTokenEnc = tokenRes.refreshToken
