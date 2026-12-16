@@ -61,8 +61,19 @@ Run `ci/wss-negative-smoke.sh` only against isolated staging with
 foreign/expired/replayed tickets, and demonstrate no PTY attach. It is never a
 production check and does not provision resources or create credentials.
 
-Post-deploy smoke also requires `RELEASE_IDENTITY_URL`. The target-side,
-read-only JSON response must contain `commitSha` and an immutable
-`artifactDigest` matching owner-approved `GIT_COMMIT` and
-`APPROVED_ARTIFACT_DIGEST`; Jenkins/SSM command attestation alone is
-insufficient. Missing or mismatched identity fails closed.
+The checked-in IAM denied-action fixtures and WSS negative script are evidence
+tooling and policy harnesses only; passing them is not proof of the live AWS IAM
+or staging WSS configuration. Live IAM and WSS runs remain required before an
+authorized release, but must not be run without explicit owner authorization,
+the documented staging/account/role/target inputs, and the live opt-in flags.
+
+Post-deploy smoke also requires `RELEASE_IDENTITY_URL`, which must be an HTTPS
+URL on the exact approved `APP_BASE_URL` origin (no redirects to another host),
+and Jenkins must bind `RELEASE_IDENTITY_TOKEN` from its secret store. The token
+is sent only as an Authorization header through curl's config stdin; it is never
+checked in or put in command arguments. The target-side, read-only response must
+be exactly `{commitSha,artifactDigest}`, reporting the running artifact, with an
+immutable `artifactDigest` matching owner-approved `GIT_COMMIT` and
+`APPROVED_ARTIFACT_DIGEST`; Jenkins/SSM command or deployment metadata alone is
+insufficient. Missing, cross-origin, unauthenticated, redirected, or mismatched
+identity fails closed.
