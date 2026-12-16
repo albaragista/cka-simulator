@@ -7,6 +7,7 @@ for fixture in "$root_dir"/ci/fixtures/ssm-provenance-malformed-{suffix,prefix}.
 done
 grep -q 'DEPLOY_ENV.*production' "$root_dir/ci/deploy-ssm.sh"
 grep -q 'POST_DEPLOY_SMOKE.*true' "$root_dir/ci/post-deploy-smoke.sh"
+grep -q 'RELEASE_IDENTITY_URL' "$root_dir/ci/post-deploy-smoke.sh"
 grep -q "AWS SSM deploy from main" "$root_dir/Jenkinsfile"
 test "$(grep -n "AWS SSM deploy from main" "$root_dir/Jenkinsfile" | cut -d: -f1)" -lt "$(grep -n "Post-deploy smoke gates" "$root_dir/Jenkinsfile" | cut -d: -f1)"
 test -s "$root_dir/ci/fixtures/ssm-send-command-policy.json"

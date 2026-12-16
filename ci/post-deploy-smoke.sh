@@ -11,6 +11,7 @@ set -euo pipefail
 : "${DEPLOY_ENV:=production}"
 : "${DEPLOY_ATTESTATION_FILE:=.ci/deployed-release.json}"
 : "${GIT_COMMIT:?GIT_COMMIT is required to bind smoke to the deployed release}"
+: "${RELEASE_IDENTITY_URL:?RELEASE_IDENTITY_URL is required for target-side release identity}"
 
 if [[ "${POST_DEPLOY_SMOKE:-false}" != true && "$DEPLOY_ENV" != production && "${OWNER_APPROVED_NONPROD_SMOKE_SKIP:-false}" == true ]]; then
   echo 'Owner-approved non-production smoke exception accepted.'
@@ -27,6 +28,13 @@ jq -e --arg sha "$GIT_COMMIT" --arg digest "${APPROVED_ARTIFACT_DIGEST:-}" \
    (.instanceIds|type == "array" and length > 0 and all(.[]; type == "string" and length > 0)) and
    .commitSha == $sha and ($digest == "" or .artifactDigest == $digest)' \
   "$DEPLOY_ATTESTATION_FILE" >/dev/null || { echo 'smoke release does not match deployed attestation'; exit 1; }
+
+# Jenkins/SSM attestation is not proof of what the target is serving.
+target_identity="$(curl --fail --silent --show-error "$RELEASE_IDENTITY_URL")"
+jq -e --arg sha "$GIT_COMMIT" --arg digest "${APPROVED_ARTIFACT_DIGEST:-}" \
+  'type == "object" and .commitSha == $sha and ($digest != "" and .artifactDigest == $digest) and
+   (.artifactDigest | strings | test("^sha256:[0-9a-f]{64}$"))' \
+  <<<"$target_identity" >/dev/null || { echo 'target release identity does not match owner-approved SHA/digest'; exit 1; }
 
 curl --fail --silent --show-error "$APP_BASE_URL/api/health" >/dev/null
 curl --fail --silent --show-error "$AUTH_SMOKE_URL" >/dev/null

@@ -45,3 +45,24 @@ initialized by Jenkins and must provide
 `vendor/CKA-Certified-Kubernetes-Administrator/cheatsheet/cka-cheatsheet.md`,
 which reconciles the `/api/docs/cheatsheet/cka-cheatsheet.md` fixture instead
 of weakening the 404 check. It contains no deployment credentials or defaults.
+
+### PR #18 security release blockers
+
+The checked-in fixtures do not prove production configuration. Owners must
+attach the actual Jenkins role in AWS and retain redacted read-only IAM
+attachment evidence. Run `ci/verify-ssm-iam-live.sh` only with
+`LIVE_SECURITY_EVIDENCE=true`, `DEPLOY_ENV=staging`, and approved role,
+account, region, document, target, and evidence-file values. It fails closed,
+performs no IAM/SSM changes, and records denied simulations for another SSM
+document, account, region, and an untagged instance.
+
+Run `ci/wss-negative-smoke.sh` only against isolated staging with
+`STAGING_SECURITY_LIVE=true`. It must reject disallowed Origin/CSRF,
+foreign/expired/replayed tickets, and demonstrate no PTY attach. It is never a
+production check and does not provision resources or create credentials.
+
+Post-deploy smoke also requires `RELEASE_IDENTITY_URL`. The target-side,
+read-only JSON response must contain `commitSha` and an immutable
+`artifactDigest` matching owner-approved `GIT_COMMIT` and
+`APPROVED_ARTIFACT_DIGEST`; Jenkins/SSM command attestation alone is
+insufficient. Missing or mismatched identity fails closed.
