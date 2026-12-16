@@ -1,0 +1,319 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  connectTerminalSession,
+  type TerminalLike,
+  type TerminalSocketLike,
+  type TerminalStatus,
+} from '../src/lib/terminalConnection.ts';
+
+const WS_OPEN = 1;
+const WS_CLOSED = 3;
+
+class FakeSocket implements TerminalSocketLike {
+  readonly url: string;
+  readyState = 0;
+  sent: string[] = [];
+  closed = false;
+  onopen: ((event: unknown) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: ((event: { code?: number; reason?: string }) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+
+  constructor(url: string) {
+    this.url = url;
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = WS_CLOSED;
+  }
+
+  triggerOpen(): void {
+    this.readyState = WS_OPEN;
+    this.onopen?.({});
+  }
+
+  triggerMessage(data: unknown): void {
+    this.onmessage?.({ data });
+  }
+
+  triggerClose(code = 1000, reason = ''): void {
+    this.readyState = WS_CLOSED;
+    this.onclose?.({ code, reason });
+  }
+}
+
+class FakeTerminal implements TerminalLike {
+  cols = 120;
+  rows = 36;
+  output: string[] = [];
+
+  write(data: string): void {
+    this.output.push(data);
+  }
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+test('ticketed mode (production & preview) sends ONLY ticket on open, gates resize/input until first server PTY frame, then opens & flushes resize', async () => {
+  for (const scenario of [
+    {
+      name: 'production',
+      origin: 'https://cka-simulator.duckdns.org',
+      env: {
+        PROD: true,
+        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
+        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.duckdns.org',
+      },
+      expectedWsUrl: 'wss://ws.cka-simulator.duckdns.org/ws/terminal?session=sess-1',
+    },
+    {
+      name: 'preview',
+      origin: 'https://cka-sigma.vercel.app',
+      env: {
+        PROD: true,
+        VITE_PREVIEW_API_BASE_URL: 'https://preview-api.example.com',
+        VITE_PREVIEW_WS_BASE_URL: 'wss://preview-ws.example.com',
+      },
+      expectedWsUrl: 'wss://preview-ws.example.com/ws/terminal?session=sess-1',
+    },
+  ]) {
+    const term = new FakeTerminal();
+    const statuses: TerminalStatus[] = [];
+    const sockets: FakeSocket[] = [];
+    let refitCalls = 0;
+    let ticketCalls = 0;
+
+    const handle = connectTerminalSession({
+      sessionId: 'sess-1',
+      term,
+      refit: () => {
+        refitCalls += 1;
+      },
+      onStatus: (status) => statuses.push(status),
+      currentOrigin: scenario.origin,
+      env: scenario.env,
+      requestTicket: async (sessionId) => {
+        ticketCalls += 1;
+        assert.equal(sessionId, 'sess-1');
+        return { ticket: `one-use-${scenario.name}` };
+      },
+      createWebSocket: (url) => {
+        const ws = new FakeSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      openReadyState: WS_OPEN,
+    });
+
+    assert.deepEqual(statuses, ['connecting']);
+    await flushMicrotasks();
+
+    assert.equal(ticketCalls, 1);
+    assert.equal(sockets.length, 1);
+    const ws = sockets[0]!;
+    assert.equal(ws.url, scenario.expectedWsUrl);
+    assert.equal(ws.url.includes(`one-use-${scenario.name}`), false);
+
+    // Socket opens: MUST send ONLY the ticket frame. Must NOT transition to 'open' or send resize yet.
+    ws.triggerOpen();
+    assert.deepEqual(statuses, ['connecting']);
+    assert.equal(ws.sent.length, 1);
+    assert.deepEqual(JSON.parse(ws.sent[0]!), { type: 'ticket', ticket: `one-use-${scenario.name}` });
+
+    // While async Neon ticket redemption is pending, resize and input frames MUST be held/blocked.
+    term.cols = 132;
+    term.rows = 40;
+    handle.sendResize(term.cols, term.rows);
+    handle.sendInput('kubectl get nodes\n');
+    assert.equal(ws.sent.length, 1, `${scenario.name}: no frame may be sent while ticket redemption is pending`);
+    assert.deepEqual(statuses, ['connecting']);
+
+    // Server finishes async redemption and emits initial PTY prompt frame.
+    ws.triggerMessage('root@controlplane:~# ');
+    assert.deepEqual(statuses, ['connecting', 'open']);
+    assert.equal(refitCalls, 1);
+    assert.deepEqual(term.output, ['root@controlplane:~# ']);
+    assert.equal(ws.sent.length, 2);
+    assert.deepEqual(JSON.parse(ws.sent[1]!), { type: 'resize', cols: 132, rows: 40 });
+
+    // Subsequent input and resize frames forward normally.
+    handle.sendInput('k get po\n');
+    handle.sendResize(140, 44);
+    assert.equal(ws.sent.length, 4);
+    assert.deepEqual(JSON.parse(ws.sent[2]!), { type: 'input', data: 'k get po\n' });
+    assert.deepEqual(JSON.parse(ws.sent[3]!), { type: 'resize', cols: 140, rows: 44 });
+
+    ws.triggerMessage('No resources found\r\n');
+    assert.deepEqual(term.output, ['root@controlplane:~# ', 'No resources found\r\n']);
+
+    handle.dispose();
+    assert.equal(ws.closed, true);
+  }
+});
+
+test('ticketed mode fails closed with error and no WS fallback when ticket request fails or server closes with 1008', async () => {
+  // 1. Ticket issuance fails -> 'error', 0 WebSockets created.
+  {
+    const term = new FakeTerminal();
+    const statuses: TerminalStatus[] = [];
+    let wsCreated = 0;
+
+    const handle = connectTerminalSession({
+      sessionId: 'sess-fail',
+      term,
+      refit: () => {},
+      onStatus: (status) => statuses.push(status),
+      currentOrigin: 'https://cka-simulator.duckdns.org',
+      env: {
+        PROD: true,
+        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
+        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.duckdns.org',
+      },
+      requestTicket: async () => {
+        throw new Error('CSRF_FORBIDDEN');
+      },
+      createWebSocket: (url) => {
+        wsCreated += 1;
+        return new FakeSocket(url);
+      },
+      openReadyState: WS_OPEN,
+    });
+
+    await flushMicrotasks();
+    assert.deepEqual(statuses, ['connecting', 'error']);
+    assert.equal(wsCreated, 0);
+    handle.dispose();
+  }
+
+  // 2. Empty ticket -> 'error', 0 WebSockets created.
+  {
+    const term = new FakeTerminal();
+    const statuses: TerminalStatus[] = [];
+    let wsCreated = 0;
+
+    const handle = connectTerminalSession({
+      sessionId: 'sess-empty',
+      term,
+      refit: () => {},
+      onStatus: (status) => statuses.push(status),
+      currentOrigin: 'https://cka-sigma.vercel.app',
+      env: { PROD: true },
+      requestTicket: async () => ({ ticket: '' }),
+      createWebSocket: (url) => {
+        wsCreated += 1;
+        return new FakeSocket(url);
+      },
+      openReadyState: WS_OPEN,
+    });
+
+    await flushMicrotasks();
+    assert.deepEqual(statuses, ['connecting', 'error']);
+    assert.equal(wsCreated, 0);
+    handle.dispose();
+  }
+
+  // 3. Server rejects ticket with WS close code 1008 before handshake completes -> 'error', no fallback WS.
+  {
+    const term = new FakeTerminal();
+    const statuses: TerminalStatus[] = [];
+    const sockets: FakeSocket[] = [];
+
+    const handle = connectTerminalSession({
+      sessionId: 'sess-1008',
+      term,
+      refit: () => {},
+      onStatus: (status) => statuses.push(status),
+      currentOrigin: 'https://cka-simulator.duckdns.org',
+      env: {
+        PROD: true,
+        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
+        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.duckdns.org',
+      },
+      requestTicket: async () => ({ ticket: 'expired-ticket' }),
+      createWebSocket: (url) => {
+        const ws = new FakeSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      openReadyState: WS_OPEN,
+    });
+
+    await flushMicrotasks();
+    assert.equal(sockets.length, 1);
+    const ws = sockets[0]!;
+    ws.triggerOpen();
+    assert.equal(ws.sent.length, 1);
+    assert.deepEqual(JSON.parse(ws.sent[0]!), { type: 'ticket', ticket: 'expired-ticket' });
+
+    ws.triggerClose(1008, 'invalid terminal ticket');
+    assert.deepEqual(statuses, ['connecting', 'error']);
+    assert.equal(sockets.length, 1);
+    handle.dispose();
+  }
+});
+
+test('local mode connects directly without terminal-ticket API or ticket frame across localhost, Docker 8080, and IPv6 loopback', async () => {
+  for (const [origin, expectedWsUrl] of [
+    ['http://localhost:5173', 'ws://localhost:5173/ws/terminal?session=local-1'],
+    ['http://localhost:8080', 'ws://localhost:8080/ws/terminal?session=local-1'],
+    ['http://[::1]:5173', 'ws://[::1]:5173/ws/terminal?session=local-1'],
+  ] as const) {
+    const term = new FakeTerminal();
+    const statuses: TerminalStatus[] = [];
+    const sockets: FakeSocket[] = [];
+    let ticketCalls = 0;
+    let refitCalls = 0;
+
+    const handle = connectTerminalSession({
+      sessionId: 'local-1',
+      term,
+      refit: () => {
+        refitCalls += 1;
+      },
+      onStatus: (status) => statuses.push(status),
+      currentOrigin: origin,
+      // Even under a PROD=true bundle (e.g. Docker nginx on localhost:8080), local stays un-ticketed & same-origin.
+      env: { PROD: true },
+      requestTicket: async () => {
+        ticketCalls += 1;
+        throw new Error('requestTerminalTicket must never be called in local mode');
+      },
+      createWebSocket: (url) => {
+        const ws = new FakeSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      openReadyState: WS_OPEN,
+    });
+
+    assert.equal(ticketCalls, 0);
+    assert.equal(sockets.length, 1);
+    const ws = sockets[0]!;
+    assert.equal(ws.url, expectedWsUrl);
+
+    ws.triggerOpen();
+    assert.deepEqual(statuses, ['connecting', 'open']);
+    assert.equal(refitCalls, 1);
+    assert.equal(ws.sent.length, 1);
+    assert.deepEqual(JSON.parse(ws.sent[0]!), { type: 'resize', cols: 120, rows: 36 });
+
+    handle.sendInput('ls\n');
+    assert.equal(ws.sent.length, 2);
+    assert.deepEqual(JSON.parse(ws.sent[1]!), { type: 'input', data: 'ls\n' });
+
+    ws.triggerMessage('file.yaml\r\n');
+    assert.deepEqual(term.output, ['file.yaml\r\n']);
+
+    handle.dispose();
+  }
+});
