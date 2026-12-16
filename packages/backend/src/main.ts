@@ -64,7 +64,10 @@ export function createMainServer(options: MainServerOptions = {}) {
   }
 
   const productionEnabled = options.productionBoundary ?? runtimeEnv.CKA_PRODUCTION_BOUNDARY === 'true';
-  const previewEnabled = !productionEnabled && runtimeEnv.CKA_ENVIRONMENT === 'preview';
+  if (productionEnabled && runtimeEnv.CKA_ENVIRONMENT === 'preview') {
+    throw new Error('CKA_PRODUCTION_BOUNDARY=true cannot be combined with CKA_ENVIRONMENT=preview');
+  }
+  const previewEnabled = runtimeEnv.CKA_ENVIRONMENT === 'preview';
   if (previewEnabled && runtimeEnv.CKA_PREVIEW_MOCK_RUNNER !== 'true') {
     throw new Error('Preview requires CKA_PREVIEW_MOCK_RUNNER=true');
   }
@@ -74,7 +77,12 @@ export function createMainServer(options: MainServerOptions = {}) {
   }
 
   if (publicMode && runtimeEnv.NODE_ENV === 'production' && !productionEnabled) {
-    throw new Error('Production public mode requires CKA_PRODUCTION_BOUNDARY=true and CKA_STORAGE_ADAPTER=neon');
+    if (!previewEnabled) {
+      throw new Error('Production public mode requires CKA_PRODUCTION_BOUNDARY=true and CKA_STORAGE_ADAPTER=neon');
+    }
+    if (runtimeEnv.CKA_STORAGE_ADAPTER !== 'neon') {
+      throw new Error('Preview public mode requires CKA_STORAGE_ADAPTER=neon and NEON_DATABASE_URL_PREVIEW');
+    }
   }
 
   // Always enforce 2-project isolation and distinct signing secrets whenever configured.
