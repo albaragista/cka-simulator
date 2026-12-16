@@ -88,17 +88,22 @@ await new Promise((resolve, reject) => {
   ws.once('error', reject);
 });
 assert.equal(attached, 1);
+const assertNoAttach = (label) => assert.equal(attached, 1, `${label} must not attach a PTY`);
 
 const wrongOriginTicket = issue('session-a', 'csrf-a');
 await rejected({ origin: 'https://evil.example.test', ticket: wrongOriginTicket });
+assertNoAttach('wrong Origin');
 const csrfTicket = await ticket();
 await rejected({ csrf: 'csrf-wrong', ticket: csrfTicket });
+assertNoAttach('wrong CSRF');
 const foreignTicket = issue('session-a', 'csrf-a');
 await rejected({ session: 'session-b', ticket: foreignTicket });
+assertNoAttach('foreign session');
 const expiredTicket = issue('session-a', 'csrf-a', Date.now() - 1);
 await rejected({ ticket: expiredTicket });
+assertNoAttach('expired ticket');
 await rejected({ ticket: good });
-assert.equal(attached, 1, 'rejected probes must not attach a PTY');
+assertNoAttach('replayed ticket');
 
 await new Promise((resolve) => server.close(resolve));
 console.log('WSS authorization contract passed: happy path plus origin, CSRF, foreign-session, expired, and replay rejection before PTY attach.');
