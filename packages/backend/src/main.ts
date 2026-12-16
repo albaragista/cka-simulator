@@ -259,6 +259,23 @@ export function createMainServer(options: MainServerOptions = {}) {
           }),
     store,
     virtualWorkspace: previewMockRunner,
+    flushStore: neonAdapter
+      ? async () => {
+          if (neonAdapter!.storeSync.isDirty()) {
+            await neonAdapter!.storeSync.flush();
+          }
+        }
+      : undefined,
+    runWithBackgroundStore: neonAdapter
+      ? async (fn) =>
+          neonAdapter!.storeSync.runWithRequest(async () => {
+            const result = await fn();
+            if (neonAdapter!.storeSync.isDirty()) {
+              await neonAdapter!.storeSync.flush();
+            }
+            return result;
+          })
+      : undefined,
   });
 
   const app = buildServer({

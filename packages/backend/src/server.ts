@@ -663,7 +663,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     // instances allow Neon Free to auto-suspend cleanly.
     if (isHealthPath(pathname)) return;
     if (!pathname.startsWith('/api/')) return;
-    if ((request.method === 'GET' || request.method === 'HEAD') && pathname === '/api/prerequisites') return;
+    if (deps.previewMockRunner && (request.method === 'GET' || request.method === 'HEAD') && pathname === '/api/prerequisites') return;
     if (deps.productionBoundary && pathname.startsWith('/api/runner/')) return;
     if (pathname.startsWith('/api/auth/')) return;
 
@@ -1141,7 +1141,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/attach', async (request) => {
-    const session = await deps.sessions.attachCluster(request.params.name);
+    const owner = deps.store
+      ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
+      : undefined;
+    const session = await deps.sessions.attachCluster(request.params.name, owner);
     return sessionView(session, deps.sessions.now().getTime());
   });
 
@@ -1176,8 +1179,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Provision a fresh blank kind cluster with optional custom title. */
   app.post<{ Body?: { title?: string } }>('/api/admin/blank-cluster', async (request, reply) => {
+    const owner = deps.store
+      ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
+      : undefined;
     const title = typeof request.body?.title === 'string' ? request.body.title : undefined;
-    const cluster = await deps.sessions.createBlankCluster(title);
+    const cluster = await deps.sessions.createBlankCluster(title, owner);
     return reply.code(201).send(cluster);
   });
 

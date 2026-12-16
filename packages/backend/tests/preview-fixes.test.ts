@@ -652,3 +652,308 @@ test('Fix 7: non-DB routes execute 0 Neon SQL queries and strict allowlist-only 
     await srv.app.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Blocker 1 (SEC-24-01): Production GET/HEAD /api/prerequisites fails closed
+// with 401, 0 Neon SQL, 0 subprocesses; authenticated probes use 4s timeout & coalesce
+// ---------------------------------------------------------------------------
+
+test('Blocker 1 (SEC-24-01): Production /api/prerequisites rejects unauth GET/HEAD with 401/0-SQL/0-exec and coalesces auth probes with 4s timeout', async () => {
+  const unauthPool = new TopologyFakeNeonPgPool('cka_production');
+  let unauthRunnerCalls = 0;
+  const unauthSrv = createMainServer({
+    env: buildBoundaryEnv('production'),
+    runner: {
+      async run(command, args) {
+        unauthRunnerCalls += 1;
+        throw new Error(`Unauthenticated Production /api/prerequisites must never spawn: ${command} ${args.join(' ')}`);
+      },
+    },
+    neonPoolFactory: () => unauthPool,
+    webDistDir: null,
+    logger: false,
+  });
+
+  try {
+    for (const method of ['GET', 'HEAD'] as const) {
+      const res = await unauthSrv.app.inject({ method, url: '/api/prerequisites' });
+      assert.equal(res.statusCode, 401, `Production unauthenticated ${method} /api/prerequisites must return 401`);
+    }
+    assert.equal(unauthSrv.neonPool?.initialized, false, 'Unauthenticated Production /api/prerequisites must not wake Neon');
+    assert.equal(unauthPool.queries.length, 0, 'Unauthenticated Production /api/prerequisites must execute 0 SQL');
+    assert.equal(unauthRunnerCalls, 0, 'Unauthenticated Production /api/prerequisites must spawn 0 subprocesses');
+  } finally {
+    await unauthSrv.app.close();
+  }
+
+  // Authenticated concurrent probes pass { timeoutMs: 4000 } and coalesce in-flight execution.
+  const authPool = new TopologyFakeNeonPgPool('cka_production');
+  const recordedCalls: Array<{ cmd: string; args: string[]; timeoutMs?: number }> = [];
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolveGate) => {
+    releaseGate = resolveGate;
+  });
+
+  const authSrv = createMainServer({
+    env: buildBoundaryEnv('production'),
+    runner: {
+      async run(cmd, args, opts) {
+        recordedCalls.push({ cmd, args, timeoutMs: opts?.timeoutMs });
+        await gate;
+        if (cmd === 'docker') return { code: 0, stdout: '27.5.1\n', stderr: '' };
+        if (cmd === 'kind') return { code: 0, stdout: 'kind v0.27.0\n', stderr: '' };
+        return { code: 0, stdout: 'Client Version: v1.35.1\n', stderr: '' };
+      },
+    },
+    neonPoolFactory: () => authPool,
+    webDistDir: null,
+    logger: false,
+  });
+
+  try {
+    const owner = seedAccountSession(authSrv.store, {
+      providerSub: 'sub-prod-prereq-owner',
+      email: 'owner@example.com',
+      name: 'Prod Owner',
+      rawToken: 'prod-prereq-owner-token',
+    });
+    await authSrv.neonStoreSync!.flush();
+
+    const p1 = authSrv.app.inject({ method: 'GET', url: '/api/prerequisites', headers: { cookie: owner.cookie } });
+    const p2 = authSrv.app.inject({ method: 'GET', url: '/api/prerequisites', headers: { cookie: owner.cookie } });
+    const p3 = authSrv.app.inject({ method: 'GET', url: '/api/prerequisites', headers: { cookie: owner.cookie } });
+
+    // Wait until the first probe starts its 3 subprocess checks, then release all 3 concurrent requests.
+    const deadline = Date.now() + 2000;
+    while (recordedCalls.length < 3 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    releaseGate();
+
+    const responses = await Promise.all([p1, p2, p3]);
+    for (const res of responses) {
+      assert.equal(res.statusCode, 200);
+      const body = res.json() as { checks: Array<{ id: string; ok: boolean }> };
+      assert.equal(body.checks.length, 4);
+      assert.equal(body.checks.every((c) => c.ok), true);
+    }
+    assert.equal(recordedCalls.length, 3, '3 concurrent /api/prerequisites polls must coalesce into 1 set of 3 checks');
+    for (const call of recordedCalls) {
+      assert.equal(call.timeoutMs, 4000, `prerequisite check ${call.cmd} must enforce timeoutMs=4000`);
+    }
+  } finally {
+    await authSrv.app.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Blocker 2 (P0 QA): Mock exam background runPrep in Neon mode finishes cleanly
+// with zero unhandledRejection, transitions Neon status to running, issues ticket, submits
+// ---------------------------------------------------------------------------
+
+test('Blocker 2: Neon mock-exam lifecycle completes background runPrep with zero unhandled rejections, issues ticket, and submits', async () => {
+  const pool = new TopologyFakeNeonPgPool('cka_preview');
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  const srv = createMainServer({
+    env: buildBoundaryEnv('preview'),
+    runner: makeThrowingRunner(),
+    neonPoolFactory: () => pool,
+    webDistDir: null,
+    logger: false,
+  });
+
+  try {
+    const owner = seedAccountSession(srv.store, {
+      providerSub: 'sub-exam-neon-owner',
+      email: 'owner@example.com',
+      name: 'Exam Owner',
+      rawToken: 'exam-neon-owner-token',
+    });
+    await srv.neonStoreSync!.flush();
+
+    // 1. POST /api/sessions { examId: "mock-1" } -> 201
+    const createRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { examId: 'mock-1' },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const created = createRes.json() as { id: string; status: string; exam: unknown; prep: { status: string } | null };
+    assert.equal(created.exam, null);
+    assert.equal(created.prep?.status, 'running');
+
+    // 2. Poll GET /api/sessions/:id/prep until status === "done"
+    let prepDone = false;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const prepRes = await srv.app.inject({
+        method: 'GET',
+        url: `/api/sessions/${created.id}/prep`,
+        headers: { cookie: owner.cookie },
+      });
+      assert.equal(prepRes.statusCode, 200);
+      const prepBody = prepRes.json() as { prep: { status: string; ok: boolean | null } | null };
+      if (prepBody.prep?.status === 'done') {
+        assert.equal(prepBody.prep.ok, true);
+        prepDone = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(prepDone, true, 'Mock exam background runPrep must reach status=done');
+
+    // 3. GET /api/sessions/:id returns non-null exam & status=running; Neon row persisted as running
+    const sessionRes = await srv.app.inject({
+      method: 'GET',
+      url: `/api/sessions/${created.id}`,
+      headers: { cookie: owner.cookie },
+    });
+    assert.equal(sessionRes.statusCode, 200);
+    const sessionBody = sessionRes.json() as { status: string; exam: { examId: string } | null };
+    assert.equal(sessionBody.status, 'running');
+    assert.equal(sessionBody.exam?.examId, 'mock-1');
+
+    const neonRow = pool.tableRows('cka_preview', 'sessions').find((r) => r.id === created.id);
+    assert.ok(neonRow, 'Session row must exist in cka_preview.sessions');
+    assert.equal(neonRow.status, 'running', 'Background runPrep must flush status=running to Neon');
+    assert.equal(neonRow.account_id, owner.accountId);
+
+    // 4. POST /api/production/sessions/:id/terminal-ticket returns 201
+    const ticketRes = await srv.app.inject({
+      method: 'POST',
+      url: `/api/production/sessions/${created.id}/terminal-ticket`,
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { runner: 'mock' },
+    });
+    assert.equal(ticketRes.statusCode, 201);
+    assert.ok((ticketRes.json() as { ticket: string }).ticket.length >= 32);
+
+    // 5. POST /api/sessions/:id/submit returns 200
+    const submitRes = await srv.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${created.id}/submit`,
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { reason: 'manual' },
+    });
+    assert.equal(submitRes.statusCode, 200);
+    const submitBody = submitRes.json() as { score: number; passingScore: number; questionResults: unknown[] };
+    assert.equal(typeof submitBody.score, 'number');
+    assert.ok(submitBody.questionResults.length > 0);
+
+    const completedRow = pool.tableRows('cka_preview', 'sessions').find((r) => r.id === created.id);
+    assert.equal(completedRow?.status, 'completed');
+
+    // Allow any microtasks/timers to flush before asserting zero unhandled rejections
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(unhandled, [], 'Neon mock-exam lifecycle must emit zero unhandled promise rejections');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await srv.app.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Blocker 3 (P1 QA): Blank cluster and attached cluster sessions persist
+// authenticated accountId so terminal-ticket issuance enforces ownership
+// ---------------------------------------------------------------------------
+
+test('Blocker 3: POST /api/admin/blank-cluster and /api/admin/clusters/:name/attach persist owner accountId for terminal tickets', async () => {
+  const pool = new TopologyFakeNeonPgPool('cka_preview');
+  const srv = createMainServer({
+    env: buildBoundaryEnv('preview'),
+    runner: makeThrowingRunner(),
+    neonPoolFactory: () => pool,
+    webDistDir: null,
+    logger: false,
+  });
+
+  try {
+    const owner = seedAccountSession(srv.store, {
+      providerSub: 'sub-blank-owner',
+      email: 'owner@example.com',
+      name: 'Blank Owner',
+      rawToken: 'blank-owner-token',
+    });
+    const peer = seedAccountSession(srv.store, {
+      providerSub: 'sub-blank-peer',
+      email: 'peer@example.com',
+      name: 'Blank Peer',
+      rawToken: 'blank-peer-token',
+    });
+    await srv.neonStoreSync!.flush();
+
+    // 1. POST /api/admin/blank-cluster persists authenticated owner accountId
+    const blankRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/admin/blank-cluster',
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { title: 'Sandbox Cluster' },
+    });
+    assert.equal(blankRes.statusCode, 201);
+    const blank = blankRes.json() as { id: string; name: string; title: string };
+    assert.equal(blank.title, 'Sandbox Cluster');
+
+    const blankRow = pool.tableRows('cka_preview', 'sessions').find((r) => r.id === blank.id);
+    assert.ok(blankRow);
+    assert.equal(blankRow.account_id, owner.accountId);
+
+    // Owner can mint terminal ticket (201); peer is rejected (404 session_not_found)
+    const ownerBlankTicket = await srv.app.inject({
+      method: 'POST',
+      url: `/api/production/sessions/${blank.id}/terminal-ticket`,
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { runner: 'mock' },
+    });
+    assert.equal(ownerBlankTicket.statusCode, 201);
+    assert.ok((ownerBlankTicket.json() as { ticket: string }).ticket.length >= 32);
+
+    const peerBlankTicket = await srv.app.inject({
+      method: 'POST',
+      url: `/api/production/sessions/${blank.id}/terminal-ticket`,
+      headers: { cookie: peer.cookie, origin: PREVIEW_ORIGIN },
+      payload: { runner: 'mock' },
+    });
+    assert.equal(peerBlankTicket.statusCode, 404);
+    assert.equal(peerBlankTicket.json().error, 'session_not_found');
+
+    // 2. POST /api/admin/clusters/:name/attach persists authenticated owner accountId
+    const attachRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/admin/clusters/cka-orphan-preview-1/attach',
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+    });
+    assert.equal(attachRes.statusCode, 200);
+    const attached = attachRes.json() as { id: string; cluster: string; status: string };
+    assert.equal(attached.cluster, 'cka-orphan-preview-1');
+    assert.equal(attached.status, 'running');
+
+    const attachedRow = pool.tableRows('cka_preview', 'sessions').find((r) => r.id === attached.id);
+    assert.ok(attachedRow);
+    assert.equal(attachedRow.account_id, owner.accountId);
+
+    const ownerAttachTicket = await srv.app.inject({
+      method: 'POST',
+      url: `/api/production/sessions/${attached.id}/terminal-ticket`,
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { runner: 'mock' },
+    });
+    assert.equal(ownerAttachTicket.statusCode, 201);
+
+    const peerAttachTicket = await srv.app.inject({
+      method: 'POST',
+      url: `/api/production/sessions/${attached.id}/terminal-ticket`,
+      headers: { cookie: peer.cookie, origin: PREVIEW_ORIGIN },
+      payload: { runner: 'mock' },
+    });
+    assert.equal(peerAttachTicket.statusCode, 404);
+    assert.equal(peerAttachTicket.json().error, 'session_not_found');
+  } finally {
+    await srv.app.close();
+  }
+});

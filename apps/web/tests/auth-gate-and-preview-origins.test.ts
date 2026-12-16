@@ -41,7 +41,7 @@ registerHooks({
   },
 });
 
-const { AuthGate, formatBootstrapError, isUnauthorizedApiError, shouldShowAuthGate } = await import(
+const { AuthGate, formatBootstrapError, isUnauthorizedApiError, shouldRequireInitialAuthGate, shouldShowAuthGate } = await import(
   '../src/components/AuthGate.tsx'
 );
 
@@ -155,6 +155,13 @@ test('Fix 6: AuthGate renders clean Google Sign-In gate on 401 and keeps local a
   assert.equal(isUnauthorizedApiError(new ApiRequestError('Authentication required.', 401, 'UNAUTHORIZED')), true);
   assert.equal(isUnauthorizedApiError(new ApiRequestError('Server error', 500)), false);
   assert.equal(isUnauthorizedApiError(new Error('Failed to fetch')), false);
+
+  // Production initially activates AuthGate so PrerequisiteChecklist never mounts/polls unauthenticated;
+  // local anonymous mode and preview default remain non-blocking until a 401 occurs.
+  assert.equal(shouldRequireInitialAuthGate('https://cka-simulator.duckdns.org', { PROD: true }), true);
+  assert.equal(shouldRequireInitialAuthGate('http://localhost:5173', {}), false);
+  assert.equal(shouldRequireInitialAuthGate('http://127.0.0.1:5173', {}), false);
+  assert.equal(shouldRequireInitialAuthGate('https://cka-sigma.vercel.app', { PROD: true }), false);
 
   // Local-first anonymous mode (authRequired=false) never shows gate, even when unauthenticated
   assert.equal(shouldShowAuthGate({ authRequired: false, authSession: makeUnauthSession(true) }), false);

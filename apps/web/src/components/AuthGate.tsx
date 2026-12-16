@@ -18,6 +18,14 @@ export function isUnauthorizedApiError(cause: unknown): boolean {
   return cause instanceof ApiRequestError && cause.status === 401;
 }
 
+export function shouldRequireInitialAuthGate(currentOrigin?: string, env?: RuntimeEnv): boolean {
+  try {
+    return runtimeEnvironment(currentOrigin, env) === 'production';
+  } catch {
+    return false;
+  }
+}
+
 export function shouldShowAuthGate(params: {
   authRequired: boolean;
   authSession: AuthSessionWire | null;

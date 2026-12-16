@@ -13,6 +13,7 @@ import {
   AuthGate,
   formatBootstrapError,
   isUnauthorizedApiError,
+  shouldRequireInitialAuthGate,
   shouldShowAuthGate,
 } from './components/AuthGate.tsx';
 
@@ -134,7 +135,7 @@ export function App() {
   const [authSessionError, setAuthSessionError] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<AuthNoticeBanner | null>(null);
   const [autoOpenDrivePreview, setAutoOpenDrivePreview] = useState(false);
-  const [authRequired, setAuthRequired] = useState(false);
+  const [authRequired, setAuthRequired] = useState(() => shouldRequireInitialAuthGate());
 
   const authSessionRef = useRef<AuthSessionWire | null>(null);
   authSessionRef.current = authSession;
@@ -282,6 +283,12 @@ export function App() {
   studyProgressRef.current = studyProgress;
 
   useEffect(() => {
+    // When Production initially gates unauthenticated users behind AuthGate,
+    // do not fire protected bootstrap calls until Google session check confirms auth.
+    if (authRequired && !authSession?.authenticated) {
+      setLoading(false);
+      return;
+    }
     let active = true;
     listMockExams()
       .then((list) => {
@@ -305,7 +312,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [authSession?.authenticated]);
+  }, [authRequired, authSession?.authenticated]);
 
   // The exercise ladder feeds the "Exercise by sequence" section; history feeds
   // both that section's completion badges and the History section.
