@@ -17,6 +17,7 @@
     "import": "node --experimental-strip-types packages/content/src/importer/cli.ts",
     "pretest": "git submodule update --init --recursive",
     "test": "node --experimental-strip-types --test \"packages/*/tests/*.test.ts\" \"apps/*/tests/*.test.ts\"",
+    "test:topology": "node --experimental-strip-types --test \"packages/backend/tests/topology/*.test.ts\" \"apps/web/tests/topology/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json --noEmit && npm run typecheck -w @cka/web",
     "build": "npm run build -w @cka/web",
     "dev": "node --experimental-strip-types packages/backend/src/cli.ts serve & npm run dev -w @cka/web",
