@@ -27,8 +27,10 @@ import type {
   Store,
 } from '../store.ts';
 
-export const DRIVE_SNAPSHOT_FILENAME = 'cka-simulator-progress.v1.json';
-export const SNAPSHOT_SCHEMA_VERSION = 1;
+export const DRIVE_SNAPSHOT_FILENAME = 'cka-simulator-progress.v2.json';
+/** v1 is accepted for ownerless legacy imports; all new snapshots are v2. */
+export const SNAPSHOT_SCHEMA_VERSION = 2;
+export const LEGACY_SNAPSHOT_SCHEMA_VERSION = 1;
 export const MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024; // 10 MB
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -65,6 +67,8 @@ export class SnapshotCorruptError extends Error {
 
 /** Portable session record: omits local-only machine fields (clusterName, workDir). */
 export interface SyncSessionRecord {
+  /** Owner binding introduced after v1; absent means legacy/unowned. */
+  accountId?: string;
   id: string;
   kind: 'exam' | 'exercise';
   examId: string | null;
@@ -98,8 +102,11 @@ export interface SyncSnapshotData {
   clientPreferences?: SyncClientPreferences;
 }
 
+export type SyncOwnedAttempt = AttemptRow & { accountId?: string };
+export type SyncOwnedLearnerState = LearnerStateRow & { accountId?: string };
+
 export interface SyncSnapshotV1 {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   exportedAt: string;
   checksumSha256: string;
   data: SyncSnapshotData;
@@ -137,6 +144,7 @@ export function toSyncSessionRecord(
   row: Omit<SessionRow, 'clusterName'> & { clusterName?: string | null },
 ): SyncSessionRecord {
   return {
+    ...(row.accountId ? { accountId: row.accountId } : {}),
     id: row.id,
     kind: row.kind,
     examId: row.examId ?? null,
@@ -248,6 +256,7 @@ function validateSessionRecord(raw: unknown): SyncSessionRecord {
     throw new SnapshotCorruptError('Invalid session status');
   }
   return {
+    ...(typeof raw.accountId === 'string' ? { accountId: raw.accountId } : {}),
     id: asRequiredString(raw.id, 'sessions[].id'),
     kind,
     examId: asNullableString(raw.examId, 'sessions[].examId'),
@@ -278,6 +287,7 @@ function validateAttemptRecord(raw: unknown): AttemptRow {
   }
 
   return {
+    ...(typeof raw.accountId === 'string' ? { accountId: raw.accountId } : {}),
     id: asRequiredString(raw.id, 'attempts[].id'),
     sessionId: asNullableString(raw.sessionId, 'attempts[].sessionId'),
     kind,
@@ -346,7 +356,7 @@ function validateLearnerStateRecord(raw: unknown): LearnerStateRow {
     }
   }
   const updatedAt = asRequiredString(raw.updatedAt, 'learnerState[].updatedAt');
-  return { key, value, updatedAt };
+  return { key, value, updatedAt, ...(typeof raw.accountId === 'string' ? { accountId: raw.accountId } : {}) };
 }
 
 function validateClientPreferences(raw: unknown): SyncClientPreferences | undefined {
@@ -396,7 +406,7 @@ export function parseAndVerifySnapshot(raw: Buffer | Uint8Array | string): SyncS
   if (!isPlainObject(parsed)) {
     throw new SnapshotCorruptError('Snapshot root must be a JSON object');
   }
-  if (parsed.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) {
+  if (parsed.schemaVersion !== LEGACY_SNAPSHOT_SCHEMA_VERSION && parsed.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) {
     throw new SnapshotCorruptError(`Unsupported snapshot schemaVersion: ${String(parsed.schemaVersion)}`);
   }
   const exportedAt = asRequiredString(parsed.exportedAt, 'exportedAt');
@@ -439,7 +449,7 @@ export function parseAndVerifySnapshot(raw: Buffer | Uint8Array | string): SyncS
   };
 
   return {
-    schemaVersion: 1,
+    schemaVersion: parsed.schemaVersion as 1 | 2,
     exportedAt,
     checksumSha256: checksumSha256.toLowerCase(),
     data,
@@ -493,23 +503,41 @@ export function clientLocalStorageFromPreferences(
 export function extractLocalSnapshotData(
   store: Store,
   clientLocalStorage?: ClientLocalStoragePayload,
+  accountId?: string,
 ): SyncSnapshotData {
-  const sessions = store
-    .getUsageRows()
-    .map(toSyncSessionRecord)
+  const rawSessions = store.getUsageRows();
+  const ownedSessions = accountId
+    ? rawSessions.filter((row) => row.accountId === accountId)
+    : rawSessions;
+  const sessions = ownedSessions
+    .map((row) => ({ ...toSyncSessionRecord(row), ...(accountId ? { accountId } : {}) }))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
 
-  const attempts = store
-    .getAttemptRows()
+  const rawAttempts = store.getAttemptRows();
+  const attempts = (accountId
+    ? rawAttempts.filter((row) => row.accountId === accountId ||
+      (row.detail !== null && typeof row.detail === 'object' && (row.detail as { accountId?: unknown }).accountId === accountId))
+    : rawAttempts)
+    .map((row) => ({ ...row, ...(accountId ? { accountId } : {}) }))
     .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt) || a.id.localeCompare(b.id));
 
+  const ownedAttemptIds = new Set(attempts.map((row) => row.id));
   const questionResults = store
     .getAllQuestionResults()
+    .filter((row) => !accountId || ownedAttemptIds.has(row.attemptId))
     .sort((a, b) => a.attemptId.localeCompare(b.attemptId) || a.questionNumber - b.questionNumber);
 
   const learnerState = store
     .labKeyRows()
-    .filter((row) => isAllowedLearnerStateKey(row.key))
+    .filter((row) => accountId
+      ? row.key.startsWith(`account:${accountId}:`)
+      : isAllowedLearnerStateKey(row.key))
+    .map((row) => {
+      const prefix = accountId ? `account:${accountId}:` : '';
+      return prefix && row.key.startsWith(prefix)
+        ? { ...row, key: row.key.slice(prefix.length), accountId }
+        : row;
+    })
     .sort((a, b) => a.key.localeCompare(b.key));
 
   const clientPreferences = clientPreferencesFromLocalStorage(clientLocalStorage);
@@ -527,7 +555,7 @@ export function extractLocalSnapshotData(
 export function buildSnapshot(data: SyncSnapshotData, exportedAt: string): SyncSnapshotV1 {
   const normalizedData: SyncSnapshotData = {
     sessions: data.sessions
-      .map(toSyncSessionRecord)
+      .map((row) => ({ ...toSyncSessionRecord(row), ...(row.accountId ? { accountId: row.accountId } : {}) }))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)),
     attempts: [...data.attempts].sort(
       (a, b) => b.submittedAt.localeCompare(a.submittedAt) || a.id.localeCompare(b.id),
@@ -544,7 +572,7 @@ export function buildSnapshot(data: SyncSnapshotData, exportedAt: string): SyncS
   };
 
   return {
-    schemaVersion: 1,
+    schemaVersion: SNAPSHOT_SCHEMA_VERSION,
     exportedAt,
     checksumSha256: computeSnapshotChecksum(normalizedData),
     data: normalizedData,

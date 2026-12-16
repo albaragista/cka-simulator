@@ -815,7 +815,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
    * picks a path; omit it to let the engine auto-pick the best fit.
    */
   app.get<{ Querystring: { pathId?: string } }>('/api/study/plan', async (request, reply) => {
-    const profile = deps.store?.getLearnerState<LearnerProfile>('study:profile') ?? {};
+    // Plan selection/readiness is account-owned just like profile and progress.
+    // Never fall back to the ownerless v1 row: it cannot be attributed safely
+    // when more than one authenticated account uses this store.
+    const account = requireStudyAccount(request, reply); if (!account) return;
+    const profile = accountStore(account.id).getLearnerState<LearnerProfile>('study:profile') ?? {};
     const paths = deps.content.strategyPlan.paths;
     const requested = request.query?.pathId
       ? paths.find((p) => p.id === request.query!.pathId)

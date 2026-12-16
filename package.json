@@ -15,6 +15,7 @@
   },
   "scripts": {
     "import": "node --experimental-strip-types packages/content/src/importer/cli.ts",
+    "pretest": "git submodule update --init --recursive",
     "test": "node --experimental-strip-types --test \"packages/*/tests/*.test.ts\" \"apps/*/tests/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json --noEmit && npm run typecheck -w @cka/web",
     "build": "npm run build -w @cka/web",
