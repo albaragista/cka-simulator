@@ -6,7 +6,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import { decryptToken, encryptToken, randomToken, sha256Hex } from '../crypto.ts';
-import type { AuthAccountRow, Store, SyncStateRow } from '../store.ts';
+import type { AuthAccountRow, OAuthStateRow, Store, SyncStateRow } from '../store.ts';
 import {
   buildClearSessionCookie,
   buildGoogleAuthorizationUrl,
@@ -55,6 +55,10 @@ import {
 
 export interface AuthSyncRouteDeps {
   store?: Store;
+  /** Optional lazy store hydration hook (Neon mode), invoked only after zero-DB pre-checks pass. */
+  ensureStoreHydrated?: () => Promise<void>;
+  /** Optional atomic single-use PKCE OAuth state consumer (Neon mode). */
+  consumeOAuthStateAtomic?: (state: string, nowIso: string) => Promise<OAuthStateRow | null>;
   /** Optional env override for tests; defaults to `process.env`. */
   authEnv?: AuthEnvInput;
   /** Optional `fetch` override for tests; defaults to `globalThis.fetch`. */
@@ -494,6 +498,17 @@ export function registerAuthAndSyncRoutes(
       };
     }
 
+    const cookies = parseCookies(request.headers.cookie);
+    if (!cookies[SESSION_COOKIE_NAME]) {
+      return {
+        configured: true,
+        authenticated: false,
+        user: null,
+        drive: formatDriveView(null, null, config.syncDebounceMs),
+      };
+    }
+
+    await deps.ensureStoreHydrated?.();
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
     const auth = resolveAuthenticatedAccount(request, deps.store, nowMs);
@@ -544,6 +559,8 @@ export function registerAuthAndSyncRoutes(
         });
       }
 
+      await deps.ensureStoreHydrated?.();
+
       const returnTo = sanitizeReturnTo(request.query?.returnTo);
       const nowMs = getNow().getTime();
       const nowIso = new Date(nowMs).toISOString();
@@ -581,10 +598,10 @@ export function registerAuthAndSyncRoutes(
   }>('/api/auth/google/callback', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
-      const ip = request.raw.socket.remoteAddress || 'unknown';
-      if (!oauthLimiter.allow(`callback:${ip}`, OAUTH_CALLBACK_LIMIT, getNow().getTime())) {
-        return reply.redirect('/?auth=error&reason=rate_limited', 302);
-      }
+    const ip = request.raw.socket.remoteAddress || 'unknown';
+    if (!oauthLimiter.allow(`callback:${ip}`, OAUTH_CALLBACK_LIMIT, getNow().getTime())) {
+      return reply.redirect('/?auth=error&reason=rate_limited', 302);
+    }
     if (!deps.store || !config.configured) {
       return reply.redirect('/?auth=error&reason=exchange_failed', 302);
     }
@@ -594,11 +611,23 @@ export function registerAuthAndSyncRoutes(
 
     const stateParam = typeof request.query?.state === 'string' ? request.query.state : '';
     if (!stateParam) {
-      deps.store.pruneExpiredOAuthStates(nowIso);
       return reply.redirect('/?auth=error&reason=invalid_state', 302);
     }
 
-    const stateRow = deps.store.consumeOAuthState(stateParam, nowIso);
+    const code = typeof request.query?.code === 'string' ? request.query.code : '';
+    const publicMode = (deps.authEnv ?? process.env).CKA_PUBLIC_MODE === 'true';
+    if (publicMode && !code) {
+      const reason = request.query?.error === 'access_denied' ? 'access_denied' : 'exchange_failed';
+      return reply.redirect(`/?auth=error&reason=${reason}`, 302);
+    }
+
+    let stateRow: OAuthStateRow | null;
+    if (deps.consumeOAuthStateAtomic) {
+      stateRow = await deps.consumeOAuthStateAtomic(stateParam, nowIso);
+    } else {
+      await deps.ensureStoreHydrated?.();
+      stateRow = deps.store.consumeOAuthState(stateParam, nowIso);
+    }
     if (!stateRow) {
       return reply.redirect('/?auth=error&reason=invalid_state', 302);
     }
@@ -610,7 +639,6 @@ export function registerAuthAndSyncRoutes(
       return reply.redirect(buildReturnToRedirectUrl(returnTo, `auth=error&reason=${reason}`), 302);
     }
 
-    const code = typeof request.query?.code === 'string' ? request.query.code : '';
     if (!code) {
       return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=exchange_failed'), 302);
     }
@@ -634,10 +662,11 @@ export function registerAuthAndSyncRoutes(
         fetchFn,
         jwksCache,
       });
-      const publicMode = (deps.authEnv ?? process.env).CKA_PUBLIC_MODE === 'true';
       if (!claims.emailVerified || (publicMode && !config.allowedEmails.has(claims.email))) {
         return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=not_allowed'), 302);
       }
+
+      await deps.ensureStoreHydrated?.();
 
       const accessTokenEnc = encryptToken(tokenRes.accessToken, config.encryptionKey);
       const refreshTokenEnc = tokenRes.refreshToken
@@ -696,12 +725,13 @@ export function registerAuthAndSyncRoutes(
   app.post('/api/auth/logout', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
-    if (!enforceCsrf(request, reply, config)) return;
+    if (!enforceCsrf(request, reply, config)) return reply;
 
     const cookies = parseCookies(request.headers.cookie);
     const rawToken = cookies[SESSION_COOKIE_NAME];
 
     if (deps.store && rawToken) {
+      await deps.ensureStoreHydrated?.();
       const sessionHash = sha256Hex(rawToken);
       const session = deps.store.getAuthSession(sessionHash);
       const account = session ? deps.store.getAuthAccount(session.accountId) : null;
@@ -731,7 +761,7 @@ export function registerAuthAndSyncRoutes(
     reply.header('cache-control', 'no-store');
     const config = getConfig();
     const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
-    if (!ctx) return;
+    if (!ctx) return reply;
 
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
@@ -803,9 +833,9 @@ export function registerAuthAndSyncRoutes(
   }>('/api/sync/drive/init', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
-    if (!enforceCsrf(request, reply, config)) return;
+    if (!enforceCsrf(request, reply, config)) return reply;
     const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
-    if (!ctx) return;
+    if (!ctx) return reply;
 
     const body = request.body ?? {};
     const strategy = body.strategy;
@@ -956,9 +986,9 @@ export function registerAuthAndSyncRoutes(
   }>('/api/sync/drive/sync', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
-    if (!enforceCsrf(request, reply, config)) return;
+    if (!enforceCsrf(request, reply, config)) return reply;
     const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
-    if (!ctx) return;
+    if (!ctx) return reply;
 
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
@@ -1109,9 +1139,9 @@ export function registerAuthAndSyncRoutes(
   }>('/api/sync/drive/settings', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
-    if (!enforceCsrf(request, reply, config)) return;
+    if (!enforceCsrf(request, reply, config)) return reply;
     const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: false });
-    if (!ctx) return;
+    if (!ctx) return reply;
 
     const body = request.body ?? {};
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
@@ -1149,9 +1179,9 @@ export function registerAuthAndSyncRoutes(
   app.delete('/api/sync/drive/remote', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
-    if (!enforceCsrf(request, reply, config)) return;
+    if (!enforceCsrf(request, reply, config)) return reply;
     const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
-    if (!ctx) return;
+    if (!ctx) return reply;
 
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();

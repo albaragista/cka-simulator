@@ -61,12 +61,24 @@ import {
   computeScorePredictionFromStore,
   parseTargetScoreQuery,
 } from './scorePrediction.ts';
+import {
+  assertJobOwner,
+  isOwnedSession,
+  type Environment,
+  type EnvelopeVerifierLike,
+  type JobStore,
+  type SignedEnvelope,
+  type TerminalTicketAdapter,
+} from './productionBoundary.ts';
+import type { NeonRequestContext, NeonStoreSync } from './neonBoundary.ts';
 
 export interface ServerDeps {
   content: ContentBundle;
   sessions: SessionManager;
   /** Durable store; when absent (tests) history endpoints return empty. */
   store?: Store;
+  /** Optional Neon lazy hydration + transactional write-through controller. */
+  neonStoreSync?: NeonStoreSync;
   /** Overridable so tests need no native PTY. */
   createPty?: (shell: TerminalShell) => Promise<PtyProcessLike>;
   /** kubectl bound into the terminal; from the client wiring. */
@@ -79,12 +91,23 @@ export interface ServerDeps {
   driveTimeoutMs?: number;
   /** Optional clock override for auth/sync timestamps in tests. */
   authNow?: () => Date;
+  /** Optional timeout (ms) for receiving the first WS `{ type: "ticket" }` frame in boundary mode (default 5000ms). */
+  terminalTicketHandshakeTimeoutMs?: number;
   logger?: boolean;
+  /** Production/Preview runner boundary adapters; omitted by local dev and unit fixtures. */
+  productionBoundary?: {
+    jobs: JobStore;
+    runnerVerifier: EnvelopeVerifierLike;
+    callbackVerifier: EnvelopeVerifierLike;
+    tickets: TerminalTicketAdapter;
+    environment?: Environment;
+  };
 }
 
 export const TERMINAL_MAX_CONNECTIONS_PER_SESSION = 4;
 export const TERMINAL_MAX_MESSAGES_PER_CONNECTION = 64;
 export const TERMINAL_MAX_PAYLOAD_BYTES = 64 * 1024;
+export const DEFAULT_TERMINAL_TICKET_HANDSHAKE_TIMEOUT_MS = 5_000;
 
 function exerciseSummary(exercise: ContentBundle['exercises'][number]) {
   return {
@@ -434,18 +457,254 @@ function suggestionFor(
   return `Scored ${report.score}/100. Review the question's task steps and the expected state.`;
 }
 
+function isHealthPath(rawUrl: string): boolean {
+  const path = rawUrl.split('?', 1)[0];
+  return path === '/health' || path === '/ready' || path === '/api/health' || path === '/api/ready';
+}
+
+function requiresCsrfBeforeDb(method: string, pathname: string): boolean {
+  const upper = method.toUpperCase();
+  if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') return false;
+  return (
+    pathname === '/api/production/jobs' ||
+    pathname === '/api/production/terminal-ticket/redeem' ||
+    /^\/api\/(?:production\/)?sessions\/[^/]+\/terminal-ticket$/.test(pathname) ||
+    pathname.startsWith('/api/sync/drive/') ||
+    pathname === '/api/admin/reset' ||
+    pathname === '/api/study/knowledge-time/tick' ||
+    pathname === '/api/study/knowledge-time/settings' ||
+    pathname === '/api/study/calendar-planner'
+  );
+}
+
+function requiresSessionCookieBeforeDb(pathname: string): boolean {
+  return (
+    pathname === '/api/production/jobs' ||
+    pathname === '/api/production/terminal-ticket/redeem' ||
+    /^\/api\/(?:production\/)?sessions\/[^/]+\/terminal-ticket$/.test(pathname) ||
+    pathname.startsWith('/api/sync/drive/') ||
+    pathname === '/api/study/plan' ||
+    pathname === '/api/study/profile' ||
+    pathname === '/api/study/progress' ||
+    pathname === '/api/study/calendar-planner' ||
+    pathname === '/api/study/score-prediction' ||
+    pathname === '/api/history' ||
+    pathname.startsWith('/api/history/') ||
+    pathname === '/api/admin/reset'
+  );
+}
+
 export function buildServer(deps: ServerDeps): FastifyInstance {
   const app = Fastify({ logger: deps.logger ?? false });
 
   // Public binds require a browser session on every application API. Local
   // loopback development retains the historical unauthenticated behavior.
   const publicBind = (deps.authEnv ?? process.env).CKA_PUBLIC_MODE === 'true';
+  const isAllowedAccountEmail = (email: string): boolean => {
+    const config = resolveAuthConfig(deps.authEnv ?? process.env);
+    if (publicBind || config.allowedEmails.size > 0) {
+      return config.allowedEmails.has(email.trim().toLowerCase());
+    }
+    return true;
+  };
+
+  const requestContexts = new WeakMap<object, NeonRequestContext>();
+  if (deps.neonStoreSync) {
+    const storeSync = deps.neonStoreSync;
+    app.addHook('onRequest', (request, _reply, done) => {
+      const ctx = storeSync.createRequestContext();
+      requestContexts.set(request, ctx);
+      storeSync.runWithContext(ctx, done);
+    });
+    app.addHook('preHandler', (request, _reply, done) => {
+      const ctx = requestContexts.get(request);
+      if (!ctx) {
+        done();
+        return;
+      }
+      storeSync.runWithContext(ctx, done);
+    });
+  }
+
   app.addHook('onRequest', async (request, reply) => {
-    if (!publicBind || !request.url.startsWith('/api/') || request.url.startsWith('/api/auth/')) return;
-    if (!deps.store || !resolveAuthenticatedAccount(request, deps.store, Date.now())) {
+    const pathname = request.url.split('?', 1)[0] ?? request.url;
+    // Health probes, non-API static paths, and runner HMAC endpoints never touch
+    // Neon via storeSync so idle instances allow Neon Free to auto-suspend cleanly.
+    if (isHealthPath(pathname)) return;
+    if (!pathname.startsWith('/api/')) return;
+    if (deps.productionBoundary && pathname.startsWith('/api/runner/')) return;
+    if (pathname.startsWith('/api/auth/')) return;
+
+    // Zero-DB pre-checks before touching Neon: reject disallowed CSRF origins and
+    // unauthenticated requests (missing cka_session cookie) with 0 SQL queries.
+    if ((deps.neonStoreSync || publicBind) && requiresCsrfBeforeDb(request.method, pathname)) {
+      const { allowedOrigins } = resolveAuthConfig(deps.authEnv ?? process.env);
+      if (!isAllowedCsrfOrigin(request.headers, allowedOrigins)) {
+        return reply.code(403).send({
+          error: 'CSRF_FORBIDDEN',
+          message: 'Missing or disallowed Origin/Referer header.',
+        });
+      }
+    }
+
+    if (publicBind || (deps.neonStoreSync && deps.store && requiresSessionCookieBeforeDb(pathname))) {
+      const rawToken = parseCookies(request.headers.cookie)[SESSION_COOKIE_NAME];
+      if (!rawToken) {
+        return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+      }
+    }
+
+    if (deps.neonStoreSync) {
+      const ctx = requestContexts.get(request);
+      await deps.neonStoreSync.ensureHydrated(ctx);
+    }
+
+    if (!publicBind) return;
+    const auth = deps.store
+      ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())
+      : null;
+    if (!auth || !isAllowedAccountEmail(auth.account.email)) {
       return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
     }
   });
+
+  if (deps.neonStoreSync) {
+    const storeSync = deps.neonStoreSync;
+    app.addHook('onSend', async (request, _reply, payload) => {
+      const ctx = requestContexts.get(request);
+      if (ctx && storeSync.isDirty(ctx)) {
+        await storeSync.flush(ctx);
+      }
+      return payload;
+    });
+    const cleanupRequestContext = (request: import('fastify').FastifyRequest) => {
+      const ctx = requestContexts.get(request);
+      if (ctx) {
+        requestContexts.delete(request);
+        storeSync.disposeContext(ctx);
+      }
+    };
+    app.addHook('onResponse', async (request) => {
+      cleanupRequestContext(request);
+    });
+    app.addHook('onRequestAbort', async (request) => {
+      cleanupRequestContext(request);
+    });
+  }
+
+  if (deps.neonStoreSync || deps.productionBoundary) {
+    app.setErrorHandler((error, _request, reply) => {
+      const statusCode =
+        typeof (error as { statusCode?: unknown }).statusCode === 'number' &&
+        (error as { statusCode: number }).statusCode >= 400 &&
+        (error as { statusCode: number }).statusCode < 500
+          ? (error as { statusCode: number }).statusCode
+          : 500;
+      if (statusCode >= 500) {
+        return reply.code(500).send({ error: 'internal_server_error' });
+      }
+      return reply.code(statusCode).send({ error: 'bad_request' });
+    });
+  }
+
+  // The production/preview runner boundary is deliberately opt-in: local dev and
+  // existing mock fixtures retain their local session behavior.
+  const boundary = deps.productionBoundary;
+  if (boundary) {
+    const account = (request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply) => {
+      if (!deps.store) { reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); return null; }
+      const auth = resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime());
+      if (!auth || !isAllowedAccountEmail(auth.account.email)) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+      return auth.account.id;
+    };
+    const boundaryError = (error: unknown, reply: import('fastify').FastifyReply) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message === 'job_not_found' || message === 'ownership_mismatch') return reply.code(404).send({ error: message });
+      if (message === 'idempotency_conflict' || message === 'environment_mismatch' || message === 'invalid_terminal_ticket') {
+        return reply.code(409).send({ error: message });
+      }
+      if (
+        message === 'replayed_or_expired' ||
+        message === 'invalid_signature' ||
+        message === 'invalid_audience' ||
+        message === 'invalid_key_id' ||
+        message === 'invalid_envelope'
+      ) {
+        return reply.code(401).send({ error: message });
+      }
+      if (message.startsWith('invalid_transition:')) return reply.code(409).send({ error: 'invalid_state' });
+      if (message === 'invalid_submission') return reply.code(400).send({ error: message });
+      return reply.code(500).send({ error: 'boundary_internal_error' });
+    };
+
+    app.post<{ Body: { sessionId?: string; idempotencyKey?: string; environment?: Environment } }>('/api/production/jobs', async (request, reply) => {
+      if (!enforceLocalCsrf(request, reply)) return reply;
+      const accountId = account(request, reply); if (!accountId) return reply;
+      const { sessionId, idempotencyKey, environment = boundary.environment ?? 'production' } = request.body ?? {};
+      if (!sessionId || !idempotencyKey || (environment !== 'production' && environment !== 'preview')) return reply.code(400).send({ error: 'invalid_submission' });
+      if (boundary.environment && environment !== boundary.environment) return reply.code(409).send({ error: 'environment_mismatch' });
+      const session = deps.store?.getSession(sessionId);
+      if (!isOwnedSession(session, accountId)) return reply.code(404).send({ error: 'session_not_found' });
+      const fingerprint = JSON.stringify({ sessionId, environment });
+      try {
+        const result = await boundary.jobs.create(accountId, sessionId, environment, idempotencyKey, Date.now(), fingerprint);
+        return reply.code(result.created ? 202 : 200).send({ job: result.job, created: result.created });
+      } catch (error) {
+        return boundaryError(error, reply);
+      }
+    });
+
+    app.post<{ Params: { id: string }; Body: SignedEnvelope<{ jobId: string; accountId: string; sessionId: string; environment: Environment }> }>('/api/runner/jobs/:id', async (request, reply) => {
+      try {
+        const payload = await boundary.runnerVerifier.verify(request.body);
+        if (payload.jobId !== request.params.id) return reply.code(400).send({ error: 'job_id_mismatch' });
+        const job = await boundary.jobs.get(payload.jobId, payload.accountId);
+        if (!job) return reply.code(404).send({ error: 'job_not_found' });
+        assertJobOwner(job, payload.accountId, payload.sessionId);
+        if (payload.environment !== job.environment) return reply.code(409).send({ error: 'environment_mismatch' });
+        return { job };
+      } catch (error) { return boundaryError(error, reply); }
+    });
+
+    app.post<{ Body: SignedEnvelope<{ jobId: string; accountId: string; sessionId: string; environment: Environment; state: Exclude<import('./productionBoundary.ts').JobState, 'queued'> }> }>('/api/runner/callback', async (request, reply) => {
+      try {
+        const payload = await boundary.callbackVerifier.verify(request.body);
+        const job = await boundary.jobs.get(payload.jobId, payload.accountId);
+        if (!job) return reply.code(404).send({ error: 'job_not_found' });
+        assertJobOwner(job, payload.accountId, payload.sessionId);
+        if (payload.environment !== job.environment) return reply.code(409).send({ error: 'environment_mismatch' });
+        return { job: await boundary.jobs.transition(payload.jobId, payload.accountId, payload.state) };
+      } catch (error) { return boundaryError(error, reply); }
+    });
+
+    const issueTerminalTicket = async (request: import('fastify').FastifyRequest<{ Params: { id: string }; Body: { sessionId?: string } }>, reply: import('fastify').FastifyReply) => {
+      if (!enforceLocalCsrf(request, reply)) return reply;
+      const accountId = account(request, reply); if (!accountId) return reply;
+      const sessionId = request.params.id;
+      const durable = deps.store?.getSession(sessionId);
+      if (!isOwnedSession(durable, accountId) || durable?.status !== 'running') {
+        return reply.code(404).send({ error: 'session_not_found' });
+      }
+      const session = deps.sessions.get(sessionId);
+      if (session && typeof session.status === 'string' && session.status !== 'running') {
+        return reply.code(404).send({ error: 'session_not_found' });
+      }
+      try {
+        return reply.code(201).send({ ticket: await boundary.tickets.issue(accountId, sessionId) });
+      } catch (error) {
+        return boundaryError(error, reply);
+      }
+    };
+    app.post<{ Params: { id: string }; Body: { sessionId?: string } }>('/api/sessions/:id/terminal-ticket', issueTerminalTicket);
+    app.post<{ Params: { id: string }; Body: { sessionId?: string } }>('/api/production/sessions/:id/terminal-ticket', issueTerminalTicket);
+    app.post<{ Body: { ticket?: string; sessionId?: string } }>('/api/production/terminal-ticket/redeem', async (request, reply) => {
+      if (!enforceLocalCsrf(request, reply)) return reply;
+      const accountId = account(request, reply); if (!accountId) return reply;
+      if (!request.body?.ticket || !request.body.sessionId) return reply.code(400).send({ error: 'invalid_terminal_ticket' });
+      try { return { attachment: await boundary.tickets.redeem(request.body.ticket, accountId, request.body.sessionId) }; }
+      catch (error) { return boundaryError(error, reply); }
+    });
+  }
 
   // Planner and prediction data is account-owned. Keep the existing durable
   // store API while namespacing learner-state keys by the authenticated account.
@@ -455,7 +714,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return null;
     }
     const auth = resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime());
-    if (!auth) {
+    if (!auth || !isAllowedAccountEmail(auth.account.email)) {
       reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
       return null;
     }
@@ -514,6 +773,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   // ---- Google Login & Drive Progress Sync ---------------------------------
   registerAuthAndSyncRoutes(app, {
     store: deps.store,
+    ensureStoreHydrated: deps.neonStoreSync
+      ? () => deps.neonStoreSync!.ensureHydrated()
+      : undefined,
+    consumeOAuthStateAtomic: deps.neonStoreSync
+      ? (state, nowIso) => deps.neonStoreSync!.consumeOAuthStateAtomic(state, nowIso)
+      : undefined,
     authEnv: deps.authEnv,
     fetchFn: deps.fetchFn,
     driveTimeoutMs: deps.driveTimeoutMs,
@@ -526,7 +791,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get<{ Querystring: { kind?: 'exam' | 'exercise' } }>('/api/history', async (request, reply) => {
     if (!deps.store) return [];
     const account = requireStudyAccount(request, reply);
-    if (!account) return [];
+    if (!account) return reply;
     const kind = request.query?.kind === 'exam' || request.query?.kind === 'exercise'
       ? request.query.kind
       : undefined;
@@ -547,7 +812,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get<{ Params: { id: string } }>('/api/history/:id', async (request, reply) => {
     if (!deps.store) return reply.code(404).send({ error: 'store not configured' });
     const account = requireStudyAccount(request, reply);
-    if (!account) return;
+    if (!account) return reply;
     const scoped = accountStore(account.id);
     const attempt = scoped.getAttempt(request.params.id);
     if (!attempt) return reply.code(404).send({ error: 'attempt not found' });
@@ -702,9 +967,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     '/api/admin/reset',
     async (request, reply) => {
       if (!deps.store) return reply.code(503).send({ error: 'store not configured' });
-      if (!enforceLocalCsrf(request, reply)) return;
+      if (!enforceLocalCsrf(request, reply)) return reply;
       const account = requireStudyAccount(request, reply);
-      if (!account) return;
+      if (!account) return reply;
       const body = request.body ?? {};
       const requested: import('./store.ts').ResetScope[] = body.scopes ?? (body.scope ? [body.scope] : ['all']);
       const clearingSessions = requested.includes('sessions') || requested.includes('all');
@@ -832,7 +1097,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     // Plan selection/readiness is account-owned just like profile and progress.
     // Never fall back to the ownerless v1 row: it cannot be attributed safely
     // when more than one authenticated account uses this store.
-    const account = requireStudyAccount(request, reply); if (!account) return;
+    const account = requireStudyAccount(request, reply); if (!account) return reply;
     const profile = accountStore(account.id).getLearnerState<LearnerProfile>('study:profile') ?? {};
     const paths = deps.content.strategyPlan.paths;
     const requested = request.query?.pathId
@@ -851,12 +1116,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** The learner profile (domain scores, hours remaining) from `learner_state`. */
   app.get('/api/study/profile', async (request, reply) => {
-    const account = requireStudyAccount(request, reply); if (!account) return;
+    const account = requireStudyAccount(request, reply); if (!account) return reply;
     return { profile: accountStore(account.id).getLearnerState<LearnerProfile>('study:profile') ?? {} };
   });
 
   app.put<{ Body: LearnerProfile }>('/api/study/profile', async (request, reply) => {
-    const account = requireStudyAccount(request, reply); if (!account) return;
+    const account = requireStudyAccount(request, reply); if (!account) return reply;
     const body = request.body ?? {};
     const profile: LearnerProfile = {};
     if (body.domainScores && typeof body.domainScores === 'object') profile.domainScores = body.domainScores;
@@ -869,12 +1134,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Path progress: the chosen path + which exercises are checked off. */
   app.get('/api/study/progress', async (request, reply) => {
-    const account = requireStudyAccount(request, reply); if (!account) return;
+    const account = requireStudyAccount(request, reply); if (!account) return reply;
     return { progress: accountStore(account.id).getLearnerState<StudyProgress>('study:progress') ?? { pathId: null, done: [] } };
   });
 
   app.put<{ Body: StudyProgress }>('/api/study/progress', async (request, reply) => {
-    const account = requireStudyAccount(request, reply); if (!account) return;
+    const account = requireStudyAccount(request, reply); if (!account) return reply;
     const body = request.body ?? {};
     const progress: StudyProgress = {
       pathId: typeof body.pathId === 'string' ? body.pathId : null,
@@ -948,7 +1213,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Body: { deltaMs?: unknown; entryId?: unknown; day?: unknown } }>(
     '/api/study/knowledge-time/tick',
     async (request, reply) => {
-      if (!enforceLocalCsrf(request, reply)) return;
+      if (!enforceLocalCsrf(request, reply)) return reply;
 
       const body =
         request.body && typeof request.body === 'object' && !Array.isArray(request.body)
@@ -1016,7 +1281,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.patch<{ Body: { idleTimeoutMs?: unknown } }>(
     '/api/study/knowledge-time/settings',
     async (request, reply) => {
-      if (!enforceLocalCsrf(request, reply)) return;
+      if (!enforceLocalCsrf(request, reply)) return reply;
 
       const body =
         request.body && typeof request.body === 'object' && !Array.isArray(request.body)
@@ -1050,7 +1315,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     '/api/study/calendar-planner',
     async (request, reply) => {
       const account = requireStudyAccount(request, reply);
-      if (!account) return;
+      if (!account) return reply;
       const scoped = accountStore(account.id);
       const rawMode = request.query?.coverageMode;
       let coverageModeOverride: CoverageMode | undefined;
@@ -1074,8 +1339,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   app.put<{ Body: unknown }>('/api/study/calendar-planner', async (request, reply) => {
     const account = requireStudyAccount(request, reply);
-    if (!account) return;
-    if (!enforceLocalCsrf(request, reply)) return;
+    if (!account) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
     const scoped = accountStore(account.id);
 
     const now = knowledgeNow();
@@ -1123,7 +1388,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     '/api/study/score-prediction',
     async (request, reply) => {
       const account = requireStudyAccount(request, reply);
-      if (!account) return;
+      if (!account) return reply;
       const scoped = accountStore(account.id);
       const rawTarget = request.query?.targetScore;
       let targetScore: number | undefined;
@@ -1148,7 +1413,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   const createPty = deps.createPty ?? defaultCreatePty;
 
+  app.get('/health', async () => ({ ok: true, status: 'ok' }));
+  app.get('/ready', async () => ({ ok: true, status: 'ready' }));
   app.get('/api/health', async () => ({ ok: true, exercises: deps.content.exercises.length }));
+  app.get('/api/ready', async () => ({ ok: true, status: 'ready' }));
 
   app.get('/api/prerequisites', async () => {
     const cliChecks = await deps.sessions.checkPrerequisites();
@@ -1672,7 +1940,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   const activePtys = new Map<string, Set<PtyProcessLike>>();
   const activeTerminalConnections = new Map<string, number>();
 
-  const openTerminal = async (socket: WebSocket, session: Session): Promise<void> => {
+  const openTerminal = async (socket: WebSocket, session: Session, initialMessages = 0): Promise<void> => {
     const untrack = deps.sessions.attachSocket(session.id, socket);
     socket.on('close', untrack);
 
@@ -1680,7 +1948,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       send: (data) => socket.send(data),
       close: () => socket.close(),
       onMessage: (handler) => {
-        let messages = 0;
+        let messages = initialMessages;
         socket.on('message', (data) => {
           messages += 1;
           if (messages > TERMINAL_MAX_MESSAGES_PER_CONNECTION) {
@@ -1727,32 +1995,183 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   };
 
   app.server.on('upgrade', (request, socket, head) => {
-    const url = new URL(request.url ?? '/', 'http://localhost');
-    const sessionId = url.searchParams.get('session') ?? '';
-    const session = deps.sessions.get(sessionId);
-    const config = resolveAuthConfig(deps.authEnv ?? process.env);
-    const origin = request.headers.origin;
-    const originAllowed = !publicBind || (typeof origin === 'string' && origin.startsWith('https://') && config.allowedOrigins.has(origin));
-    const cookies = parseCookies(request.headers.cookie);
-    const rawToken = cookies[SESSION_COOKIE_NAME];
-    const auth = deps.store && rawToken
-      ? resolveAuthenticatedAccount({ headers: request.headers } as import('fastify').FastifyRequest, deps.store, Date.now())
-      : null;
-    const owner = session && deps.store ? deps.store.getSession(session.id)?.accountId : null;
-    const connectionCount = session ? (activeTerminalConnections.get(session.id) ?? 0) : 0;
-    if (url.pathname !== '/ws/terminal' || !session || session.status === 'paused' || !originAllowed || (publicBind && (!auth || owner !== auth.account.id)) || connectionCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION) {
-      socket.destroy();
-      return;
-    }
-    activeTerminalConnections.set(session.id, connectionCount + 1);
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      ws.once('close', () => {
+    void (async () => {
+      const url = new URL(request.url ?? '/', 'http://localhost');
+      const sessionId = url.searchParams.get('session') ?? '';
+      const session = deps.sessions.get(sessionId);
+      const statusOk = boundary ? session?.status === 'running' : session?.status !== 'paused';
+      if (url.pathname !== '/ws/terminal' || !session || !statusOk) {
+        socket.destroy();
+        return;
+      }
+
+      // Zero-DB pre-checks before touching Neon: validate Origin, cookie presence,
+      // and connection cap so unauthenticated/wrong-Origin upgrades execute 0 SQL queries.
+      const config = resolveAuthConfig(deps.authEnv ?? process.env);
+      const origin = request.headers.origin;
+      const originAllowed = !publicBind || (typeof origin === 'string' && origin.startsWith('https://') && config.allowedOrigins.has(origin));
+      const boundaryOriginOk = !boundary || isAllowedCsrfOrigin(request.headers, config.allowedOrigins);
+      const requireAuth = publicBind || Boolean(boundary);
+      const cookies = parseCookies(request.headers.cookie);
+      const rawToken = cookies[SESSION_COOKIE_NAME];
+      const connectionCount = activeTerminalConnections.get(session.id) ?? 0;
+
+      if (
+        !originAllowed ||
+        !boundaryOriginOk ||
+        (requireAuth && !rawToken) ||
+        connectionCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION
+      ) {
+        socket.destroy();
+        return;
+      }
+
+      const nowMs = (deps.authNow ?? (() => new Date()))().getTime();
+      const verifyUpgradeAuth = async (): Promise<{
+        auth: ReturnType<typeof resolveAuthenticatedAccount>;
+        authOk: boolean;
+      }> => {
+        if (deps.neonStoreSync) {
+          await deps.neonStoreSync.ensureHydrated();
+          if (socket.destroyed) return { auth: null, authOk: false };
+        }
+        const resolvedAuth = deps.store && rawToken
+          ? resolveAuthenticatedAccount({ headers: request.headers } as import('fastify').FastifyRequest, deps.store, nowMs)
+          : null;
+        const owner = deps.store ? deps.store.getSession(session.id)?.accountId : null;
+        const ok =
+          !requireAuth ||
+          (Boolean(resolvedAuth) &&
+            isAllowedAccountEmail(resolvedAuth!.account.email) &&
+            isOwnedSession({ accountId: owner }, resolvedAuth!.account.id));
+        if (deps.neonStoreSync?.isDirty()) {
+          await deps.neonStoreSync.flush();
+        }
+        return { auth: resolvedAuth, authOk: ok };
+      };
+
+      let upgradeAuth: { auth: ReturnType<typeof resolveAuthenticatedAccount>; authOk: boolean };
+      try {
+        upgradeAuth = deps.neonStoreSync
+          ? await deps.neonStoreSync.runWithRequest(verifyUpgradeAuth)
+          : await verifyUpgradeAuth();
+      } catch {
+        socket.destroy();
+        return;
+      }
+
+      if (socket.destroyed || !upgradeAuth.authOk) {
+        socket.destroy();
+        return;
+      }
+      const auth = upgradeAuth.auth;
+
+      // Re-check connection cap synchronously right before claiming the slot.
+      const currentCount = activeTerminalConnections.get(session.id) ?? 0;
+      if (currentCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION) {
+        socket.destroy();
+        return;
+      }
+      activeTerminalConnections.set(session.id, currentCount + 1);
+      let slotReleased = false;
+      const releaseConnectionSlot = () => {
+        if (slotReleased) return;
+        slotReleased = true;
         const count = activeTerminalConnections.get(session.id) ?? 1;
         if (count <= 1) activeTerminalConnections.delete(session.id);
         else activeTerminalConnections.set(session.id, count - 1);
+      };
+      socket.once('close', releaseConnectionSlot);
+
+      if (boundary && auth) {
+        const authenticatedAccountId = auth.account.id;
+        const handshakeTimeoutMs =
+          deps.terminalTicketHandshakeTimeoutMs ?? DEFAULT_TERMINAL_TICKET_HANDSHAKE_TIMEOUT_MS;
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          let closed = false;
+          let handshakeStarted = false;
+          let handshakeCompleted = false;
+          let handshakeTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+            handshakeTimer = null;
+            if (!handshakeCompleted && !closed) {
+              reject(1008, 'terminal ticket timeout');
+            }
+          }, handshakeTimeoutMs);
+          handshakeTimer.unref?.();
+
+          const clearHandshakeTimer = () => {
+            if (handshakeTimer !== null) {
+              clearTimeout(handshakeTimer);
+              handshakeTimer = null;
+            }
+          };
+
+          ws.once('close', () => {
+            closed = true;
+            clearHandshakeTimer();
+            releaseConnectionSlot();
+          });
+          const reject = (code = 1008, reason = 'invalid terminal ticket') => {
+            clearHandshakeTimer();
+            ws.off('message', onMessage);
+            releaseConnectionSlot();
+            if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+              ws.close(code, reason);
+            }
+          };
+          const onMessage = (data: import('ws').RawData) => {
+            const payload = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
+            if (payload.byteLength > TERMINAL_MAX_PAYLOAD_BYTES) {
+              reject(1009, 'terminal payload too large');
+              return;
+            }
+            // Reject any additional frames arriving while single-use ticket redemption is pending.
+            if (handshakeStarted) {
+              reject();
+              return;
+            }
+            handshakeStarted = true;
+            let frame: { type?: string; ticket?: string };
+            try {
+              frame = JSON.parse(payload.toString()) as { type?: string; ticket?: string };
+            } catch {
+              reject();
+              return;
+            }
+            if (frame.type !== 'ticket' || typeof frame.ticket !== 'string' || frame.ticket.length === 0) {
+              reject();
+              return;
+            }
+            void (async () => {
+              try {
+                await boundary.tickets.redeem(
+                  frame.ticket!,
+                  authenticatedAccountId,
+                  sessionId,
+                  (deps.authNow ?? (() => new Date()))().getTime(),
+                );
+              } catch {
+                reject();
+                return;
+              }
+              if (closed || ws.readyState !== ws.OPEN) return;
+              handshakeCompleted = true;
+              clearHandshakeTimer();
+              ws.off('message', onMessage);
+              // Count the ticket frame toward the per-connection message cap.
+              void openTerminal(ws, session, 1);
+            })();
+          };
+          ws.on('message', onMessage);
+        });
+        return;
+      }
+
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        ws.once('close', releaseConnectionSlot);
+        void openTerminal(ws, session, 0);
       });
-      void openTerminal(ws, session);
-    });
+    })();
   });
 
   app.addHook('onClose', async () => {
