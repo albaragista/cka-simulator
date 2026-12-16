@@ -39,7 +39,15 @@ pipeline {
     }
     stage('Post-deploy smoke gates (mandatory for production)') {
       when { expression { env.DEPLOY_ENV == 'production' || env.POST_DEPLOY_SMOKE == 'true' } }
-      steps { sh './ci/post-deploy-smoke.sh' }
+      steps {
+        // Stored in Jenkins; never put the token in the repository or a command argument.
+        withCredentials([
+          string(credentialsId: 'release-identity-token', variable: 'RELEASE_IDENTITY_TOKEN'),
+          string(credentialsId: 'wss-session-cookie', variable: 'WSS_SESSION_COOKIE')
+        ]) {
+          sh './ci/post-deploy-smoke.sh'
+        }
+      }
     }
   }
   post { always { deleteDir() } }

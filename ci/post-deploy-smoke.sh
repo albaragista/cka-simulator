@@ -34,11 +34,7 @@ jq -e --arg sha "$GIT_COMMIT" --arg digest "${APPROVED_ARTIFACT_DIGEST:-}" \
 # The identity endpoint is target-side evidence, never Jenkins/SSM metadata. Keep
 # it on the approved HTTPS origin and send the token through stdin to curl's
 # config parser so it is not placed in the process argument list or logs.
-identity_url_origin="$(node --input-type=module -e 'const u=new URL(process.argv[1]); if(u.protocol!=="https:") process.exit(2); process.stdout.write(u.origin)' "$RELEASE_IDENTITY_URL")" \
-  || { echo 'RELEASE_IDENTITY_URL must use HTTPS'; exit 1; }
-approved_origin="$(node --input-type=module -e 'const u=new URL(process.argv[1]); if(u.protocol!=="https:") process.exit(2); process.stdout.write(u.origin)' "$APP_BASE_URL")" \
-  || { echo 'APP_BASE_URL must use HTTPS for release identity approval'; exit 1; }
-[[ "$identity_url_origin" == "$approved_origin" ]] || { echo 'RELEASE_IDENTITY_URL host is not the approved APP_BASE_URL host'; exit 1; }
+node ci/runtime-policy.mjs
 target_identity="$(printf 'url = %s\nheader = Authorization: Bearer %s\n' "$RELEASE_IDENTITY_URL" "$RELEASE_IDENTITY_TOKEN" | curl --config - --fail --silent --show-error)"
 jq -e --arg sha "$GIT_COMMIT" --arg digest "${APPROVED_ARTIFACT_DIGEST:-}" \
   'type == "object" and (keys | sort) == ["artifactDigest","commitSha"] and .commitSha == $sha and ($digest != "" and .artifactDigest == $digest) and
@@ -48,20 +44,13 @@ jq -e --arg sha "$GIT_COMMIT" --arg digest "${APPROVED_ARTIFACT_DIGEST:-}" \
 curl --fail --silent --show-error "$APP_BASE_URL/api/health" >/dev/null
 curl --fail --silent --show-error "$AUTH_SMOKE_URL" >/dev/null
 curl --fail --silent --show-error "$JOB_SMOKE_URL" >/dev/null
-case "$WSS_SMOKE_URL" in ws://*|wss://*) ;; *) echo 'WSS_SMOKE_URL must use ws:// or wss://'; exit 1 ;; esac
 command -v jq >/dev/null 2>&1 || { echo 'jq is required for WSS ticket validation'; exit 1; }
-command -v websocat >/dev/null 2>&1 || { echo 'websocat is required for WSS smoke'; exit 1; }
 ticket_response="$(curl --fail --silent --show-error --request POST \
-  --cookie "cka_session=${WSS_SESSION_COOKIE}" \
-  --header "Origin: ${WSS_ORIGIN}" --header "Referer: ${WSS_REFERER}" \
-  --header 'Accept: application/json' "$WSS_TICKET_URL")"
+  --config <(printf 'url = %s\nheader = Cookie: cka_session=%s\nheader = Origin: %s\nheader = Referer: %s\nheader = Accept: application/json\nrequest = POST\n' "$WSS_TICKET_URL" "$WSS_SESSION_COOKIE" "$WSS_ORIGIN" "$WSS_REFERER"))"
 [[ "$(jq -er 'type == "object" and (keys | sort) == ["ticket"] and (.ticket | type == "string" and length > 0)' <<<"$ticket_response")" == true ]] || { echo 'ticket endpoint contract is exactly JSON {ticket}'; exit 1; }
 ticket="$(jq -er '.ticket' <<<"$ticket_response")"
 [[ "$ticket" != *$'\n'* && "$ticket" != *$'\r'* ]] || { echo 'WSS ticket contains an invalid newline'; exit 1; }
-first_frame="$(jq -cn --arg ticket "$ticket" '{type:"ticket",ticket:$ticket}')"
-printf '%s\n' "$first_frame" | timeout 10 websocat -t \
-  --header="Origin: ${WSS_ORIGIN}" --header="Referer: ${WSS_REFERER}" \
-  --header="Cookie: cka_session=${WSS_SESSION_COOKIE}" \
-  "$WSS_SMOKE_URL" >/dev/null
+export WSS_FRAME="$(jq -cn --arg ticket "$ticket" '{type:"ticket",ticket:$ticket}')"
+node ci/wss-smoke.mjs
 echo 'Authenticated WSS smoke passed with a single-use terminal ticket.'
 echo 'Post-deploy health, auth, and job gates passed.'
