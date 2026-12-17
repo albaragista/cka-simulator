@@ -698,6 +698,195 @@ async function runTests() {
     }
   }
 
+  // 12. waitForChecks: Fine-Grained PAT fallback when check-runs returns HTTP 403
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      fs.writeFileSync(
+        path.join(stateDir, 'resolved-target.json'),
+        JSON.stringify({
+          mode: 'pr',
+          repo: 'albaragista/cka-simulator',
+          prNumber: 29,
+          prUrl: 'https://github.com/albaragista/cka-simulator/pull/29',
+          headBranch: 'ci/dynamic-jenkins-github-merge-flow',
+          baseBranch: 'development',
+          headSha: SHA_A,
+        })
+      );
+
+      // 12a. check-runs HTTP 403 -> falls back to /actions/runs + /actions/runs/<id>/jobs, filters head_sha strictly, and passes when all 4 Actions jobs + 2 Vercel statuses succeed
+      const fallbackPassRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/29': mockResponse(200, {
+          number: 29,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(403, {
+          message: 'Resource not accessible by personal access token',
+        }),
+        [`GET /repos/albaragista/cka-simulator/actions/runs?head_sha=${SHA_A}&per_page=100`]: mockResponse(200, {
+          workflow_runs: [
+            { id: 101, head_sha: SHA_A },
+            { id: 102, head_sha: SHA_A },
+            { id: 999, head_sha: SHA_B }, // wrong SHA — must be ignored
+            { id: 0, head_sha: SHA_A }, // invalid id — must be ignored
+            { id: -3, head_sha: SHA_A }, // invalid id — must be ignored
+            { id: 'bad', head_sha: SHA_A }, // invalid id — must be ignored
+            { id: true, head_sha: SHA_A }, // boolean id — must be ignored
+          ],
+        }),
+        'GET /repos/albaragista/cka-simulator/actions/runs/101/jobs?filter=latest&per_page=100': mockResponse(200, {
+          jobs: [
+            { id: 1001, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/run/1001' },
+            { id: 1002, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/1002' },
+          ],
+        }),
+        'GET /repos/albaragista/cka-simulator/actions/runs/102/jobs?filter=latest&per_page=100': mockResponse(200, {
+          jobs: [
+            { id: 2001, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/2001' },
+            { id: 2003, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/2003' },
+            { id: 2004, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/2004' },
+          ],
+        }),
+        'GET /repos/albaragista/cka-simulator/actions/runs/999/jobs?filter=latest&per_page=100': () => {
+          throw new Error('Must NOT fetch jobs for workflow run with mismatched head_sha');
+        },
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, {
+          statuses: [
+            { context: 'Vercel', state: 'success', target_url: 'https://vercel.com/team/cka/inspect', description: 'Deployment ready' },
+            { context: 'Vercel CI', state: 'success', target_url: 'https://vercel.com/team/cka/ci', description: 'Passed' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/deployments?sha=${SHA_A}&per_page=20`]: mockResponse(200, []),
+        'GET /repos/albaragista/cka-simulator/issues/29/comments?per_page=50': mockResponse(200, []),
+      });
+
+      const passReport = await waitForChecks(
+        { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+        { fetchImpl: fallbackPassRouter.fetchImpl, sleep: async () => {} }
+      );
+      assert.equal(passReport.overallStatus, 'passed');
+      assert.equal(passReport.checks.length, 6);
+      assert.equal(
+        fallbackPassRouter.calls.some((c) => c.pathname === `/repos/albaragista/cka-simulator/actions/runs` && c.search === `?head_sha=${SHA_A}&per_page=100`),
+        true,
+        'Expected fallback to query /actions/runs with head_sha and per_page=100'
+      );
+      assert.equal(
+        fallbackPassRouter.calls.some((c) => c.pathname === '/repos/albaragista/cka-simulator/actions/runs/999/jobs'),
+        false,
+        'Expected mismatched head_sha workflow run to be filtered out'
+      );
+
+      // 12b. check-runs HTTP 403 -> fallback fails closed when any Actions job fails
+      const fallbackFailJobRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/29': mockResponse(200, {
+          number: 29,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(403, {
+          message: 'Resource not accessible by personal access token',
+        }),
+        [`GET /repos/albaragista/cka-simulator/actions/runs?head_sha=${SHA_A}&per_page=100`]: mockResponse(200, {
+          workflow_runs: [{ id: 301, head_sha: SHA_A }],
+        }),
+        'GET /repos/albaragista/cka-simulator/actions/runs/301/jobs?filter=latest&per_page=100': mockResponse(200, {
+          jobs: [
+            { id: 3001, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/3001' },
+            { id: 3002, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/run/3002' },
+            { id: 3003, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/3003' },
+            { id: 3004, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/3004' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, {
+          statuses: [
+            { context: 'Vercel', state: 'success', target_url: 'https://vercel.com/team/cka/inspect', description: 'Deployment ready' },
+            { context: 'Vercel CI', state: 'success', target_url: 'https://vercel.com/team/cka/ci', description: 'Passed' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/deployments?sha=${SHA_A}&per_page=20`]: mockResponse(200, []),
+        'GET /repos/albaragista/cka-simulator/issues/29/comments?per_page=50': mockResponse(200, []),
+      });
+      await assert.rejects(
+        () => waitForChecks(
+          { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+          { fetchImpl: fallbackFailJobRouter.fetchImpl, sleep: async () => {} }
+        ),
+        /Required GitHub checks failed.*Docker Build & Health Validation \(failure\)/
+      );
+
+      // 12c. check-runs HTTP 403 AND /actions/runs HTTP 403 -> fails closed with clear error and redacted token
+      const double403Router = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/29': mockResponse(200, {
+          number: 29,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(403, {
+          message: `Forbidden for ${FAKE_TOKEN}`,
+        }),
+        [`GET /repos/albaragista/cka-simulator/actions/runs?head_sha=${SHA_A}&per_page=100`]: mockResponse(403, {
+          message: `Resource not accessible by personal access token (${FAKE_TOKEN})`,
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, { statuses: [] }),
+      });
+      await assert.rejects(
+        () => waitForChecks(
+          { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+          { fetchImpl: double403Router.fetchImpl, sleep: async () => {} }
+        ),
+        (err) => {
+          assert.match(err.message, /Fetching Actions workflow runs for .* \(after check-runs HTTP 403\) failed with HTTP 403/);
+          assert.equal(err.message.includes(FAKE_TOKEN), false, 'Error message must never leak GITHUB_TOKEN');
+          assert.equal(err.message.includes('[REDACTED]'), true, 'Error message must redact echoed token');
+          return true;
+        }
+      );
+
+      // 12d. check-runs HTTP 401 and HTTP 500 -> fail closed immediately without calling /actions/runs
+      for (const statusCode of [401, 500]) {
+        const errRouter = createRouter({
+          'GET /repos/albaragista/cka-simulator/pulls/29': mockResponse(200, {
+            number: 29,
+            state: 'open',
+            mergeable: true,
+            head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A },
+            base: { ref: 'development' },
+          }),
+          [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(statusCode, {
+            message: statusCode === 401 ? 'Bad credentials' : 'Internal Server Error',
+          }),
+          [`GET /repos/albaragista/cka-simulator/actions/runs?head_sha=${SHA_A}&per_page=100`]: () => {
+            throw new Error(`Must NOT fall back to /actions/runs on HTTP ${statusCode}`);
+          },
+          [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, { statuses: [] }),
+        });
+        await assert.rejects(
+          () => waitForChecks(
+            { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+            { fetchImpl: errRouter.fetchImpl, sleep: async () => {} }
+          ),
+          new RegExp(`Fetching check-runs for ${SHA_A} failed with HTTP ${statusCode}`)
+        );
+        assert.equal(
+          errRouter.calls.some((c) => c.pathname.endsWith('/actions/runs')),
+          false,
+          `Must NOT call /actions/runs when check-runs returns HTTP ${statusCode}`
+        );
+      }
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
   console.log('Jenkins-GitHub dynamic flow unit tests passed.');
 }
 

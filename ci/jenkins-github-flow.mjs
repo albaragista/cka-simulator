@@ -243,6 +243,9 @@ export async function githubRequest({
       json = null;
     }
   }
+  if (!response.ok && json && typeof json === 'object' && typeof json.message === 'string') {
+    json = { ...json, message: redactSecrets(json.message, [token]) };
+  }
   return { status: response.status, ok: response.ok, json, text: redactSecrets(text, [token]) };
 }
 
@@ -717,6 +720,74 @@ function writeChecksArtifacts(stateDir, report) {
   });
 }
 
+export async function fetchCheckRunsWithActionsFallback({
+  apiBase,
+  repo,
+  headSha,
+  token,
+  fetchImpl = fetch,
+}) {
+  const checkRunsRes = await githubRequest({
+    apiBase,
+    endpoint: `/repos/${repo}/commits/${headSha}/check-runs?per_page=100`,
+    token,
+    fetchImpl,
+  });
+
+  if (checkRunsRes.ok) {
+    return Array.isArray(checkRunsRes.json?.check_runs) ? checkRunsRes.json.check_runs : [];
+  }
+
+  if (checkRunsRes.status !== 403) {
+    requireOk(checkRunsRes, `Fetching check-runs for ${headSha}`);
+  }
+
+  const runsRes = await githubRequest({
+    apiBase,
+    endpoint: `/repos/${repo}/actions/runs?head_sha=${headSha}&per_page=100`,
+    token,
+    fetchImpl,
+  });
+  const runsJson = requireOk(
+    runsRes,
+    `Fetching Actions workflow runs for ${headSha} (after check-runs HTTP 403)`
+  );
+
+  const workflowRuns = Array.isArray(runsJson?.workflow_runs) ? runsJson.workflow_runs : [];
+  const matchingRuns = workflowRuns.filter(
+    (run) =>
+      run?.head_sha === headSha &&
+      typeof run?.id !== 'boolean' &&
+      Number.isInteger(Number(run?.id)) &&
+      Number(run.id) > 0
+  );
+
+  const jobLists = await Promise.all(
+    matchingRuns.map(async (run) => {
+      const runId = String(run.id);
+      const jobsRes = await githubRequest({
+        apiBase,
+        endpoint: `/repos/${repo}/actions/runs/${encodeURIComponent(runId)}/jobs?filter=latest&per_page=100`,
+        token,
+        fetchImpl,
+      });
+      const jobsJson = requireOk(jobsRes, `Fetching Actions jobs for workflow run ${runId} (${headSha})`);
+      const jobs = Array.isArray(jobsJson?.jobs) ? jobsJson.jobs : [];
+      return jobs
+        .filter((job) => job && typeof job === 'object')
+        .map((job) => ({
+          id: job.id,
+          name: job.name,
+          status: job.status,
+          conclusion: job.conclusion,
+          html_url: job.html_url,
+        }));
+    })
+  );
+
+  return jobLists.flat();
+}
+
 export async function waitForChecks(env = process.env, { fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => Date.now() } = {}) {
   const stateDir = getStateDir(env);
   const target = readJsonFile(path.join(stateDir, 'resolved-target.json'), 'resolved target');
@@ -771,10 +842,11 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
       prMergeable = pr.mergeable;
     }
 
-    const [checkRunsRes, statusRes] = await Promise.all([
-      githubRequest({
+    const [checkRuns, statusRes] = await Promise.all([
+      fetchCheckRunsWithActionsFallback({
         apiBase,
-        endpoint: `/repos/${repo}/commits/${headSha}/check-runs?per_page=100`,
+        repo,
+        headSha,
         token,
         fetchImpl,
       }),
@@ -786,12 +858,11 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
       }),
     ]);
 
-    const checkRunsJson = requireOk(checkRunsRes, `Fetching check-runs for ${headSha}`);
     const statusJson = requireOk(statusRes, `Fetching commit status for ${headSha}`);
 
     const evaluation = evaluateCommitChecks({
       mode: target.mode,
-      checkRuns: checkRunsJson?.check_runs || [],
+      checkRuns,
       statuses: statusJson?.statuses || [],
     });
 
