@@ -9,6 +9,7 @@ export const DEFAULT_GITHUB_REPO = 'albaragista/cka-simulator';
 export const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
 export const DEFAULT_POLL_SECONDS = 15;
 export const DEFAULT_TIMEOUT_SECONDS = 900;
+export const ALLOWED_BASE_BRANCHES = new Set(['development', 'main']);
 
 export const PR_REQUIRED_CHECK_RUNS = Object.freeze([
   'Typecheck, Test & Build',
@@ -114,6 +115,15 @@ export function validateSha(raw, label = 'HEAD_SHA') {
     throw new Error(`Invalid ${label}: expected a 40-character lowercase hexadecimal SHA.`);
   }
   return value;
+}
+
+export function validateAllowedBaseBranch(raw, label = 'base.ref') {
+  const baseRef = validateBranchName(raw);
+  if (!ALLOWED_BASE_BRANCHES.has(baseRef)) {
+    const allowed = [...ALLOWED_BASE_BRANCHES].join(', ');
+    throw new Error(`Unsupported ${label} '${baseRef}': allowed PR base branches are [${allowed}].`);
+  }
+  return baseRef;
 }
 
 export function validateApiBase(raw) {
@@ -276,7 +286,7 @@ export async function resolveTarget(env = process.env, { fetchImpl = fetch } = {
       throw new Error(`PR #${prNumber} is not open (state='${pr.state}'). Refusing to proceed.`);
     }
     const headRef = validateBranchName(pr.head?.ref);
-    const baseRef = validateBranchName(pr.base?.ref);
+    const baseRef = validateAllowedBaseBranch(pr.base?.ref, `PR #${prNumber} base.ref`);
     const headSha = validateSha(pr.head?.sha, `PR #${prNumber} head.sha`);
 
     if (branchName && branchName !== headRef) {
@@ -315,7 +325,7 @@ export async function resolveTarget(env = process.env, { fetchImpl = fetch } = {
     if (matches.length === 1) {
       const pr = matches[0];
       const headRef = validateBranchName(pr.head?.ref);
-      const baseRef = validateBranchName(pr.base?.ref);
+      const baseRef = validateAllowedBaseBranch(pr.base?.ref, `PR #${pr.number} base.ref`);
       const headSha = validateSha(pr.head?.sha, `PR #${pr.number} head.sha`);
       resolved = {
         mode: 'pr',
@@ -652,8 +662,7 @@ async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetch
       if (commentsRes.ok && Array.isArray(commentsRes.json)) {
         const reversed = [...commentsRes.json].reverse();
         for (const comment of reversed) {
-          const login = String(comment?.user?.login || '').toLowerCase();
-          if (login.includes('vercel') || String(comment?.body || '').includes('vercel.app')) {
+          if (comment?.user?.login === 'vercel[bot]') {
             const candidate = extractVercelAppUrl(comment?.body);
             if (candidate) {
               previewUrl = candidate;
@@ -726,6 +735,9 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
     : timeoutSeconds * 1000;
 
   const deadline = now() + timeoutMs;
+  const expectedBaseBranch = target.mode === 'pr'
+    ? validateAllowedBaseBranch(target.baseBranch, 'resolved target baseBranch')
+    : '';
 
   while (true) {
     let prMergeable = true;
@@ -746,6 +758,13 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
           'Re-run Jenkins after the new commit completes checks.'
         );
       }
+      const currentBaseRef = validateAllowedBaseBranch(pr.base?.ref, `PR #${target.prNumber} base.ref`);
+      if (currentBaseRef !== expectedBaseBranch) {
+        throw new Error(
+          `Base branch drift detected on PR #${target.prNumber}: pinned '${expectedBaseBranch}' but GitHub base is now '${currentBaseRef}'. ` +
+          'Re-run Jenkins against the updated PR target.'
+        );
+      }
       if (pr.mergeable === false) {
         throw new Error(`PR #${target.prNumber} is not mergeable (mergeable=false). Resolve merge conflicts first.`);
       }
@@ -761,7 +780,7 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
       }),
       githubRequest({
         apiBase,
-        endpoint: `/repos/${repo}/commits/${headSha}/status`,
+        endpoint: `/repos/${repo}/commits/${headSha}/status?per_page=100`,
         token,
         fetchImpl,
       }),
@@ -796,7 +815,7 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
       throw new Error(`Required GitHub checks failed on ${headSha}: ${failedNames}\n${summary}`);
     }
 
-    if (evaluation.overallStatus === 'passed' && (target.mode !== 'pr' || prMergeable !== null || now() >= deadline)) {
+    if (evaluation.overallStatus === 'passed' && (target.mode !== 'pr' || prMergeable !== null)) {
       const urls = await discoverPreviewUrls({ apiBase, repo, target, checks: evaluation.checks, token, fetchImpl });
       const summary = formatChecksReport({
         target,
@@ -871,7 +890,13 @@ export async function mergePullRequest(env = process.env, { fetchImpl = fetch } 
     throw new Error(`PR #${target.prNumber} is not mergeable (mergeable=false). Refusing merge.`);
   }
 
-  const baseRef = validateBranchName(pr.base?.ref);
+  const expectedBaseBranch = validateAllowedBaseBranch(target.baseBranch, 'resolved target baseBranch');
+  const baseRef = validateAllowedBaseBranch(pr.base?.ref, `PR #${target.prNumber} base.ref`);
+  if (baseRef !== expectedBaseBranch) {
+    throw new Error(
+      `Base branch drift detected before merge on PR #${target.prNumber}: expected '${expectedBaseBranch}', got '${baseRef}'. Refusing merge.`
+    );
+  }
   const headRef = validateBranchName(pr.head?.ref);
   const mergeMethod = baseRef === 'main' ? 'merge' : 'squash';
 
@@ -990,7 +1015,7 @@ export async function reportCancelled(env = process.env, { fetchImpl = fetch } =
         console.warn(`Warning: failed to post PR cancellation comment (HTTP ${commentRes.status}).`);
       }
     } catch (error) {
-      console.warn(`Warning: failed to post PR cancellation comment: ${redactSecrets(error?.message || error, [token])}`);
+      console.warn(`Warning: failed to post PR cancellation comment: ${redactSecrets(error?.message || error, [token, webhookUrl])}`);
     }
   }
 
@@ -1022,7 +1047,7 @@ export async function reportCancelled(env = process.env, { fetchImpl = fetch } =
         console.warn(`Warning: ORCA_WEBHOOK_URL returned HTTP ${whRes.status}.`);
       }
     } catch (error) {
-      console.warn(`Warning: failed to notify ORCA_WEBHOOK_URL: ${redactSecrets(error?.message || error, [token])}`);
+      console.warn(`Warning: failed to notify ORCA_WEBHOOK_URL: ${redactSecrets(error?.message || error, [token, webhookUrl])}`);
     }
   }
 
@@ -1092,7 +1117,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 const isDirectExecution = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isDirectExecution) {
   main().catch((error) => {
-    const safeMessage = redactSecrets(error?.message || String(error), [process.env.GITHUB_TOKEN]);
+    const safeMessage = redactSecrets(error?.message || String(error), [process.env.GITHUB_TOKEN, process.env.ORCA_WEBHOOK_URL]);
     console.error(safeMessage);
     process.exit(1);
   });

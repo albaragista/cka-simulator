@@ -148,7 +148,7 @@ pipeline {
               cancelReason = response['CANCEL_REASON'] ?: ''
               decidedBy = response['APPROVED_BY'] ?: ''
             } else {
-              decision = 'Approve & Merge'
+              decision = 'Cancel Merge'
             }
           } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException ignored) {
             abortedByException = true
@@ -164,15 +164,25 @@ pipeline {
           } else {
             env.MERGE_APPROVED = 'false'
             def githubCredId = env.GITHUB_CREDENTIAL_ID ?: 'github-pat-cka'
+            def webhookCredId = env.ORCA_WEBHOOK_CREDENTIAL_ID ?: 'orca-webhook-url'
             withEnv([
               "CANCEL_REASON=${cancelReason}",
               "CANCELLED_BY=${decidedBy}"
             ]) {
               withCredentials([string(credentialsId: githubCredId, variable: 'GITHUB_TOKEN')]) {
-                sh '''
-                  set -eu
-                  node ./ci/jenkins-github-flow.mjs report-cancelled
-                '''
+                try {
+                  withCredentials([string(credentialsId: webhookCredId, variable: 'ORCA_WEBHOOK_URL')]) {
+                    sh '''
+                      set -eu
+                      node ./ci/jenkins-github-flow.mjs report-cancelled
+                    '''
+                  }
+                } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException ignored) {
+                  sh '''
+                    set -eu
+                    node ./ci/jenkins-github-flow.mjs report-cancelled
+                  '''
+                }
               }
             }
             currentBuild.result = 'ABORTED'
