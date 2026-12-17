@@ -17,6 +17,7 @@ import { randomUUID } from 'node:crypto';
 
 import { REPO_ROOT } from './content.ts';
 import type { GradeReport } from './grader/types.ts';
+import { isAllowedLearnerStateKey, mergeLearnerStateRow } from './sync/snapshot.ts';
 
 const CURRENT_VERSION = 3;
 
@@ -169,6 +170,12 @@ export interface UpsertAuthAccountInput {
 export interface ApplySyncedDataInput {
   mode: 'replace' | 'merge';
   accountId?: string;
+  /**
+   * When true (ONLY permitted on single-user local SQLite with zero other
+   * `auth_accounts` rows), reconciles colliding ownerless (`account_id IS NULL`)
+   * rows instead of failing with a primary-key constraint collision.
+   */
+  adoptUnownedLocal?: boolean;
   sessions: Array<Omit<SessionRow, 'clusterName'>>;
   attempts: AttemptRow[];
   questionResults: QuestionResultRow[];
@@ -372,6 +379,14 @@ export interface Store {
     accountId: string,
     patch: Partial<Omit<SyncStateRow, 'accountId'>> & { updatedAt?: string },
   ): SyncStateRow;
+
+  /**
+   * Atomically adopt pre-login ownerless (`account_id IS NULL` / unprefixed
+   * allowlisted `learner_state`) rows on a single-user local SQLite store.
+   * Refuses to modify anything if another `auth_accounts` row exists.
+   * Optional so Neon/cloud Store adapters intentionally omit it.
+   */
+  adoptUnownedLocalData?(accountId: string): boolean;
 
   /**
    * Apply restored or merged progress data to local SQLite inside a single
@@ -1004,16 +1019,146 @@ function makeStore(db: DatabaseSync, path: string): Store {
       return rowToSyncState(row);
     },
 
+    adoptUnownedLocalData(accountId) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        // Single-account SQLite guard: never auto-claim ownerless rows when >= 2 accounts exist.
+        const other = db
+          .prepare('SELECT COUNT(*) AS n FROM auth_accounts WHERE id != ?')
+          .get(accountId) as { n: number };
+        if (other.n > 0) {
+          db.exec('ROLLBACK');
+          return false;
+        }
+
+        let changed = false;
+
+        // 1. Claim pre-login ownerless sessions.
+        const sessRes = db
+          .prepare('UPDATE sessions SET account_id = ? WHERE account_id IS NULL')
+          .run(accountId);
+        if (Number(sessRes.changes ?? 0) > 0) changed = true;
+
+        // 2. Claim pre-login ownerless attempts by stamping accountId into JSON detail.
+        const unownedAttempts = db
+          .prepare(`SELECT id, detail FROM attempts WHERE json_extract(detail, '$.accountId') IS NULL`)
+          .all() as { id: string; detail: string }[];
+        if (unownedAttempts.length > 0) {
+          const updateAttemptDetail = db.prepare('UPDATE attempts SET detail = ? WHERE id = ?');
+          for (const row of unownedAttempts) {
+            let parsed: unknown = {};
+            try {
+              parsed = JSON.parse(row.detail);
+            } catch {
+              parsed = {};
+            }
+            const nextDetail =
+              parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+                ? { ...(parsed as Record<string, unknown>), accountId }
+                : { value: parsed, accountId };
+            updateAttemptDetail.run(JSON.stringify(nextDetail), row.id);
+          }
+          changed = true;
+        }
+
+        // 3. Detach any dangling local attempts.session_id whose referenced session no longer exists.
+        const detachRes = db
+          .prepare(
+            `UPDATE attempts SET session_id = NULL
+             WHERE session_id IS NOT NULL AND session_id NOT IN (SELECT id FROM sessions)`,
+          )
+          .run();
+        if (Number(detachRes.changes ?? 0) > 0) changed = true;
+
+        // 4. Migrate unprefixed allowlisted learner_state rows (study:*, lab:*, session:title:*).
+        const allState = db
+          .prepare('SELECT key, value, updated_at FROM learner_state ORDER BY key')
+          .all() as { key: string; value: string; updated_at: string }[];
+        const stateByKey = new Map(allState.map((r) => [r.key, r]));
+        const deleteState = db.prepare('DELETE FROM learner_state WHERE key = ?');
+
+        for (const row of allState) {
+          if (!isAllowedLearnerStateKey(row.key)) continue;
+          const scopedKey = `account:${accountId}:${row.key}`;
+          const existing = stateByKey.get(scopedKey);
+          if (!existing) {
+            q.setLearnerState.run(scopedKey, row.value, row.updated_at);
+          } else {
+            const merged = mergeLearnerStateRow(
+              { key: row.key, value: existing.value, updatedAt: existing.updated_at },
+              { key: row.key, value: row.value, updatedAt: row.updated_at },
+            );
+            q.setLearnerState.run(scopedKey, merged.value, merged.updatedAt);
+          }
+          deleteState.run(row.key);
+          changed = true;
+        }
+
+        db.exec('COMMIT');
+        return changed;
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // Ignore rollback failure if transaction was already aborted.
+        }
+        throw err;
+      }
+    },
+
     applySyncedData(input) {
       db.exec('BEGIN IMMEDIATE');
       try {
+        // Reconciling colliding ownerless (account_id IS NULL) rows requires explicit caller
+        // opt-in AND zero other auth_accounts rows in SQLite.
+        let canAdoptUnowned = false;
+        if (input.accountId && input.adoptUnownedLocal === true) {
+          const other = db
+            .prepare('SELECT COUNT(*) AS n FROM auth_accounts WHERE id != ?')
+            .get(input.accountId) as { n: number };
+          canAdoptUnowned = other.n === 0;
+        }
+
+        // Cross-account security check (ALWAYS fail closed when input.accountId is provided):
+        // reject any incoming session or attempt ID owned by another account.
+        if (input.accountId) {
+          const getSessionOwner = db.prepare('SELECT account_id FROM sessions WHERE id = ?');
+          for (const s of input.sessions) {
+            const existing = getSessionOwner.get(s.id) as { account_id: string | null } | undefined;
+            if (existing && existing.account_id !== null && existing.account_id !== input.accountId) {
+              throw new Error('FOREIGN_ACCOUNT_CONFLICT: session owned by another account');
+            }
+          }
+          const getAttemptOwner = db.prepare(
+            `SELECT json_extract(detail, '$.accountId') AS account_id FROM attempts WHERE id = ?`,
+          );
+          for (const a of input.attempts) {
+            const existing = getAttemptOwner.get(a.id) as { account_id: string | null } | undefined;
+            if (existing && existing.account_id !== null && existing.account_id !== input.accountId) {
+              throw new Error('FOREIGN_ACCOUNT_CONFLICT: attempt owned by another account');
+            }
+          }
+        }
+
         // In merge mode, preserve local machine-specific cluster_name for matching local session IDs
         // (never exported to Drive). In replace mode, all restored sessions get NULL cluster_name.
         const localClusterNames = new Map<string, string>();
         if (input.mode === 'merge') {
-          const rows = db
-            .prepare('SELECT id, cluster_name FROM sessions WHERE cluster_name IS NOT NULL')
-            .all() as { id: string; cluster_name: string }[];
+          const rows = input.accountId
+            ? (canAdoptUnowned
+                ? (db
+                    .prepare(
+                      'SELECT id, cluster_name FROM sessions WHERE cluster_name IS NOT NULL AND (account_id = ? OR account_id IS NULL)',
+                    )
+                    .all(input.accountId) as { id: string; cluster_name: string }[])
+                : (db
+                    .prepare(
+                      'SELECT id, cluster_name FROM sessions WHERE cluster_name IS NOT NULL AND account_id = ?',
+                    )
+                    .all(input.accountId) as { id: string; cluster_name: string }[]))
+            : (db
+                .prepare('SELECT id, cluster_name FROM sessions WHERE cluster_name IS NOT NULL')
+                .all() as { id: string; cluster_name: string }[]);
           for (const r of rows) {
             localClusterNames.set(r.id, r.cluster_name);
           }
@@ -1021,11 +1166,60 @@ function makeStore(db: DatabaseSync, path: string): Store {
 
         // Clear synced tables in FK-safe order. Auth/sync tables are never touched.
         if (input.accountId) {
-          db.prepare(`DELETE FROM question_results WHERE attempt_id IN
-            (SELECT id FROM attempts WHERE json_extract(detail, '$.accountId') = ?)`).run(input.accountId);
+          db.prepare(
+            `DELETE FROM question_results WHERE attempt_id IN
+             (SELECT id FROM attempts WHERE json_extract(detail, '$.accountId') = ?)`,
+          ).run(input.accountId);
           db.prepare(`DELETE FROM attempts WHERE json_extract(detail, '$.accountId') = ?`).run(input.accountId);
-          db.prepare('DELETE FROM sessions WHERE account_id = ?').run(input.accountId);
-          db.prepare(`DELETE FROM learner_state WHERE key LIKE ?`).run(`account:${input.accountId}:%`);
+
+          if (canAdoptUnowned) {
+            if (input.mode === 'replace') {
+              db.prepare(
+                `DELETE FROM question_results WHERE attempt_id IN
+                 (SELECT id FROM attempts WHERE json_extract(detail, '$.accountId') IS NULL)`,
+              ).run();
+              db.prepare(`DELETE FROM attempts WHERE json_extract(detail, '$.accountId') IS NULL`).run();
+              db.prepare('DELETE FROM sessions WHERE account_id = ? OR account_id IS NULL').run(input.accountId);
+              db.prepare(
+                `DELETE FROM learner_state
+                 WHERE key LIKE ? OR key LIKE 'study:%' OR key LIKE 'lab:%' OR key LIKE 'session:title:%'`,
+              ).run(`account:${input.accountId}:%`);
+            } else {
+              const delUnownedQr = db.prepare(
+                `DELETE FROM question_results
+                 WHERE attempt_id = ?
+                   AND attempt_id IN (SELECT id FROM attempts WHERE json_extract(detail, '$.accountId') IS NULL)`,
+              );
+              const delUnownedAttempt = db.prepare(
+                `DELETE FROM attempts WHERE id = ? AND json_extract(detail, '$.accountId') IS NULL`,
+              );
+              for (const a of input.attempts) {
+                delUnownedQr.run(a.id);
+                delUnownedAttempt.run(a.id);
+              }
+              db.prepare(
+                `UPDATE attempts SET session_id = NULL
+                 WHERE json_extract(detail, '$.accountId') IS NULL
+                   AND session_id IN (SELECT id FROM sessions WHERE account_id = ?)`,
+              ).run(input.accountId);
+              const detachUnownedBySession = db.prepare(
+                `UPDATE attempts SET session_id = NULL
+                 WHERE session_id = ? AND json_extract(detail, '$.accountId') IS NULL`,
+              );
+              const delUnownedSession = db.prepare(
+                'DELETE FROM sessions WHERE id = ? AND account_id IS NULL',
+              );
+              for (const s of input.sessions) {
+                detachUnownedBySession.run(s.id);
+                delUnownedSession.run(s.id);
+              }
+              db.prepare('DELETE FROM sessions WHERE account_id = ?').run(input.accountId);
+              db.prepare(`DELETE FROM learner_state WHERE key LIKE ?`).run(`account:${input.accountId}:%`);
+            }
+          } else {
+            db.prepare('DELETE FROM sessions WHERE account_id = ?').run(input.accountId);
+            db.prepare(`DELETE FROM learner_state WHERE key LIKE ?`).run(`account:${input.accountId}:%`);
+          }
         } else {
           db.exec('DELETE FROM question_results');
           db.exec('DELETE FROM attempts');
@@ -1050,6 +1244,10 @@ function makeStore(db: DatabaseSync, path: string): Store {
         }
 
         for (const a of input.attempts) {
+          const detailObj =
+            a.detail !== null && typeof a.detail === 'object' && !Array.isArray(a.detail)
+              ? (a.detail as Record<string, unknown>)
+              : { value: a.detail };
           q.insertAttempt.run(
             a.id,
             val(a.sessionId),
@@ -1063,7 +1261,7 @@ function makeStore(db: DatabaseSync, path: string): Store {
             val(a.durationMs),
             val(a.startedAt),
             a.submittedAt,
-            JSON.stringify(input.accountId ? { ...(a.detail as object), accountId: input.accountId } : a.detail),
+            JSON.stringify(input.accountId ? { ...detailObj, accountId: input.accountId } : a.detail),
           );
         }
 

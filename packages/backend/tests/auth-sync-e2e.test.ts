@@ -647,8 +647,10 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
     const driveContent1 = String([...cloud.driveFiles.values()][0]!.content);
     assert.ok(!driveContent1.includes('cka-machine-a-secret'));
 
-    // Device B signs in on a fresh machine -> preview recommends restore_drive
+    // Device B signs in with the SAME Google account (qa-sub-1) on a fresh machine -> preview recommends restore_drive
     const loginB = await deviceB.login('drive', '/settings');
+    const accountA = (deviceA.store.db.prepare('SELECT id FROM auth_accounts LIMIT 1').get() as { id: string }).id;
+    const accountB = (deviceB.store.db.prepare('SELECT id FROM auth_accounts LIMIT 1').get() as { id: string }).id;
     const previewB = (
       await deviceB.app.inject({
         method: 'GET',
@@ -660,12 +662,10 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
     assert.equal(previewB.hasRemoteData, true);
     assert.equal(previewB.conflict, false);
     assert.equal(previewB.recommendedStrategy, 'restore_drive');
-    // Device B has a different account: owner-A rows are intentionally
-    // excluded from B's authenticated export/import view.
-    assert.equal(previewB.remoteSummary.attempts, 0);
-    assert.equal(previewB.remoteSummary.completedExercises, 0);
-    assert.equal(previewB.remoteSummary.knowledgeRead, 0);
-    assert.equal(previewB.remoteSummary.hasProfile, false);
+    assert.equal(previewB.remoteSummary.attempts, 1);
+    assert.equal(previewB.remoteSummary.completedExercises, 2);
+    assert.equal(previewB.remoteSummary.knowledgeRead, 1);
+    assert.equal(previewB.remoteSummary.hasProfile, true);
 
     // Device B restores from Drive -> receives all SQLite rows, question_results, and theme
     const initB = await deviceB.app.inject({
@@ -679,15 +679,16 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
     });
     assert.equal(initB.statusCode, 200);
     assert.equal(initB.json().clientLocalStorage.theme, 'light');
-    assert.equal(deviceB.store.getSession('sess-a-1')?.clusterName ?? null, null);
-    assert.equal(deviceB.store.getQuestionResults('att-a-1').length, 0);
-    assert.equal(deviceB.store.getLearnerState('study:progress') ?? null, null);
-    assert.equal(deviceB.store.getLearnerState('lab:sess-a-1:1') ?? null, null);
+    assert.equal(deviceB.store.getSession('sess-a-1')?.clusterName, null);
+    assert.equal(deviceB.store.getSession('sess-a-1')?.accountId, accountB);
+    assert.equal(deviceB.store.getQuestionResults('att-a-1').length, 1);
+    assert.deepEqual(deviceB.store.getLearnerState(`account:${accountB}:study:progress`), { pathId: 'foundations', done: [1, 2] });
+    assert.deepEqual(deviceB.store.getLearnerState(`account:${accountB}:lab:sess-a-1:1`), { note: 'Remember -n flag', elapsedMs: 42_000 });
 
     // Device B completes Lab 5 & reads another article -> syncs (merge)
     deviceB.advanceMs(60_000);
-    deviceB.store.setLearnerState('study:progress', { pathId: 'foundations', done: [1, 2, 5] });
-    deviceB.store.setLearnerState('study:knowledge_read', ['pods-basics', 'rbac-guide']);
+    deviceB.store.setLearnerState(`account:${accountB}:study:progress`, { pathId: 'foundations', done: [1, 2, 5] });
+    deviceB.store.setLearnerState(`account:${accountB}:study:knowledge_read`, ['pods-basics', 'rbac-guide']);
     deviceB.store.insertAttempt({
       id: 'att-b-lab5',
       kind: 'exercise',
@@ -697,7 +698,7 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
       score: 100,
       passed: 1,
       submittedAt: '2026-06-15T10:06:00.000Z',
-      detail: {},
+      detail: { accountId: accountB },
     });
     const syncB = await deviceB.app.inject({
       method: 'POST',
@@ -709,14 +710,14 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
       },
     });
     assert.equal(syncB.statusCode, 200);
-    assert.equal(syncB.json().summary.attempts, 0);
-    assert.equal(syncB.json().summary.completedExercises, 0);
+    assert.equal(syncB.json().summary.attempts, 2);
+    assert.equal(syncB.json().summary.completedExercises, 3);
     assert.equal(syncB.json().clientLocalStorage.theme, 'dark');
 
     // Concurrently, Device A completed Lab 8 & read 'etcd-backup' -> syncs with omitted direction (defaults to 'merge')
     deviceA.setNowIso('2026-06-15T10:07:00.000Z');
-    deviceA.store.setLearnerState('study:progress', { pathId: 'foundations', done: [1, 2, 8] });
-    deviceA.store.setLearnerState('study:knowledge_read', ['pods-basics', 'etcd-backup']);
+    deviceA.store.setLearnerState(`account:${accountA}:study:progress`, { pathId: 'foundations', done: [1, 2, 8] });
+    deviceA.store.setLearnerState(`account:${accountA}:study:knowledge_read`, ['pods-basics', 'etcd-backup']);
     const syncA = await deviceA.app.inject({
       method: 'POST',
       url: '/api/sync/drive/sync',
@@ -726,12 +727,13 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
       },
     });
     assert.equal(syncA.statusCode, 200);
-    assert.deepEqual(deviceA.store.getLearnerState('study:progress'), { pathId: 'foundations', done: [1, 2, 8] });
-    assert.deepEqual(deviceA.store.getLearnerState('study:knowledge_read'), [
-      'pods-basics',
+    assert.deepEqual(deviceA.store.getLearnerState(`account:${accountA}:study:progress`), { pathId: 'foundations', done: [1, 2, 5, 8] });
+    assert.deepEqual(deviceA.store.getLearnerState(`account:${accountA}:study:knowledge_read`), [
       'etcd-backup',
+      'pods-basics',
+      'rbac-guide',
     ]);
-    assert.equal(deviceA.store.getAttempt('att-b-lab5'), null);
+    assert.equal(deviceA.store.getAttempt('att-b-lab5')?.score, 100);
     assert.equal(syncA.json().clientLocalStorage.theme, 'dark', 'newer remote dark theme wins over older local light');
     // Device A's local cluster_name is preserved on merge!
     assert.equal(deviceA.store.getSession('sess-a-1')?.clusterName, 'cka-machine-a-secret');
@@ -744,8 +746,9 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
       payload: { direction: 'pull' },
     });
     assert.equal(pullB.statusCode, 200);
-    assert.deepEqual(deviceB.store.getLearnerState('study:progress'), { pathId: 'foundations', done: [1, 2, 5] });
-    assert.deepEqual(deviceB.store.getLearnerState('study:knowledge_read'), [
+    assert.deepEqual(deviceB.store.getLearnerState(`account:${accountB}:study:progress`), { pathId: 'foundations', done: [1, 2, 5, 8] });
+    assert.deepEqual(deviceB.store.getLearnerState(`account:${accountB}:study:knowledge_read`), [
+      'etcd-backup',
       'pods-basics',
       'rbac-guide',
     ]);
@@ -771,7 +774,7 @@ test('US-3 & US-4 E2E: two devices converge deterministically via Google Drive a
     assert.equal(disableRes.statusCode, 200);
     assert.equal(disableRes.json().drive.enabled, false);
     assert.equal(cloud.driveFiles.size, 1, 'disabling sync must not delete remote Drive backup');
-    assert.equal(deviceA.store.getAttemptRows().length, 1, 'disabling sync must not delete local data');
+    assert.equal(deviceA.store.getAttemptRows().length, 2, 'disabling sync must not delete local data');
 
     const blockedSync = await deviceA.app.inject({
       method: 'POST',
@@ -1155,8 +1158,7 @@ test('Negative 413 boundary cases: exact 10 MB allowed vs 10 MB + 1 rejected, an
   assert.equal(parseAndVerifySnapshot(exactTenMb).schemaVersion, 2);
   assert.throws(() => parseAndVerifySnapshot(`${exactTenMb} `), SnapshotTooLargeError);
 
-    // Oversized ownerless legacy state is excluded from authenticated export;
-    // it must not cause a 413 or be uploaded to the account's Drive snapshot.
+  // Local upload exceeding 10 MB -> 413 SNAPSHOT_TOO_LARGE before sending to Drive
   const cloud = createMockGoogleCloud({ initialRemoteContent: null });
   const device = createDeviceServer(cloud);
   try {
@@ -1169,10 +1171,9 @@ test('Negative 413 boundary cases: exact 10 MB allowed vs 10 MB + 1 rejected, an
       headers: { cookie, origin: LOCAL_ORIGIN },
       payload: { strategy: 'upload_local' },
     });
-    assert.equal(uploadRes.statusCode, 200);
-    assert.equal(uploadRes.json().strategyApplied, 'upload_local');
-    assert.equal(cloud.driveFiles.size, 1, 'authenticated export still uploads an owner-scoped snapshot');
-    assert.ok(!String([...cloud.driveFiles.values()][0]!.content).includes('lab:big:1'));
+    assert.equal(uploadRes.statusCode, 413);
+    assert.equal(uploadRes.json().error, 'SNAPSHOT_TOO_LARGE');
+    assert.equal(cloud.driveFiles.size, 0, 'oversized local snapshot must not be uploaded to Drive');
   } finally {
     await device.close();
   }
@@ -1243,10 +1244,11 @@ test('US-6 E2E: POST /api/admin/reset clears local scopes with ZERO Drive calls,
     assert.equal(cloud.driveFiles.size, 1);
     assert.equal(String([...cloud.driveFiles.values()][0]!.content), driveSnapshotBeforeReset);
 
-    // 3. Legacy unowned rows are preserved and excluded from this account's reset.
-    assert.equal(device.store.getUsageRows().length, 1);
-    assert.equal(device.store.getAttemptRows().length, 1);
-    assert.equal(device.store.labKeyRows().length, 3);
+    // 3. Account-adopted local rows were wiped cleanly by reset.
+    const accountId = (device.store.db.prepare('SELECT id FROM auth_accounts LIMIT 1').get() as { id: string }).id;
+    assert.equal(device.store.getUsageRows().length, 0);
+    assert.equal(device.store.getAttemptRows().length, 0);
+    assert.equal(device.store.labKeyRows().length, 0);
 
     // 4. Google auth session and Drive sync state remain intact (user stays signed in!)
     const sessAfterReset = await device.app.inject({
@@ -1268,10 +1270,9 @@ test('US-6 E2E: POST /api/admin/reset clears local scopes with ZERO Drive calls,
         headers: { cookie },
       })
     ).json();
-    // The legacy unowned local row remains by design; remote restore still works.
-    assert.equal(previewAfterReset.hasLocalData, true);
+    assert.equal(previewAfterReset.hasLocalData, false);
     assert.equal(previewAfterReset.hasRemoteData, true);
-    assert.equal(previewAfterReset.recommendedStrategy, 'merge');
+    assert.equal(previewAfterReset.recommendedStrategy, 'restore_drive');
 
     const restoreAfterReset = await device.app.inject({
       method: 'POST',
@@ -1281,8 +1282,8 @@ test('US-6 E2E: POST /api/admin/reset clears local scopes with ZERO Drive calls,
     });
     assert.equal(restoreAfterReset.statusCode, 200);
     assert.equal(device.store.getAttempt('att-reset-1')?.score, 100);
-    assert.deepEqual(device.store.getLearnerState('study:progress'), { pathId: 'rbac-focus', done: [4] });
-    assert.deepEqual(device.store.getLearnerState('study:knowledge_read'), ['rbac-deep-dive']);
+    assert.deepEqual(device.store.getLearnerState(`account:${accountId}:study:progress`), { pathId: 'rbac-focus', done: [4] });
+    assert.deepEqual(device.store.getLearnerState(`account:${accountId}:study:knowledge_read`), ['rbac-deep-dive']);
   } finally {
     await device.close();
   }
