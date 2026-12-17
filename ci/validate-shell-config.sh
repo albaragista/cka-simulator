@@ -7,6 +7,8 @@ bash -n ci/setup-telegram-jenkins.sh
 ./ci/test-deploy-policy.sh
 node ./ci/test-local-preview-daemon.mjs
 node ./ci/test-telegram-jenkins-bridge.mjs
+node ./infra/grafana/validate-grafana.mjs
+node ./infra/ec2-ssm/test-ec2-ssm-tmpfs.mjs
 test -f .env.example
 test ! -e .env || { echo 'Refusing to validate a real .env in CI workspace'; exit 1; }
 grep -q '^CKA_TOKEN_ENCRYPTION_KEY=' .env.example

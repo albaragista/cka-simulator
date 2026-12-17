@@ -1,0 +1,17 @@
+[Unit]
+Description=Block Docker and kind containers from accessing EC2 IMDS (DOCKER-USER)
+Documentation=https://github.com/albaragista/cka-simulator
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+Group=root
+ExecStart=/usr/local/sbin/cka-imds-isolation.sh --apply
+ExecReload=/usr/local/sbin/cka-imds-isolation.sh --apply
+
+[Install]
+WantedBy=multi-user.target docker.service

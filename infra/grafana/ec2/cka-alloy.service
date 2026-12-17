@@ -1,8 +1,10 @@
 [Unit]
 Description=Grafana Alloy observability agent for CKA Simulator (t3.small hardened)
 Documentation=https://grafana.com/docs/alloy/latest/
-After=network-online.target systemd-journald.service cka-simulator.service
+Requires=cka-alloy-ssm-secrets.service
+After=network-online.target systemd-journald.service cka-alloy-ssm-secrets.service cka-simulator.service
 Wants=network-online.target
+PartOf=cka-alloy-ssm-secrets.service
 
 [Service]
 Type=simple
@@ -11,7 +13,9 @@ Group=alloy
 # SupplementaryGroups grants non-root alloy read access to systemd journal and
 # Ubuntu /var/log/nginx/*.log (0640 www-data:adm).
 SupplementaryGroups=systemd-journal adm
-EnvironmentFile=/etc/cka-alloy/alloy.env
+# Loaded as root from RAM-backed tmpfs (0400 root:root) rendered by cka-alloy-ssm-secrets.service
+# before systemd drops privileges to User=alloy; zero persistent plaintext secrets on EBS.
+EnvironmentFile=/run/cka-alloy/alloy.env
 ExecStart=/usr/bin/alloy run --server.http.listen-addr=127.0.0.1:12345 --storage.path=/var/lib/cka-alloy /etc/cka-alloy/alloy-production.alloy
 Restart=on-failure
 RestartSec=5s

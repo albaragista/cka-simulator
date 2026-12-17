@@ -14,14 +14,20 @@ GRAFANA_GPG_FINGERPRINT="${GRAFANA_GPG_FINGERPRINT:-B53AE77BADB630A683046005963F
 GRAFANA_GPG_SHA256="${GRAFANA_GPG_SHA256:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SSM_INFRA_DIR="$(cd "$SCRIPT_DIR/../../ec2-ssm" && pwd)"
 CONFIG_SRC="$SCRIPT_DIR/alloy-production.alloy"
 UNIT_SRC="$SCRIPT_DIR/cka-alloy.service"
+SSM_RENDER_SRC="$SSM_INFRA_DIR/render-ssm-env.sh"
+SSM_ALLOY_UNIT_SRC="$SSM_INFRA_DIR/cka-alloy-ssm-secrets.service"
 
 CONFIG_DIR="/etc/cka-alloy"
 CONFIG_DEST="$CONFIG_DIR/alloy-production.alloy"
-ENV_FILE="$CONFIG_DIR/alloy.env"
+LEGACY_EBS_ENV_FILE="$CONFIG_DIR/alloy.env"
+ENV_FILE="/run/cka-alloy/alloy.env"
 DATA_DIR="/var/lib/cka-alloy"
 UNIT_DEST="/etc/systemd/system/cka-alloy.service"
+SSM_RENDER_DEST="/usr/local/sbin/render-ssm-env.sh"
+SSM_ALLOY_UNIT_DEST="/etc/systemd/system/cka-alloy-ssm-secrets.service"
 
 if [[ "${OPEN_FIREWALL_PORTS:-false}" == "true" ]]; then
   echo "Refusing to open any UFW or EC2 Security Group ports; Alloy scrapes loopback 127.0.0.1 only." >&2
@@ -33,8 +39,13 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-if [[ ! -f "$CONFIG_SRC" || ! -f "$UNIT_SRC" ]]; then
-  echo "Required files missing in $SCRIPT_DIR (expected alloy-production.alloy and cka-alloy.service)." >&2
+if [[ ! -f "$CONFIG_SRC" || ! -f "$UNIT_SRC" || ! -f "$SSM_RENDER_SRC" || ! -f "$SSM_ALLOY_UNIT_SRC" ]]; then
+  echo "Required files missing (expected alloy-production.alloy, cka-alloy.service, and infra/ec2-ssm renderer/unit)." >&2
+  exit 1
+fi
+
+if ! grep -q '^EnvironmentFile=/run/cka-alloy/alloy.env$' "$UNIT_SRC"; then
+  echo "Refusing to install unit without tmpfs EnvironmentFile=/run/cka-alloy/alloy.env." >&2
   exit 1
 fi
 
@@ -89,25 +100,17 @@ fi
 # Grant read-only access to systemd journal (systemd-journal) and Ubuntu Nginx logs (adm: 0640 www-data:adm).
 usermod -aG systemd-journal,adm alloy
 
-echo "Provisioning hardened Alloy configuration and state directories..."
+echo "Provisioning hardened Alloy configuration, SSM tmpfs renderer, and state directories..."
 install -d -m 0750 -o root -g alloy "$CONFIG_DIR"
 install -d -m 0750 -o alloy -g alloy "$DATA_DIR"
 install -m 0640 -o root -g alloy "$CONFIG_SRC" "$CONFIG_DEST"
 
-if [[ ! -f "$ENV_FILE" ]]; then
-  cat >"$ENV_FILE" <<'EOF'
-# Populated out-of-band via AWS SSM Parameter Store / Secrets Manager.
-# Permissions MUST remain 0600 (root:root); systemd loads EnvironmentFile before dropping to User=alloy.
-GRAFANA_LOKI_URL=
-GRAFANA_LOKI_USER=
-GRAFANA_PROMETHEUS_URL=
-GRAFANA_PROMETHEUS_USER=
-GRAFANA_API_KEY=
-CKA_METRICS_BEARER_TOKEN=
-EOF
-fi
-chown root:root "$ENV_FILE"
-chmod 0600 "$ENV_FILE"
+# Never write plaintext secrets to /etc/cka-alloy/alloy.env on EBS.
+# Secrets are rendered exclusively to RAM-backed tmpfs (/run/cka-alloy/alloy.env, 0400 root:root)
+# by cka-alloy-ssm-secrets.service before cka-alloy.service starts.
+install -d -m 0755 -o root -g root /usr/local/sbin
+install -m 0750 -o root -g root "$SSM_RENDER_SRC" "$SSM_RENDER_DEST"
+install -m 0644 -o root -g root "$SSM_ALLOY_UNIT_SRC" "$SSM_ALLOY_UNIT_DEST"
 
 # Validate Alloy config syntax before enabling systemd unit
 /usr/bin/alloy fmt --test "$CONFIG_DEST" >/dev/null 2>&1 || /usr/bin/alloy fmt "$CONFIG_DEST" >/dev/null
@@ -119,12 +122,25 @@ fi
 
 install -m 0644 -o root -g root "$UNIT_SRC" "$UNIT_DEST"
 systemctl daemon-reload
-systemctl enable cka-alloy.service
+systemctl enable cka-alloy-ssm-secrets.service cka-alloy.service
 
-if grep -Eq '^GRAFANA_API_KEY=.+' "$ENV_FILE"; then
+if systemctl restart cka-alloy-ssm-secrets.service; then
+  if [[ ! -f "$ENV_FILE" || -L "$ENV_FILE" || "$(stat -c '%a:%u:%g' "$ENV_FILE")" != "400:0:0" ]]; then
+    echo "Refusing to start cka-alloy.service: ${ENV_FILE} failed 0400 root:root tmpfs check." >&2
+    exit 1
+  fi
   systemctl restart cka-alloy.service
   systemctl is-active --quiet cka-alloy.service
-  echo "cka-alloy.service is active (loopback-only 127.0.0.1:12345, MemoryMax=128M, zero firewall ports opened)."
+  if [[ -L "$LEGACY_EBS_ENV_FILE" ]]; then
+    rm -f -- "$LEGACY_EBS_ENV_FILE"
+  elif [[ -f "$LEGACY_EBS_ENV_FILE" ]]; then
+    if command -v shred >/dev/null 2>&1; then
+      shred -u -z -- "$LEGACY_EBS_ENV_FILE"
+    else
+      rm -f -- "$LEGACY_EBS_ENV_FILE"
+    fi
+  fi
+  echo "cka-alloy.service is active on tmpfs secrets (${ENV_FILE} 0400, loopback-only 127.0.0.1:12345, MemoryMax=128M, zero firewall ports opened)."
 else
-  echo "cka-alloy.service enabled. Populate $ENV_FILE (0600) via SSM and run: systemctl restart cka-alloy.service"
+  echo "cka-alloy.service enabled. Seed the 6 Grafana/metrics SecureString keys in SSM /cka-simulator/production/* and run: systemctl restart cka-alloy-ssm-secrets.service cka-alloy.service"
 fi
