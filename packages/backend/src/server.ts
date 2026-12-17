@@ -85,7 +85,9 @@ import {
   LOCKSCREEN_COOKIE_NAME,
   LOCKSCREEN_MAX_PASSPHRASE_BYTES,
   LockscreenBurstLimiter,
+  NeonLockscreenStore,
   SqliteLockscreenStore,
+  UpstashLockscreenStore,
   buildClearUnlockCookie,
   buildUnlockCookie,
   hashClientIp,
@@ -103,6 +105,21 @@ import {
   type LockscreenStore,
   type ScryptDeriveFn,
 } from './lockscreen.ts';
+import {
+  LokiHttpBatchShipper,
+  MetricsRegistry,
+  PROMETHEUS_CONTENT_TYPE,
+  classifyRouteGroup,
+  createLokiShipperFromConfig,
+  evaluateMetricsAccess,
+  isSkippedLogPath,
+  normalizeHttpMethod,
+  resolveLokiShipperConfigSafe,
+  resolveMetricsConfigSafe,
+  type MetricsConfig,
+  type StorageAdapterLabel,
+  type StorageOperationLabel,
+} from './observability.ts';
 
 export interface ServerDeps {
   content: ContentBundle;
@@ -150,6 +167,20 @@ export interface ServerDeps {
   lockscreenScrypt?: ScryptDeriveFn;
   /** Optional structured redacted audit log callback for tests/observability. */
   lockscreenAuditLog?: LockscreenAuditLogger;
+  /** Optional runtime env override for metrics & Loki shipper configuration. */
+  metricsEnv?: NodeJS.ProcessEnv;
+  /** Optional pre-resolved metrics configuration (typically supplied by `createMainServer`). */
+  metricsConfig?: MetricsConfig;
+  /** Optional shared Prometheus metrics registry override for tests. */
+  metricsRegistry?: MetricsRegistry;
+  /** Passive zero-DB check returning whether the lazy Neon pool has been initialized. */
+  isNeonPoolInitialized?: () => boolean;
+  /** Optional pre-configured Loki HTTP batch shipper (`null` disables explicitly). */
+  lokiShipper?: LokiHttpBatchShipper | null;
+  /** Optional `fetch` override for Loki HTTP batch shipper in tests. */
+  lokiFetchFn?: FetchLike;
+  /** Optional Loki push timeout override (ms) for tests (clamped <= 2500ms). */
+  lokiTimeoutMs?: number;
 }
 
 export const TERMINAL_MAX_CONNECTIONS_PER_SESSION = 4;
@@ -447,6 +478,7 @@ async function persistExerciseAttempt(
   report: import('./grader/types.ts').GradeReport,
   now: number,
   accountId?: string,
+  onStorageError?: () => void,
 ): Promise<void> {
   if (!deps.store) return;
   try {
@@ -487,6 +519,7 @@ async function persistExerciseAttempt(
     });
   } catch {
     // Fire-and-forget: a store hiccup must not sink the grading response.
+    onStorageError?.();
   }
 }
 
@@ -656,12 +689,82 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   const lockscreenBurstLimiter = new LockscreenBurstLimiter();
   const lockscreenNowMs = (): number =>
     (deps.lockscreenNow ?? deps.authNow ?? (() => new Date()))().getTime();
+  const metricsRuntimeEnv: NodeJS.ProcessEnv =
+    deps.metricsEnv ?? deps.lockscreenEnv ?? (deps.authEnv as NodeJS.ProcessEnv | undefined) ?? process.env;
+  const metricsModeFlags = {
+    publicMode: publicBind,
+    productionBoundary: Boolean(deps.productionBoundary),
+    previewMockRunner: Boolean(deps.previewMockRunner),
+    neonStoreSync: Boolean(deps.neonStoreSync),
+    boundaryEnvironment: deps.productionBoundary?.environment,
+  };
+  const metricsConfig: MetricsConfig =
+    deps.metricsConfig ?? resolveMetricsConfigSafe(metricsRuntimeEnv, metricsModeFlags);
+  const ownsMetricsRegistry = !deps.metricsRegistry;
+  const metrics: MetricsRegistry =
+    deps.metricsRegistry ??
+    new MetricsRegistry({
+      environment: metricsConfig.environment,
+      getActiveLabSessions: () =>
+        deps.sessions
+          .list()
+          .filter((s) => s.status === 'running' || s.status === 'preparing').length,
+      isNeonPoolInitialized: deps.isNeonPoolInitialized ?? (() => false),
+    });
+  const ownsLokiShipper = deps.lokiShipper === undefined;
+  const lokiShipper: LokiHttpBatchShipper | null =
+    deps.lokiShipper !== undefined
+      ? deps.lokiShipper
+      : createLokiShipperFromConfig(
+          resolveLokiShipperConfigSafe(metricsRuntimeEnv, metricsConfig.environment),
+          {
+            fetchFn: deps.lokiFetchFn,
+            timeoutMs: deps.lokiTimeoutMs,
+          },
+        );
+
+  const emitLokiAudit = (record: Record<string, unknown>): void => {
+    lokiShipper?.enqueue({ env: metricsConfig.environment, ...record });
+  };
+  const recordStorageError = (
+    adapter: StorageAdapterLabel,
+    operation: StorageOperationLabel,
+  ): void => {
+    metrics.recordStorageError(adapter, operation);
+    emitLokiAudit({
+      event: 'storage_error',
+      level: 'error',
+      adapter,
+      operation,
+    });
+  };
+  const lockscreenStorageAdapter = (): StorageAdapterLabel => {
+    if (lockscreenStore instanceof UpstashLockscreenStore) return 'upstash';
+    if (lockscreenStore instanceof NeonLockscreenStore) return 'neon';
+    if (lockscreenStore instanceof SqliteLockscreenStore) return 'sqlite';
+    return deps.neonStoreSync ? 'neon' : 'sqlite';
+  };
+  const provisionWithMetrics = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const startNs = process.hrtime.bigint();
+    try {
+      const result = await fn();
+      const durationSeconds = Math.max(0, Number(process.hrtime.bigint() - startNs) / 1e9);
+      metrics.recordLabProvision('success', durationSeconds);
+      return result;
+    } catch (err) {
+      const durationSeconds = Math.max(0, Number(process.hrtime.bigint() - startNs) / 1e9);
+      metrics.recordLabProvision('error', durationSeconds);
+      throw err;
+    }
+  };
+
   const emitLockscreenAudit = (
     request: import('fastify').FastifyRequest,
     level: 'info' | 'warn' | 'error',
     entry: LockscreenAuditEntry,
   ): void => {
     deps.lockscreenAuditLog?.(entry);
+    emitLokiAudit({ level, ...entry });
     request.log[level](entry, entry.event);
   };
   const isAllowedAccountEmail = (email: string): boolean => {
@@ -672,10 +775,21 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return true;
   };
 
+  const requestStartNs = new WeakMap<object, bigint>();
+  app.addHook('onRequest', (request, _reply, done) => {
+    requestStartNs.set(request, process.hrtime.bigint());
+    done();
+  });
+
   const requestContexts = new WeakMap<object, NeonRequestContext>();
   if (deps.neonStoreSync) {
     const storeSync = deps.neonStoreSync;
     app.addHook('onRequest', (request, _reply, done) => {
+      const pathname = request.url.split('?', 1)[0] ?? request.url;
+      if (isHealthPath(pathname) || pathname === '/api/metrics') {
+        done();
+        return;
+      }
       const ctx = storeSync.createRequestContext();
       requestContexts.set(request, ctx);
       storeSync.runWithContext(ctx, done);
@@ -718,6 +832,29 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
 
     const pathname = request.url.split('?', 1)[0] ?? request.url;
+    // `/api/metrics` MUST be evaluated BEFORE the Lock Screen 423 browser-cookie
+    // gate and BEFORE `neonStoreSync.ensureHydrated()` (0 SQL queries, 0 pool init).
+    if (pathname === '/api/metrics') {
+      reply.header('cache-control', 'no-store');
+      const upperMethod = request.method.toUpperCase();
+      if (upperMethod !== 'GET' && upperMethod !== 'HEAD') {
+        reply.header('allow', 'GET, HEAD');
+        return reply.code(405).send({ error: 'METHOD_NOT_ALLOWED' });
+      }
+      const decision = evaluateMetricsAccess({
+        config: metricsConfig,
+        authorizationHeader: request.headers.authorization,
+        remoteAddress: request.raw.socket?.remoteAddress,
+      });
+      if (!decision.allowed) {
+        if (decision.wwwAuthenticate) {
+          reply.header('www-authenticate', decision.wwwAuthenticate);
+        }
+        return reply.code(decision.statusCode).send({ error: decision.error });
+      }
+      return;
+    }
+
     // Health probes, non-API static/SPA paths, runner HMAC endpoints, and
     // lockscreen endpoints never trigger the 423 lockscreen gate or Neon
     // storeSync hydration so idle instances allow Neon Free to auto-suspend.
@@ -788,7 +925,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
     if (deps.neonStoreSync) {
       const ctx = requestContexts.get(request);
-      await deps.neonStoreSync.ensureHydrated(ctx);
+      try {
+        await deps.neonStoreSync.ensureHydrated(ctx);
+      } catch (err) {
+        recordStorageError('neon', 'hydrate');
+        throw err;
+      }
     }
 
     if (!publicBind) return;
@@ -805,7 +947,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     app.addHook('onSend', async (request, _reply, payload) => {
       const ctx = requestContexts.get(request);
       if (ctx && storeSync.isDirty(ctx)) {
-        await storeSync.flush(ctx);
+        try {
+          await storeSync.flush(ctx);
+        } catch (err) {
+          recordStorageError('neon', 'flush');
+          throw err;
+        }
       }
       return payload;
     });
@@ -823,6 +970,41 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       cleanupRequestContext(request);
     });
   }
+
+  app.addHook('onResponse', async (request, reply) => {
+    const pathname = request.url.split('?', 1)[0] ?? request.url;
+    const startedNs = requestStartNs.get(request);
+    const durationSeconds =
+      startedNs !== undefined
+        ? Math.max(0, Number(process.hrtime.bigint() - startedNs) / 1e9)
+        : 0;
+    const method = normalizeHttpMethod(request.method);
+    const routeGroup = classifyRouteGroup(
+      pathname,
+      reply.statusCode,
+      request.routeOptions?.url,
+    );
+    metrics.recordHttpRequest(method, routeGroup, reply.statusCode, durationSeconds);
+
+    if (lokiShipper && !isSkippedLogPath(pathname)) {
+      const level =
+        reply.statusCode >= 500 ? 'error' : reply.statusCode >= 400 ? 'warn' : 'info';
+      lokiShipper.enqueue(
+        {
+          event: 'http_request',
+          level,
+          env: metricsConfig.environment,
+          method,
+          route_group: routeGroup,
+          path: pathname,
+          status: reply.statusCode,
+          duration_ms: Math.round(durationSeconds * 1000 * 100) / 100,
+        },
+        pathname,
+      );
+      lokiShipper.triggerAsyncFlush();
+    }
+  });
 
   if (deps.neonStoreSync || deps.productionBoundary) {
     app.setErrorHandler((error, _request, reply) => {
@@ -849,7 +1031,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (!auth || !isAllowedAccountEmail(auth.account.email)) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
       return auth.account.id;
     };
-    const boundaryError = (error: unknown, reply: import('fastify').FastifyReply) => {
+    const boundaryError = (
+      error: unknown,
+      reply: import('fastify').FastifyReply,
+      operation: StorageOperationLabel = 'other',
+    ) => {
       const message = error instanceof Error ? error.message : String(error);
       if (message === 'job_not_found' || message === 'ownership_mismatch') return reply.code(404).send({ error: message });
       if (message === 'idempotency_conflict' || message === 'environment_mismatch' || message === 'invalid_terminal_ticket') {
@@ -866,6 +1052,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
       if (message.startsWith('invalid_transition:')) return reply.code(409).send({ error: 'invalid_state' });
       if (message === 'invalid_submission') return reply.code(400).send({ error: message });
+      recordStorageError(deps.neonStoreSync ? 'neon' : 'sqlite', operation);
       return reply.code(500).send({ error: 'boundary_internal_error' });
     };
 
@@ -882,31 +1069,35 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         const result = await boundary.jobs.create(accountId, sessionId, environment, idempotencyKey, Date.now(), fingerprint);
         return reply.code(result.created ? 202 : 200).send({ job: result.job, created: result.created });
       } catch (error) {
-        return boundaryError(error, reply);
+        return boundaryError(error, reply, 'boundary_job');
       }
     });
 
     app.post<{ Params: { id: string }; Body: SignedEnvelope<{ jobId: string; accountId: string; sessionId: string; environment: Environment }> }>('/api/runner/jobs/:id', async (request, reply) => {
+      let stage: StorageOperationLabel = 'boundary_nonce';
       try {
         const payload = await boundary.runnerVerifier.verify(request.body);
+        stage = 'boundary_job';
         if (payload.jobId !== request.params.id) return reply.code(400).send({ error: 'job_id_mismatch' });
         const job = await boundary.jobs.get(payload.jobId, payload.accountId);
         if (!job) return reply.code(404).send({ error: 'job_not_found' });
         assertJobOwner(job, payload.accountId, payload.sessionId);
         if (payload.environment !== job.environment) return reply.code(409).send({ error: 'environment_mismatch' });
         return { job };
-      } catch (error) { return boundaryError(error, reply); }
+      } catch (error) { return boundaryError(error, reply, stage); }
     });
 
     app.post<{ Body: SignedEnvelope<{ jobId: string; accountId: string; sessionId: string; environment: Environment; state: Exclude<import('./productionBoundary.ts').JobState, 'queued'> }> }>('/api/runner/callback', async (request, reply) => {
+      let stage: StorageOperationLabel = 'boundary_nonce';
       try {
         const payload = await boundary.callbackVerifier.verify(request.body);
+        stage = 'boundary_job';
         const job = await boundary.jobs.get(payload.jobId, payload.accountId);
         if (!job) return reply.code(404).send({ error: 'job_not_found' });
         assertJobOwner(job, payload.accountId, payload.sessionId);
         if (payload.environment !== job.environment) return reply.code(409).send({ error: 'environment_mismatch' });
         return { job: await boundary.jobs.transition(payload.jobId, payload.accountId, payload.state) };
-      } catch (error) { return boundaryError(error, reply); }
+      } catch (error) { return boundaryError(error, reply, stage); }
     });
 
     const issueTerminalTicket = async (request: import('fastify').FastifyRequest<{ Params: { id: string }; Body: { sessionId?: string } }>, reply: import('fastify').FastifyReply) => {
@@ -924,7 +1115,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       try {
         return reply.code(201).send({ ticket: await boundary.tickets.issue(accountId, sessionId) });
       } catch (error) {
-        return boundaryError(error, reply);
+        return boundaryError(error, reply, 'boundary_ticket');
       }
     };
     app.post<{ Params: { id: string }; Body: { sessionId?: string } }>('/api/sessions/:id/terminal-ticket', issueTerminalTicket);
@@ -934,7 +1125,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const accountId = account(request, reply); if (!accountId) return reply;
       if (!request.body?.ticket || !request.body.sessionId) return reply.code(400).send({ error: 'invalid_terminal_ticket' });
       try { return { attachment: await boundary.tickets.redeem(request.body.ticket, accountId, request.body.sessionId) }; }
-      catch (error) { return boundaryError(error, reply); }
+      catch (error) { return boundaryError(error, reply, 'boundary_ticket'); }
     });
   }
 
@@ -1083,6 +1274,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       };
     }
     if (!lockscreenConfig.configured) {
+      metrics.recordLockscreenUnlock('error_503');
       return reply.code(503).send({ error: 'LOCKSCREEN_MISCONFIGURED' });
     }
 
@@ -1101,6 +1293,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       passphraseBytes > LOCKSCREEN_MAX_PASSPHRASE_BYTES
     ) {
       reply.header('set-cookie', buildClearUnlockCookie(secure));
+      metrics.recordLockscreenUnlock('invalid_401');
       emitLockscreenAudit(request, 'warn', {
         event: 'lockscreen_unlock_failed',
         env: lockscreenConfig.environment,
@@ -1114,6 +1307,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const burst = lockscreenBurstLimiter.consume(ipHash, nowMs);
     if (!burst.allowed) {
       reply.header('retry-after', String(burst.retryAfterSeconds));
+      metrics.recordLockscreenUnlock('rate_limited_429');
       emitLockscreenAudit(request, 'warn', {
         event: 'lockscreen_rate_limited',
         env: lockscreenConfig.environment,
@@ -1132,6 +1326,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     try {
       preCheck = await lockscreenStore.checkBeforeUnlock(ipHash, nowMs);
     } catch {
+      metrics.recordLockscreenUnlock('error_503');
+      recordStorageError(lockscreenStorageAdapter(), 'lockscreen');
       emitLockscreenAudit(request, 'error', {
         event: 'lockscreen_store_error',
         env: lockscreenConfig.environment,
@@ -1142,6 +1338,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
 
     if (preCheck.emergencyFreeze) {
+      metrics.recordLockscreenUnlock('error_503');
       emitLockscreenAudit(request, 'warn', {
         event: 'lockscreen_store_error',
         env: lockscreenConfig.environment,
@@ -1157,6 +1354,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         Math.ceil((preCheck.lockedUntilMs - nowMs) / 1000),
       );
       reply.header('retry-after', String(retryAfterSeconds));
+      metrics.recordLockscreenUnlock('rate_limited_429');
       emitLockscreenAudit(request, 'warn', {
         event: 'lockscreen_rate_limited',
         env: lockscreenConfig.environment,
@@ -1179,6 +1377,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const releaseKdf = processKdfSemaphore.tryAcquire();
     if (!releaseKdf) {
       reply.header('retry-after', '1');
+      metrics.recordLockscreenUnlock('rate_limited_429');
       emitLockscreenAudit(request, 'warn', {
         event: 'lockscreen_rate_limited',
         env: lockscreenConfig.environment,
@@ -1200,6 +1399,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         deps.lockscreenScrypt,
       );
     } catch {
+      metrics.recordLockscreenUnlock('error_503');
       emitLockscreenAudit(request, 'error', {
         event: 'lockscreen_store_error',
         env: lockscreenConfig.environment,
@@ -1216,6 +1416,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       try {
         await lockscreenStore.recordFailure(ipHash, nowMs);
       } catch {
+        metrics.recordLockscreenUnlock('error_503');
+        recordStorageError(lockscreenStorageAdapter(), 'lockscreen');
         emitLockscreenAudit(request, 'error', {
           event: 'lockscreen_store_error',
           env: lockscreenConfig.environment,
@@ -1225,6 +1427,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         return reply.code(503).send({ error: 'LOCKSCREEN_UNAVAILABLE' });
       }
       reply.header('set-cookie', buildClearUnlockCookie(secure));
+      metrics.recordLockscreenUnlock('invalid_401');
       emitLockscreenAudit(request, 'warn', {
         event: 'lockscreen_unlock_failed',
         env: lockscreenConfig.environment,
@@ -1237,6 +1440,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     try {
       await lockscreenStore.clearFailures(ipHash, nowMs);
     } catch {
+      metrics.recordLockscreenUnlock('error_503');
+      recordStorageError(lockscreenStorageAdapter(), 'lockscreen');
       emitLockscreenAudit(request, 'error', {
         event: 'lockscreen_store_error',
         env: lockscreenConfig.environment,
@@ -1248,6 +1453,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
     const { token, claims } = signUnlockToken(lockscreenConfig, nowMs, effectiveTtlSeconds);
     reply.header('set-cookie', buildUnlockCookie(token, effectiveTtlSeconds, secure));
+    metrics.recordLockscreenUnlock('success');
     emitLockscreenAudit(request, 'info', {
       event: 'lockscreen_unlock_succeeded',
       env: lockscreenConfig.environment,
@@ -1264,7 +1470,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   registerAuthAndSyncRoutes(app, {
     store: deps.store,
     ensureStoreHydrated: deps.neonStoreSync
-      ? () => deps.neonStoreSync!.ensureHydrated()
+      ? async () => {
+          try {
+            await deps.neonStoreSync!.ensureHydrated();
+          } catch (err) {
+            recordStorageError('neon', 'hydrate');
+            throw err;
+          }
+        }
       : undefined,
     consumeOAuthStateAtomic: deps.neonStoreSync
       ? (state, nowIso) => deps.neonStoreSync!.consumeOAuthStateAtomic(state, nowIso)
@@ -1274,6 +1487,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     driveTimeoutMs: deps.driveTimeoutMs,
     now: deps.authNow ?? (() => deps.sessions.now()),
     disableLocalAdoption: Boolean(deps.productionBoundary || deps.previewMockRunner || deps.neonStoreSync),
+    observability: {
+      recordAuthLogin: (result) => metrics.recordAuthLogin(result),
+      recordDriveSync: (strategy, result) => metrics.recordDriveSync(strategy, result),
+      recordStorageError: (adapter, operation) => metrics.recordStorageError(adapter, operation),
+      emitAuditLog: (record) => emitLokiAudit(record),
+    },
   });
 
   // ---- History (store-backed; survives restart) ---------------------------
@@ -1543,7 +1762,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
       : undefined;
     const title = typeof request.body?.title === 'string' ? request.body.title : undefined;
-    const cluster = await deps.sessions.createBlankCluster(title, owner);
+    const cluster = await provisionWithMetrics(() => deps.sessions.createBlankCluster(title, owner));
     return reply.code(201).send(cluster);
   });
 
@@ -1926,6 +2145,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get('/ready', async () => ({ ok: true, status: 'ready' }));
   app.get('/api/health', async () => ({ ok: true, exercises: deps.content.exercises.length }));
   app.get('/api/ready', async () => ({ ok: true, status: 'ready' }));
+  app.get('/api/metrics', async (_request, reply) => {
+    reply.header('cache-control', 'no-store');
+    reply.type(PROMETHEUS_CONTENT_TYPE);
+    return metrics.renderPrometheusText();
+  });
 
   app.get('/api/prerequisites', async () => {
     const cliChecks = await deps.sessions.checkPrerequisites();
@@ -2049,7 +2273,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         const planOwner = deps.store
           ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
           : undefined;
-        const session = await deps.sessions.create({ exerciseNumber: initialLab, planPath, accountId: planOwner });
+        const session = await provisionWithMetrics(() =>
+          deps.sessions.create({ exerciseNumber: initialLab, planPath, accountId: planOwner }),
+        );
         return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
       }
 
@@ -2095,7 +2321,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const owner = deps.store
         ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
         : undefined;
-      const session = await deps.sessions.create({ exam, exerciseNumber, accountId: owner });
+      const session = await provisionWithMetrics(() =>
+        deps.sessions.create({ exam, exerciseNumber, accountId: owner }),
+      );
       return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
     },
   );
@@ -2290,7 +2518,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       // Grade everything now (idempotent: a repeat submit re-grades the same
       // cluster and returns the same result). The breakdown is returned even on
       // a repeat submit so the client can always render the review screen.
-      const result = await gradeExamAttempt(deps, session, now, !alreadySubmitted);
+      let result: Awaited<ReturnType<typeof gradeExamAttempt>>;
+      try {
+        result = await gradeExamAttempt(deps, session, now, !alreadySubmitted);
+      } catch (err) {
+        metrics.recordExamGrade('exam', 'error');
+        throw err;
+      }
+      metrics.recordExamGrade('exam', result.passed ? 'passed' : 'failed');
 
       // A submitted exam is terminal — persist `completed` + `finished_at` so
       // the session row on disk matches the in-memory attempt.
@@ -2387,14 +2622,30 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (Number.isFinite(questionNumber) && questionNumber > 0) {
         const checkSet = authoredExamCheckSet(questionNumber);
         if (!checkSet) return reply.code(404).send({ error: `exam question ${questionNumber} not found` });
-        return gradeCheckSet(checkSet, session.client);
+        try {
+          const report = await gradeCheckSet(checkSet, session.client);
+          const passed = report.total > 0 && report.passed === report.total;
+          metrics.recordExamGrade('exam', passed ? 'passed' : 'failed');
+          return report;
+        } catch (err) {
+          metrics.recordExamGrade('exam', 'error');
+          throw err;
+        }
       }
 
       const number = Number(request.body?.exerciseNumber);
       const exercise = deps.content.byNumber.get(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
 
-      const report = await gradeCheckSet(checkSetFor(exercise), session.client);
+      let report: import('./grader/types.ts').GradeReport;
+      try {
+        report = await gradeCheckSet(checkSetFor(exercise), session.client);
+      } catch (err) {
+        metrics.recordExamGrade('exercise', 'error');
+        throw err;
+      }
+      const passed = report.total > 0 && report.passed === report.total;
+      metrics.recordExamGrade('exercise', passed ? 'passed' : 'failed');
       await persistExerciseAttempt(
         deps,
         session,
@@ -2402,6 +2653,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         report,
         deps.sessions.now().getTime(),
         resolveOptionalStudyAccount(request)?.id,
+        () => recordStorageError(deps.neonStoreSync ? 'neon' : 'sqlite', 'other'),
       );
       return report;
     },
@@ -2472,12 +2724,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         socket.on('message', (data) => {
           messages += 1;
           if (messages > TERMINAL_MAX_MESSAGES_PER_CONNECTION) {
+            metrics.recordWsRejection('message_limit');
             socket.close(1008, 'terminal message limit exceeded');
             return;
           }
           const payload = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
           const bytes = payload.byteLength;
           if (bytes > TERMINAL_MAX_PAYLOAD_BYTES) {
+            metrics.recordWsRejection('payload_too_large');
             socket.close(1009, 'terminal payload too large');
             return;
           }
@@ -2540,6 +2794,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const originAllowed = !publicBind || (typeof origin === 'string' && origin.startsWith('https://') && config.allowedOrigins.has(origin));
       const boundaryOriginOk = !boundary || isAllowedCsrfOrigin(request.headers, config.allowedOrigins);
       if (!originAllowed || !boundaryOriginOk) {
+        metrics.recordWsRejection('origin_forbidden');
         socket.destroy();
         return;
       }
@@ -2553,6 +2808,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             ? verifyUnlockToken(unlockCookie, lockscreenConfig, lockscreenNowMs())
             : null;
         if (!verified) {
+          metrics.recordWsRejection('lockscreen_locked');
           wss.handleUpgrade(request, socket, head, (ws) => {
             ws.close(1008, 'LOCKSCREEN_REQUIRED');
           });
@@ -2564,6 +2820,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const session = deps.sessions.get(sessionId);
       const statusOk = boundary ? session?.status === 'running' : session?.status !== 'paused';
       if (!session || !statusOk) {
+        metrics.recordWsRejection('invalid_session');
         socket.destroy();
         return;
       }
@@ -2572,10 +2829,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const rawToken = cookies[SESSION_COOKIE_NAME];
       const connectionCount = activeTerminalConnections.get(session.id) ?? 0;
 
-      if (
-        (requireAuth && !rawToken) ||
-        connectionCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION
-      ) {
+      if (requireAuth && !rawToken) {
+        metrics.recordWsRejection('unauthorized');
+        socket.destroy();
+        return;
+      }
+      if (connectionCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION) {
+        metrics.recordWsRejection('connection_limit');
         socket.destroy();
         return;
       }
@@ -2586,7 +2846,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         authOk: boolean;
       }> => {
         if (deps.neonStoreSync) {
-          await deps.neonStoreSync.ensureHydrated();
+          try {
+            await deps.neonStoreSync.ensureHydrated();
+          } catch (err) {
+            recordStorageError('neon', 'hydrate');
+            throw err;
+          }
           if (socket.destroyed) return { auth: null, authOk: false };
         }
         const resolvedAuth = deps.store && rawToken
@@ -2599,7 +2864,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             isAllowedAccountEmail(resolvedAuth!.account.email) &&
             isOwnedSession({ accountId: owner }, resolvedAuth!.account.id));
         if (deps.neonStoreSync?.isDirty()) {
-          await deps.neonStoreSync.flush();
+          try {
+            await deps.neonStoreSync.flush();
+          } catch (err) {
+            recordStorageError('neon', 'flush');
+            throw err;
+          }
         }
         return { auth: resolvedAuth, authOk: ok };
       };
@@ -2610,11 +2880,15 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           ? await deps.neonStoreSync.runWithRequest(verifyUpgradeAuth)
           : await verifyUpgradeAuth();
       } catch {
+        metrics.recordWsRejection('unauthorized');
         socket.destroy();
         return;
       }
 
       if (socket.destroyed || !upgradeAuth.authOk) {
+        if (!upgradeAuth.authOk) {
+          metrics.recordWsRejection('unauthorized');
+        }
         socket.destroy();
         return;
       }
@@ -2623,14 +2897,17 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       // Re-check connection cap synchronously right before claiming the slot.
       const currentCount = activeTerminalConnections.get(session.id) ?? 0;
       if (currentCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION) {
+        metrics.recordWsRejection('connection_limit');
         socket.destroy();
         return;
       }
       activeTerminalConnections.set(session.id, currentCount + 1);
+      metrics.incrementWsConnections();
       let slotReleased = false;
       const releaseConnectionSlot = () => {
         if (slotReleased) return;
         slotReleased = true;
+        metrics.decrementWsConnections();
         const count = activeTerminalConnections.get(session.id) ?? 1;
         if (count <= 1) activeTerminalConnections.delete(session.id);
         else activeTerminalConnections.set(session.id, count - 1);
@@ -2648,6 +2925,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           let handshakeTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
             handshakeTimer = null;
             if (!handshakeCompleted && !closed) {
+              metrics.recordWsRejection('ticket_timeout');
               reject(1008, 'terminal ticket timeout');
             }
           }, handshakeTimeoutMs);
@@ -2676,11 +2954,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           const onMessage = (data: import('ws').RawData) => {
             const payload = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
             if (payload.byteLength > TERMINAL_MAX_PAYLOAD_BYTES) {
+              metrics.recordWsRejection('payload_too_large');
               reject(1009, 'terminal payload too large');
               return;
             }
             // Reject any additional frames arriving while single-use ticket redemption is pending.
             if (handshakeStarted) {
+              metrics.recordWsRejection('invalid_ticket');
               reject();
               return;
             }
@@ -2689,10 +2969,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             try {
               frame = JSON.parse(payload.toString()) as { type?: string; ticket?: string };
             } catch {
+              metrics.recordWsRejection('invalid_ticket');
               reject();
               return;
             }
             if (frame.type !== 'ticket' || typeof frame.ticket !== 'string' || frame.ticket.length === 0) {
+              metrics.recordWsRejection('invalid_ticket');
               reject();
               return;
             }
@@ -2704,7 +2986,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
                   sessionId,
                   (deps.authNow ?? (() => new Date()))().getTime(),
                 );
-              } catch {
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : '';
+                if (msg !== 'invalid_terminal_ticket' && msg !== 'invalid_terminal_ticket_ttl') {
+                  recordStorageError(deps.neonStoreSync ? 'neon' : 'sqlite', 'boundary_ticket');
+                }
+                metrics.recordWsRejection('invalid_ticket');
                 reject();
                 return;
               }
@@ -2843,6 +3130,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   app.addHook('onClose', async () => {
     wss.close();
+    if (ownsMetricsRegistry) {
+      metrics.close();
+    }
+    if (lokiShipper && ownsLokiShipper) {
+      await lokiShipper.close();
+    } else if (lokiShipper) {
+      await lokiShipper.flush();
+    }
   });
 
   return app;

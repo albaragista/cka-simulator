@@ -45,6 +45,13 @@ import {
   requireNeonAdapter,
   requireStrongSecret,
 } from './productionBoundary.ts';
+import {
+  createLokiShipperFromConfig,
+  resolveLokiShipperConfig,
+  resolveMetricsConfig,
+  type LokiHttpBatchShipper,
+  type MetricsRegistry,
+} from './observability.ts';
 import { buildServer, type ServerDeps } from './server.ts';
 import { SessionManager } from './sessions.ts';
 import { createProcessRunner, type CommandRunner } from './shell.ts';
@@ -82,6 +89,14 @@ export interface MainServerOptions {
   lockscreenScrypt?: ScryptDeriveFn;
   /** Optional structured redacted audit log callback for tests. */
   lockscreenAuditLog?: LockscreenAuditLogger;
+  /** Optional Prometheus metrics registry override for tests. */
+  metricsRegistry?: MetricsRegistry;
+  /** Optional pre-configured Loki HTTP batch shipper override (`null` disables). */
+  lokiShipper?: LokiHttpBatchShipper | null;
+  /** Optional `fetch` override for Loki HTTP batch shipper in tests. */
+  lokiFetchFn?: FetchLike;
+  /** Optional Loki push timeout override (ms) for tests (clamped <= 2500ms). */
+  lokiTimeoutMs?: number;
 }
 
 export function createMainServer(options: MainServerOptions = {}) {
@@ -116,12 +131,25 @@ export function createMainServer(options: MainServerOptions = {}) {
   }
 
   // Always enforce 2-project isolation, distinct signing secrets, lockscreen
-  // startup invariants, and optional Upstash KV isolation whenever configured.
+  // startup invariants, optional Upstash KV isolation, and observability
+  // (Prometheus metrics + Preview Loki HTTP shipper) fail-closed config.
   assertSeparateNeonProjects(runtimeEnv);
   assertDistinctSigningSecrets(runtimeEnv);
   const lockscreenEnvironment = resolveLockscreenEnvironment(runtimeEnv, productionEnabled);
   const lockscreenConfig = resolveLockscreenConfig(runtimeEnv, lockscreenEnvironment);
   const upstashConfig = resolveUpstashConfig(runtimeEnv, lockscreenEnvironment);
+  const previewMockRunner =
+    !productionEnabled &&
+    previewEnabled &&
+    runtimeEnv.CKA_PREVIEW_MOCK_RUNNER === 'true';
+  const metricsConfig = resolveMetricsConfig(runtimeEnv, {
+    publicMode,
+    productionBoundary: productionEnabled,
+    previewMockRunner,
+    neonStoreSync: runtimeEnv.CKA_STORAGE_ADAPTER === 'neon',
+    boundaryEnvironment: productionEnabled ? 'production' : previewEnabled ? 'preview' : undefined,
+  });
+  const lokiConfig = resolveLokiShipperConfig(runtimeEnv, metricsConfig.environment);
 
   let neonAdapter: NeonEnvironmentAdapter | undefined;
   let productionBoundary: ServerDeps['productionBoundary'];
@@ -262,11 +290,6 @@ export function createMainServer(options: MainServerOptions = {}) {
     }
   }
 
-  const previewMockRunner =
-    !productionEnabled &&
-    previewEnabled &&
-    runtimeEnv.CKA_PREVIEW_MOCK_RUNNER === 'true';
-
   const clusters: ClusterManagerLike = previewMockRunner
     ? new PreviewMockClusterManager()
     : new ClusterManager({ runner, workDir, kubectlBinary: options.kubectlBinary });
@@ -316,6 +339,14 @@ export function createMainServer(options: MainServerOptions = {}) {
         ? new NeonLockscreenStore(neonAdapter.pool, neonAdapter.schema, neonAdapter.bootstrapper)
         : new SqliteLockscreenStore(store.db));
 
+  const lokiShipper =
+    options.lokiShipper !== undefined
+      ? options.lokiShipper
+      : createLokiShipperFromConfig(lokiConfig, {
+          fetchFn: options.lokiFetchFn,
+          timeoutMs: options.lokiTimeoutMs,
+        });
+
   const app = buildServer({
     content,
     sessions,
@@ -335,9 +366,19 @@ export function createMainServer(options: MainServerOptions = {}) {
     lockscreenNow: options.lockscreenNow,
     lockscreenScrypt: options.lockscreenScrypt,
     lockscreenAuditLog: options.lockscreenAuditLog,
+    metricsEnv: runtimeEnv,
+    metricsConfig,
+    metricsRegistry: options.metricsRegistry,
+    isNeonPoolInitialized: neonAdapter ? () => neonAdapter.isPoolInitialized() : undefined,
+    lokiShipper,
+    lokiFetchFn: options.lokiFetchFn,
+    lokiTimeoutMs: options.lokiTimeoutMs,
   });
 
   app.addHook('onClose', async () => {
+    if (options.lokiShipper === undefined && lokiShipper) {
+      await lokiShipper.close();
+    }
     store.close();
     if (neonAdapter) {
       await neonAdapter.pool.end();
@@ -353,6 +394,9 @@ export function createMainServer(options: MainServerOptions = {}) {
     productionBoundary,
     lockscreenConfig,
     lockscreenStore,
+    metricsConfig,
+    lokiConfig,
+    lokiShipper,
   };
 }
 

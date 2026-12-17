@@ -53,6 +53,21 @@ import {
   type SyncSnapshotData,
 } from '../sync/snapshot.ts';
 
+import type {
+  AuthLoginResult,
+  DriveSyncResult,
+  DriveSyncStrategy,
+  StorageAdapterLabel,
+  StorageOperationLabel,
+} from '../observability.ts';
+
+export interface AuthSyncObservabilityHooks {
+  recordAuthLogin?: (result: AuthLoginResult) => void;
+  recordDriveSync?: (strategy: DriveSyncStrategy, result: DriveSyncResult) => void;
+  recordStorageError?: (adapter: StorageAdapterLabel, operation: StorageOperationLabel) => void;
+  emitAuditLog?: (record: Record<string, unknown>) => void;
+}
+
 export interface AuthSyncRouteDeps {
   store?: Store;
   /** Optional lazy store hydration hook (Neon mode), invoked only after zero-DB pre-checks pass. */
@@ -69,6 +84,8 @@ export interface AuthSyncRouteDeps {
   now?: () => Date;
   /** Explicitly disable single-user local SQLite pre-login adoption (e.g. Preview/Production/Neon). */
   disableLocalAdoption?: boolean;
+  /** Optional observability hooks for Prometheus metrics & redacted Loki audit logs. */
+  observability?: AuthSyncObservabilityHooks;
 }
 
 export const OAUTH_START_LIMIT = 10;
@@ -441,13 +458,36 @@ async function withValidAccessToken<T>(params: {
   }
 }
 
+function classifyDriveSyncErrorResult(err: unknown): DriveSyncResult {
+  if (err instanceof SnapshotCorruptError) return 'conflict_409';
+  if (err instanceof TokenExpiredError) return 'auth_error';
+  if (err instanceof DriveApiError) {
+    if (err.status === 401 || err.status === 403) return 'auth_error';
+    return 'upstream_error';
+  }
+  if (isUpstreamNetworkError(err)) return 'upstream_error';
+  return 'error';
+}
+
 function sendSyncError(
   reply: FastifyReply,
   store: Store,
   accountId: string,
   nowIso: string,
   err: unknown,
+  strategy?: DriveSyncStrategy,
+  observability?: AuthSyncObservabilityHooks,
 ) {
+  const result = classifyDriveSyncErrorResult(err);
+  if (strategy) {
+    observability?.recordDriveSync?.(strategy, result);
+    observability?.emitAuditLog?.({
+      event: 'drive_sync_error',
+      level: result === 'conflict_409' || result === 'auth_error' ? 'warn' : 'error',
+      strategy,
+      result,
+    });
+  }
   if (err instanceof SnapshotTooLargeError) {
     store.upsertSyncState(accountId, {
       lastStatus: 'error',
@@ -701,6 +741,15 @@ export function registerAuthAndSyncRoutes(
     },
   );
 
+  const recordAuthLogin = (result: AuthLoginResult): void => {
+    deps.observability?.recordAuthLogin?.(result);
+    deps.observability?.emitAuditLog?.({
+      event: 'auth_login_outcome',
+      level: result === 'success' ? 'info' : 'warn',
+      result,
+    });
+  };
+
   app.get<{
     Querystring: { code?: string; state?: string; error?: string };
   }>('/api/auth/google/callback', async (request, reply) => {
@@ -708,9 +757,11 @@ export function registerAuthAndSyncRoutes(
     const config = getConfig();
     const ip = request.raw.socket.remoteAddress || 'unknown';
     if (!oauthLimiter.allow(`callback:${ip}`, OAUTH_CALLBACK_LIMIT, getNow().getTime())) {
+      recordAuthLogin('rate_limited');
       return reply.redirect('/?auth=error&reason=rate_limited', 302);
     }
     if (!deps.store || !config.configured) {
+      recordAuthLogin('exchange_failed');
       return reply.redirect('/?auth=error&reason=exchange_failed', 302);
     }
 
@@ -719,35 +770,51 @@ export function registerAuthAndSyncRoutes(
 
     const stateParam = typeof request.query?.state === 'string' ? request.query.state : '';
     if (!stateParam) {
+      recordAuthLogin('invalid_state');
       return reply.redirect('/?auth=error&reason=invalid_state', 302);
     }
 
     const code = typeof request.query?.code === 'string' ? request.query.code : '';
     const publicMode = (deps.authEnv ?? process.env).CKA_PUBLIC_MODE === 'true';
     if (publicMode && !code) {
-      const reason = request.query?.error === 'access_denied' ? 'access_denied' : 'exchange_failed';
+      const reason: AuthLoginResult = request.query?.error === 'access_denied' ? 'access_denied' : 'exchange_failed';
+      recordAuthLogin(reason);
       return reply.redirect(`/?auth=error&reason=${reason}`, 302);
     }
 
     let stateRow: OAuthStateRow | null;
     if (deps.consumeOAuthStateAtomic) {
-      stateRow = await deps.consumeOAuthStateAtomic(stateParam, nowIso);
+      try {
+        stateRow = await deps.consumeOAuthStateAtomic(stateParam, nowIso);
+      } catch (err) {
+        deps.observability?.recordStorageError?.('neon', 'oauth_state');
+        deps.observability?.emitAuditLog?.({
+          event: 'storage_error',
+          level: 'error',
+          adapter: 'neon',
+          operation: 'oauth_state',
+        });
+        throw err;
+      }
     } else {
       await deps.ensureStoreHydrated?.();
       stateRow = deps.store.consumeOAuthState(stateParam, nowIso);
     }
     if (!stateRow) {
+      recordAuthLogin('invalid_state');
       return reply.redirect('/?auth=error&reason=invalid_state', 302);
     }
 
     const returnTo = sanitizeReturnTo(stateRow.returnTo);
 
     if (request.query?.error) {
-      const reason = request.query.error === 'access_denied' ? 'access_denied' : 'exchange_failed';
+      const reason: AuthLoginResult = request.query.error === 'access_denied' ? 'access_denied' : 'exchange_failed';
+      recordAuthLogin(reason);
       return reply.redirect(buildReturnToRedirectUrl(returnTo, `auth=error&reason=${reason}`), 302);
     }
 
     if (!code) {
+      recordAuthLogin('exchange_failed');
       return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=exchange_failed'), 302);
     }
 
@@ -759,6 +826,7 @@ export function registerAuthAndSyncRoutes(
         fetchFn,
       });
       if (!tokenRes.idToken) {
+        recordAuthLogin('exchange_failed');
         return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=exchange_failed'), 302);
       }
 
@@ -771,6 +839,7 @@ export function registerAuthAndSyncRoutes(
         jwksCache,
       });
       if (!claims.emailVerified || (publicMode && !config.allowedEmails.has(claims.email))) {
+        recordAuthLogin('not_allowed');
         return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=not_allowed'), 302);
       }
 
@@ -824,8 +893,10 @@ export function registerAuthAndSyncRoutes(
         stateRow.requestedScope === 'drive' && hasDriveScope(account.scopes)
           ? 'drive_connected'
           : 'ok';
+      recordAuthLogin('success');
       return reply.redirect(buildReturnToRedirectUrl(returnTo, `auth=${authStatus}`), 302);
     } catch {
+      recordAuthLogin('exchange_failed');
       return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=exchange_failed'), 302);
     }
   });
@@ -1083,6 +1154,7 @@ export function registerAuthAndSyncRoutes(
       });
 
       if (!outcome) {
+        deps.observability?.recordDriveSync?.(strategy, 'error');
         return reply.code(404).send({
           error: 'REMOTE_SNAPSHOT_NOT_FOUND',
           message: 'No remote snapshot found in Google Drive appDataFolder.',
@@ -1099,6 +1171,7 @@ export function registerAuthAndSyncRoutes(
         updatedAt: nowIso,
       });
 
+      deps.observability?.recordDriveSync?.(strategy, 'success');
       return {
         ok: true,
         strategyApplied: strategy,
@@ -1108,7 +1181,7 @@ export function registerAuthAndSyncRoutes(
         clientLocalStorage: clientLocalStorageFromPreferences(outcome.data.clientPreferences),
       };
     } catch (err) {
-      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err);
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, strategy, deps.observability);
     }
   });
 
@@ -1263,6 +1336,7 @@ export function registerAuthAndSyncRoutes(
       });
 
       if (!outcome) {
+        deps.observability?.recordDriveSync?.(direction, 'error');
         return reply.code(404).send({
           error: 'REMOTE_SNAPSHOT_NOT_FOUND',
           message: 'No remote snapshot found in Google Drive appDataFolder.',
@@ -1278,6 +1352,7 @@ export function registerAuthAndSyncRoutes(
         updatedAt: nowIso,
       });
 
+      deps.observability?.recordDriveSync?.(direction, 'success');
       return {
         ok: true,
         syncedAt: nowIso,
@@ -1285,7 +1360,7 @@ export function registerAuthAndSyncRoutes(
         clientLocalStorage: clientLocalStorageFromPreferences(outcome.data.clientPreferences),
       };
     } catch (err) {
-      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err);
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, direction, deps.observability);
     }
   });
 
@@ -1378,9 +1453,10 @@ export function registerAuthAndSyncRoutes(
         updatedAt: nowIso,
       });
 
+      deps.observability?.recordDriveSync?.('delete_remote', 'success');
       return { ok: true, deleted };
     } catch (err) {
-      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err);
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, 'delete_remote', deps.observability);
     }
   });
 }

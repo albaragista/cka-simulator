@@ -148,6 +148,10 @@ export class LazyPgPool implements PgPoolLike {
     return this.pool !== null;
   }
 
+  isPoolInitialized(): boolean {
+    return this.pool !== null;
+  }
+
   private getOrCreate(): PgPoolLike {
     if (this.closed) throw new Error('neon_pool_closed');
     if (!this.pool) {
@@ -1541,6 +1545,7 @@ export interface NeonEnvironmentAdapter {
   jobs: NeonJobStore;
   nonces: NeonNonceStore;
   tickets: NeonTerminalTicketStore;
+  isPoolInitialized(): boolean;
 }
 
 export function createNeonEnvironmentAdapter(options: {
@@ -1561,5 +1566,15 @@ export function createNeonEnvironmentAdapter(options: {
   const jobs = new NeonJobStore(pool, options.environment, schema, bootstrapper);
   const nonces = new NeonNonceStore(pool, schema, bootstrapper);
   const tickets = new NeonTerminalTicketStore(pool, options.environment, schema, bootstrapper);
-  return { pool, schema, bootstrapper, store, storeSync, jobs, nonces, tickets };
+  return {
+    pool,
+    schema,
+    bootstrapper,
+    store,
+    storeSync,
+    jobs,
+    nonces,
+    tickets,
+    isPoolInitialized: () => pool.isPoolInitialized(),
+  };
 }
