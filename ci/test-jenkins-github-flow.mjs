@@ -315,6 +315,43 @@ async function runTests() {
       assert.equal(report.checks.length, 6);
       assert.equal(fs.existsSync(path.join(stateDir, 'github-checks-report.json')), true);
       assert.match(fs.readFileSync(path.join(stateDir, 'github-checks-summary.txt'), 'utf8'), /Preview URL: https:\/\/cka-simulator-git-feat-x\.vercel\.app/);
+
+      // Verify DOCKERHUB deployment does not shadow vercel[bot] PR comment preview URL
+      const commentFallbackRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'feat/x', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
+          check_runs: [
+            { id: 2, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success' },
+            { id: 3, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success' },
+            { id: 4, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success' },
+            { id: 5, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status`]: mockResponse(200, {
+          statuses: [
+            { context: 'Vercel', state: 'success', target_url: 'https://vercel.com/team/cka/inspect', description: 'Deployment has completed' },
+            { context: 'Vercel CI', state: 'success', target_url: 'https://vercel.com/team/cka/ci', description: '2 tasks passed' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/deployments?sha=${SHA_A}&per_page=20`]: mockResponse(200, [{ id: 8637, environment: 'DOCKERHUB' }]),
+        'GET /repos/albaragista/cka-simulator/deployments/8637/statuses?per_page=10': mockResponse(200, [
+          { state: 'success', environment_url: 'https://hub.docker.com/r/example/app' },
+        ]),
+        'GET /repos/albaragista/cka-simulator/issues/28/comments?per_page=50': mockResponse(200, [
+          { user: { login: 'vercel[bot]' }, body: '| cka | [Ready] | [Preview](https://cka-git-feat-x-team.vercel.app) |' },
+        ]),
+      });
+      const fallbackReport = await waitForChecks(
+        { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+        { fetchImpl: commentFallbackRouter.fetchImpl, sleep: async () => {} }
+      );
+      assert.equal(fallbackReport.previewUrl, 'https://cka-git-feat-x-team.vercel.app');
     } finally {
       fs.rmSync(stateDir, { recursive: true, force: true });
     }

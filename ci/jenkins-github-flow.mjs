@@ -602,6 +602,7 @@ async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetch
   const vercelCheck = checks.find((c) => c.name === 'Vercel');
   const vercelInspectUrl = vercelCheck?.url || '';
   let previewUrl = extractVercelAppUrl(vercelCheck?.description) || extractVercelAppUrl(vercelInspectUrl);
+  let fallbackDeploymentUrl = '';
 
   if (!previewUrl) {
     try {
@@ -622,9 +623,13 @@ async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetch
           if (stRes.ok && Array.isArray(stRes.json)) {
             for (const st of stRes.json) {
               const envUrl = String(st?.environment_url || '');
-              if (envUrl.startsWith('https://')) {
-                previewUrl = envUrl;
+              const vercelUrl = extractVercelAppUrl(envUrl);
+              if (vercelUrl) {
+                previewUrl = vercelUrl;
                 break;
+              }
+              if (!fallbackDeploymentUrl && envUrl.startsWith('https://') && String(dep?.environment || '').toLowerCase() !== 'dockerhub') {
+                fallbackDeploymentUrl = envUrl;
               }
             }
           }
@@ -663,7 +668,7 @@ async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetch
   }
 
   return {
-    previewUrl: previewUrl || vercelInspectUrl || '',
+    previewUrl: previewUrl || fallbackDeploymentUrl || vercelInspectUrl || '',
     vercelInspectUrl,
   };
 }
