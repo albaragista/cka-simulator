@@ -67,6 +67,8 @@ export interface AuthSyncRouteDeps {
   driveTimeoutMs?: number;
   /** Optional clock for deterministic timestamps in tests. */
   now?: () => Date;
+  /** Explicitly disable single-user local SQLite pre-login adoption (e.g. Preview/Production/Neon). */
+  disableLocalAdoption?: boolean;
 }
 
 export const OAUTH_START_LIMIT = 10;
@@ -162,34 +164,140 @@ function assertSnapshotReferentialIntegrity(data: SyncSnapshotData): void {
   }
 }
 
+function portableOwnerId(account: AuthAccountRow): string {
+  return `${account.provider}:${account.providerSub}`;
+}
+
+function isLocalSingleUserSqliteSyncMode(
+  deps: AuthSyncRouteDeps,
+  store: Store,
+  accountId: string,
+): boolean {
+  if (deps.disableLocalAdoption) {
+    return false;
+  }
+  if (Boolean(deps.ensureStoreHydrated) || Boolean(deps.consumeOAuthStateAtomic)) {
+    return false;
+  }
+  if (store.path.startsWith('neon:')) {
+    return false;
+  }
+  const env = (deps.authEnv ?? process.env) as Record<string, string | undefined>;
+  if (env.CKA_STORAGE_ADAPTER === 'neon') return false;
+  if (env.CKA_PRODUCTION_BOUNDARY === 'true') return false;
+  if (env.CKA_ENVIRONMENT === 'preview' || env.CKA_ENVIRONMENT === 'production') return false;
+  if (env.CKA_PUBLIC_MODE === 'true') return false;
+  if (typeof store.adoptUnownedLocalData !== 'function') return false;
+  const other = store.db
+    .prepare('SELECT COUNT(*) AS n FROM auth_accounts WHERE id != ?')
+    .get(accountId) as { n: number };
+  return other.n === 0;
+}
+
+function assertSnapshotOwnedByAccount(
+  data: SyncSnapshotData,
+  accountId: string,
+  ownerKey?: string,
+): void {
+  const allowed = new Set<string>([accountId]);
+  if (ownerKey) allowed.add(ownerKey);
+  const foreign = [...data.sessions, ...data.attempts, ...data.learnerState].find(
+    (row) => row.accountId !== undefined && row.accountId !== null && !allowed.has(row.accountId),
+  );
+  if (foreign) {
+    throw new SnapshotCorruptError('Remote snapshot contains rows owned by another account.');
+  }
+}
+
+function assertNoLocalForeignAccountConflict(
+  store: Store,
+  data: SyncSnapshotData,
+  accountId: string,
+  allowUnownedLocal = false,
+): void {
+  for (const s of data.sessions) {
+    const existing = store.getSession(s.id);
+    if (existing) {
+      if (existing.accountId !== null && existing.accountId !== undefined && existing.accountId !== accountId) {
+        throw new SnapshotCorruptError(
+          'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        );
+      }
+      if ((existing.accountId === null || existing.accountId === undefined) && !allowUnownedLocal) {
+        throw new SnapshotCorruptError(
+          'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        );
+      }
+    }
+  }
+  for (const a of data.attempts) {
+    const existing = store.getAttempt(a.id);
+    if (!existing) continue;
+    const existingOwner =
+      typeof existing.accountId === 'string' && existing.accountId.length > 0
+        ? existing.accountId
+        : existing.detail !== null &&
+            typeof existing.detail === 'object' &&
+            !Array.isArray(existing.detail) &&
+            typeof (existing.detail as { accountId?: unknown }).accountId === 'string'
+          ? (existing.detail as { accountId: string }).accountId
+          : null;
+    if (existingOwner !== null && existingOwner !== accountId) {
+      throw new SnapshotCorruptError(
+        'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+      );
+    }
+    if (existingOwner === null && !allowUnownedLocal) {
+      throw new SnapshotCorruptError(
+        'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+      );
+    }
+  }
+}
+
+function stampSnapshotOwner(data: SyncSnapshotData, ownerKey: string): SyncSnapshotData {
+  return {
+    ...data,
+    sessions: data.sessions.map((s) => ({ ...s, accountId: ownerKey })),
+    attempts: data.attempts.map((a) => ({ ...a, accountId: ownerKey })),
+    learnerState: data.learnerState.map((ls) => ({ ...ls, accountId: ownerKey })),
+  };
+}
+
 function applySnapshotToStore(
   store: Store,
   mode: 'replace' | 'merge',
   data: SyncSnapshotData,
   accountId?: string,
+  options: { ownerKey?: string; adoptUnownedLocal?: boolean } = {},
 ): void {
   try {
+    assertSnapshotReferentialIntegrity(data);
     if (accountId) {
-      const foreign = [...data.sessions, ...data.attempts, ...data.learnerState].find(
-        (row) => row.accountId !== undefined && row.accountId !== null && row.accountId !== accountId,
-      );
-      if (foreign) throw new SnapshotCorruptError('Remote snapshot contains rows owned by another account.');
+      assertSnapshotOwnedByAccount(data, accountId, options.ownerKey);
     }
     store.applySyncedData({
       mode,
       accountId,
+      adoptUnownedLocal: options.adoptUnownedLocal,
       sessions: data.sessions,
       attempts: data.attempts,
       questionResults: data.questionResults,
       learnerState: data.learnerState,
     });
   } catch (err) {
+    if (err instanceof SnapshotCorruptError) {
+      throw err;
+    }
     const code =
       typeof err === 'object' && err !== null && 'code' in err
         ? String((err as { code?: unknown }).code ?? '')
         : '';
     const msg = err instanceof Error ? err.message : '';
-    if (code === 'ERR_SQLITE_ERROR' || /constraint|foreign key/i.test(msg)) {
+    if (
+      code === 'ERR_SQLITE_ERROR' ||
+      /constraint|foreign key|FOREIGN_ACCOUNT_CONFLICT|SNAPSHOT_INTEGRITY_CONFLICT/i.test(msg)
+    ) {
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
       );
@@ -766,8 +874,11 @@ export function registerAuthAndSyncRoutes(
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
     const syncState = ctx.store.ensureSyncState(ctx.account.id, nowIso);
+    const canAdoptLocal = isLocalSingleUserSqliteSyncMode(deps, ctx.store, ctx.account.id);
 
-    const localData = extractLocalSnapshotData(ctx.store);
+    const localData = extractLocalSnapshotData(ctx.store, undefined, ctx.account.id, {
+      includeUnownedLocal: canAdoptLocal,
+    });
     const hasLocalData = hasMeaningfulData(localData);
     const localSummary = summarizeSnapshotData(localData);
 
@@ -859,6 +970,8 @@ export function registerAuthAndSyncRoutes(
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
     const syncState = ctx.store.ensureSyncState(ctx.account.id, nowIso);
+    const canAdoptLocal = isLocalSingleUserSqliteSyncMode(deps, ctx.store, ctx.account.id);
+    const ownerKey = portableOwnerId(ctx.account);
 
     try {
       const outcome = await withValidAccessToken({
@@ -876,7 +989,10 @@ export function registerAuthAndSyncRoutes(
           });
 
           if (strategy === 'upload_local') {
-            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id);
+            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id, {
+              includeUnownedLocal: canAdoptLocal,
+              snapshotAccountId: ownerKey,
+            });
             const snapshot = buildSnapshot(localData, nowIso);
             const uploaded = await uploadDriveSnapshot({
               accessToken,
@@ -885,6 +1001,9 @@ export function registerAuthAndSyncRoutes(
               fetchFn,
               timeoutMs: driveTimeoutMs,
             });
+            if (canAdoptLocal) {
+              ctx.store.adoptUnownedLocalData?.(ctx.account.id);
+            }
             return {
               driveFileId: uploaded.id,
               checksumSha256: snapshot.checksumSha256,
@@ -905,7 +1024,10 @@ export function registerAuthAndSyncRoutes(
             if (!remoteSnapshot) {
               return null;
             }
-            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data, ctx.account.id);
+            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data, ctx.account.id, {
+              ownerKey,
+              adoptUnownedLocal: canAdoptLocal,
+            });
             return {
               driveFileId: existingFile.id,
               checksumSha256: remoteSnapshot.checksumSha256,
@@ -914,7 +1036,10 @@ export function registerAuthAndSyncRoutes(
           }
 
           // strategy === 'merge'
-          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id);
+          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id, {
+            includeUnownedLocal: canAdoptLocal,
+            snapshotAccountId: ownerKey,
+          });
           let mergedData: SyncSnapshotData = localData;
           if (existingFile) {
             const remoteSnapshot = await downloadDriveSnapshot({
@@ -924,11 +1049,14 @@ export function registerAuthAndSyncRoutes(
               timeoutMs: driveTimeoutMs,
             });
             if (remoteSnapshot) {
+              assertSnapshotOwnedByAccount(remoteSnapshot.data, ctx.account.id, ownerKey);
               mergedData = mergeSnapshotData(localData, remoteSnapshot.data);
             }
           }
 
+          mergedData = stampSnapshotOwner(mergedData, ownerKey);
           assertSnapshotReferentialIntegrity(mergedData);
+          assertNoLocalForeignAccountConflict(ctx.store, mergedData, ctx.account.id, canAdoptLocal);
 
           const mergedSnapshot = buildSnapshot(mergedData, nowIso);
           const uploaded = await uploadDriveSnapshot({
@@ -939,7 +1067,13 @@ export function registerAuthAndSyncRoutes(
             timeoutMs: driveTimeoutMs,
           });
 
-            applySnapshotToStore(ctx.store, 'merge', mergedData, ctx.account.id);
+          applySnapshotToStore(ctx.store, 'merge', mergedData, ctx.account.id, {
+            ownerKey,
+            adoptUnownedLocal: canAdoptLocal,
+          });
+          if (canAdoptLocal) {
+            ctx.store.adoptUnownedLocalData?.(ctx.account.id);
+          }
           return {
             driveFileId: uploaded.id,
             checksumSha256: mergedSnapshot.checksumSha256,
@@ -1020,6 +1154,9 @@ export function registerAuthAndSyncRoutes(
       });
     }
 
+    const canAdoptLocal = isLocalSingleUserSqliteSyncMode(deps, ctx.store, ctx.account.id);
+    const ownerKey = portableOwnerId(ctx.account);
+
     try {
       const outcome = await withValidAccessToken({
         store: ctx.store,
@@ -1036,7 +1173,10 @@ export function registerAuthAndSyncRoutes(
           });
 
           if (direction === 'push') {
-            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id);
+            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id, {
+              includeUnownedLocal: canAdoptLocal,
+              snapshotAccountId: ownerKey,
+            });
             const snapshot = buildSnapshot(localData, nowIso);
             const uploaded = await uploadDriveSnapshot({
               accessToken,
@@ -1045,6 +1185,9 @@ export function registerAuthAndSyncRoutes(
               fetchFn,
               timeoutMs: driveTimeoutMs,
             });
+            if (canAdoptLocal) {
+              ctx.store.adoptUnownedLocalData?.(ctx.account.id);
+            }
             return {
               driveFileId: uploaded.id,
               checksumSha256: snapshot.checksumSha256,
@@ -1061,7 +1204,10 @@ export function registerAuthAndSyncRoutes(
               timeoutMs: driveTimeoutMs,
             });
             if (!remoteSnapshot) return null;
-            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data, ctx.account.id);
+            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data, ctx.account.id, {
+              ownerKey,
+              adoptUnownedLocal: canAdoptLocal,
+            });
             return {
               driveFileId: existingFile.id,
               checksumSha256: remoteSnapshot.checksumSha256,
@@ -1070,7 +1216,10 @@ export function registerAuthAndSyncRoutes(
           }
 
           // direction === 'merge'
-          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id);
+          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id, {
+            includeUnownedLocal: canAdoptLocal,
+            snapshotAccountId: ownerKey,
+          });
           let mergedData: SyncSnapshotData = localData;
           if (existingFile) {
             const remoteSnapshot = await downloadDriveSnapshot({
@@ -1080,11 +1229,14 @@ export function registerAuthAndSyncRoutes(
               timeoutMs: driveTimeoutMs,
             });
             if (remoteSnapshot) {
+              assertSnapshotOwnedByAccount(remoteSnapshot.data, ctx.account.id, ownerKey);
               mergedData = mergeSnapshotData(localData, remoteSnapshot.data);
             }
           }
 
+          mergedData = stampSnapshotOwner(mergedData, ownerKey);
           assertSnapshotReferentialIntegrity(mergedData);
+          assertNoLocalForeignAccountConflict(ctx.store, mergedData, ctx.account.id, canAdoptLocal);
 
           const mergedSnapshot = buildSnapshot(mergedData, nowIso);
           const uploaded = await uploadDriveSnapshot({
@@ -1095,7 +1247,13 @@ export function registerAuthAndSyncRoutes(
             timeoutMs: driveTimeoutMs,
           });
 
-            applySnapshotToStore(ctx.store, 'merge', mergedData, ctx.account.id);
+          applySnapshotToStore(ctx.store, 'merge', mergedData, ctx.account.id, {
+            ownerKey,
+            adoptUnownedLocal: canAdoptLocal,
+          });
+          if (canAdoptLocal) {
+            ctx.store.adoptUnownedLocalData?.(ctx.account.id);
+          }
           return {
             driveFileId: uploaded.id,
             checksumSha256: mergedSnapshot.checksumSha256,

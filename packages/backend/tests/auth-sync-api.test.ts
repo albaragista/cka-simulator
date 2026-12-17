@@ -793,6 +793,8 @@ test('Drive sync lifecycle: preview, init(merge), sync(push/pull/merge), setting
     assert.equal(preview.remoteSummary.attempts, 1);
     assert.equal(preview.remoteSummary.knowledgeRead, 1);
 
+    const accountId = h.store.getAuthSession(sha256Hex(cookiePair.replace('cka_session=', '')))!.accountId;
+
     // 2. Init with strategy: 'merge' (legacy local theme has no timestamp -> remote 'dark' wins)
     const initRes = await h.app.inject({
       method: 'POST',
@@ -808,20 +810,21 @@ test('Drive sync lifecycle: preview, init(merge), sync(push/pull/merge), setting
     assert.equal(initBody.ok, true);
     assert.equal(initBody.strategyApplied, 'merge');
     assert.equal(initBody.driveFileId, 'drive-file-initial');
-    // Legacy local rows created before account binding remain unassigned and
-    // are intentionally excluded from an account-scoped export.
-    assert.equal(initBody.summary.sessions, 1);
+    // Pre-login local SQLite rows are safely adopted for the sole local account and merged with remote.
+    assert.equal(initBody.summary.sessions, 2);
     assert.equal(initBody.summary.attempts, 1);
-    assert.equal(initBody.summary.completedExercises, 2); // legacy local state is unassigned; remote [12, 15]
-    assert.equal(initBody.summary.knowledgeRead, 1); // legacy local state is unassigned; remote ['rbac-basics']
+    assert.equal(initBody.summary.completedExercises, 3); // [3, 12, 15]
+    assert.equal(initBody.summary.knowledgeRead, 2); // ['net-policies', 'rbac-basics']
     assert.deepEqual(initBody.clientLocalStorage, { theme: 'dark', updatedAt: '2026-06-10T01:00:00Z' });
 
-    // Local SQLite now contains merged data
-    // Pre-binding legacy rows remain unassigned and are not overwritten by
-    // the account-scoped restore.
-    assert.deepEqual(h.store.getLearnerState('study:progress'), { pathId: null, done: [3, 12] });
-    assert.deepEqual(h.store.getLearnerState('study:knowledge_read'), ['rbac-basics']);
-    assert.equal(h.store.getSession('local-s1')?.status, 'running');
+    // Local SQLite now contains merged account-owned data and preserves local cluster_name on merge.
+    assert.deepEqual(h.store.getLearnerState(`account:${accountId}:study:progress`), { pathId: 'intensive', done: [3, 12, 15] });
+    assert.deepEqual(h.store.getLearnerState(`account:${accountId}:study:knowledge_read`), ['net-policies', 'rbac-basics']);
+    assert.equal(h.store.getLearnerState('study:progress'), null);
+    assert.equal(h.store.getLearnerState('study:knowledge_read'), null);
+    assert.equal(h.store.getSession('local-s1')?.status, 'interrupted');
+    assert.equal(h.store.getSession('local-s1')?.clusterName, 'cka-secret-local-cluster');
+    assert.equal(h.store.getSession('local-s1')?.accountId, accountId);
     assert.equal(h.store.getSession('remote-s1')?.status, 'paused');
     assert.equal(h.store.getSession('remote-s1')?.clusterName, null);
 
@@ -1136,8 +1139,9 @@ test('upstream network/fetch/timeout errors return 502 DRIVE_UPSTREAM_ERROR (nev
     assert.equal(refreshNetErr.statusCode, 502);
     assert.equal(refreshNetErr.json().error, 'DRIVE_UPSTREAM_ERROR');
 
-    // Local data remains completely intact
-    assert.deepEqual(h.store.getLearnerState('study:progress'), { pathId: 'foundations', done: [1, 2] });
+    // Local data remains completely intact (adopted into account scope during init upload_local)
+    const accountId = h.store.getAuthSession(sha256Hex(cookiePair.replace('cka_session=', '')))!.accountId;
+    assert.deepEqual(h.store.getLearnerState(`account:${accountId}:study:progress`), { pathId: 'foundations', done: [1, 2] });
   } finally {
     await h.close();
   }
@@ -1326,11 +1330,15 @@ test('stalled Google Drive fetch triggers upstream timeout and returns 502 DRIVE
     h.store.setLearnerState('study:progress', { pathId: 'local-only', done: [1, 2] });
 
     const { cookiePair } = await h.completeLogin('drive', '/#settings');
+    const accountId = h.store.getAuthSession(sha256Hex(cookiePair.replace('cka_session=', '')))!.accountId;
 
-    const assertLocalUnchanged = () => {
+    const assertLocalUnchanged = (adopted = false) => {
       assert.equal(h.store.getSession('local-session-1')?.status, 'completed');
       assert.equal(h.store.getSession('remote-session-1'), null, 'remote session must not leak into local SQLite');
-      assert.deepEqual(h.store.getLearnerState('study:progress'), { pathId: 'local-only', done: [1, 2] });
+      assert.deepEqual(
+        h.store.getLearnerState(adopted ? `account:${accountId}:study:progress` : 'study:progress'),
+        { pathId: 'local-only', done: [1, 2] },
+      );
     };
 
     // 1. Stalled list/metadata on /preview -> 502 DRIVE_UPSTREAM_ERROR
@@ -1397,7 +1405,7 @@ test('stalled Google Drive fetch triggers upstream timeout and returns 502 DRIVE
     });
     assert.equal(syncMergeRes.statusCode, 502);
     assert.equal(syncMergeRes.json().error, 'DRIVE_UPSTREAM_ERROR');
-    assertLocalUnchanged();
+    assertLocalUnchanged(true);
 
     // Stall all Drive calls during /sync pull and DELETE /remote -> 502 DRIVE_UPSTREAM_ERROR
     h.setStallDriveRequests(true);
@@ -1409,7 +1417,7 @@ test('stalled Google Drive fetch triggers upstream timeout and returns 502 DRIVE
     });
     assert.equal(syncPullRes.statusCode, 502);
     assert.equal(syncPullRes.json().error, 'DRIVE_UPSTREAM_ERROR');
-    assertLocalUnchanged();
+    assertLocalUnchanged(true);
 
     const deleteRes = await h.app.inject({
       method: 'DELETE',
@@ -1418,7 +1426,7 @@ test('stalled Google Drive fetch triggers upstream timeout and returns 502 DRIVE
     });
     assert.equal(deleteRes.statusCode, 502);
     assert.equal(deleteRes.json().error, 'DRIVE_UPSTREAM_ERROR');
-    assertLocalUnchanged();
+    assertLocalUnchanged(true);
 
     // Session view records clean error status and never leaks tokens
     const sessRes = await h.app.inject({
