@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID, sign as cryptoSign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -26,11 +27,13 @@ import {
 import {
   LokiHttpBatchShipper,
   PROMETHEUS_CONTENT_TYPE,
+  canonicalizeRequestPathname,
   classifyRouteGroup,
   parseGrafanaLokiUrl,
   parseLokiShipperEnabled,
   parseMetricsEnabled,
   redactForLoki,
+  redactStringForLoki,
   resolveLokiShipperConfig,
   resolveMetricsConfig,
   verifyMetricsBearerAuth,
@@ -485,11 +488,23 @@ test('GET /api/metrics bypasses Lock Screen 423 with Bearer auth, enforces fail-
     assert.equal(sessRes.statusCode, 423);
     assert.deepEqual(sessRes.json(), { error: 'LOCKSCREEN_REQUIRED' });
 
-    // 2. Non-GET/HEAD method on /api/metrics returns 405 before Lock Screen / DB
-    const postRes = await server.app.inject({ method: 'POST', url: '/api/metrics' });
-    assert.equal(postRes.statusCode, 405);
-    assert.equal(postRes.headers['cache-control'], 'no-store');
-    assert.equal(postRes.headers.allow, 'GET, HEAD');
+    // 2. Non-GET/HEAD method on /api/metrics evaluates access BEFORE 405:
+    //    unauthenticated POST -> 401 (no endpoint-existence leak via 405),
+    //    authorized POST -> 405 METHOD_NOT_ALLOWED with Allow: GET, HEAD.
+    const unauthPostRes = await server.app.inject({ method: 'POST', url: '/api/metrics' });
+    assert.equal(unauthPostRes.statusCode, 401);
+    assert.equal(unauthPostRes.headers['cache-control'], 'no-store');
+    assert.equal(unauthPostRes.headers['www-authenticate'], 'Bearer');
+    assert.deepEqual(unauthPostRes.json(), { error: 'UNAUTHORIZED' });
+
+    const authPostRes = await server.app.inject({
+      method: 'POST',
+      url: '/api/metrics',
+      headers: { authorization: `Bearer ${METRICS_BEARER_TOKEN}` },
+    });
+    assert.equal(authPostRes.statusCode, 405);
+    assert.equal(authPostRes.headers['cache-control'], 'no-store');
+    assert.equal(authPostRes.headers.allow, 'GET, HEAD');
 
     // 3. Missing Authorization -> 401 + WWW-Authenticate: Bearer + Cache-Control: no-store
     const noAuth = await server.app.inject({ method: 'GET', url: '/api/metrics' });
@@ -1407,8 +1422,9 @@ test('Loki shipper skips health/readiness/metrics probes, attaches preview strea
       assert.equal(parsed.streams.length, 1);
       assert.deepEqual(parsed.streams[0]!.stream, {
         service_name: 'cka-backend',
-        env: 'preview',
+        environment: 'preview',
       });
+      assert.equal('env' in parsed.streams[0]!.stream, false);
       for (const [ts, line] of parsed.streams[0]!.values) {
         allTimestamps.push(BigInt(ts));
         allLines.push(line);
@@ -1557,4 +1573,742 @@ test('verifyMetricsBearerAuth performs constant-time validation and rejects non-
   assert.equal(verifyMetricsBearerAuth(undefined, METRICS_BEARER_TOKEN), false);
   assert.equal(verifyMetricsBearerAuth([`Bearer ${METRICS_BEARER_TOKEN}`], METRICS_BEARER_TOKEN), false);
   assert.equal(verifyMetricsBearerAuth(`Bearer ${METRICS_BEARER_TOKEN}\r\n`, METRICS_BEARER_TOKEN), false);
+});
+
+// ===========================================================================
+// 5. Security & QA Remediation Regression Tests (SEC-31-01..04, P1-1..3, P2-1)
+// ===========================================================================
+
+function rawHttpRequest(
+  baseUrl: string,
+  method: string,
+  rawPath: string,
+  headers: Record<string, string> = {},
+): Promise<{ statusCode: number; headers: Record<string, string | string[] | undefined>; body: string }> {
+  const parsed = new URL(baseUrl);
+  return new Promise((resolvePromise, rejectPromise) => {
+    const req = httpRequest(
+      {
+        hostname: parsed.hostname,
+        port: Number(parsed.port),
+        method,
+        path: rawPath,
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on('end', () => {
+          resolvePromise({
+            statusCode: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('error', rejectPromise);
+    req.end();
+  });
+}
+
+test('SEC-31-01: canonicalizeRequestPathname normalizes percent-encoded segments and rejects malformed/traversal paths', () => {
+  assert.equal(canonicalizeRequestPathname('/api/metrics'), '/api/metrics');
+  assert.equal(canonicalizeRequestPathname('/%61pi/metrics'), '/api/metrics');
+  assert.equal(canonicalizeRequestPathname('/api/%6detrics'), '/api/metrics');
+  assert.equal(canonicalizeRequestPathname('/%61%70%69/%6d%65%74%72%69%63%73'), '/api/metrics');
+  assert.equal(canonicalizeRequestPathname('/%61pi/sessions?limit=10'), '/api/sessions');
+  assert.equal(canonicalizeRequestPathname('/%61pi/prerequisites'), '/api/prerequisites');
+  assert.equal(canonicalizeRequestPathname('/'), '/');
+
+  for (const bad of [
+    'api/metrics',
+    '/api/metrics%ZZ',
+    '/api/%2e%2e/api/metrics',
+    '/api/%2e/metrics',
+    '/api/./metrics',
+    '/api/../metrics',
+    '/api%2fmetrics',
+    '/api%2Fmetrics',
+    '/api/%252e%252e/metrics',
+    '/api/%252fmetrics',
+    '/api/metrics%00',
+    '/api/metrics\x00',
+    '/api/metrics%5cfoo',
+    '/api/metrics\\foo',
+    '/api/metrics%0a',
+    '/api/metrics%0d',
+  ]) {
+    assert.equal(canonicalizeRequestPathname(bad), null, `expected ${JSON.stringify(bad)} to canonicalize to null`);
+  }
+});
+
+test('SEC-31-01: percent-encoded and malformed URLs cannot bypass /api/metrics auth, Lock Screen 423, CSRF, or zero-DB/zero-Loki invariants', async () => {
+  // Part A: CKA_METRICS_BEARER_TOKEN unset (cloud preview mode)
+  let unsetPoolCalls = 0;
+  const unsetStub = makeStubPool();
+  const unsetLokiCalls: unknown[] = [];
+  const unsetServer = createMainServer({
+    webDistDir: null,
+    logger: false,
+    env: makePreviewEnv({
+      CKA_METRICS_BEARER_TOKEN: undefined,
+      CKA_METRICS_ENABLED: 'true',
+      GRAFANA_LOKI_URL,
+      GRAFANA_LOKI_USER,
+      GRAFANA_API_KEY,
+    }),
+    neonPoolFactory: () => {
+      unsetPoolCalls += 1;
+      return unsetStub.pool;
+    },
+    lokiFetchFn: async (_u, init) => {
+      unsetLokiCalls.push(init);
+      return new Response(null, { status: 204 });
+    },
+  });
+
+  try {
+    const unsetBase = await unsetServer.app.listen({ port: 0, host: '127.0.0.1' });
+
+    for (const encodedMetricsPath of [
+      '/%61pi/metrics',
+      '/api/%6detrics',
+      '/%61%70%69/%6d%65%74%72%69%63%73',
+    ]) {
+      const injectRes = await unsetServer.app.inject({ method: 'GET', url: encodedMetricsPath });
+      assert.equal(injectRes.statusCode, 404, `unset token inject ${encodedMetricsPath} must return 404`);
+      assert.equal(injectRes.headers['cache-control'], 'no-store');
+
+      const rawRes = await rawHttpRequest(unsetBase, 'GET', encodedMetricsPath);
+      assert.equal(rawRes.statusCode, 404, `unset token raw HTTP ${encodedMetricsPath} must return 404`);
+    }
+
+    for (const malformedPath of ['/api/metrics%ZZ', '/api/%2e%2e/api/metrics', '/api%2fmetrics']) {
+      const rawRes = await rawHttpRequest(unsetBase, 'GET', malformedPath);
+      assert.equal(rawRes.statusCode, 400, `unset token raw HTTP ${malformedPath} must return 400`);
+    }
+
+    await unsetServer.lokiShipper!.flush();
+    assert.equal(unsetStub.queries.length, 0);
+    assert.equal(unsetPoolCalls, 0);
+    assert.equal(unsetLokiCalls.length, 0, 'disabled metrics & malformed probes must execute 0 Loki pushes');
+  } finally {
+    await unsetServer.app.close();
+  }
+
+  // Part B: CKA_METRICS_BEARER_TOKEN set + Lock Screen enabled + Public Mode + Neon + Upstash + Loki spies
+  let poolCalls = 0;
+  const stub = makeStubPool();
+  let upstashCalls = 0;
+  const lokiCalls: unknown[] = [];
+  const server = createMainServer({
+    webDistDir: null,
+    logger: false,
+    env: makePreviewEnv({
+      CKA_LOCKSCREEN_ENABLED: 'true',
+      CKA_LOCKSCREEN_PASSPHRASE_HASH: PRECOMPUTED_HASH,
+      CKA_LOCKSCREEN_SIGNING_SECRET: LOCKSCREEN_SECRET,
+      CKA_ALLOWED_ORIGINS: 'https://preview.example.com',
+      UPSTASH_REDIS_REST_URL_PREVIEW: 'https://preview-sec31-kv.upstash.io',
+      UPSTASH_REDIS_REST_TOKEN_PREVIEW: 'u'.repeat(28),
+      GRAFANA_LOKI_URL,
+      GRAFANA_LOKI_USER,
+      GRAFANA_API_KEY,
+    }),
+    neonPoolFactory: () => {
+      poolCalls += 1;
+      return stub.pool;
+    },
+    lockscreenFetchFn: async () => {
+      upstashCalls += 1;
+      return new Response(JSON.stringify([{ result: null }, { result: null }, { result: null }]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+    lokiFetchFn: async (_u, init) => {
+      lokiCalls.push(init);
+      return new Response(null, { status: 204 });
+    },
+  });
+
+  try {
+    const baseUrl = await server.app.listen({ port: 0, host: '127.0.0.1' });
+
+    // 1. Encoded /api/metrics without token & with wrong token -> 401; with valid token -> 200
+    for (const encodedMetricsPath of [
+      '/%61pi/metrics',
+      '/api/%6detrics',
+      '/%61%70%69/%6d%65%74%72%69%63%73',
+    ]) {
+      const noAuth = await rawHttpRequest(baseUrl, 'GET', encodedMetricsPath);
+      assert.equal(noAuth.statusCode, 401, `no-auth ${encodedMetricsPath} must return 401`);
+      assert.equal(noAuth.headers['www-authenticate'], 'Bearer');
+      assert.equal(noAuth.headers['cache-control'], 'no-store');
+
+      const wrongAuth = await rawHttpRequest(baseUrl, 'GET', encodedMetricsPath, {
+        authorization: `Bearer ${METRICS_BEARER_TOKEN_ALT}`,
+      });
+      assert.equal(wrongAuth.statusCode, 401, `wrong-auth ${encodedMetricsPath} must return 401`);
+
+      const okAuth = await rawHttpRequest(baseUrl, 'GET', encodedMetricsPath, {
+        authorization: `Bearer ${METRICS_BEARER_TOKEN}`,
+      });
+      assert.equal(okAuth.statusCode, 200, `valid-auth ${encodedMetricsPath} must return 200`);
+      assert.match(okAuth.body, /cka_build_info\{environment="preview"\} 1/);
+    }
+
+    // 2. Malformed/traversal metrics paths -> 400 bad_request even with valid Bearer token
+    for (const malformedPath of ['/api/metrics%ZZ', '/api/%2e%2e/api/metrics', '/api%2fmetrics']) {
+      const res = await rawHttpRequest(baseUrl, 'GET', malformedPath, {
+        authorization: `Bearer ${METRICS_BEARER_TOKEN}`,
+      });
+      assert.equal(res.statusCode, 400, `malformed ${malformedPath} must return 400`);
+      if (malformedPath !== '/api/metrics%ZZ') {
+        assert.deepEqual(JSON.parse(res.body), { error: 'bad_request' });
+      }
+    }
+
+    // 3. Percent-encoded /api/* while locked -> 423 LOCKSCREEN_REQUIRED (0 SQL, 0 Upstash, 0 Loki)
+    for (const reqSpec of [
+      { method: 'GET', path: '/%61pi/sessions' },
+      { method: 'GET', path: '/%61pi/prerequisites' },
+      { method: 'POST', path: '/%61pi/sessions' },
+    ]) {
+      const res = await rawHttpRequest(baseUrl, reqSpec.method, reqSpec.path);
+      assert.equal(res.statusCode, 423, `locked ${reqSpec.method} ${reqSpec.path} must return 423`);
+      assert.deepEqual(JSON.parse(res.body), { error: 'LOCKSCREEN_REQUIRED' });
+      assert.equal(res.headers['cache-control'], 'no-store');
+    }
+
+    await server.lokiShipper!.flush();
+    assert.equal(stub.queries.length, 0, 'locked/malformed/metrics probes must execute 0 SQL queries');
+    assert.equal(poolCalls, 0, 'locked/malformed/metrics probes must not initialize Neon pool');
+    assert.equal(upstashCalls, 0, 'locked/malformed/metrics probes must make 0 Upstash calls');
+    assert.equal(lokiCalls.length, 0, 'locked/malformed/metrics probes must execute 0 Loki pushes');
+
+    // 4. Unlocked POST /%61pi/sessions without Origin -> 403 CSRF_FORBIDDEN with 0 SQL & 0 pool init
+    assert.equal(server.lockscreenConfig.enabled && server.lockscreenConfig.configured, true);
+    const { token: unlockToken } = signUnlockToken(
+      server.lockscreenConfig as Extract<typeof server.lockscreenConfig, { configured: true }>,
+      Date.now(),
+    );
+    const csrfBlocked = await rawHttpRequest(baseUrl, 'POST', '/%61pi/sessions', {
+      cookie: `${LOCKSCREEN_COOKIE_NAME}=${unlockToken}`,
+      'content-type': 'application/json',
+    });
+    assert.equal(csrfBlocked.statusCode, 403);
+    assert.equal((JSON.parse(csrfBlocked.body) as { error: string }).error, 'CSRF_FORBIDDEN');
+    assert.equal(stub.queries.length, 0, 'CSRF-blocked POST /%61pi/sessions must execute 0 SQL queries');
+    assert.equal(poolCalls, 0, 'CSRF-blocked POST /%61pi/sessions must not initialize Neon pool');
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('P2-1: CKA_METRICS_ENABLED=false is a hard kill-switch and POST/PUT/DELETE /api/metrics checks auth before 405', async () => {
+  // 1. CKA_METRICS_ENABLED=false overrides CKA_METRICS_BEARER_TOKEN in preview/cloud mode -> 404
+  const killSwitchPreview = createMainServer({
+    webDistDir: null,
+    logger: false,
+    env: makePreviewEnv({
+      CKA_METRICS_ENABLED: 'false',
+      CKA_METRICS_BEARER_TOKEN: METRICS_BEARER_TOKEN,
+    }),
+    neonPoolFactory: () => makeStubPool().pool,
+  });
+  try {
+    for (const method of ['GET', 'HEAD', 'POST', 'PUT', 'DELETE'] as const) {
+      const res = await killSwitchPreview.app.inject({
+        method,
+        url: '/api/metrics',
+        headers: { authorization: `Bearer ${METRICS_BEARER_TOKEN}` },
+      });
+      assert.equal(res.statusCode, 404, `kill-switch preview ${method} /api/metrics must return 404`);
+      assert.equal(res.headers['cache-control'], 'no-store');
+    }
+  } finally {
+    await killSwitchPreview.app.close();
+  }
+
+  // 2. CKA_METRICS_ENABLED=false overrides CKA_METRICS_BEARER_TOKEN in local mode -> 404
+  const dir = mkdtempSync(join(tmpdir(), 'cka-obs-p21-'));
+  try {
+    const killSwitchLocal = createMainServer({
+      dbPath: join(dir, 'kill.db'),
+      webDistDir: null,
+      logger: false,
+      env: makeLocalEnv({
+        CKA_METRICS_ENABLED: 'false',
+        CKA_METRICS_BEARER_TOKEN: METRICS_BEARER_TOKEN,
+      }),
+    });
+    try {
+      const getRes = await killSwitchLocal.app.inject({
+        method: 'GET',
+        url: '/api/metrics',
+        headers: { authorization: `Bearer ${METRICS_BEARER_TOKEN}` },
+      });
+      assert.equal(getRes.statusCode, 404);
+
+      const postRes = await killSwitchLocal.app.inject({
+        method: 'POST',
+        url: '/api/metrics',
+        headers: { authorization: `Bearer ${METRICS_BEARER_TOKEN}` },
+      });
+      assert.equal(postRes.statusCode, 404);
+    } finally {
+      await killSwitchLocal.app.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. Enabled cloud mode: disabled -> 404, unauthorized POST/PUT/DELETE -> 401, authorized -> 405
+  const disabledCloud = createMainServer({
+    webDistDir: null,
+    logger: false,
+    env: makePreviewEnv({ CKA_METRICS_BEARER_TOKEN: undefined }),
+    neonPoolFactory: () => makeStubPool().pool,
+  });
+  try {
+    const postDisabled = await disabledCloud.app.inject({ method: 'POST', url: '/api/metrics' });
+    assert.equal(postDisabled.statusCode, 404);
+  } finally {
+    await disabledCloud.app.close();
+  }
+
+  const enabledCloud = createMainServer({
+    webDistDir: null,
+    logger: false,
+    env: makePreviewEnv({ CKA_METRICS_BEARER_TOKEN: METRICS_BEARER_TOKEN }),
+    neonPoolFactory: () => makeStubPool().pool,
+  });
+  try {
+    for (const method of ['POST', 'PUT', 'DELETE'] as const) {
+      const unauth = await enabledCloud.app.inject({ method, url: '/api/metrics' });
+      assert.equal(unauth.statusCode, 401, `unauthorized ${method} /api/metrics must return 401`);
+      assert.equal(unauth.headers['www-authenticate'], 'Bearer');
+
+      const auth = await enabledCloud.app.inject({
+        method,
+        url: '/api/metrics',
+        headers: { authorization: `Bearer ${METRICS_BEARER_TOKEN}` },
+      });
+      assert.equal(auth.statusCode, 405, `authorized ${method} /api/metrics must return 405`);
+      assert.equal(auth.headers.allow, 'GET, HEAD');
+      assert.equal(auth.headers['cache-control'], 'no-store');
+    }
+  } finally {
+    await enabledCloud.app.close();
+  }
+});
+
+test('SEC-31-02: environment-scoped metrics bearer tokens authenticate per environment and are scrubbed via Loki extraSecrets', async () => {
+  const previewMetricsToken = 'q'.repeat(40);
+  const prodMetricsToken = 'w'.repeat(40);
+  const upstashPreviewToken = 'u'.repeat(32);
+  const googleClientSecret = 'gclient-secret-value-12345';
+
+  // Preview resolves CKA_PREVIEW_METRICS_BEARER_TOKEN over CKA_METRICS_BEARER_TOKEN
+  const previewServer = createMainServer({
+    webDistDir: null,
+    logger: false,
+    env: makePreviewEnv({
+      CKA_METRICS_BEARER_TOKEN: METRICS_BEARER_TOKEN,
+      CKA_PREVIEW_METRICS_BEARER_TOKEN: previewMetricsToken,
+      CKA_LOCKSCREEN_SIGNING_SECRET: LOCKSCREEN_SECRET,
+      CKA_LOCKSCREEN_PASSPHRASE_HASH: PRECOMPUTED_HASH,
+      CKA_TOKEN_ENCRYPTION_KEY: AUTH_ENC_KEY,
+      GOOGLE_CLIENT_SECRET: googleClientSecret,
+      UPSTASH_REDIS_REST_URL_PREVIEW: 'https://preview-sec3102.upstash.io',
+      UPSTASH_REDIS_REST_TOKEN_PREVIEW: upstashPreviewToken,
+      GRAFANA_LOKI_URL,
+      GRAFANA_LOKI_USER,
+      GRAFANA_API_KEY,
+    }),
+    neonPoolFactory: () => makeStubPool().pool,
+  });
+  try {
+    const withShared = await previewServer.app.inject({
+      method: 'GET',
+      url: '/api/metrics',
+      headers: { authorization: `Bearer ${METRICS_BEARER_TOKEN}` },
+    });
+    assert.equal(withShared.statusCode, 401, 'preview-scoped token must take precedence over shared token');
+
+    const withPreview = await previewServer.app.inject({
+      method: 'GET',
+      url: '/api/metrics',
+      headers: { authorization: `Bearer ${previewMetricsToken}` },
+    });
+    assert.equal(withPreview.statusCode, 200);
+    assert.match(withPreview.body, /cka_build_info\{environment="preview"\} 1/);
+  } finally {
+    await previewServer.app.close();
+  }
+
+  // Production resolves CKA_PRODUCTION_METRICS_BEARER_TOKEN
+  const prodServer = createMainServer({
+    webDistDir: null,
+    logger: false,
+    env: {
+      CKA_ENVIRONMENT: 'production',
+      CKA_PRODUCTION_BOUNDARY: 'true',
+      CKA_STORAGE_ADAPTER: 'neon',
+      NEON_DATABASE_URL_PRODUCTION: PROD_NEON_URL,
+      CKA_RUNNER_SIGNING_SECRET: PROD_RUNNER_SECRET,
+      CKA_CALLBACK_SIGNING_SECRET: PROD_CALLBACK_SECRET,
+      CKA_PUBLIC_MODE: 'true',
+      CKA_AUTH_ALLOWED_EMAILS: 'learner@example.com',
+      CKA_PRODUCTION_METRICS_BEARER_TOKEN: prodMetricsToken,
+    },
+    neonPoolFactory: () => makeStubPool().pool,
+  });
+  try {
+    const withProd = await prodServer.app.inject({
+      method: 'GET',
+      url: '/api/metrics',
+      headers: { authorization: `Bearer ${prodMetricsToken}` },
+    });
+    assert.equal(withProd.statusCode, 200);
+    assert.match(withProd.body, /cka_build_info\{environment="production"\} 1/);
+
+    const withoutToken = await prodServer.app.inject({ method: 'GET', url: '/api/metrics' });
+    assert.equal(withoutToken.statusCode, 401);
+  } finally {
+    await prodServer.app.close();
+  }
+
+  // resolveLokiShipperConfig populates extraSecrets with all configured secret env vars and scrubs them
+  const lokiCfg = resolveLokiShipperConfig(
+    {
+      CKA_ENVIRONMENT: 'preview',
+      GRAFANA_LOKI_URL,
+      GRAFANA_LOKI_USER,
+      GRAFANA_API_KEY,
+      CKA_METRICS_BEARER_TOKEN: METRICS_BEARER_TOKEN,
+      CKA_PREVIEW_METRICS_BEARER_TOKEN: previewMetricsToken,
+      CKA_PRODUCTION_METRICS_BEARER_TOKEN: prodMetricsToken,
+      CKA_RUNNER_SIGNING_SECRET: PROD_RUNNER_SECRET,
+      CKA_CALLBACK_SIGNING_SECRET: PROD_CALLBACK_SECRET,
+      CKA_PREVIEW_RUNNER_SIGNING_SECRET: PREVIEW_RUNNER_SECRET,
+      CKA_PREVIEW_CALLBACK_SIGNING_SECRET: PREVIEW_CALLBACK_SECRET,
+      CKA_LOCKSCREEN_SIGNING_SECRET: LOCKSCREEN_SECRET,
+      CKA_LOCKSCREEN_PASSPHRASE_HASH: PRECOMPUTED_HASH,
+      CKA_TOKEN_ENCRYPTION_KEY: AUTH_ENC_KEY,
+      GOOGLE_CLIENT_SECRET: googleClientSecret,
+      UPSTASH_REDIS_REST_TOKEN_PREVIEW: upstashPreviewToken,
+    },
+    'preview',
+  );
+  assert.equal(lokiCfg.enabled, true);
+  if (lokiCfg.enabled) {
+    const allSecrets = [
+      GRAFANA_API_KEY,
+      METRICS_BEARER_TOKEN,
+      previewMetricsToken,
+      prodMetricsToken,
+      PROD_RUNNER_SECRET,
+      PROD_CALLBACK_SECRET,
+      PREVIEW_RUNNER_SECRET,
+      PREVIEW_CALLBACK_SECRET,
+      LOCKSCREEN_SECRET,
+      PRECOMPUTED_HASH,
+      AUTH_ENC_KEY,
+      googleClientSecret,
+      upstashPreviewToken,
+    ];
+    for (const secret of allSecrets) {
+      assert.equal(
+        lokiCfg.extraSecrets.includes(secret),
+        true,
+        `expected Loki extraSecrets to contain secret (${secret.slice(0, 6)}...)`,
+      );
+    }
+
+    const pushedLines: string[] = [];
+    const shipper = new LokiHttpBatchShipper({
+      pushUrl: lokiCfg.pushUrl,
+      user: lokiCfg.user,
+      apiKey: lokiCfg.apiKey,
+      environment: lokiCfg.environment,
+      extraSecrets: lokiCfg.extraSecrets,
+      fetchFn: async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body)) as {
+          streams: Array<{ values: Array<[string, string]> }>;
+        };
+        for (const [, line] of parsed.streams[0]!.values) pushedLines.push(line);
+        return new Response(null, { status: 204 });
+      },
+    });
+    shipper.enqueue({ event: 'leak_probe', detail: allSecrets.join(' | ') });
+    await shipper.close();
+    assert.equal(pushedLines.length, 1);
+    for (const secret of allSecrets) {
+      assert.equal(
+        pushedLines[0]!.includes(secret),
+        false,
+        `Loki payload must scrub extraSecret (${secret.slice(0, 6)}...)`,
+      );
+    }
+  }
+});
+
+test('SEC-31-03 & P1-2: parseGrafanaLokiUrl enforces public DNS + strict Loki path and shipper sets redirect: error', async () => {
+  // Valid external HTTPS Grafana hosts and allowed Loki push paths
+  assert.equal(
+    parseGrafanaLokiUrl('https://logs-prod-032.grafana.net'),
+    'https://logs-prod-032.grafana.net/loki/api/v1/push',
+  );
+  assert.equal(
+    parseGrafanaLokiUrl('https://logs-prod-032.grafana.net/'),
+    'https://logs-prod-032.grafana.net/loki/api/v1/push',
+  );
+  assert.equal(
+    parseGrafanaLokiUrl('https://logs-prod-032.grafana.net/loki/api/v1/push'),
+    'https://logs-prod-032.grafana.net/loki/api/v1/push',
+  );
+  assert.equal(
+    parseGrafanaLokiUrl('https://logs-prod-032.grafana.net/loki/api/v1/push/'),
+    'https://logs-prod-032.grafana.net/loki/api/v1/push',
+  );
+
+  // Disallowed local/internal/IP literals and non-Loki paths
+  for (const badUrl of [
+    'https://localhost',
+    'https://sub.localhost',
+    'https://grafana.local',
+    'https://metadata.google.internal',
+    'https://127.0.0.1',
+    'https://169.254.169.254',
+    'https://169.254.169.254/latest/meta-data',
+    'https://10.0.0.1',
+    'https://172.16.0.1',
+    'https://192.168.1.1',
+    'https://100.64.0.1',
+    'https://0.0.0.0',
+    'https://[::1]',
+    'https://[::]',
+    'https://[fe80::1]',
+    'https://[fd00::1]',
+    'https://[::ffff:169.254.169.254]',
+    'https://logs-prod-032.grafana.net/latest/meta-data',
+    'https://logs-prod-032.grafana.net/other',
+    'https://logs-prod-032.grafana.net/loki/api/v1/query',
+  ]) {
+    assert.throws(
+      () => parseGrafanaLokiUrl(badUrl),
+      /GRAFANA_LOKI_URL/,
+      `expected parseGrafanaLokiUrl to reject ${badUrl}`,
+    );
+  }
+
+  // LokiHttpBatchShipper passes redirect: 'error' and emits stream.environment (not stream.env)
+  const capturedInits: Array<RequestInit | undefined> = [];
+  const capturedBodies: Array<{ streams: Array<{ stream: Record<string, string> }> }> = [];
+  const shipper = new LokiHttpBatchShipper({
+    pushUrl: 'https://logs-prod-032.grafana.net/loki/api/v1/push',
+    user: GRAFANA_LOKI_USER,
+    apiKey: GRAFANA_API_KEY,
+    environment: 'preview',
+    fetchFn: async (_url, init) => {
+      capturedInits.push(init);
+      capturedBodies.push(
+        JSON.parse(String(init?.body)) as {
+          streams: Array<{ stream: Record<string, string> }>;
+        },
+      );
+      return new Response(null, { status: 204 });
+    },
+  });
+  shipper.enqueue({ event: 'redirect_check' });
+  await shipper.close();
+  assert.equal(capturedInits.length, 1);
+  assert.equal(capturedInits[0]?.redirect, 'error');
+  assert.equal(capturedBodies.length, 1);
+  assert.deepEqual(capturedBodies[0]!.streams[0]!.stream, {
+    service_name: 'cka-backend',
+    environment: 'preview',
+  });
+  assert.equal('env' in capturedBodies[0]!.streams[0]!.stream, false);
+});
+
+test('SEC-31-04 & P1-3: compound sensitive keys, scrypt$ hashes, camelCase JSON fields, DSNs with comma/semicolon, and >256-char path cap', async () => {
+  // 1. Compound sensitive keys redacted while harmless telemetry keys remain untouched
+  const compoundRecord = {
+    sessionToken: 'val_session_tok_1',
+    bearerToken: 'val_bearer_tok_2',
+    unlockToken: 'val_unlock_tok_3',
+    idToken: 'val_id_tok_4',
+    accessToken: 'val_access_tok_5',
+    refreshToken: 'val_refresh_tok_6',
+    csrfToken: 'val_csrf_tok_7',
+    upstashToken: 'val_upstash_tok_8',
+    terminalTicket: 'val_term_ticket_9',
+    signingSecret: 'val_signing_sec_10',
+    clientSecret: 'val_client_sec_11',
+    encryptionKey: 'val_enc_key_12',
+    apiKey: 'val_api_key_13',
+    passphraseHash: PRECOMPUTED_HASH,
+    passwordHash: 'val_pw_hash_14',
+    CKA_LOCKSCREEN_PASSPHRASE_HASH: PRECOMPUTED_HASH,
+    databaseUrl: 'postgresql://u:p@db.example.com/app',
+    neonDatabaseUrl: 'postgresql://u:p@ep-1.neon.tech/app',
+    neonDatabaseUrlPreview: 'postgresql://u:p@ep-prev.neon.tech/app',
+    neonDatabaseUrlProduction: 'postgresql://u:p@ep-prod.neon.tech/app',
+    connectionString: 'postgresql://u:p@conn.example.com/app',
+    authorizationHeader: 'Bearer hidden_auth_15',
+    cookieHeader: 'cka_session=hidden_cookie_16',
+    setCookie: 'cka_unlock=hidden_set_cookie_17',
+    // Harmless telemetry keys must NOT be redacted
+    status: 200,
+    method: 'GET',
+    path: '/api/sessions',
+    route_group: 'sessions',
+    duration_ms: 12.34,
+    level: 'info',
+    event: 'http_request',
+    env: 'preview',
+    outcome: 'locked',
+    ipHashPrefix: '0123456789ab',
+    retryAfterSeconds: 30,
+  };
+
+  const redacted = redactForLoki(compoundRecord) as Record<string, unknown>;
+  for (const sensitiveKey of [
+    'sessionToken',
+    'bearerToken',
+    'unlockToken',
+    'idToken',
+    'accessToken',
+    'refreshToken',
+    'csrfToken',
+    'upstashToken',
+    'terminalTicket',
+    'signingSecret',
+    'clientSecret',
+    'encryptionKey',
+    'apiKey',
+    'passphraseHash',
+    'passwordHash',
+    'CKA_LOCKSCREEN_PASSPHRASE_HASH',
+    'databaseUrl',
+    'neonDatabaseUrl',
+    'neonDatabaseUrlPreview',
+    'neonDatabaseUrlProduction',
+    'connectionString',
+    'authorizationHeader',
+    'cookieHeader',
+    'setCookie',
+  ]) {
+    assert.equal(redacted[sensitiveKey], '[REDACTED]', `expected key "${sensitiveKey}" to be redacted`);
+  }
+  assert.equal(redacted.status, 200);
+  assert.equal(redacted.method, 'GET');
+  assert.equal(redacted.path, '/api/sessions');
+  assert.equal(redacted.route_group, 'sessions');
+  assert.equal(redacted.duration_ms, 12.34);
+  assert.equal(redacted.level, 'info');
+  assert.equal(redacted.event, 'http_request');
+  assert.equal(redacted.env, 'preview');
+  assert.equal(redacted.outcome, 'locked');
+  assert.equal(redacted.ipHashPrefix, '0123456789ab');
+  assert.equal(redacted.retryAfterSeconds, 30);
+
+  // 2. P1-3(a): scrypt$ hashes in free text and Error.message
+  const scryptErr = redactForLoki(new Error(`invalid hash ${PRECOMPUTED_HASH} in config`)) as {
+    name: string;
+    message: string;
+  };
+  assert.equal(scryptErr.message.includes('scrypt$'), false);
+  assert.equal(scryptErr.message.includes(PRECOMPUTED_HASH), false);
+  assert.match(scryptErr.message, /\[REDACTED\]/);
+
+  // 3. P1-3(b): camelCase embedded JSON string fields
+  const embeddedCamelJson = JSON.stringify({
+    accessToken: 'camel_acc_1',
+    refreshToken: 'camel_ref_2',
+    idToken: 'camel_id_3',
+    clientSecret: 'camel_csec_4',
+    apiKey: 'camel_akey_5',
+    passphraseHash: 'camel_phash_6',
+    bearerToken: 'camel_btok_7',
+    sessionToken: 'camel_stok_8',
+    unlockToken: 'camel_utok_9',
+    terminalTicket: 'camel_ttick_10',
+    signingSecret: 'camel_ssec_11',
+    encryptionKey: 'camel_ekey_12',
+    neonDatabaseUrl: 'camel_ndb_13',
+    neonDatabaseUrlPreview: 'camel_ndbp_14',
+    neonDatabaseUrlProduction: 'camel_ndbprod_15',
+    event: 'keep_me_event',
+  });
+  const redactedCamel = redactStringForLoki(embeddedCamelJson);
+  for (const leaked of [
+    'camel_acc_1',
+    'camel_ref_2',
+    'camel_id_3',
+    'camel_csec_4',
+    'camel_akey_5',
+    'camel_phash_6',
+    'camel_btok_7',
+    'camel_stok_8',
+    'camel_utok_9',
+    'camel_ttick_10',
+    'camel_ssec_11',
+    'camel_ekey_12',
+    'camel_ndb_13',
+    'camel_ndbp_14',
+    'camel_ndbprod_15',
+  ]) {
+    assert.equal(redactedCamel.includes(leaked), false, `camelCase JSON field value "${leaked}" leaked`);
+  }
+  assert.equal(redactedCamel.includes('"event":"keep_me_event"'), true);
+
+  // 4. P1-3(c): Postgres DSN with comma and semicolon inside password
+  const trickyDsn = 'connect failed for postgresql://user:pa,ss;word@ep.neon.tech:5432/neondb?sslmode=require, retrying';
+  const redactedDsn = redactStringForLoki(trickyDsn);
+  assert.equal(redactedDsn.includes('pa,ss;word'), false);
+  assert.equal(redactedDsn.includes('ss;word'), false);
+  assert.equal(redactedDsn.includes('ep.neon.tech'), false);
+  assert.equal(redactedDsn.includes('neondb'), false);
+  assert.equal(redactedDsn.includes('postgresql://[REDACTED]'), true);
+  assert.equal(redactedDsn.includes('retrying'), true);
+
+  // 5. SEC-31-04: http_request path logged to Loki is capped strictly at <= 256 chars
+  const loggedHttpRecords: Array<Record<string, unknown>> = [];
+  const server = createMainServer({
+    webDistDir: null,
+    logger: false,
+    env: makePreviewEnv({
+      GRAFANA_LOKI_URL,
+      GRAFANA_LOKI_USER,
+      GRAFANA_API_KEY,
+    }),
+    neonPoolFactory: () => makeStubPool().pool,
+    lokiFetchFn: async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body)) as {
+        streams: Array<{ values: Array<[string, string]> }>;
+      };
+      for (const [, line] of parsed.streams[0]!.values) {
+        loggedHttpRecords.push(JSON.parse(line) as Record<string, unknown>);
+      }
+      return new Response(null, { status: 204 });
+    },
+  });
+  try {
+    const longPath = `/api/unknown/${'x'.repeat(400)}`;
+    const res = await server.app.inject({ method: 'GET', url: longPath });
+    assert.equal(res.statusCode, 401);
+    await server.lokiShipper!.flush();
+    const httpLog = loggedHttpRecords.find((r) => r.event === 'http_request');
+    assert.ok(httpLog, 'expected http_request Loki log');
+    assert.equal(typeof httpLog.path, 'string');
+    assert.equal((httpLog.path as string).length, 256);
+    assert.equal(httpLog.path, longPath.slice(0, 256));
+  } finally {
+    await server.app.close();
+  }
 });

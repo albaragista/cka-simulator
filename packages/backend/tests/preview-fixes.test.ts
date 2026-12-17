@@ -140,21 +140,30 @@ test('Fix 1: static SPA serves /, /assets/*, extensionless routes unauthenticate
     assert.equal(unauthApi.statusCode, 401);
 
     // 6. Strict path traversal and escaping symlink rejection
-    const traversalPaths = [
-      '/../secret-outside.txt',
-      '/%2e%2e/secret-outside.txt',
-      '/assets/%2e%2e/%2e%2e/secret-outside.txt',
+    const malformedTraversalPaths = [
       '/assets/..%2f..%2fsecret-outside.txt',
       '/%252e%252e/secret-outside.txt',
       '/assets/app-abc123.js%00.txt',
       '/%00',
+    ];
+    for (const badPath of malformedTraversalPaths) {
+      const res = await srv.app.inject({ method: 'GET', url: badPath });
+      assert.equal(res.statusCode, 400, `malformed traversal path ${badPath} must return 400`);
+      assert.equal(res.body.includes('TOP-SECRET'), false, `traversal path ${badPath} leaked outside file`);
+      assert.equal(res.body.includes('<div id="root">'), false, `traversal path ${badPath} must not SPA-fallback`);
+    }
+
+    const confinedTraversalAndSymlinkPaths = [
+      '/../secret-outside.txt',
+      '/%2e%2e/secret-outside.txt',
+      '/assets/%2e%2e/%2e%2e/secret-outside.txt',
       '/..\\secret-outside.txt',
       '/escape-link.txt',
       '/assets/escape-asset.js',
     ];
-    for (const badPath of traversalPaths) {
+    for (const badPath of confinedTraversalAndSymlinkPaths) {
       const res = await srv.app.inject({ method: 'GET', url: badPath });
-      assert.equal(res.statusCode, 404, `traversal path ${badPath} must return 404`);
+      assert.equal(res.statusCode, 404, `traversal/symlink path ${badPath} must return 404`);
       assert.equal(res.body.includes('TOP-SECRET'), false, `traversal path ${badPath} leaked outside file`);
       assert.equal(res.body.includes('<div id="root">'), false, `traversal path ${badPath} must not SPA-fallback`);
     }
@@ -424,7 +433,7 @@ test('Fix 5: Preview mock runner serves ready prerequisites, full session/gradin
     const gradeRes = await srv.app.inject({
       method: 'POST',
       url: `/api/sessions/${created.id}/grade`,
-      headers: { cookie: owner.cookie },
+      headers: { cookie: owner.cookie, origin: dynamicBranchOrigin },
       payload: { exerciseNumber: 1 },
     });
     assert.equal(gradeRes.statusCode, 200);
@@ -512,7 +521,7 @@ test('Fix 5: Preview mock runner serves ready prerequisites, full session/gradin
     const pauseRes = await srv.app.inject({
       method: 'POST',
       url: `/api/sessions/${created.id}/pause`,
-      headers: { cookie: owner.cookie },
+      headers: { cookie: owner.cookie, origin: dynamicBranchOrigin },
     });
     assert.equal(pauseRes.statusCode, 200);
     assert.equal(pauseRes.json().status, 'paused');
@@ -520,7 +529,7 @@ test('Fix 5: Preview mock runner serves ready prerequisites, full session/gradin
     const resumeRes = await srv.app.inject({
       method: 'POST',
       url: `/api/sessions/${created.id}/resume`,
-      headers: { cookie: owner.cookie },
+      headers: { cookie: owner.cookie, origin: dynamicBranchOrigin },
     });
     assert.equal(resumeRes.statusCode, 200);
     assert.equal(resumeRes.json().status, 'running');
@@ -528,7 +537,7 @@ test('Fix 5: Preview mock runner serves ready prerequisites, full session/gradin
     const delRes = await srv.app.inject({
       method: 'DELETE',
       url: `/api/sessions/${created.id}`,
-      headers: { cookie: owner.cookie },
+      headers: { cookie: owner.cookie, origin: dynamicBranchOrigin },
     });
     assert.equal(delRes.statusCode, 200);
     assert.equal(delRes.json().deleted, true);

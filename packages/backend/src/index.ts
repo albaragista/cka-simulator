@@ -205,6 +205,7 @@ export {
   LOKI_DEFAULT_FLUSH_INTERVAL_MS,
   LOKI_DEFAULT_TIMEOUT_MS,
   LOKI_MAX_TIMEOUT_MS,
+  canonicalizeRequestPathname,
   parseMetricsEnabled,
   validateMetricsBearerToken,
   resolveObservabilityEnvironment,

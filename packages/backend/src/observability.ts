@@ -18,6 +18,7 @@
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import { monitorEventLoopDelay, type IntervalHistogram } from 'node:perf_hooks';
 
 import type { FetchLike } from './auth/google.ts';
@@ -145,6 +146,7 @@ export interface MetricsModeFlags {
 
 export interface MetricsConfig {
   enabled: boolean;
+  explicitlyDisabled?: boolean;
   bearerToken: string | null;
   cloudOrPublicMode: boolean;
   environment: ObservabilityEnvironment;
@@ -182,7 +184,13 @@ export type LokiShipperConfig = DisabledLokiShipperConfig | EnabledLokiShipperCo
 
 const BEARER_HEADER_RE = /^Bearer ([!-~]+)$/;
 const CONTROL_OR_SPACE_RE = /[\x00-\x20\x7f]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const STRICT_DNS_HOST_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const IPV4_LITERAL_RE = /^\d+(?:\.\d+)+$/;
+const RAW_ENCODED_FORBIDDEN_RE = /%00|%5c|%2f|%25(?:2e|2f|5c|00)/i;
+const RAW_DOT_SEGMENT_RE = /(?:^|\/)(?:\.\.|\.|%2e%2e|%2e\.|\.%2e|%2e)(?:\/|$)/i;
 
 const SKIPPED_LOG_PATHS = new Set([
   '/health',
@@ -191,6 +199,55 @@ const SKIPPED_LOG_PATHS = new Set([
   '/api/ready',
   '/api/metrics',
 ]);
+
+/**
+ * Strictly canonicalize an HTTP request target's pathname before security gating
+ * (`onRequest`) and observability (`onResponse`).
+ *
+ * Returns `null` when the request target is malformed or contains raw/encoded
+ * traversal segments, null bytes, backslashes, encoded slashes, double-encoded
+ * path characters, or control characters.
+ */
+export function canonicalizeRequestPathname(rawUrl: string): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const rawPath = rawUrl.split('?', 1)[0] ?? '';
+  if (!rawPath.startsWith('/')) return null;
+
+  if (
+    rawPath.includes('\0') ||
+    rawPath.includes('\\') ||
+    CONTROL_CHAR_RE.test(rawPath) ||
+    RAW_ENCODED_FORBIDDEN_RE.test(rawPath) ||
+    RAW_DOT_SEGMENT_RE.test(rawPath)
+  ) {
+    return null;
+  }
+
+  const rawSegments = rawPath.split('/');
+  const decodedSegments: string[] = new Array<string>(rawSegments.length);
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const rawSegment = rawSegments[i]!;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment);
+    } catch {
+      return null;
+    }
+    if (
+      decoded === '.' ||
+      decoded === '..' ||
+      decoded.includes('/') ||
+      decoded.includes('\\') ||
+      decoded.includes('\0') ||
+      CONTROL_CHAR_RE.test(decoded)
+    ) {
+      return null;
+    }
+    decodedSegments[i] = decoded;
+  }
+
+  return decodedSegments.join('/');
+}
 
 /**
  * Strictly parse `CKA_METRICS_ENABLED`:
@@ -275,30 +332,36 @@ export function resolveMetricsConfig(
   env: NodeJS.ProcessEnv = process.env,
   flags: MetricsModeFlags = {},
 ): MetricsConfig {
+  const environment = resolveObservabilityEnvironment(env, flags);
   const enabled = parseMetricsEnabled(env.CKA_METRICS_ENABLED);
-  const bearerToken = validateMetricsBearerToken(
+  const explicitlyDisabled = env.CKA_METRICS_ENABLED === 'false';
+  const sharedBearerToken = validateMetricsBearerToken(
     'CKA_METRICS_BEARER_TOKEN',
     env.CKA_METRICS_BEARER_TOKEN,
   );
-  if (env.CKA_PREVIEW_METRICS_BEARER_TOKEN !== undefined) {
-    validateMetricsBearerToken(
-      'CKA_PREVIEW_METRICS_BEARER_TOKEN',
-      env.CKA_PREVIEW_METRICS_BEARER_TOKEN,
-    );
-  }
-  if (env.CKA_PRODUCTION_METRICS_BEARER_TOKEN !== undefined) {
-    validateMetricsBearerToken(
-      'CKA_PRODUCTION_METRICS_BEARER_TOKEN',
-      env.CKA_PRODUCTION_METRICS_BEARER_TOKEN,
-    );
-  }
+  const previewBearerToken = validateMetricsBearerToken(
+    'CKA_PREVIEW_METRICS_BEARER_TOKEN',
+    env.CKA_PREVIEW_METRICS_BEARER_TOKEN,
+  );
+  const productionBearerToken = validateMetricsBearerToken(
+    'CKA_PRODUCTION_METRICS_BEARER_TOKEN',
+    env.CKA_PRODUCTION_METRICS_BEARER_TOKEN,
+  );
   assertDistinctSigningSecrets(env);
+
+  const bearerToken =
+    environment === 'preview'
+      ? (previewBearerToken ?? sharedBearerToken)
+      : environment === 'production'
+        ? (productionBearerToken ?? sharedBearerToken)
+        : sharedBearerToken;
 
   return {
     enabled,
+    explicitlyDisabled,
     bearerToken,
     cloudOrPublicMode: isCloudOrPublicMode(env, flags),
-    environment: resolveObservabilityEnvironment(env, flags),
+    environment,
   };
 }
 
@@ -315,6 +378,7 @@ export function resolveMetricsConfigSafe(
   } catch {
     return {
       enabled: false,
+      explicitlyDisabled: true,
       bearerToken: null,
       cloudOrPublicMode: isCloudOrPublicMode(env, flags),
       environment: resolveObservabilityEnvironment(env, flags),
@@ -361,7 +425,7 @@ export function evaluateMetricsAccess(params: {
   remoteAddress: string | undefined;
 }): MetricsAccessDecision {
   const { config, authorizationHeader, remoteAddress } = params;
-  if (config.misconfigured) {
+  if (config.misconfigured || config.explicitlyDisabled) {
     return { allowed: false, statusCode: 404, error: 'Not Found' };
   }
 
@@ -442,8 +506,9 @@ export function normalizeStatusClass(statusCode: number): HttpStatusClass {
 }
 
 export function isSkippedLogPath(rawUrlOrPath: string): boolean {
-  const pathname = rawUrlOrPath.split('?', 1)[0] ?? rawUrlOrPath;
-  return SKIPPED_LOG_PATHS.has(pathname);
+  const canonical = canonicalizeRequestPathname(rawUrlOrPath);
+  if (canonical === null) return false;
+  return SKIPPED_LOG_PATHS.has(canonical);
 }
 
 /**
@@ -458,7 +523,11 @@ export function classifyRouteGroup(
   statusCode: number,
   matchedRouteUrl?: string,
 ): RouteGroup {
-  const pathname = rawUrlOrPath.split('?', 1)[0] ?? rawUrlOrPath;
+  if (matchedRouteUrl === '/api/metrics') return 'metrics';
+  const pathname = canonicalizeRequestPathname(rawUrlOrPath);
+  if (pathname === null) {
+    return statusCode === 404 ? 'not_found' : 'other';
+  }
 
   if (pathname === '/api/metrics') return 'metrics';
   if (
@@ -935,12 +1004,37 @@ export function parseLokiShipperEnabled(raw: string | undefined): boolean | unde
   );
 }
 
+function isDisallowedLokiHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  if (!lower) return true;
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (
+    lower.includes(':') ||
+    lower.startsWith('[') ||
+    lower.endsWith(']') ||
+    IPV4_LITERAL_RE.test(lower) ||
+    isIP(lower) !== 0
+  ) {
+    return true;
+  }
+  return !STRICT_DNS_HOST_RE.test(lower);
+}
+
 /**
  * Validate `GRAFANA_LOKI_URL` and normalize its push path:
  * - Strictly `https:` only
  * - No whitespace/control chars, no userinfo (`username`/`password`), no query, no fragment
- * - If pathname is `''` or `'/'`, appends `'/loki/api/v1/push'`
- * - If pathname already ends with `'/loki/api/v1/push'`, keeps as-is
+ * - Strict public DNS hostname only (rejects `localhost`, `*.localhost`, `*.local`,
+ *   `*.internal`, and all IPv4/IPv6 literals including link-local / RFC1918 / IPv4-mapped IPv6)
+ * - Pathname strictly restricted to `""`, `"/"`, `"/loki/api/v1/push"`, or `"/loki/api/v1/push/"`,
+ *   all normalized to `"/loki/api/v1/push"`
  */
 export function parseGrafanaLokiUrl(raw: string | undefined): string {
   if (typeof raw !== 'string') {
@@ -977,13 +1071,22 @@ export function parseGrafanaLokiUrl(raw: string | undefined): string {
   if (parsed.search !== '' || parsed.hash !== '') {
     throw new Error('GRAFANA_LOKI_URL must not contain query string or fragment');
   }
-  if (!parsed.hostname || parsed.hostname.trim().length === 0) {
-    throw new Error('GRAFANA_LOKI_URL must contain a non-empty hostname');
+  const hostname = parsed.hostname.trim().toLowerCase();
+  if (isDisallowedLokiHostname(hostname)) {
+    throw new Error('GRAFANA_LOKI_URL must contain a valid public DNS hostname');
   }
 
-  if (parsed.pathname === '' || parsed.pathname === '/') {
-    parsed.pathname = '/loki/api/v1/push';
+  if (
+    parsed.pathname !== '' &&
+    parsed.pathname !== '/' &&
+    parsed.pathname !== '/loki/api/v1/push' &&
+    parsed.pathname !== '/loki/api/v1/push/'
+  ) {
+    throw new Error(
+      'GRAFANA_LOKI_URL pathname must be empty, "/", or "/loki/api/v1/push"',
+    );
   }
+  parsed.pathname = '/loki/api/v1/push';
   return parsed.toString();
 }
 
@@ -1047,11 +1150,33 @@ export function resolveLokiShipperConfig(
   const user = validateGrafanaLokiCredential('GRAFANA_LOKI_USER', rawUser, true);
   const apiKey = validateGrafanaLokiCredential('GRAFANA_API_KEY', rawApiKey, false);
 
-  const extraSecrets: string[] = [];
-  if (apiKey.length >= 8) extraSecrets.push(apiKey);
-  if (typeof env.CKA_METRICS_BEARER_TOKEN === 'string' && env.CKA_METRICS_BEARER_TOKEN.length >= 8) {
-    extraSecrets.push(env.CKA_METRICS_BEARER_TOKEN);
+  const extraSecretsSet = new Set<string>();
+  const extraSecretEnvKeys = [
+    'GRAFANA_API_KEY',
+    'CKA_METRICS_BEARER_TOKEN',
+    'CKA_PREVIEW_METRICS_BEARER_TOKEN',
+    'CKA_PRODUCTION_METRICS_BEARER_TOKEN',
+    'CKA_RUNNER_SIGNING_SECRET',
+    'CKA_CALLBACK_SIGNING_SECRET',
+    'CKA_PREVIEW_RUNNER_SIGNING_SECRET',
+    'CKA_PREVIEW_CALLBACK_SIGNING_SECRET',
+    'CKA_LOCKSCREEN_SIGNING_SECRET',
+    'CKA_LOCKSCREEN_PASSPHRASE_HASH',
+    'CKA_TOKEN_ENCRYPTION_KEY',
+    'CKA_AUTH_SIGNING_SECRET',
+    'GOOGLE_CLIENT_SECRET',
+    'UPSTASH_REDIS_REST_TOKEN_PREVIEW',
+    'UPSTASH_REDIS_REST_TOKEN_PRODUCTION',
+    'UPSTASH_REDIS_REST_TOKEN_LOCAL',
+  ] as const;
+  if (apiKey.length >= 8) extraSecretsSet.add(apiKey);
+  for (const key of extraSecretEnvKeys) {
+    const val = env[key];
+    if (typeof val === 'string' && val.length >= 8) {
+      extraSecretsSet.add(val);
+    }
   }
+  const extraSecrets = [...extraSecretsSet];
 
   return {
     enabled: true,
@@ -1085,36 +1210,80 @@ const SENSITIVE_KEYS_NORMALIZED = new Set([
   'cookie',
   'setcookie',
   'passphrase',
+  'passphrasehash',
   'password',
+  'passwordhash',
   'token',
   'accesstoken',
   'refreshtoken',
   'idtoken',
+  'sessiontoken',
+  'bearertoken',
+  'unlocktoken',
+  'csrftoken',
+  'upstashtoken',
+  'terminalticket',
+  'ticket',
   'code',
   'codeverifier',
   'clientsecret',
+  'signingsecret',
   'secret',
   'apikey',
+  'encryptionkey',
+  'privatekey',
   'ckaunlock',
   'ckasession',
   'databaseurl',
+  'neondatabaseurl',
   'dsn',
   'connectionstring',
 ]);
 
+const SENSITIVE_KEY_SUFFIXES = [
+  'token',
+  'ticket',
+] as const;
+
+const SENSITIVE_KEY_SUBSTRINGS = [
+  'passphrase',
+  'password',
+  'authorization',
+  'cookie',
+  'databaseurl',
+  'connectionstring',
+  'codeverifier',
+  'ckaunlock',
+  'ckasession',
+  'secret',
+  'apikey',
+  'encryptionkey',
+  'privatekey',
+  'signingkey',
+] as const;
+
+const SENSITIVE_TOKEN_WORD_RE = /(?:^|[-_])(?:token|ticket)(?:$|[-_])/i;
+
 function isSensitiveKey(key: string): boolean {
   const normalized = key.toLowerCase().replace(/[-_\s]/g, '');
-  return SENSITIVE_KEYS_NORMALIZED.has(normalized);
+  if (SENSITIVE_KEYS_NORMALIZED.has(normalized)) return true;
+  for (const suffix of SENSITIVE_KEY_SUFFIXES) {
+    if (normalized.endsWith(suffix)) return true;
+  }
+  for (const sub of SENSITIVE_KEY_SUBSTRINGS) {
+    if (normalized.includes(sub)) return true;
+  }
+  return SENSITIVE_TOKEN_WORD_RE.test(key);
 }
 
 const BEARER_SUBSTRING_RE = /\b(Bearer)\s+[^\s"',;}\]]+/gi;
 const BASIC_SUBSTRING_RE = /\b(Basic)\s+[^\s"',;}\]]+/gi;
 const COOKIE_SUBSTRING_RE = /\b(cka_unlock|cka_session)=[^;\s"',&}\]]+/gi;
-const POSTGRES_DSN_RE = /\bpostgres(?:ql)?:\/\/[^\s"',;}\]]+/gi;
+const SCRYPT_HASH_SUBSTRING_RE = /scrypt\$[^\s"'<>]+/gi;
+const POSTGRES_DSN_RE = /\bpostgres(?:ql)?:\/\/(?:[^\s"'<>/@]*@)?[^\s"',;<>}\]]+/gi;
 const QUERY_PARAM_SECRET_RE =
   /(^|[?&\s,;])(code|access_token|refresh_token|id_token|token|passphrase|client_secret)=([^&\s"',;}\]]*)/gi;
-const JSON_SECRET_FIELD_RE =
-  /"(passphrase|password|access_token|refresh_token|id_token|client_secret|authorization|cookie|set-cookie|token|secret|api_key|apikey|database_url|dsn|connectionstring|code_verifier)"\s*:\s*"(?:[^"\\]|\\.)*"/gi;
+const JSON_STRING_FIELD_RE = /"([A-Za-z0-9_.-]{1,80})"\s*:\s*"(?:[^"\\]|\\.)*"/g;
 
 export function redactStringForLoki(
   input: string,
@@ -1127,11 +1296,14 @@ export function redactStringForLoki(
     }
   }
   out = out.replace(POSTGRES_DSN_RE, `postgresql://${REDACTED}`);
+  out = out.replace(SCRYPT_HASH_SUBSTRING_RE, REDACTED);
   out = out.replace(BEARER_SUBSTRING_RE, `$1 ${REDACTED}`);
   out = out.replace(BASIC_SUBSTRING_RE, `$1 ${REDACTED}`);
   out = out.replace(COOKIE_SUBSTRING_RE, `$1=${REDACTED}`);
   out = out.replace(QUERY_PARAM_SECRET_RE, `$1$2=${REDACTED}`);
-  out = out.replace(JSON_SECRET_FIELD_RE, `"$1":"${REDACTED}"`);
+  out = out.replace(JSON_STRING_FIELD_RE, (match, key: string) =>
+    isSensitiveKey(key) ? `"${key}":"${REDACTED}"` : match,
+  );
   return out;
 }
 
@@ -1377,7 +1549,7 @@ export class LokiHttpBatchShipper {
           {
             stream: {
               service_name: 'cka-backend',
-              env: this.environment,
+              environment: this.environment,
             },
             values: batch.map((item) => [item.ts, item.line] as [string, string]),
           },
@@ -1392,6 +1564,7 @@ export class LokiHttpBatchShipper {
             authorization: this.authHeader,
           },
           body: JSON.stringify(payload),
+          redirect: 'error',
           signal: AbortSignal.timeout(this.timeoutMs),
         });
         if (res && res.ok) {

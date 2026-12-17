@@ -109,6 +109,7 @@ import {
   LokiHttpBatchShipper,
   MetricsRegistry,
   PROMETHEUS_CONTENT_TYPE,
+  canonicalizeRequestPathname,
   classifyRouteGroup,
   createLokiShipperFromConfig,
   evaluateMetricsAccess,
@@ -638,18 +639,18 @@ function hasPathTraversalAttempt(rawPathname: string): boolean {
   return false;
 }
 
-function requiresCsrfBeforeDb(method: string, pathname: string): boolean {
-  const upper = method.toUpperCase();
-  if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') return false;
+const MAX_LOGGED_HTTP_PATH_LENGTH = 256;
+
+function isMetricsTarget(canonicalPath: string, routeUrl: string | undefined): boolean {
+  return canonicalPath === '/api/metrics' || routeUrl === '/api/metrics';
+}
+
+function isApiTarget(canonicalPath: string, routeUrl: string | undefined): boolean {
   return (
-    pathname === '/api/production/jobs' ||
-    pathname === '/api/production/terminal-ticket/redeem' ||
-    /^\/api\/(?:production\/)?sessions\/[^/]+\/terminal-ticket$/.test(pathname) ||
-    pathname.startsWith('/api/sync/drive/') ||
-    pathname === '/api/admin/reset' ||
-    pathname === '/api/study/knowledge-time/tick' ||
-    pathname === '/api/study/knowledge-time/settings' ||
-    pathname === '/api/study/calendar-planner'
+    canonicalPath === '/api' ||
+    canonicalPath.startsWith('/api/') ||
+    routeUrl === '/api' ||
+    (typeof routeUrl === 'string' && routeUrl.startsWith('/api/'))
   );
 }
 
@@ -776,6 +777,25 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   };
 
   const requestStartNs = new WeakMap<object, bigint>();
+  const requestCanonicalPaths = new WeakMap<object, string | null>();
+  const getRequestCanonicalPath = (request: import('fastify').FastifyRequest): string | null => {
+    if (requestCanonicalPaths.has(request)) {
+      return requestCanonicalPaths.get(request) ?? null;
+    }
+    const rawUrl = request.raw.url ?? request.url;
+    const rawCanonical = canonicalizeRequestPathname(rawUrl);
+    const fastifyCanonical =
+      request.raw.url && request.raw.url !== request.url
+        ? canonicalizeRequestPathname(request.url)
+        : rawCanonical;
+    const canonical =
+      rawCanonical !== null && fastifyCanonical !== null && rawCanonical === fastifyCanonical
+        ? rawCanonical
+        : null;
+    requestCanonicalPaths.set(request, canonical);
+    return canonical;
+  };
+
   app.addHook('onRequest', (request, _reply, done) => {
     requestStartNs.set(request, process.hrtime.bigint());
     done();
@@ -785,8 +805,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   if (deps.neonStoreSync) {
     const storeSync = deps.neonStoreSync;
     app.addHook('onRequest', (request, _reply, done) => {
-      const pathname = request.url.split('?', 1)[0] ?? request.url;
-      if (isHealthPath(pathname) || pathname === '/api/metrics') {
+      const canonicalPath = getRequestCanonicalPath(request);
+      const routeUrl = request.routeOptions?.url;
+      if (
+        canonicalPath === null ||
+        isHealthPath(canonicalPath) ||
+        isMetricsTarget(canonicalPath, routeUrl)
+      ) {
         done();
         return;
       }
@@ -831,16 +856,19 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return reply.code(204).send();
     }
 
-    const pathname = request.url.split('?', 1)[0] ?? request.url;
+    const canonicalPath = getRequestCanonicalPath(request);
+    const routeUrl = request.routeOptions?.url;
+    if (canonicalPath === null) {
+      reply.header('cache-control', 'no-store');
+      return reply.code(400).send({ error: 'bad_request' });
+    }
+
     // `/api/metrics` MUST be evaluated BEFORE the Lock Screen 423 browser-cookie
     // gate and BEFORE `neonStoreSync.ensureHydrated()` (0 SQL queries, 0 pool init).
-    if (pathname === '/api/metrics') {
+    // Access control runs BEFORE the 405 method check so disabled/unauthenticated
+    // callers receive 404/401 instead of leaking endpoint existence via 405.
+    if (isMetricsTarget(canonicalPath, routeUrl)) {
       reply.header('cache-control', 'no-store');
-      const upperMethod = request.method.toUpperCase();
-      if (upperMethod !== 'GET' && upperMethod !== 'HEAD') {
-        reply.header('allow', 'GET, HEAD');
-        return reply.code(405).send({ error: 'METHOD_NOT_ALLOWED' });
-      }
       const decision = evaluateMetricsAccess({
         config: metricsConfig,
         authorizationHeader: request.headers.authorization,
@@ -852,23 +880,28 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
         return reply.code(decision.statusCode).send({ error: decision.error });
       }
+      const upperMethod = request.method.toUpperCase();
+      if (upperMethod !== 'GET' && upperMethod !== 'HEAD') {
+        reply.header('allow', 'GET, HEAD');
+        return reply.code(405).send({ error: 'METHOD_NOT_ALLOWED' });
+      }
       return;
     }
 
     // Health probes, non-API static/SPA paths, runner HMAC endpoints, and
     // lockscreen endpoints never trigger the 423 lockscreen gate or Neon
     // storeSync hydration so idle instances allow Neon Free to auto-suspend.
-    if (isHealthPath(pathname)) return;
-    if (!pathname.startsWith('/api/')) return;
-    if (deps.productionBoundary && pathname.startsWith('/api/runner/')) return;
+    if (isHealthPath(canonicalPath)) return;
+    if (!isApiTarget(canonicalPath, routeUrl)) return;
+    if (deps.productionBoundary && canonicalPath.startsWith('/api/runner/')) return;
     if (
-      pathname === '/api/lockscreen/status' ||
-      pathname === '/api/lockscreen/unlock' ||
-      pathname === '/api/lockscreen/lock'
+      canonicalPath === '/api/lockscreen/status' ||
+      canonicalPath === '/api/lockscreen/unlock' ||
+      canonicalPath === '/api/lockscreen/lock'
     ) {
       reply.header('cache-control', 'no-store');
       if (
-        (pathname === '/api/lockscreen/unlock' || pathname === '/api/lockscreen/lock') &&
+        (canonicalPath === '/api/lockscreen/unlock' || canonicalPath === '/api/lockscreen/lock') &&
         request.method === 'POST' &&
         !isAllowedCsrfOrigin(request.headers, allowedOrigins)
       ) {
@@ -881,7 +914,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
 
     // Server-enforced Admin Passphrase Lock Screen gate: strictly BEFORE
-    // /api/prerequisites, /api/auth/*, /api/sync/*, requiresCsrfBeforeDb,
+    // /api/prerequisites, /api/auth/*, /api/sync/*, CSRF,
     // neonStoreSync.ensureHydrated(), and all other /api/* routes.
     if (lockscreenConfig.enabled) {
       if (!lockscreenConfig.configured) {
@@ -898,12 +931,25 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
     }
 
-    if (deps.previewMockRunner && (request.method === 'GET' || request.method === 'HEAD') && pathname === '/api/prerequisites') return;
-    if (pathname.startsWith('/api/auth/')) return;
+    if (
+      deps.previewMockRunner &&
+      (request.method === 'GET' || request.method === 'HEAD') &&
+      canonicalPath === '/api/prerequisites'
+    ) {
+      return;
+    }
+    if (canonicalPath.startsWith('/api/auth/')) return;
 
-    // Zero-DB pre-checks before touching Neon: reject disallowed CSRF origins and
-    // unauthenticated requests (missing cka_session cookie) with 0 SQL queries.
-    if ((deps.neonStoreSync || publicBind) && requiresCsrfBeforeDb(request.method, pathname)) {
+    // Zero-DB pre-checks before touching Neon: enforce CSRF Origin on all
+    // mutating `/api/*` requests and reject unauthenticated requests (missing
+    // cka_session cookie) with 0 SQL queries.
+    const upperMethod = request.method.toUpperCase();
+    if (
+      (deps.neonStoreSync || publicBind) &&
+      upperMethod !== 'GET' &&
+      upperMethod !== 'HEAD' &&
+      upperMethod !== 'OPTIONS'
+    ) {
       if (!isAllowedCsrfOrigin(request.headers, allowedOrigins)) {
         return reply.code(403).send({
           error: 'CSRF_FORBIDDEN',
@@ -912,7 +958,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
     }
 
-    if (publicBind || (deps.neonStoreSync && deps.store && requiresSessionCookieBeforeDb(pathname))) {
+    if (publicBind || (deps.neonStoreSync && deps.store && requiresSessionCookieBeforeDb(canonicalPath))) {
       const rawToken = parseCookies(request.headers.cookie)[SESSION_COOKIE_NAME];
       if (!rawToken) {
         return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
@@ -921,7 +967,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
     // Non-DB read routes never need Neon hydration when no public-mode session
     // validation against the DB is required.
-    if (!publicBind && isNonDbReadPath(request.method, pathname)) return;
+    if (!publicBind && isNonDbReadPath(request.method, canonicalPath)) return;
 
     if (deps.neonStoreSync) {
       const ctx = requestContexts.get(request);
@@ -972,23 +1018,33 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   }
 
   app.addHook('onResponse', async (request, reply) => {
-    const pathname = request.url.split('?', 1)[0] ?? request.url;
+    const canonicalPath = getRequestCanonicalPath(request);
+    const routeUrl = request.routeOptions?.url;
     const startedNs = requestStartNs.get(request);
     const durationSeconds =
       startedNs !== undefined
         ? Math.max(0, Number(process.hrtime.bigint() - startedNs) / 1e9)
         : 0;
     const method = normalizeHttpMethod(request.method);
-    const routeGroup = classifyRouteGroup(
-      pathname,
-      reply.statusCode,
-      request.routeOptions?.url,
-    );
+    const routeGroup =
+      canonicalPath === null
+        ? 'other'
+        : classifyRouteGroup(canonicalPath, reply.statusCode, routeUrl);
     metrics.recordHttpRequest(method, routeGroup, reply.statusCode, durationSeconds);
 
-    if (lokiShipper && !isSkippedLogPath(pathname)) {
+    if (
+      lokiShipper &&
+      canonicalPath !== null &&
+      reply.statusCode !== 423 &&
+      !isMetricsTarget(canonicalPath, routeUrl) &&
+      !isSkippedLogPath(canonicalPath)
+    ) {
       const level =
         reply.statusCode >= 500 ? 'error' : reply.statusCode >= 400 ? 'warn' : 'info';
+      const loggedPath =
+        canonicalPath.length > MAX_LOGGED_HTTP_PATH_LENGTH
+          ? canonicalPath.slice(0, MAX_LOGGED_HTTP_PATH_LENGTH)
+          : canonicalPath;
       lokiShipper.enqueue(
         {
           event: 'http_request',
@@ -996,11 +1052,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           env: metricsConfig.environment,
           method,
           route_group: routeGroup,
-          path: pathname,
+          path: loggedPath,
           status: reply.statusCode,
           duration_ms: Math.round(durationSeconds * 1000 * 100) / 100,
         },
-        pathname,
+        canonicalPath,
       );
       lokiShipper.triggerAsyncFlush();
     }
@@ -2145,8 +2201,24 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get('/ready', async () => ({ ok: true, status: 'ready' }));
   app.get('/api/health', async () => ({ ok: true, exercises: deps.content.exercises.length }));
   app.get('/api/ready', async () => ({ ok: true, status: 'ready' }));
-  app.get('/api/metrics', async (_request, reply) => {
+  app.get('/api/metrics', async (request, reply) => {
     reply.header('cache-control', 'no-store');
+    const decision = evaluateMetricsAccess({
+      config: metricsConfig,
+      authorizationHeader: request.headers.authorization,
+      remoteAddress: request.raw.socket?.remoteAddress,
+    });
+    if (!decision.allowed) {
+      if (decision.wwwAuthenticate) {
+        reply.header('www-authenticate', decision.wwwAuthenticate);
+      }
+      return reply.code(decision.statusCode).send({ error: decision.error });
+    }
+    const upperMethod = request.method.toUpperCase();
+    if (upperMethod !== 'GET' && upperMethod !== 'HEAD') {
+      reply.header('allow', 'GET, HEAD');
+      return reply.code(405).send({ error: 'METHOD_NOT_ALLOWED' });
+    }
     reply.type(PROMETHEUS_CONTENT_TYPE);
     return metrics.renderPrometheusText();
   });
