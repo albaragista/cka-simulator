@@ -1,0 +1,1094 @@
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+export const DEFAULT_GITHUB_REPO = 'albaragista/cka-simulator';
+export const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
+export const DEFAULT_POLL_SECONDS = 15;
+export const DEFAULT_TIMEOUT_SECONDS = 900;
+
+export const PR_REQUIRED_CHECK_RUNS = Object.freeze([
+  'Typecheck, Test & Build',
+  'Docker Build & Health Validation',
+  'Secret & Token Leak Scan',
+  'Dependency & Security Patch Audit',
+]);
+
+export const PR_REQUIRED_STATUS_CONTEXTS = Object.freeze([
+  'Vercel',
+  'Vercel CI',
+]);
+
+export const BRANCH_REQUIRED_CHECK_RUNS = Object.freeze([
+  'Typecheck, Test & Build',
+  'Docker Build & Health Validation',
+]);
+
+export const BRANCH_OPTIONAL_CHECKS = Object.freeze([
+  'Secret & Token Leak Scan',
+  'Dependency & Security Patch Audit',
+  'Vercel',
+  'Vercel CI',
+]);
+
+const FAIL_CHECK_CONCLUSIONS = new Set([
+  'failure',
+  'cancelled',
+  'timed_out',
+  'action_required',
+  'stale',
+]);
+
+const FAIL_STATUS_STATES = new Set(['failure', 'error']);
+
+const PR_PATTERN = /^[0-9]{0,6}$/;
+const BRANCH_PATTERN = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[A-Za-z0-9._/-]{1,120}$/;
+const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const SHA_PATTERN = /^[0-9a-f]{40}$/;
+
+export function redactSecrets(text, secrets = []) {
+  let result = String(text ?? '');
+  for (const secret of secrets) {
+    if (typeof secret === 'string' && secret.length > 0) {
+      result = result.split(secret).join('[REDACTED]');
+    }
+  }
+  return result;
+}
+
+export function validatePr(raw) {
+  const value = raw == null ? '' : String(raw);
+  if (value === '') return null;
+  if (!PR_PATTERN.test(value)) {
+    throw new Error('Invalid PR parameter: must be empty or a positive integer (1..999999).');
+  }
+  const num = Number(value);
+  if (!Number.isInteger(num) || num < 1 || num > 999999 || String(num) !== value) {
+    throw new Error('Invalid PR parameter: must be a positive integer between 1 and 999999 (cannot be 0 or leading-zero).');
+  }
+  return num;
+}
+
+export function validateBranchName(raw, { allowEmpty = false } = {}) {
+  const value = raw == null ? '' : String(raw);
+  if (value === '') {
+    if (allowEmpty) return '';
+    throw new Error('Invalid BRANCH_NAME parameter: branch name cannot be empty.');
+  }
+  if (!BRANCH_PATTERN.test(value)) {
+    throw new Error('Invalid BRANCH_NAME parameter: contains disallowed characters or forbidden git ref sequences.');
+  }
+  if (value.startsWith('/') || value.endsWith('/') || value.endsWith('.lock')) {
+    throw new Error('Invalid BRANCH_NAME parameter: cannot start/end with "/" or end with ".lock".');
+  }
+  const segments = value.split('/');
+  for (const segment of segments) {
+    if (
+      segment === '' ||
+      segment === '.' ||
+      segment === '..' ||
+      segment.startsWith('.') ||
+      segment.endsWith('.') ||
+      segment.endsWith('.lock')
+    ) {
+      throw new Error('Invalid BRANCH_NAME parameter: contains an invalid git ref path segment.');
+    }
+  }
+  return value;
+}
+
+export function validateRepoSlug(raw) {
+  const value = (raw == null || raw === '') ? DEFAULT_GITHUB_REPO : String(raw);
+  if (!REPO_PATTERN.test(value)) {
+    throw new Error('Invalid GITHUB_REPO: must match "<owner>/<repo>".');
+  }
+  return value;
+}
+
+export function validateSha(raw, label = 'HEAD_SHA') {
+  const value = raw == null ? '' : String(raw);
+  if (!SHA_PATTERN.test(value)) {
+    throw new Error(`Invalid ${label}: expected a 40-character lowercase hexadecimal SHA.`);
+  }
+  return value;
+}
+
+export function validateApiBase(raw) {
+  const value = (raw == null || raw === '') ? DEFAULT_GITHUB_API_BASE : String(raw).replace(/\/+$/, '');
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error('Invalid GITHUB_API_BASE: must be a valid URL.');
+  }
+  const isLocalHttp = parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+  if (parsed.protocol !== 'https:' && !isLocalHttp) {
+    throw new Error('Invalid GITHUB_API_BASE: must use https:// (or http://localhost / http://127.0.0.1 for local tests).');
+  }
+  return value;
+}
+
+export function validateWebhookUrl(raw) {
+  const value = raw == null ? '' : String(raw).trim();
+  if (!value) return '';
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error('Invalid ORCA_WEBHOOK_URL: must be a valid URL.');
+  }
+  const isLocalHttp = parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+  if (parsed.protocol !== 'https:' && !isLocalHttp) {
+    throw new Error('Invalid ORCA_WEBHOOK_URL: must use https:// (or http://localhost / http://127.0.0.1 for local tests).');
+  }
+  return value;
+}
+
+export function normalizeGitBranchFallback(rawGitBranch) {
+  if (!rawGitBranch) return '';
+  let candidate = String(rawGitBranch).trim();
+  if (candidate.startsWith('refs/heads/')) candidate = candidate.slice('refs/heads/'.length);
+  if (candidate.startsWith('origin/')) candidate = candidate.slice('origin/'.length);
+  if (!candidate || candidate === 'HEAD') return '';
+  return candidate;
+}
+
+function getStateDir(env) {
+  return path.resolve(env.CI_STATE_DIR || '.ci');
+}
+
+function sanitizeEnvValue(value) {
+  return String(value ?? '').replace(/[\r\n]+/g, ' ').trim();
+}
+
+function writeEnvFile(filePath, entries) {
+  const lines = Object.entries(entries).map(([key, value]) => `${key}=${sanitizeEnvValue(value)}`);
+  fs.writeFileSync(filePath, `${lines.join('\n')}\n`, 'utf8');
+}
+
+function readJsonFile(filePath, description) {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Missing ${description} at ${filePath}. Run "resolve" first.`);
+  }
+  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+}
+
+function parsePositiveInt(raw, fallback, label) {
+  if (raw == null || raw === '') return fallback;
+  const str = String(raw).trim();
+  if (!/^[1-9][0-9]*$/.test(str)) {
+    throw new Error(`Invalid ${label}: must be a positive integer.`);
+  }
+  return Number(str);
+}
+
+function parseNonNegativeInt(raw, fallback, label) {
+  if (raw == null || raw === '') return fallback;
+  const str = String(raw).trim();
+  if (!/^[0-9]+$/.test(str)) {
+    throw new Error(`Invalid ${label}: must be a non-negative integer.`);
+  }
+  return Number(str);
+}
+
+export async function githubRequest({
+  apiBase,
+  method = 'GET',
+  endpoint,
+  token,
+  body,
+  fetchImpl = fetch,
+}) {
+  if (!token) {
+    throw new Error('GITHUB_TOKEN environment variable is required.');
+  }
+  const url = `${apiBase}${endpoint}`;
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token}`,
+    'User-Agent': 'cka-simulator-jenkins-github-flow',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  const init = { method, headers };
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await fetchImpl(url, init);
+  } catch (error) {
+    const safeMsg = redactSecrets(error?.message || String(error), [token]);
+    throw new Error(`GitHub API request failed (${method} ${endpoint}): ${safeMsg}`);
+  }
+  const text = await response.text();
+  let json = null;
+  if (text) {
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+  }
+  return { status: response.status, ok: response.ok, json, text: redactSecrets(text, [token]) };
+}
+
+function requireOk(res, context) {
+  if (!res.ok) {
+    const apiMessage = res.json?.message ? `: ${res.json.message}` : '';
+    throw new Error(`${context} failed with HTTP ${res.status}${apiMessage}`);
+  }
+  return res.json;
+}
+
+export async function resolveTarget(env = process.env, { fetchImpl = fetch } = {}) {
+  const repo = validateRepoSlug(env.GITHUB_REPO);
+  const apiBase = validateApiBase(env.GITHUB_API_BASE);
+  const token = env.GITHUB_TOKEN || '';
+  const prNumber = validatePr(env.PARAM_PR ?? '');
+  let branchName = validateBranchName(env.PARAM_BRANCH_NAME ?? '', { allowEmpty: true });
+
+  if (prNumber === null && !branchName) {
+    const fallback = normalizeGitBranchFallback(env.GIT_BRANCH);
+    if (fallback) {
+      branchName = validateBranchName(fallback);
+    }
+  }
+  if (prNumber === null && !branchName) {
+    throw new Error('Either PR or BRANCH_NAME must be provided.');
+  }
+
+  const [owner] = repo.split('/');
+  let resolved;
+
+  if (prNumber !== null) {
+    const prRes = await githubRequest({
+      apiBase,
+      endpoint: `/repos/${repo}/pulls/${prNumber}`,
+      token,
+      fetchImpl,
+    });
+    const pr = requireOk(prRes, `Fetching PR #${prNumber}`);
+    if (pr.state !== 'open') {
+      throw new Error(`PR #${prNumber} is not open (state='${pr.state}'). Refusing to proceed.`);
+    }
+    const headRef = validateBranchName(pr.head?.ref);
+    const baseRef = validateBranchName(pr.base?.ref);
+    const headSha = validateSha(pr.head?.sha, `PR #${prNumber} head.sha`);
+
+    if (branchName && branchName !== headRef) {
+      throw new Error(
+        `ERROR: PR #${prNumber} head branch is '${headRef}' but BRANCH_NAME='${branchName}'. ` +
+        `Set BRANCH_NAME='${headRef}' (or leave PR blank for a branch-only run).`
+      );
+    }
+
+    resolved = {
+      mode: 'pr',
+      repo,
+      prNumber,
+      prTitle: String(pr.title || ''),
+      prUrl: String(pr.html_url || ''),
+      headBranch: headRef,
+      baseBranch: baseRef,
+      headSha,
+    };
+  } else {
+    const headQuery = encodeURIComponent(`${owner}:${branchName}`);
+    const listRes = await githubRequest({
+      apiBase,
+      endpoint: `/repos/${repo}/pulls?state=open&head=${headQuery}&per_page=10`,
+      token,
+      fetchImpl,
+    });
+    const prs = requireOk(listRes, `Listing open PRs for branch '${branchName}'`);
+    const matches = Array.isArray(prs) ? prs.filter((p) => p?.state === 'open' && p?.head?.ref === branchName) : [];
+
+    if (matches.length > 1) {
+      const nums = matches.map((p) => `#${p.number}`).join(', ');
+      throw new Error(`Multiple open PRs found for branch '${branchName}' (${nums}). Specify PR=<number> explicitly.`);
+    }
+
+    if (matches.length === 1) {
+      const pr = matches[0];
+      const headRef = validateBranchName(pr.head?.ref);
+      const baseRef = validateBranchName(pr.base?.ref);
+      const headSha = validateSha(pr.head?.sha, `PR #${pr.number} head.sha`);
+      resolved = {
+        mode: 'pr',
+        repo,
+        prNumber: Number(pr.number),
+        prTitle: String(pr.title || ''),
+        prUrl: String(pr.html_url || ''),
+        headBranch: headRef,
+        baseBranch: baseRef,
+        headSha,
+      };
+    } else {
+      const encodedBranch = branchName.split('/').map(encodeURIComponent).join('/');
+      const commitRes = await githubRequest({
+        apiBase,
+        endpoint: `/repos/${repo}/commits/${encodedBranch}`,
+        token,
+        fetchImpl,
+      });
+      const commit = requireOk(commitRes, `Resolving commit for branch '${branchName}'`);
+      const headSha = validateSha(commit?.sha, `branch '${branchName}' commit SHA`);
+      resolved = {
+        mode: 'branch',
+        repo,
+        prNumber: null,
+        prTitle: '',
+        prUrl: '',
+        headBranch: branchName,
+        baseBranch: '',
+        headSha,
+      };
+    }
+  }
+
+  const stateDir = getStateDir(env);
+  fs.mkdirSync(stateDir, { recursive: true });
+  const targetJsonPath = path.join(stateDir, 'resolved-target.json');
+  const targetEnvPath = path.join(stateDir, 'resolved-target.env');
+  fs.writeFileSync(targetJsonPath, `${JSON.stringify(resolved, null, 2)}\n`, 'utf8');
+  writeEnvFile(targetEnvPath, {
+    FLOW_MODE: resolved.mode,
+    PR_NUMBER: resolved.prNumber ?? '',
+    PR_URL: resolved.prUrl,
+    HEAD_BRANCH: resolved.headBranch,
+    BASE_BRANCH: resolved.baseBranch,
+    HEAD_SHA: resolved.headSha,
+  });
+
+  return resolved;
+}
+
+export function pinShaCheckout(env = process.env, { execFile = execFileSync } = {}) {
+  const stateDir = getStateDir(env);
+  const target = readJsonFile(path.join(stateDir, 'resolved-target.json'), 'resolved target');
+  const headSha = validateSha(target.headSha, 'resolved target headSha');
+  const headBranch = validateBranchName(target.headBranch);
+  const token = env.GITHUB_TOKEN || '';
+
+  let hasCommit = false;
+  try {
+    execFile('git', ['cat-file', '-e', `${headSha}^{commit}`], { stdio: 'ignore' });
+    hasCommit = true;
+  } catch {
+    hasCommit = false;
+  }
+
+  if (!hasCommit) {
+    let askpassDir = null;
+    try {
+      const gitEnv = { ...env, GIT_TERMINAL_PROMPT: '0' };
+      if (token) {
+        askpassDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cka-git-askpass-'));
+        const askpassPath = path.join(askpassDir, 'askpass.sh');
+        fs.writeFileSync(
+          askpassPath,
+          '#!/bin/sh\ncase "$1" in\n  *Username*) printf "x-access-token\\n" ;;\n  *) printf "%s\\n" "$GITHUB_TOKEN" ;;\nesac\n',
+          { mode: 0o700 }
+        );
+        gitEnv.GIT_ASKPASS = askpassPath;
+      }
+      try {
+        execFile('git', ['fetch', '--no-tags', 'origin', headSha], { env: gitEnv, stdio: 'inherit' });
+      } catch {
+        execFile('git', ['fetch', '--no-tags', 'origin', headBranch], { env: gitEnv, stdio: 'inherit' });
+      }
+    } finally {
+      if (askpassDir) {
+        fs.rmSync(askpassDir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  execFile('git', ['checkout', '--detach', headSha], { stdio: 'inherit' });
+  execFile('git', ['submodule', 'update', '--init', '--recursive'], { stdio: 'inherit' });
+  return { headSha, headBranch };
+}
+
+export function indexLatestCheckRuns(checkRuns = []) {
+  const map = new Map();
+  for (const run of checkRuns) {
+    if (!run?.name) continue;
+    const prev = map.get(run.name);
+    if (!prev || Number(run.id || 0) >= Number(prev.id || 0)) {
+      map.set(run.name, run);
+    }
+  }
+  return map;
+}
+
+export function indexCommitStatuses(statuses = []) {
+  const map = new Map();
+  for (const status of statuses) {
+    if (!status?.context) continue;
+    if (!map.has(status.context)) {
+      map.set(status.context, status);
+    }
+  }
+  return map;
+}
+
+function evaluateSingleCheck({ name, preferredSource, required, checkRunsByName, statusesByContext }) {
+  const run = checkRunsByName.get(name);
+  const status = statusesByContext.get(name);
+
+  if (preferredSource === 'status') {
+    if (status) {
+      const state = String(status.state || 'pending');
+      if (state === 'success') {
+        return {
+          name,
+          source: 'status',
+          required,
+          outcome: 'passed',
+          status: 'completed',
+          conclusion: 'success',
+          url: String(status.target_url || ''),
+          description: String(status.description || ''),
+        };
+      }
+      if (FAIL_STATUS_STATES.has(state)) {
+        return {
+          name,
+          source: 'status',
+          required,
+          outcome: 'failed',
+          status: 'completed',
+          conclusion: state,
+          url: String(status.target_url || ''),
+          description: String(status.description || ''),
+        };
+      }
+      return {
+        name,
+        source: 'status',
+        required,
+        outcome: 'pending',
+        status: state,
+        conclusion: '',
+        url: String(status.target_url || ''),
+        description: String(status.description || ''),
+      };
+    }
+    if (run) {
+      return evaluateCheckRun(name, required, run);
+    }
+  } else {
+    if (run) {
+      return evaluateCheckRun(name, required, run);
+    }
+    if (status) {
+      return evaluateSingleCheck({
+        name,
+        preferredSource: 'status',
+        required,
+        checkRunsByName: new Map(),
+        statusesByContext,
+      });
+    }
+  }
+
+  return {
+    name,
+    source: preferredSource,
+    required,
+    outcome: required ? 'pending' : 'absent',
+    status: 'missing',
+    conclusion: '',
+    url: '',
+    description: '',
+  };
+}
+
+function evaluateCheckRun(name, required, run) {
+  const runStatus = String(run.status || 'queued');
+  const conclusion = String(run.conclusion || '');
+  const url = String(run.html_url || run.details_url || '');
+  if (runStatus !== 'completed') {
+    return {
+      name,
+      source: 'check_run',
+      required,
+      outcome: 'pending',
+      status: runStatus,
+      conclusion,
+      url,
+      description: '',
+    };
+  }
+  if (conclusion === 'success') {
+    return {
+      name,
+      source: 'check_run',
+      required,
+      outcome: 'passed',
+      status: runStatus,
+      conclusion,
+      url,
+      description: '',
+    };
+  }
+  if (FAIL_CHECK_CONCLUSIONS.has(conclusion) || conclusion !== 'success') {
+    return {
+      name,
+      source: 'check_run',
+      required,
+      outcome: 'failed',
+      status: runStatus,
+      conclusion: conclusion || 'unknown',
+      url,
+      description: '',
+    };
+  }
+  return {
+    name,
+    source: 'check_run',
+    required,
+    outcome: 'pending',
+    status: runStatus,
+    conclusion,
+    url,
+    description: '',
+  };
+}
+
+export function evaluateCommitChecks({ mode, checkRuns = [], statuses = [] }) {
+  const checkRunsByName = indexLatestCheckRuns(checkRuns);
+  const statusesByContext = indexCommitStatuses(statuses);
+  const evaluated = [];
+
+  if (mode === 'pr') {
+    for (const name of PR_REQUIRED_CHECK_RUNS) {
+      evaluated.push(evaluateSingleCheck({ name, preferredSource: 'check_run', required: true, checkRunsByName, statusesByContext }));
+    }
+    for (const name of PR_REQUIRED_STATUS_CONTEXTS) {
+      evaluated.push(evaluateSingleCheck({ name, preferredSource: 'status', required: true, checkRunsByName, statusesByContext }));
+    }
+  } else {
+    for (const name of BRANCH_REQUIRED_CHECK_RUNS) {
+      evaluated.push(evaluateSingleCheck({ name, preferredSource: 'check_run', required: true, checkRunsByName, statusesByContext }));
+    }
+    for (const name of BRANCH_OPTIONAL_CHECKS) {
+      const preferredSource = name.startsWith('Vercel') ? 'status' : 'check_run';
+      const entry = evaluateSingleCheck({ name, preferredSource, required: false, checkRunsByName, statusesByContext });
+      if (entry.outcome !== 'absent') {
+        evaluated.push(entry);
+      }
+    }
+  }
+
+  const failed = evaluated.filter((c) => c.outcome === 'failed');
+  const pending = evaluated.filter((c) => c.outcome === 'pending');
+  const overallStatus = failed.length > 0 ? 'failed' : pending.length > 0 ? 'pending' : 'passed';
+
+  return { overallStatus, checks: evaluated, failed, pending };
+}
+
+function extractVercelAppUrl(text) {
+  if (!text) return '';
+  const match = String(text).match(/https:\/\/[A-Za-z0-9.-]+\.vercel\.app(?:\/[^\s)'"<>]*)?/);
+  return match ? match[0] : '';
+}
+
+async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetchImpl }) {
+  const vercelCheck = checks.find((c) => c.name === 'Vercel');
+  const vercelInspectUrl = vercelCheck?.url || '';
+  let previewUrl = extractVercelAppUrl(vercelCheck?.description) || extractVercelAppUrl(vercelInspectUrl);
+
+  if (!previewUrl) {
+    try {
+      const depRes = await githubRequest({
+        apiBase,
+        endpoint: `/repos/${repo}/deployments?sha=${target.headSha}&per_page=20`,
+        token,
+        fetchImpl,
+      });
+      if (depRes.ok && Array.isArray(depRes.json)) {
+        for (const dep of depRes.json) {
+          const stRes = await githubRequest({
+            apiBase,
+            endpoint: `/repos/${repo}/deployments/${dep.id}/statuses?per_page=10`,
+            token,
+            fetchImpl,
+          });
+          if (stRes.ok && Array.isArray(stRes.json)) {
+            for (const st of stRes.json) {
+              const envUrl = String(st?.environment_url || '');
+              if (envUrl.startsWith('https://')) {
+                previewUrl = envUrl;
+                break;
+              }
+            }
+          }
+          if (previewUrl) break;
+        }
+      }
+    } catch {
+      // Best-effort preview URL discovery.
+    }
+  }
+
+  if (!previewUrl && target.mode === 'pr' && target.prNumber) {
+    try {
+      const commentsRes = await githubRequest({
+        apiBase,
+        endpoint: `/repos/${repo}/issues/${target.prNumber}/comments?per_page=50`,
+        token,
+        fetchImpl,
+      });
+      if (commentsRes.ok && Array.isArray(commentsRes.json)) {
+        const reversed = [...commentsRes.json].reverse();
+        for (const comment of reversed) {
+          const login = String(comment?.user?.login || '').toLowerCase();
+          if (login.includes('vercel') || String(comment?.body || '').includes('vercel.app')) {
+            const candidate = extractVercelAppUrl(comment?.body);
+            if (candidate) {
+              previewUrl = candidate;
+              break;
+            }
+          }
+        }
+      }
+    } catch {
+      // Best-effort preview URL discovery.
+    }
+  }
+
+  return {
+    previewUrl: previewUrl || vercelInspectUrl || '',
+    vercelInspectUrl,
+  };
+}
+
+export function formatChecksReport({ target, checks, overallStatus, previewUrl, vercelInspectUrl }) {
+  const lines = [];
+  const header = target.mode === 'pr'
+    ? `PR #${target.prNumber} (${target.headBranch} -> ${target.baseBranch}) @ ${target.headSha}`
+    : `Branch ${target.headBranch} @ ${target.headSha}`;
+  lines.push(`=== GitHub CI & Vercel Checks Report (${overallStatus.toUpperCase()}) ===`);
+  lines.push(`Target: ${header}`);
+  if (target.prUrl) lines.push(`PR URL: ${target.prUrl}`);
+  if (previewUrl) lines.push(`Preview URL: ${previewUrl}`);
+  if (vercelInspectUrl && vercelInspectUrl !== previewUrl) lines.push(`Vercel Inspect: ${vercelInspectUrl}`);
+  lines.push('Jenkins Preflight: PASSED');
+  lines.push('Checks:');
+  for (const check of checks) {
+    const label = check.outcome === 'passed'
+      ? 'PASS'
+      : check.outcome === 'failed'
+        ? `FAIL (${check.conclusion || check.status})`
+        : `PENDING (${check.status})`;
+    const suffix = check.url ? ` - ${check.url}` : '';
+    lines.push(`  - [${label}] ${check.name}${suffix}`);
+  }
+  return lines.join('\n');
+}
+
+function writeChecksArtifacts(stateDir, report) {
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'github-checks-report.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(path.join(stateDir, 'github-checks-summary.txt'), `${report.summary}\n`, 'utf8');
+  writeEnvFile(path.join(stateDir, 'github-checks-report.env'), {
+    CHECKS_STATUS: report.overallStatus,
+    PREVIEW_URL: report.previewUrl,
+    VERCEL_INSPECT_URL: report.vercelInspectUrl,
+  });
+}
+
+export async function waitForChecks(env = process.env, { fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => Date.now() } = {}) {
+  const stateDir = getStateDir(env);
+  const target = readJsonFile(path.join(stateDir, 'resolved-target.json'), 'resolved target');
+  const repo = validateRepoSlug(target.repo || env.GITHUB_REPO);
+  const headSha = validateSha(target.headSha, 'resolved target headSha');
+  const apiBase = validateApiBase(env.GITHUB_API_BASE);
+  const token = env.GITHUB_TOKEN || '';
+
+  const pollSeconds = parsePositiveInt(env.GITHUB_CHECKS_POLL_SECONDS, DEFAULT_POLL_SECONDS, 'GITHUB_CHECKS_POLL_SECONDS');
+  const pollMs = env.GITHUB_CHECKS_POLL_MS !== undefined
+    ? parseNonNegativeInt(env.GITHUB_CHECKS_POLL_MS, pollSeconds * 1000, 'GITHUB_CHECKS_POLL_MS')
+    : pollSeconds * 1000;
+  const timeoutSeconds = parsePositiveInt(env.GITHUB_CHECKS_TIMEOUT_SECONDS, DEFAULT_TIMEOUT_SECONDS, 'GITHUB_CHECKS_TIMEOUT_SECONDS');
+  const timeoutMs = env.GITHUB_CHECKS_TIMEOUT_MS !== undefined
+    ? parsePositiveInt(env.GITHUB_CHECKS_TIMEOUT_MS, timeoutSeconds * 1000, 'GITHUB_CHECKS_TIMEOUT_MS')
+    : timeoutSeconds * 1000;
+
+  const deadline = now() + timeoutMs;
+
+  while (true) {
+    let prMergeable = true;
+    if (target.mode === 'pr') {
+      const prRes = await githubRequest({
+        apiBase,
+        endpoint: `/repos/${repo}/pulls/${target.prNumber}`,
+        token,
+        fetchImpl,
+      });
+      const pr = requireOk(prRes, `Re-checking PR #${target.prNumber}`);
+      if (pr.state !== 'open') {
+        throw new Error(`PR #${target.prNumber} is no longer open (state='${pr.state}').`);
+      }
+      if (pr.head?.sha !== headSha) {
+        throw new Error(
+          `SHA drift detected on PR #${target.prNumber}: pinned ${headSha} but GitHub head is now ${pr.head?.sha}. ` +
+          'Re-run Jenkins after the new commit completes checks.'
+        );
+      }
+      if (pr.mergeable === false) {
+        throw new Error(`PR #${target.prNumber} is not mergeable (mergeable=false). Resolve merge conflicts first.`);
+      }
+      prMergeable = pr.mergeable;
+    }
+
+    const [checkRunsRes, statusRes] = await Promise.all([
+      githubRequest({
+        apiBase,
+        endpoint: `/repos/${repo}/commits/${headSha}/check-runs?per_page=100`,
+        token,
+        fetchImpl,
+      }),
+      githubRequest({
+        apiBase,
+        endpoint: `/repos/${repo}/commits/${headSha}/status`,
+        token,
+        fetchImpl,
+      }),
+    ]);
+
+    const checkRunsJson = requireOk(checkRunsRes, `Fetching check-runs for ${headSha}`);
+    const statusJson = requireOk(statusRes, `Fetching commit status for ${headSha}`);
+
+    const evaluation = evaluateCommitChecks({
+      mode: target.mode,
+      checkRuns: checkRunsJson?.check_runs || [],
+      statuses: statusJson?.statuses || [],
+    });
+
+    if (evaluation.overallStatus === 'failed') {
+      const urls = await discoverPreviewUrls({ apiBase, repo, target, checks: evaluation.checks, token, fetchImpl });
+      const summary = formatChecksReport({
+        target,
+        checks: evaluation.checks,
+        overallStatus: 'failed',
+        ...urls,
+      });
+      const report = {
+        ...target,
+        overallStatus: 'failed',
+        checks: evaluation.checks,
+        ...urls,
+        summary,
+      };
+      writeChecksArtifacts(stateDir, report);
+      const failedNames = evaluation.failed.map((c) => `${c.name} (${c.conclusion || c.status})`).join(', ');
+      throw new Error(`Required GitHub checks failed on ${headSha}: ${failedNames}\n${summary}`);
+    }
+
+    if (evaluation.overallStatus === 'passed' && (target.mode !== 'pr' || prMergeable !== null || now() >= deadline)) {
+      const urls = await discoverPreviewUrls({ apiBase, repo, target, checks: evaluation.checks, token, fetchImpl });
+      const summary = formatChecksReport({
+        target,
+        checks: evaluation.checks,
+        overallStatus: 'passed',
+        ...urls,
+      });
+      const report = {
+        ...target,
+        overallStatus: 'passed',
+        checks: evaluation.checks,
+        ...urls,
+        summary,
+      };
+      writeChecksArtifacts(stateDir, report);
+      return report;
+    }
+
+    if (now() >= deadline) {
+      const urls = await discoverPreviewUrls({ apiBase, repo, target, checks: evaluation.checks, token, fetchImpl });
+      const summary = formatChecksReport({
+        target,
+        checks: evaluation.checks,
+        overallStatus: 'timed_out',
+        ...urls,
+      });
+      const report = {
+        ...target,
+        overallStatus: 'timed_out',
+        checks: evaluation.checks,
+        ...urls,
+        summary,
+      };
+      writeChecksArtifacts(stateDir, report);
+      const pendingNames = evaluation.pending.map((c) => `${c.name} (${c.status})`).join(', ');
+      throw new Error(`Timed out after ${timeoutSeconds}s waiting for checks on ${headSha}: ${pendingNames || 'PR mergeability calculation'}`);
+    }
+
+    const pendingNames = evaluation.pending.map((c) => c.name).join(', ') || 'PR mergeability';
+    console.log(`Waiting for checks on ${headSha.slice(0, 8)} (${pendingNames})...`);
+    await sleep(pollMs);
+  }
+}
+
+export async function mergePullRequest(env = process.env, { fetchImpl = fetch } = {}) {
+  const stateDir = getStateDir(env);
+  const target = readJsonFile(path.join(stateDir, 'resolved-target.json'), 'resolved target');
+  if (target.mode !== 'pr' || !target.prNumber) {
+    throw new Error('Merge is only allowed in PR mode (FLOW_MODE=pr).');
+  }
+  const repo = validateRepoSlug(target.repo || env.GITHUB_REPO);
+  const headSha = validateSha(target.headSha, 'resolved target headSha');
+  const apiBase = validateApiBase(env.GITHUB_API_BASE);
+  const token = env.GITHUB_TOKEN || '';
+
+  const prRes = await githubRequest({
+    apiBase,
+    endpoint: `/repos/${repo}/pulls/${target.prNumber}`,
+    token,
+    fetchImpl,
+  });
+  const pr = requireOk(prRes, `Re-fetching PR #${target.prNumber} before merge`);
+  if (pr.state !== 'open') {
+    throw new Error(`PR #${target.prNumber} is not open (state='${pr.state}'). Refusing merge.`);
+  }
+  if (pr.head?.sha !== headSha) {
+    throw new Error(
+      `SHA drift detected before merge on PR #${target.prNumber}: expected ${headSha}, got ${pr.head?.sha}. Refusing merge.`
+    );
+  }
+  if (pr.mergeable === false) {
+    throw new Error(`PR #${target.prNumber} is not mergeable (mergeable=false). Refusing merge.`);
+  }
+
+  const baseRef = validateBranchName(pr.base?.ref);
+  const headRef = validateBranchName(pr.head?.ref);
+  const mergeMethod = baseRef === 'main' ? 'merge' : 'squash';
+
+  const mergeRes = await githubRequest({
+    apiBase,
+    method: 'PUT',
+    endpoint: `/repos/${repo}/pulls/${target.prNumber}/merge`,
+    token,
+    body: {
+      sha: headSha,
+      merge_method: mergeMethod,
+    },
+    fetchImpl,
+  });
+  const mergeJson = requireOk(mergeRes, `Merging PR #${target.prNumber} (${mergeMethod})`);
+  if (!mergeJson?.merged) {
+    throw new Error(`GitHub did not confirm merge for PR #${target.prNumber}: ${mergeJson?.message || 'unknown error'}`);
+  }
+
+  let branchDeleted = false;
+  const sameRepo = !pr.head?.repo?.full_name || pr.head.repo.full_name === repo;
+  if (baseRef === 'development' && headRef !== 'development' && headRef !== 'main' && sameRepo) {
+    const encodedRef = headRef.split('/').map(encodeURIComponent).join('/');
+    try {
+      const delRes = await githubRequest({
+        apiBase,
+        method: 'DELETE',
+        endpoint: `/repos/${repo}/git/refs/heads/${encodedRef}`,
+        token,
+        fetchImpl,
+      });
+      if (delRes.ok || delRes.status === 204) {
+        branchDeleted = true;
+      } else {
+        console.warn(`Best-effort branch cleanup skipped for '${headRef}' (HTTP ${delRes.status}).`);
+      }
+    } catch (error) {
+      console.warn(`Best-effort branch cleanup failed for '${headRef}': ${redactSecrets(error?.message || error, [token])}`);
+    }
+  }
+
+  return {
+    merged: true,
+    prNumber: target.prNumber,
+    mergeMethod,
+    headSha,
+    mergeCommitSha: String(mergeJson.sha || ''),
+    baseBranch: baseRef,
+    headBranch: headRef,
+    branchDeleted,
+  };
+}
+
+export async function reportCancelled(env = process.env, { fetchImpl = fetch } = {}) {
+  const stateDir = getStateDir(env);
+  const targetPath = path.join(stateDir, 'resolved-target.json');
+  const checksPath = path.join(stateDir, 'github-checks-report.json');
+  const target = fs.existsSync(targetPath)
+    ? JSON.parse(fs.readFileSync(targetPath, 'utf8'))
+    : {
+        mode: env.FLOW_MODE || 'pr',
+        repo: validateRepoSlug(env.GITHUB_REPO),
+        prNumber: env.PR_NUMBER ? validatePr(env.PR_NUMBER) : null,
+        headBranch: env.HEAD_BRANCH || '',
+        baseBranch: env.BASE_BRANCH || '',
+        headSha: env.HEAD_SHA || '',
+      };
+  const checksReport = fs.existsSync(checksPath) ? JSON.parse(fs.readFileSync(checksPath, 'utf8')) : null;
+  const repo = validateRepoSlug(target.repo || env.GITHUB_REPO);
+  const apiBase = validateApiBase(env.GITHUB_API_BASE);
+  const token = env.GITHUB_TOKEN || '';
+  const cancelReason = String(env.CANCEL_REASON ?? '').trim();
+  const cancelledBy = String(env.CANCELLED_BY || env.APPROVED_BY || '').trim();
+  const buildNumber = String(env.BUILD_NUMBER || 'manual').trim();
+  const buildUrl = String(env.BUILD_URL || '').trim();
+  const previewUrl = String(checksReport?.previewUrl || env.PREVIEW_URL || '').trim();
+  const postComment = String(env.POST_PR_CANCEL_COMMENT ?? 'true').toLowerCase() !== 'false';
+  const webhookUrl = validateWebhookUrl(env.ORCA_WEBHOOK_URL);
+
+  const lines = [
+    `### Jenkins Owner Preview Gate — Merge Cancelled (No Merge / No Deploy)`,
+    '',
+    `- **PR:** ${target.prNumber ? `#${target.prNumber}` : 'N/A'}`,
+    `- **Branches:** \`${target.headBranch || 'unknown'}\` -> \`${target.baseBranch || 'unknown'}\``,
+    `- **Pinned SHA:** \`${target.headSha || 'unknown'}\``,
+    `- **Preview URL:** ${previewUrl || 'N/A'}`,
+    `- **Jenkins Build:** #${buildNumber}${buildUrl ? ` (${buildUrl})` : ''}`,
+  ];
+  if (cancelledBy) {
+    lines.push(`- **Cancelled By:** ${cancelledBy}`);
+  }
+  lines.push('');
+  if (cancelReason) {
+    lines.push(`Reason provided: ${cancelReason}`);
+  } else {
+    lines.push(
+      'Merge cancelled at Jenkins Owner Preview Gate without a reason — please reply in Project CKA - Gemini (or on this PR) with why it was cancelled / what needs to be fixed.'
+    );
+  }
+  const message = lines.join('\n');
+
+  let prCommentPosted = false;
+  if (target.mode === 'pr' && target.prNumber && token && postComment) {
+    try {
+      const commentRes = await githubRequest({
+        apiBase,
+        method: 'POST',
+        endpoint: `/repos/${repo}/issues/${target.prNumber}/comments`,
+        token,
+        body: { body: message },
+        fetchImpl,
+      });
+      if (commentRes.ok) {
+        prCommentPosted = true;
+      } else {
+        console.warn(`Warning: failed to post PR cancellation comment (HTTP ${commentRes.status}).`);
+      }
+    } catch (error) {
+      console.warn(`Warning: failed to post PR cancellation comment: ${redactSecrets(error?.message || error, [token])}`);
+    }
+  }
+
+  let webhookPosted = false;
+  if (webhookUrl) {
+    try {
+      const payload = {
+        event: 'jenkins_merge_cancelled',
+        repo,
+        prNumber: target.prNumber,
+        headBranch: target.headBranch,
+        baseBranch: target.baseBranch,
+        headSha: target.headSha,
+        previewUrl,
+        buildNumber,
+        buildUrl,
+        cancelledBy,
+        cancelReason,
+        needsReasonFollowUp: !cancelReason,
+        message,
+      };
+      const whRes = await fetchImpl(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      webhookPosted = whRes.ok;
+      if (!whRes.ok) {
+        console.warn(`Warning: ORCA_WEBHOOK_URL returned HTTP ${whRes.status}.`);
+      }
+    } catch (error) {
+      console.warn(`Warning: failed to notify ORCA_WEBHOOK_URL: ${redactSecrets(error?.message || error, [token])}`);
+    }
+  }
+
+  fs.mkdirSync(stateDir, { recursive: true });
+  const result = {
+    cancelled: true,
+    merged: false,
+    deployed: false,
+    prNumber: target.prNumber,
+    headBranch: target.headBranch,
+    baseBranch: target.baseBranch,
+    headSha: target.headSha,
+    previewUrl,
+    buildNumber,
+    cancelReason,
+    needsReasonFollowUp: !cancelReason,
+    prCommentPosted,
+    webhookPosted,
+    message,
+  };
+  fs.writeFileSync(path.join(stateDir, 'cancel-report.json'), `${JSON.stringify(result, null, 2)}\n`, 'utf8');
+  return result;
+}
+
+export async function main(argv = process.argv.slice(2), env = process.env) {
+  const command = argv[0];
+  switch (command) {
+    case 'resolve': {
+      const resolved = await resolveTarget(env);
+      const summary = resolved.mode === 'pr'
+        ? `Resolved PR #${resolved.prNumber}: ${resolved.headBranch} -> ${resolved.baseBranch} @ ${resolved.headSha}`
+        : `Resolved branch-only target: ${resolved.headBranch} @ ${resolved.headSha}`;
+      console.log(summary);
+      return resolved;
+    }
+    case 'pin-sha': {
+      const pinned = pinShaCheckout(env);
+      console.log(`Checked out detached HEAD at pinned SHA ${pinned.headSha} (${pinned.headBranch}) and initialized submodules.`);
+      return pinned;
+    }
+    case 'wait-checks': {
+      const report = await waitForChecks(env);
+      console.log(report.summary);
+      return report;
+    }
+    case 'merge': {
+      const merged = await mergePullRequest(env);
+      console.log(
+        `Merged PR #${merged.prNumber} (${merged.headBranch} -> ${merged.baseBranch}) ` +
+        `via ${merged.mergeMethod} @ ${merged.headSha} -> merge commit ${merged.mergeCommitSha}` +
+        `${merged.branchDeleted ? ' (source branch deleted)' : ''}.`
+      );
+      return merged;
+    }
+    case 'report-cancelled': {
+      const cancelled = await reportCancelled(env);
+      console.log(cancelled.message);
+      return cancelled;
+    }
+    default:
+      throw new Error(
+        `Unknown subcommand '${command || ''}'. Expected one of: resolve, pin-sha, wait-checks, merge, report-cancelled.`
+      );
+  }
+}
+
+const isDirectExecution = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isDirectExecution) {
+  main().catch((error) => {
+    const safeMessage = redactSecrets(error?.message || String(error), [process.env.GITHUB_TOKEN]);
+    console.error(safeMessage);
+    process.exit(1);
+  });
+}

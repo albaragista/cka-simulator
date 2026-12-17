@@ -1,9 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-command -v jq >/dev/null
+
+assert_malformed_provenance() {
+  local fixture="$1"
+  if command -v jq >/dev/null 2>&1; then
+    ! jq -e '.artifactDigest | strings | test("^sha256:[0-9a-f]{64}$")' "$fixture" >/dev/null
+  elif command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("node:fs");
+      const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const valid = typeof data?.artifactDigest === "string" && /^sha256:[0-9a-f]{64}$/.test(data.artifactDigest);
+      process.exit(valid ? 1 : 0);
+    ' "$fixture"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, re, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+digest = data.get("artifactDigest") if isinstance(data, dict) else None
+valid = isinstance(digest, str) and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", digest))
+sys.exit(1 if valid else 0)
+' "$fixture"
+  else
+    echo 'jq, node, or python3 is required for provenance fixture validation' >&2
+    exit 1
+  fi
+}
+
 for fixture in "$root_dir"/ci/fixtures/ssm-provenance-malformed-{suffix,prefix}.json; do
-  ! jq -e '.artifactDigest | strings | test("^sha256:[0-9a-f]{64}$")' "$fixture" >/dev/null
+  assert_malformed_provenance "$fixture"
 done
 grep -q 'DEPLOY_ENV.*production' "$root_dir/ci/deploy-ssm.sh"
 grep -q 'POST_DEPLOY_SMOKE.*true' "$root_dir/ci/post-deploy-smoke.sh"
@@ -17,7 +43,8 @@ grep -q 'wss-session-cookie' "$root_dir/Jenkinsfile"
 grep -q "AWS SSM deploy from main" "$root_dir/Jenkinsfile"
 test "$(grep -n "AWS SSM deploy from main" "$root_dir/Jenkinsfile" | cut -d: -f1)" -lt "$(grep -n "Post-deploy smoke gates" "$root_dir/Jenkinsfile" | cut -d: -f1)"
 test -s "$root_dir/ci/fixtures/ssm-send-command-policy.json"
-./ci/test-ssm-authorization.sh
-./ci/test-wss-policy.sh
+"$root_dir/ci/test-ssm-authorization.sh"
+"$root_dir/ci/test-wss-policy.sh"
 node "$root_dir/ci/test-runtime-policy.mjs"
+node "$root_dir/ci/test-jenkins-github-flow.mjs"
 echo 'Deployment policy negative fixtures passed.'
