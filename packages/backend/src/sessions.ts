@@ -591,7 +591,10 @@ export class SessionManager {
       startedAt: createdAt,
       updatedAt: createdAt,
     });
-    this.deps.store?.setLearnerState(`session:title:${id}`, title);
+    this.deps.store?.setLearnerState(
+      accountId ? `account:${accountId}:session:title:${id}` : `session:title:${id}`,
+      title,
+    );
     return session;
   }
 
@@ -682,7 +685,10 @@ export class SessionManager {
       startedAt: createdAt,
       updatedAt: createdAt,
     });
-    this.deps.store?.setLearnerState(`session:title:${id}`, title);
+    this.deps.store?.setLearnerState(
+      accountId ? `account:${accountId}:session:title:${id}` : `session:title:${id}`,
+      title,
+    );
     return { id, ...cluster, title };
   }
 }

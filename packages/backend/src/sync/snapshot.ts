@@ -243,10 +243,19 @@ function asRequiredNumber(v: unknown, field: string): number {
   return v;
 }
 
-function validateSessionRecord(raw: unknown): SyncSessionRecord {
+function validateOptionalAccountId(raw: unknown, _schemaVersion: 1 | 2): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || raw.trim().length === 0 || raw !== raw.trim()) {
+    throw new SnapshotCorruptError('Invalid accountId field');
+  }
+  return raw;
+}
+
+function validateSessionRecord(raw: unknown, schemaVersion: 1 | 2): SyncSessionRecord {
   if (!isPlainObject(raw)) {
     throw new SnapshotCorruptError('Invalid session entry');
   }
+  const accountId = validateOptionalAccountId(raw.accountId, schemaVersion);
   const kind = raw.kind;
   if (kind !== 'exam' && kind !== 'exercise') {
     throw new SnapshotCorruptError('Invalid session kind');
@@ -256,7 +265,7 @@ function validateSessionRecord(raw: unknown): SyncSessionRecord {
     throw new SnapshotCorruptError('Invalid session status');
   }
   return {
-    ...(typeof raw.accountId === 'string' ? { accountId: raw.accountId } : {}),
+    ...(accountId !== undefined ? { accountId } : {}),
     id: asRequiredString(raw.id, 'sessions[].id'),
     kind,
     examId: asNullableString(raw.examId, 'sessions[].examId'),
@@ -269,10 +278,11 @@ function validateSessionRecord(raw: unknown): SyncSessionRecord {
   };
 }
 
-function validateAttemptRecord(raw: unknown): AttemptRow {
+function validateAttemptRecord(raw: unknown, schemaVersion: 1 | 2): AttemptRow {
   if (!isPlainObject(raw)) {
     throw new SnapshotCorruptError('Invalid attempt entry');
   }
+  const accountId = validateOptionalAccountId(raw.accountId, schemaVersion);
   const kind = raw.kind;
   if (kind !== 'exam' && kind !== 'exercise') {
     throw new SnapshotCorruptError('Invalid attempt kind');
@@ -287,7 +297,7 @@ function validateAttemptRecord(raw: unknown): AttemptRow {
   }
 
   return {
-    ...(typeof raw.accountId === 'string' ? { accountId: raw.accountId } : {}),
+    ...(accountId !== undefined ? { accountId } : {}),
     id: asRequiredString(raw.id, 'attempts[].id'),
     sessionId: asNullableString(raw.sessionId, 'attempts[].sessionId'),
     kind,
@@ -327,10 +337,11 @@ function validateQuestionResultRecord(raw: unknown): QuestionResultRow {
   };
 }
 
-function validateLearnerStateRecord(raw: unknown): LearnerStateRow {
+function validateLearnerStateRecord(raw: unknown, schemaVersion: 1 | 2): LearnerStateRow {
   if (!isPlainObject(raw)) {
     throw new SnapshotCorruptError('Invalid learnerState entry');
   }
+  const accountId = validateOptionalAccountId(raw.accountId, schemaVersion);
   const key = asRequiredString(raw.key, 'learnerState[].key');
   if (!isAllowedLearnerStateKey(key)) {
     throw new SnapshotCorruptError(`Disallowed learnerState key "${key}"`);
@@ -356,7 +367,7 @@ function validateLearnerStateRecord(raw: unknown): LearnerStateRow {
     }
   }
   const updatedAt = asRequiredString(raw.updatedAt, 'learnerState[].updatedAt');
-  return { key, value, updatedAt, ...(typeof raw.accountId === 'string' ? { accountId: raw.accountId } : {}) };
+  return { key, value, updatedAt, ...(accountId !== undefined ? { accountId } : {}) };
 }
 
 function validateClientPreferences(raw: unknown): SyncClientPreferences | undefined {
@@ -434,10 +445,11 @@ export function parseAndVerifySnapshot(raw: Buffer | Uint8Array | string): SyncS
     throw new SnapshotCorruptError('Snapshot data arrays are missing or invalid');
   }
 
-  const sessions = rawData.sessions.map(validateSessionRecord);
-  const attempts = rawData.attempts.map(validateAttemptRecord);
+  const schemaVersion = parsed.schemaVersion as 1 | 2;
+  const sessions = rawData.sessions.map((row) => validateSessionRecord(row, schemaVersion));
+  const attempts = rawData.attempts.map((row) => validateAttemptRecord(row, schemaVersion));
   const questionResults = rawData.questionResults.map(validateQuestionResultRecord);
-  const learnerState = rawData.learnerState.map(validateLearnerStateRecord);
+  const learnerState = rawData.learnerState.map((row) => validateLearnerStateRecord(row, schemaVersion));
   const clientPreferences = validateClientPreferences(rawData.clientPreferences);
 
   const data: SyncSnapshotData = {
@@ -449,7 +461,7 @@ export function parseAndVerifySnapshot(raw: Buffer | Uint8Array | string): SyncS
   };
 
   return {
-    schemaVersion: parsed.schemaVersion as 1 | 2,
+    schemaVersion,
     exportedAt,
     checksumSha256: checksumSha256.toLowerCase(),
     data,

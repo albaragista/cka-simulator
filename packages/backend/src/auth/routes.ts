@@ -67,6 +67,8 @@ export interface AuthSyncRouteDeps {
   driveTimeoutMs?: number;
   /** Optional clock for deterministic timestamps in tests. */
   now?: () => Date;
+  /** Explicitly disable single-user local SQLite pre-login adoption (e.g. Preview/Production/Neon). */
+  disableLocalAdoption?: boolean;
 }
 
 export const OAUTH_START_LIMIT = 10;
@@ -171,6 +173,9 @@ function isLocalSingleUserSqliteSyncMode(
   store: Store,
   accountId: string,
 ): boolean {
+  if (deps.disableLocalAdoption) {
+    return false;
+  }
   if (Boolean(deps.ensureStoreHydrated) || Boolean(deps.consumeOAuthStateAtomic)) {
     return false;
   }
@@ -208,18 +213,21 @@ function assertNoLocalForeignAccountConflict(
   store: Store,
   data: SyncSnapshotData,
   accountId: string,
+  allowUnownedLocal = false,
 ): void {
   for (const s of data.sessions) {
     const existing = store.getSession(s.id);
-    if (
-      existing &&
-      existing.accountId !== null &&
-      existing.accountId !== undefined &&
-      existing.accountId !== accountId
-    ) {
-      throw new SnapshotCorruptError(
-        'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
-      );
+    if (existing) {
+      if (existing.accountId !== null && existing.accountId !== undefined && existing.accountId !== accountId) {
+        throw new SnapshotCorruptError(
+          'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        );
+      }
+      if ((existing.accountId === null || existing.accountId === undefined) && !allowUnownedLocal) {
+        throw new SnapshotCorruptError(
+          'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        );
+      }
     }
   }
   for (const a of data.attempts) {
@@ -235,6 +243,11 @@ function assertNoLocalForeignAccountConflict(
           ? (existing.detail as { accountId: string }).accountId
           : null;
     if (existingOwner !== null && existingOwner !== accountId) {
+      throw new SnapshotCorruptError(
+        'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+      );
+    }
+    if (existingOwner === null && !allowUnownedLocal) {
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
       );
@@ -259,6 +272,7 @@ function applySnapshotToStore(
   options: { ownerKey?: string; adoptUnownedLocal?: boolean } = {},
 ): void {
   try {
+    assertSnapshotReferentialIntegrity(data);
     if (accountId) {
       assertSnapshotOwnedByAccount(data, accountId, options.ownerKey);
     }
@@ -282,7 +296,7 @@ function applySnapshotToStore(
     const msg = err instanceof Error ? err.message : '';
     if (
       code === 'ERR_SQLITE_ERROR' ||
-      /constraint|foreign key|FOREIGN_ACCOUNT_CONFLICT/i.test(msg)
+      /constraint|foreign key|FOREIGN_ACCOUNT_CONFLICT|SNAPSHOT_INTEGRITY_CONFLICT/i.test(msg)
     ) {
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
@@ -1042,7 +1056,7 @@ export function registerAuthAndSyncRoutes(
 
           mergedData = stampSnapshotOwner(mergedData, ownerKey);
           assertSnapshotReferentialIntegrity(mergedData);
-          assertNoLocalForeignAccountConflict(ctx.store, mergedData, ctx.account.id);
+          assertNoLocalForeignAccountConflict(ctx.store, mergedData, ctx.account.id, canAdoptLocal);
 
           const mergedSnapshot = buildSnapshot(mergedData, nowIso);
           const uploaded = await uploadDriveSnapshot({
@@ -1222,7 +1236,7 @@ export function registerAuthAndSyncRoutes(
 
           mergedData = stampSnapshotOwner(mergedData, ownerKey);
           assertSnapshotReferentialIntegrity(mergedData);
-          assertNoLocalForeignAccountConflict(ctx.store, mergedData, ctx.account.id);
+          assertNoLocalForeignAccountConflict(ctx.store, mergedData, ctx.account.id, canAdoptLocal);
 
           const mergedSnapshot = buildSnapshot(mergedData, nowIso);
           const uploaded = await uploadDriveSnapshot({

@@ -411,13 +411,17 @@ async function persistExerciseAttempt(
   exercise: Exercise,
   report: import('./grader/types.ts').GradeReport,
   now: number,
+  accountId?: string,
 ): Promise<void> {
   if (!deps.store) return;
   try {
     // Pull the learner's note + elapsed timer for this lab so the history row
     // carries the study context, not just the grade.
+    const ownerId = accountId ?? deps.store.getSession(session.id)?.accountId ?? null;
     const progressKey = `lab:${session.id}:${exercise.number}`;
-    const progress = deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(progressKey);
+    const progress = deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(
+      ownerId ? `account:${ownerId}:${progressKey}` : progressKey,
+    );
     deps.store.insertAttempt({
       sessionId: session.id,
       kind: 'exercise',
@@ -432,7 +436,7 @@ async function persistExerciseAttempt(
       startedAt: session.createdAt,
       submittedAt: new Date(now).toISOString(),
       detail: {
-        ...((deps.store?.getSession(session.id)?.accountId) ? { accountId: deps.store.getSession(session.id)?.accountId } : {}),
+        ...(ownerId ? { accountId: ownerId } : {}),
         total: report.total,
         passedChecks: report.results.filter((r) => r.passed).length,
         note: typeof progress?.note === 'string' ? progress.note : '',
@@ -860,6 +864,23 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return `account:${accountId}:${key}`;
   }
 
+  function resolveOptionalStudyAccount(request: import('fastify').FastifyRequest) {
+    if (!deps.store) return null;
+    const auth = resolveAuthenticatedAccount(
+      request,
+      deps.store,
+      (deps.authNow ?? (() => new Date()))().getTime(),
+    );
+    if (!auth || !isAllowedAccountEmail(auth.account.email)) return null;
+    return auth.account;
+  }
+
+  function scopedOrLocalStore(request: import('fastify').FastifyRequest): Store | undefined {
+    if (!deps.store) return undefined;
+    const account = resolveOptionalStudyAccount(request);
+    return account ? accountStore(account.id) : deps.store;
+  }
+
   function accountStore(accountId: string): Store {
     const base = deps.store!;
     return new Proxy(base, {
@@ -875,7 +896,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           const owned = new Set(target.getAttemptRows().filter((row) =>
             row.detail !== null && typeof row.detail === 'object' &&
             (row.detail as { accountId?: unknown }).accountId === accountId && row.sessionId).map((row) => row.sessionId));
-          return target.getUsageRows().filter((row) => owned.has(row.id));
+          return target.getUsageRows().filter((row) => row.accountId === accountId || owned.has(row.id));
         };
         if (prop === 'getAllQuestionResults') return () => {
           const ids = new Set(target.getAttemptRows().filter((row) =>
@@ -918,6 +939,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     fetchFn: deps.fetchFn,
     driveTimeoutMs: deps.driveTimeoutMs,
     now: deps.authNow ?? (() => deps.sessions.now()),
+    disableLocalAdoption: Boolean(deps.productionBoundary || deps.previewMockRunner || deps.neonStoreSync),
   });
 
   // ---- History (store-backed; survives restart) ---------------------------
@@ -984,9 +1006,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
    * restored when the candidate re-attaches to the lab.
    */
   app.get<{ Params: { id: string; number: string } }>('/api/sessions/:id/labs/:number/progress', async (request) => {
-    if (!deps.store) return { note: '', elapsedMs: 0 };
+    const store = scopedOrLocalStore(request);
+    if (!store) return { note: '', elapsedMs: 0 };
     const key = `lab:${request.params.id}:${Number(request.params.number)}`;
-    const state = deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(key);
+    const state = store.getLearnerState<{ note?: string; elapsedMs?: number }>(key);
     return {
       note: typeof state?.note === 'string' ? state.note : '',
       elapsedMs: typeof state?.elapsedMs === 'number' && state.elapsedMs > 0 ? state.elapsedMs : 0,
@@ -997,16 +1020,17 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     '/api/sessions/:id/labs/:number/progress',
     async (request) => {
       const key = `lab:${request.params.id}:${Number(request.params.number)}`;
-      if (!deps.store) return { note: request.body?.note ?? '', elapsedMs: request.body?.elapsedMs ?? 0 };
+      const store = scopedOrLocalStore(request);
+      if (!store) return { note: request.body?.note ?? '', elapsedMs: request.body?.elapsedMs ?? 0 };
       // Merge with what is stored so a note-only save does not clobber the timer
       // and a timer heartbeat does not clobber the note.
-      const existing = deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(key);
+      const existing = store.getLearnerState<{ note?: string; elapsedMs?: number }>(key);
       const note = typeof request.body?.note === 'string' ? request.body.note : (existing?.note ?? '');
       const elapsedMs =
         typeof request.body?.elapsedMs === 'number' && request.body.elapsedMs >= 0
           ? Math.round(request.body.elapsedMs)
           : (existing?.elapsedMs ?? 0);
-      deps.store.setLearnerState(key, { note, elapsedMs });
+      store.setLearnerState(key, { note, elapsedMs });
       return { note, elapsedMs };
     },
   );
@@ -1028,8 +1052,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   }
 
   /** Usage & Settings aggregate: current/previous sessions, totals, activity. */
-  app.get('/api/usage', async () => {
-    if (!deps.store) {
+  app.get('/api/usage', async (request) => {
+    const store = scopedOrLocalStore(request);
+    if (!store) {
       return {
         sessions: [],
         totals: {
@@ -1044,22 +1069,23 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         activities: [],
       };
     }
-    const knowledgeTime = readKnowledgeReadingTime(deps.store);
+    const knowledgeTime = readKnowledgeReadingTime(store);
     return summariseUsage(
-      deps.store.getUsageRows(),
-      deps.store.getAttemptRows(),
+      store.getUsageRows(),
+      store.getAttemptRows(),
       domainOfExercise,
       knowledgeTime.totalMs,
     );
   });
 
   /** Insight dashboard: trend, lab ordering, domain breakdown, weak domains. */
-  app.get('/api/insight', async () => {
-    if (!deps.store) {
+  app.get('/api/insight', async (request) => {
+    const store = scopedOrLocalStore(request);
+    if (!store) {
       return { trend: [], labOrder: [], domainBreakdown: [], weakDomains: [], studyFocus: [], checklist: [] };
     }
-    const profile = deps.store.getLearnerState<import('./summary.ts').LearnerProfile>('study:profile') ?? {};
-    const progress = deps.store.getLearnerState<StudyProgress>('study:progress') ?? { pathId: null, done: [] };
+    const profile = store.getLearnerState<import('./summary.ts').LearnerProfile>('study:profile') ?? {};
+    const progress = store.getLearnerState<StudyProgress>('study:progress') ?? { pathId: null, done: [] };
     const nextLabByDomain: Partial<Record<import('@cka/content').DomainId, number>> = {};
     const paths = deps.content.strategyPlan.paths;
     const chosen = (progress.pathId ? paths.find((p) => p.id === progress.pathId) : undefined)
@@ -1074,7 +1100,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         if (candidate !== undefined) nextLabByDomain[seg.domain] = candidate;
       }
     }
-    return summariseInsight(deps.store.getAttemptRows(), deps.store.getUsageRows(), profile, {
+    return summariseInsight(store.getAttemptRows(), store.getUsageRows(), profile, {
       nextLabByDomain,
       titleByExercise,
     });
@@ -1291,16 +1317,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   /** Knowledge reading wiki: list of topic/lab IDs marked as read. */
-  app.get('/api/study/knowledge-read', async () => ({
-    readIds: deps.store?.getLearnerState<string[]>('study:knowledge_read') ?? [],
-  }));
+  app.get('/api/study/knowledge-read', async (request) => {
+    const store = scopedOrLocalStore(request);
+    return {
+      readIds: store?.getLearnerState<string[]>('study:knowledge_read') ?? [],
+    };
+  });
 
   app.put<{ Body: { readIds?: unknown } }>('/api/study/knowledge-read', async (request) => {
     const raw = request.body?.readIds;
     const readIds = Array.isArray(raw)
       ? [...new Set(raw.filter((x): x is string => typeof x === 'string' && x.length > 0))].sort()
       : [];
-    if (deps.store) deps.store.setLearnerState('study:knowledge_read', readIds);
+    const store = scopedOrLocalStore(request);
+    if (store) store.setLearnerState('study:knowledge_read', readIds);
     return { readIds };
   });
 
@@ -1328,26 +1358,28 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   }
 
   function mutateKnowledgeReadingTime(
+    store: Store | undefined,
     updater: (current: KnowledgeReadingTime) => KnowledgeReadingTime,
     nowIso: string,
   ): KnowledgeReadingTime {
-    if (!deps.store) {
+    if (!store) {
       return updater(defaultKnowledgeReadingTime());
     }
-    if (typeof deps.store.updateLearnerState === 'function') {
-      return deps.store.updateLearnerState<unknown>(
+    if (typeof store.updateLearnerState === 'function') {
+      return store.updateLearnerState<unknown>(
         KNOWLEDGE_READING_TIME_KEY,
         (raw) => updater(normalizeStoredKnowledgeReadingTime(raw)),
         nowIso,
       ) as KnowledgeReadingTime;
     }
-    const next = updater(readKnowledgeReadingTime(deps.store));
-    deps.store.setLearnerState(KNOWLEDGE_READING_TIME_KEY, next, nowIso);
+    const next = updater(readKnowledgeReadingTime(store));
+    store.setLearnerState(KNOWLEDGE_READING_TIME_KEY, next, nowIso);
     return next;
   }
 
-  app.get('/api/study/knowledge-time', async () => {
-    const current = readKnowledgeReadingTime(deps.store);
+  app.get('/api/study/knowledge-time', async (request) => {
+    const store = scopedOrLocalStore(request);
+    const current = readKnowledgeReadingTime(store);
     return toKnowledgeReadingTimeResponse(current, process.env.CKA_KNOWLEDGE_IDLE_MS);
   });
 
@@ -1397,6 +1429,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       try {
         const updated = mutateKnowledgeReadingTime(
+          scopedOrLocalStore(request),
           (current) =>
             applyKnowledgeReadingTick(current, {
               deltaMs: body.deltaMs as number,
@@ -1439,6 +1472,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const idleTimeoutMs = body.idleTimeoutMs;
       const nowIso = knowledgeNow().toISOString();
       const updated = mutateKnowledgeReadingTime(
+        scopedOrLocalStore(request),
         (current) => ({
           ...current,
           idleTimeoutMs,
@@ -1763,14 +1797,15 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
 
       if (deps.store) {
-        const rows = deps.store.listSessions(filter);
+        const storeForSessions = scopedOrLocalStore(request)!;
+        const rows = storeForSessions.listSessions(filter);
         return {
           sessions: rows.map((row) =>
             sessionSummaryWire(
               row,
               deps.sessions.get(row.id)?.planPath ?? null,
               deps.sessions.get(row.id)?.title ??
-                deps.store?.getLearnerState<string>(`session:title:${row.id}`) ??
+                storeForSessions.getLearnerState<string>(`session:title:${row.id}`) ??
                 null,
             ),
           ),
@@ -2026,7 +2061,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
 
       const report = await gradeCheckSet(checkSetFor(exercise), session.client);
-      await persistExerciseAttempt(deps, session, exercise, report, deps.sessions.now().getTime());
+      await persistExerciseAttempt(
+        deps,
+        session,
+        exercise,
+        report,
+        deps.sessions.now().getTime(),
+        resolveOptionalStudyAccount(request)?.id,
+      );
       return report;
     },
   );

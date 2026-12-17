@@ -1119,14 +1119,36 @@ function makeStore(db: DatabaseSync, path: string): Store {
           canAdoptUnowned = other.n === 0;
         }
 
+        // Referential integrity check (ALWAYS enforced before any mutation):
+        // every attempt.sessionId and questionResult.attemptId must belong to the incoming snapshot
+        // so crafted snapshots cannot reference foreign-owned sessions or attempts in shared DBs.
+        const incomingSessionIds = new Set(input.sessions.map((s) => s.id));
+        const incomingAttemptIds = new Set(input.attempts.map((a) => a.id));
+        for (const a of input.attempts) {
+          if (a.sessionId !== null && a.sessionId !== undefined && !incomingSessionIds.has(a.sessionId)) {
+            throw new Error('SNAPSHOT_INTEGRITY_CONFLICT: attempt references session outside snapshot');
+          }
+        }
+        for (const qr of input.questionResults) {
+          if (!incomingAttemptIds.has(qr.attemptId)) {
+            throw new Error('SNAPSHOT_INTEGRITY_CONFLICT: question_result references attempt outside snapshot');
+          }
+        }
+
         // Cross-account security check (ALWAYS fail closed when input.accountId is provided):
-        // reject any incoming session or attempt ID owned by another account.
+        // reject any incoming session or attempt ID owned by another account (or colliding with
+        // an ownerless row when local adoption is disabled).
         if (input.accountId) {
           const getSessionOwner = db.prepare('SELECT account_id FROM sessions WHERE id = ?');
           for (const s of input.sessions) {
             const existing = getSessionOwner.get(s.id) as { account_id: string | null } | undefined;
-            if (existing && existing.account_id !== null && existing.account_id !== input.accountId) {
-              throw new Error('FOREIGN_ACCOUNT_CONFLICT: session owned by another account');
+            if (existing) {
+              if (existing.account_id !== null && existing.account_id !== input.accountId) {
+                throw new Error('FOREIGN_ACCOUNT_CONFLICT: session owned by another account');
+              }
+              if (existing.account_id === null && !canAdoptUnowned) {
+                throw new Error('FOREIGN_ACCOUNT_CONFLICT: session collides with ownerless row');
+              }
             }
           }
           const getAttemptOwner = db.prepare(
@@ -1134,8 +1156,13 @@ function makeStore(db: DatabaseSync, path: string): Store {
           );
           for (const a of input.attempts) {
             const existing = getAttemptOwner.get(a.id) as { account_id: string | null } | undefined;
-            if (existing && existing.account_id !== null && existing.account_id !== input.accountId) {
-              throw new Error('FOREIGN_ACCOUNT_CONFLICT: attempt owned by another account');
+            if (existing) {
+              if (existing.account_id !== null && existing.account_id !== input.accountId) {
+                throw new Error('FOREIGN_ACCOUNT_CONFLICT: attempt owned by another account');
+              }
+              if (existing.account_id === null && !canAdoptUnowned) {
+                throw new Error('FOREIGN_ACCOUNT_CONFLICT: attempt collides with ownerless row');
+              }
             }
           }
         }
