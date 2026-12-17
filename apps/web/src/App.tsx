@@ -16,6 +16,14 @@ import {
   shouldRequireInitialAuthGate,
   shouldShowAuthGate,
 } from './components/AuthGate.tsx';
+import { LockScreenGate } from './components/LockScreenGate.tsx';
+import {
+  createInitialLockscreenState,
+  createLockscreenController,
+  shouldShowLockButton,
+  type LockscreenController,
+  type LockscreenState,
+} from './lib/lockscreen.ts';
 
 import { ExamScreen } from './screens/ExamScreen.tsx';
 import { HistoryDetailScreen } from './screens/HistoryDetailScreen.tsx';
@@ -33,6 +41,7 @@ import {
   getStudyPlan,
   getStudyProfile,
   getStudyProgress,
+  isLockscreenRequiredError,
   listExercises,
   listHistory,
   listMockExams,
@@ -128,6 +137,11 @@ export function App() {
     ];
     return valid.includes(h) ? h : 'dashboard';
   });
+
+  // Admin passphrase lock screen state (boot-first gate before any /api/* calls).
+  const [lockscreen, setLockscreen] = useState<LockscreenState>(() => createInitialLockscreenState());
+  const lockscreenControllerRef = useRef<LockscreenController | null>(null);
+  const lockscreenUnlocked = lockscreen.phase === 'unlocked';
 
   // Google account & Drive sync state
   const [authSession, setAuthSession] = useState<AuthSessionWire | null>(null);
@@ -225,7 +239,9 @@ export function App() {
       }
       return next;
     } catch (cause) {
-      setAuthSessionError(cause instanceof Error ? cause.message : 'Could not check Google session.');
+      if (!isLockscreenRequiredError(cause)) {
+        setAuthSessionError(cause instanceof Error ? cause.message : 'Could not check Google session.');
+      }
       return null;
     } finally {
       setAuthLoading(false);
@@ -239,7 +255,76 @@ export function App() {
     };
   }, []);
 
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [pausingSession, setPausingSession] = useState(false);
+  const [practiceBanner, setPracticeBanner] = useState<string | null>(null);
+  const [sessionsRefreshToken, setSessionsRefreshToken] = useState(0);
+
+  // A slow restore must never clobber an attempt the user started manually.
+  const startedRef = useRef(false);
+  const restoredAttemptRef = useRef(false);
+  // Latest progress mirror so rapid toggle/start calls don't read a stale closure.
+  const studyProgressRef = useRef<PathProgressWire>({ pathId: null, done: [] });
+  studyProgressRef.current = studyProgress;
+
+  const clearSessionViewState = useCallback(() => {
+    autoSyncRef.current?.cancel();
+    startedRef.current = false;
+    setSession(null);
+    setExam(null);
+    setHistoryDetail(null);
+    setCreatingId(null);
+    setStartingLab(null);
+    setStartingPlanPath(false);
+    setPausingSession(false);
+    setError(null);
+    setOpenPathView(null);
+    setPracticeBanner(null);
+  }, []);
+
+  // Boot-first gate: probe GET /api/lockscreen/status before any other /api/* call,
+  // and subscribe to global 423 / WS 1008 LOCKSCREEN_REQUIRED re-lock events.
   useEffect(() => {
+    const controller = createLockscreenController({
+      onLocked: clearSessionViewState,
+    });
+    lockscreenControllerRef.current = controller;
+    setLockscreen(controller.getState());
+    const unsubscribe = controller.subscribe((next) => {
+      setLockscreen(next);
+    });
+    void controller.checkStatus();
+    return () => {
+      unsubscribe();
+      controller.dispose();
+      if (lockscreenControllerRef.current === controller) {
+        lockscreenControllerRef.current = null;
+      }
+    };
+  }, [clearSessionViewState]);
+
+  const handleLockscreenUnlock = useCallback(
+    async (passphrase: string, onPassphraseCleared?: () => void) => {
+      const controller = lockscreenControllerRef.current;
+      if (!controller) {
+        onPassphraseCleared?.();
+        return false;
+      }
+      return controller.submitPassphrase(passphrase, onPassphraseCleared);
+    },
+    [],
+  );
+
+  const handleLockscreenRetryStatus = useCallback(() => {
+    void lockscreenControllerRef.current?.checkStatus();
+  }, []);
+
+  const handleManualLock = useCallback(() => {
+    void lockscreenControllerRef.current?.manualLock();
+  }, []);
+
+  useEffect(() => {
+    if (!lockscreenUnlocked) return;
     const callback = consumeAuthCallbackFromLocation();
     if (callback) {
       setActiveView('settings');
@@ -266,23 +351,15 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [refreshAuthSession]);
+  }, [lockscreenUnlocked, refreshAuthSession]);
 
   useEffect(() => {
+    if (!lockscreenUnlocked) return;
     window.location.hash = activeView;
-  }, [activeView]);
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const [pausingSession, setPausingSession] = useState(false);
-  const [practiceBanner, setPracticeBanner] = useState<string | null>(null);
-  const [sessionsRefreshToken, setSessionsRefreshToken] = useState(0);
-
-  // A slow restore must never clobber an attempt the user started manually.
-  const startedRef = useRef(false);
-  // Latest progress mirror so rapid toggle/start calls don't read a stale closure.
-  const studyProgressRef = useRef<PathProgressWire>({ pathId: null, done: [] });
-  studyProgressRef.current = studyProgress;
+  }, [lockscreenUnlocked, activeView]);
 
   useEffect(() => {
+    if (!lockscreenUnlocked) return;
     // When Production initially gates unauthenticated users behind AuthGate,
     // do not fire protected bootstrap calls until Google session check confirms auth.
     if (authRequired && !authSession?.authenticated) {
@@ -290,6 +367,7 @@ export function App() {
       return;
     }
     let active = true;
+    setLoading(true);
     listMockExams()
       .then((list) => {
         if (!active) return;
@@ -299,7 +377,9 @@ export function App() {
       })
       .catch((cause: unknown) => {
         if (!active) return;
-        if (isUnauthorizedApiError(cause)) {
+        if (isLockscreenRequiredError(cause)) {
+          setError(null);
+        } else if (isUnauthorizedApiError(cause)) {
           setAuthRequired(true);
           setError(null);
         } else {
@@ -312,7 +392,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [authRequired, authSession?.authenticated]);
+  }, [lockscreenUnlocked, authRequired, authSession?.authenticated]);
 
   // The exercise ladder feeds the "Exercise by sequence" section; history feeds
   // both that section's completion badges and the History section.
@@ -374,7 +454,7 @@ export function App() {
   }, [refreshHistory, refreshAttendance, refreshStudyPaths, scheduleAutoSync]);
 
   useEffect(() => {
-    if (authRequired) return;
+    if (!lockscreenUnlocked || authRequired) return;
     let active = true;
     listExercises()
       .then((list) => {
@@ -398,10 +478,13 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [authRequired, authSession?.authenticated, refreshHistory, refreshAttendance, refreshStudyPaths]);
+  }, [lockscreenUnlocked, authRequired, authSession?.authenticated, refreshHistory, refreshAttendance, refreshStudyPaths]);
 
-  // Restore an in-flight attempt (exam or lab) across a reload.
+  // Restore an in-flight attempt (exam or lab) across a reload once unlocked.
   useEffect(() => {
+    if (!lockscreenUnlocked || (authRequired && !authSession?.authenticated)) return;
+    if (restoredAttemptRef.current) return;
+    restoredAttemptRef.current = true;
     const stored = readStoredAttempt();
     if (!stored) return;
     let active = true;
@@ -425,7 +508,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [lockscreenUnlocked, authRequired, authSession?.authenticated]);
 
   const rememberAttempt = useCallback((created: SessionView, examId: string | null) => {
     try {
@@ -677,6 +760,50 @@ export function App() {
     refreshWorkspaceAfterChange();
   }, [refreshWorkspaceAfterChange]);
 
+  if (lockscreen.phase === 'checking') {
+    return (
+      <main
+        data-testid="lockscreen-checking"
+        aria-busy="true"
+        className="flex min-h-full items-center justify-center bg-ink px-4 py-12 text-inv"
+      >
+        <div className="w-full max-w-md rounded-2xl border border-ink-line bg-ink-2 p-7 shadow-lift">
+          <div className="flex items-center gap-2.5">
+            <span
+              aria-hidden
+              className="grid h-7 w-7 place-items-center rounded-md bg-green text-[12px] font-bold text-ink"
+            >
+              K8s
+            </span>
+            <span className="font-mono text-[11px] font-semibold tracking-[0.16em] text-inv">
+              CKA SIMULATOR
+            </span>
+          </div>
+          <p className="mt-5 font-mono text-[12.5px] text-inv-muted">
+            Checking environment access…
+          </p>
+        </div>
+      </main>
+    );
+  }
+
+  if (lockscreen.phase === 'locked') {
+    return (
+      <LockScreenGate
+        statusError={lockscreen.statusError}
+        errorMessage={lockscreen.errorMessage}
+        cooldownSeconds={lockscreen.cooldownSeconds}
+        submitting={lockscreen.submitting}
+        checkingStatus={lockscreen.checkingStatus}
+        onUnlock={handleLockscreenUnlock}
+        onRetryStatus={handleLockscreenRetryStatus}
+      />
+    );
+  }
+
+  const canManualLock = shouldShowLockButton(lockscreen);
+  const onLockAction = canManualLock ? handleManualLock : undefined;
+
   if (shouldShowAuthGate({ authRequired, authSession })) {
     return (
       <AuthGate
@@ -685,12 +812,21 @@ export function App() {
         authNotice={authNotice}
         authSessionError={authSessionError}
         onDismissAuthNotice={() => setAuthNotice(null)}
+        onLock={onLockAction}
+        locking={lockscreen.locking}
       />
     );
   }
 
   if (historyDetail) {
-    return <HistoryDetailScreen detail={historyDetail} onBack={closeHistory} />;
+    return (
+      <HistoryDetailScreen
+        detail={historyDetail}
+        onBack={closeHistory}
+        onLock={onLockAction}
+        locking={lockscreen.locking}
+      />
+    );
   }
 
   if (session && exam) {
@@ -704,6 +840,8 @@ export function App() {
           onRefresh={refreshPrep}
           onEnter={() => void enterExam()}
           onBack={() => void exit()}
+          onLock={onLockAction}
+          locking={lockscreen.locking}
         />
       );
     }
@@ -718,6 +856,8 @@ export function App() {
         onExit={() => void exit()}
         onGraded={onGraded}
         onSwitchSession={openResumedSession}
+        onLock={onLockAction}
+        locking={lockscreen.locking}
       />
     );
   }
@@ -735,6 +875,8 @@ export function App() {
         pausingSession={pausingSession}
         onGraded={onGraded}
         onSwitchSession={openResumedSession}
+        onLock={onLockAction}
+        locking={lockscreen.locking}
       />
     );
   }
@@ -789,6 +931,8 @@ export function App() {
         onSelectView={setActiveView}
         mobileOpen={mobileOpen}
         onMobileChange={setMobileOpen}
+        onLock={onLockAction}
+        locking={lockscreen.locking}
       />
 
       {startingLab !== null || startingPlanPath ? (

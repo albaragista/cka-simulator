@@ -52,17 +52,65 @@ import type {
 
 export class ApiRequestError extends Error {
   readonly status: number;
-  /** Optional machine-readable error code from the server's `{ error }` payload. */
+  /** Optional machine-readable error code from the server's `{ code }` or `{ error }` payload. */
   readonly code?: string;
+  /** Optional positive integer retry-after delay in seconds (e.g., 429 rate limits). */
+  readonly retryAfterSeconds?: number;
   /** Set when the backend no longer knows the session (it restarted). */
   sessionsLost = false;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, retryAfterSeconds?: number) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = status;
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
+}
+
+const lockscreenRequiredListeners = new Set<() => void>();
+
+/** Subscribe to global `423 LOCKSCREEN_REQUIRED` (or WS `1008 LOCKSCREEN_REQUIRED`) events. */
+export function onLockscreenRequired(listener: () => void): () => void {
+  lockscreenRequiredListeners.add(listener);
+  return () => {
+    lockscreenRequiredListeners.delete(listener);
+  };
+}
+
+/** Notify all registered listeners that the server requires the lock screen gate. */
+export function notifyLockscreenRequired(): void {
+  for (const listener of [...lockscreenRequiredListeners]) {
+    try {
+      listener();
+    } catch {
+      // Isolate listener exceptions so every registered lock handler still runs.
+    }
+  }
+}
+
+/** True when an error represents an HTTP 423 / `LOCKSCREEN_REQUIRED` lock response. */
+export function isLockscreenRequiredError(error: unknown): boolean {
+  return (
+    error instanceof ApiRequestError &&
+    (error.status === 423 || error.code === 'LOCKSCREEN_REQUIRED')
+  );
+}
+
+function parsePositiveRetryAfterSeconds(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.ceil(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return Math.ceil(parsed);
+      }
+    }
+  }
+  return undefined;
 }
 
 export async function request<T>(
@@ -96,31 +144,47 @@ export async function request<T>(
   if (!response.ok) {
     const obj =
       payload && typeof payload === 'object'
-        ? (payload as { message?: unknown; error?: unknown })
+        ? (payload as { message?: unknown; error?: unknown; code?: unknown; retryAfterSeconds?: unknown })
         : null;
     const rawMessage =
       obj && typeof obj.message === 'string' && obj.message.trim().length > 0
         ? obj.message.trim()
         : null;
+    const rawCode =
+      obj && typeof obj.code === 'string' && obj.code.trim().length > 0
+        ? obj.code.trim()
+        : null;
     const rawError =
       obj && 'error' in obj && obj.error !== undefined && obj.error !== null && String(obj.error).trim().length > 0
         ? String(obj.error).trim()
         : null;
-    const code = rawError ?? undefined;
+    const code = rawCode ?? rawError ?? undefined;
+    const payloadRetryAfter = parsePositiveRetryAfterSeconds(obj?.retryAfterSeconds);
+    const headerRetryAfter =
+      response.status === 429
+        ? parsePositiveRetryAfterSeconds(response.headers.get('retry-after'))
+        : undefined;
+    const retryAfterSeconds = payloadRetryAfter ?? headerRetryAfter;
     const statusText = response.statusText?.trim();
     const statusFallback = statusText
       ? `request failed (${response.status} ${statusText})`
       : `request failed (${response.status})`;
     const message = rawMessage ?? rawError ?? statusFallback;
 
+    const error = new ApiRequestError(message, response.status, code, retryAfterSeconds);
+
     // The backend keeps sessions in memory: a restart makes every held session
     // id 404. The flag lets the screen start over instead of ticking at zero.
     if (response.status === 404 && response.headers.has('x-sessions-since-restart')) {
-      const error = new ApiRequestError(message, response.status, code);
       error.sessionsLost = true;
-      throw error;
     }
-    throw new ApiRequestError(message, response.status, code);
+
+    // Any 423 LOCKSCREEN_REQUIRED response immediately re-locks the app shell.
+    if (response.status === 423 || code === 'LOCKSCREEN_REQUIRED') {
+      notifyLockscreenRequired();
+    }
+
+    throw error;
   }
 
   return payload as T;
@@ -881,6 +945,55 @@ export interface PrerequisitesResponse {
 
 export function getPrerequisites(): Promise<PrerequisitesResponse> {
   return request<PrerequisitesResponse>('/api/prerequisites');
+}
+
+// ---- Admin Passphrase Lock Screen ------------------------------------------
+
+export interface LockscreenStatus {
+  enabled: boolean;
+  unlocked: boolean;
+  expiresAt?: string;
+}
+
+export interface LockscreenUnlockResponse {
+  unlocked: true;
+  expiresAt: string;
+}
+
+export interface LockscreenLockResponse {
+  unlocked: false;
+}
+
+export function getLockscreenStatus(
+  currentOrigin = browserOrigin(),
+  env: RuntimeEnv = runtimeEnv(),
+): Promise<LockscreenStatus> {
+  return request<LockscreenStatus>('/api/lockscreen/status', undefined, currentOrigin, env);
+}
+
+export function unlockLockscreen(
+  passphrase: string,
+  currentOrigin = browserOrigin(),
+  env: RuntimeEnv = runtimeEnv(),
+): Promise<LockscreenUnlockResponse> {
+  return request<LockscreenUnlockResponse>(
+    '/api/lockscreen/unlock',
+    {
+      method: 'POST',
+      body: JSON.stringify({ passphrase }),
+    },
+    currentOrigin,
+    env,
+  );
+}
+
+export function lockLockscreen(
+  currentOrigin = browserOrigin(),
+  env: RuntimeEnv = runtimeEnv(),
+): Promise<LockscreenLockResponse> {
+  // Omit `body` so `request()` does not attach `content-type: application/json`
+  // on a body-less POST (avoids Fastify FST_ERR_CTP_EMPTY_JSON_BODY).
+  return request<LockscreenLockResponse>('/api/lockscreen/lock', { method: 'POST' }, currentOrigin, env);
 }
 
 // ---- Google Login & Drive Progress Sync ------------------------------------

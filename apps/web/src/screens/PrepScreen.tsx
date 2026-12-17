@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 
 import { getPrep } from '../lib/api.ts';
+import { LockButton } from '../components/LockScreenGate.tsx';
 import { prepPercent, stepPercent } from '../lib/prepProgress.ts';
 import type { ExamPrepWire, MockExamDetail, PrepStepStatus, SessionView } from '../lib/types.ts';
 
@@ -14,6 +15,9 @@ interface PrepScreenProps {
   onEnter: () => void;
   /** User pressed Back to home (e.g., if prep fails or session is lost). */
   onBack: () => void;
+  /** Present when the server admin passphrase lock screen is enabled and unlocked. */
+  onLock?: () => void;
+  locking?: boolean;
 }
 
 const BADGE_TONE: Record<PrepStepStatus, string> = {
@@ -31,7 +35,7 @@ const BADGE_TONE: Record<PrepStepStatus, string> = {
  * prepared right now, and the full step list folded behind a disclosure so the
  * screen never reads as a wall of moving rows.
  */
-export function PrepScreen({ session, exam, prep, onRefresh, onEnter, onBack }: PrepScreenProps) {
+export function PrepScreen({ session, exam, prep, onRefresh, onEnter, onBack, onLock, locking = false }: PrepScreenProps) {
   const [pollError, setPollError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
 
@@ -87,6 +91,7 @@ export function PrepScreen({ session, exam, prep, onRefresh, onEnter, onBack }: 
             K8s
           </span>
           <span className="font-mono text-[12px] font-semibold tracking-[0.18em] text-inv">CKA SIMULATOR</span>
+          {onLock ? <LockButton onLock={onLock} locking={locking} className="ml-auto" /> : null}
         </div>
 
         <h1 className="mt-8 text-[30px] font-semibold leading-tight text-inv sm:text-[34px]">

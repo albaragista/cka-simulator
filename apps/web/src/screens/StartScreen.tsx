@@ -35,6 +35,7 @@ import { PlanPathView } from '../components/PlanPathView.tsx';
 import { PracticeSessions } from '../components/PracticeSessions.tsx';
 import { ScorePredictionView } from '../components/ScorePredictionView.tsx';
 import { Sidebar, type MainView } from '../components/Sidebar.tsx';
+import { LockButton } from '../components/LockScreenGate.tsx';
 import { CommandPalette } from '../components/CommandPalette.tsx';
 import { StatsStrip } from '../components/StatsStrip.tsx';
 import { StudyPathDetail } from '../components/StudyPathDetail.tsx';
@@ -111,6 +112,9 @@ interface StartScreenProps {
   onSelectView: (view: MainView) => void;
   mobileOpen: boolean;
   onMobileChange: (open: boolean) => void;
+  /** Present when the server admin passphrase lock screen is enabled and unlocked. */
+  onLock?: () => void;
+  locking?: boolean;
 }
 
 /**
@@ -167,6 +171,8 @@ export function StartScreen({
   onSelectView,
   mobileOpen,
   onMobileChange,
+  onLock,
+  locking = false,
 }: StartScreenProps) {
   // Overview numbers for the StatsStrip.
   const today = useMemo(() => shanghaiToday(), []);
@@ -308,21 +314,32 @@ export function StartScreen({
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Mobile top bar with hamburger (the sidebar rail is hidden < lg). */}
-        <div className="flex h-12 shrink-0 items-center gap-3 border-b border-ink-line px-3 sm:px-4 lg:hidden">
-          <button
-            type="button"
-            onClick={() => onMobileChange(true)}
-            aria-label="Open navigation"
-            className="grid h-8 w-8 place-items-center rounded-md border border-ink-line text-inv-muted transition-colors hover:bg-white/5 hover:text-inv"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" className="h-4 w-4" aria-hidden>
-              <path d="M4 7h16M4 12h16M4 17h16" />
-            </svg>
-          </button>
-          <span aria-hidden className="grid h-6 w-6 place-items-center rounded bg-green text-[11px] font-bold text-ink">K8s</span>
-          <span className="font-mono text-[12px] font-semibold tracking-[0.16em] text-inv">CKA SIMULATOR</span>
-        </div>
+        {/* Top bar: mobile hamburger (< lg) plus manual Lock action when lockscreen is enabled. */}
+        <header
+          className={`flex h-12 shrink-0 items-center gap-3 border-b border-ink-line px-3 sm:px-4 ${
+            onLock ? '' : 'lg:hidden'
+          }`.trim()}
+        >
+          <div className="flex items-center gap-3 lg:hidden">
+            <button
+              type="button"
+              onClick={() => onMobileChange(true)}
+              aria-label="Open navigation"
+              className="grid h-8 w-8 place-items-center rounded-md border border-ink-line text-inv-muted transition-colors hover:bg-white/5 hover:text-inv"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" className="h-4 w-4" aria-hidden>
+                <path d="M4 7h16M4 12h16M4 17h16" />
+              </svg>
+            </button>
+            <span aria-hidden className="grid h-6 w-6 place-items-center rounded bg-green text-[11px] font-bold text-ink">K8s</span>
+            <span className="font-mono text-[12px] font-semibold tracking-[0.16em] text-inv">CKA SIMULATOR</span>
+          </div>
+          {onLock ? (
+            <div className="ml-auto flex items-center gap-2">
+              <LockButton onLock={onLock} locking={locking} />
+            </div>
+          ) : null}
+        </header>
 
         <main
           id="main-content"

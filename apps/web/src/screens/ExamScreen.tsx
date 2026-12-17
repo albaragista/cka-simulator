@@ -51,6 +51,9 @@ interface ExamScreenProps {
   history: HistoryEntry[];
   /** Switch to another active or paused session from the tab strip. */
   onSwitchSession?: (session: SessionView) => void;
+  /** Present when the server admin passphrase lock screen is enabled and unlocked. */
+  onLock?: () => void;
+  locking?: boolean;
 }
 
 /** Verification state for one question or one lab: server verdicts + self notes. */
@@ -74,6 +77,8 @@ export function ExamScreen({
   onGraded,
   history,
   onSwitchSession,
+  onLock,
+  locking = false,
 }: ExamScreenProps) {
   const isLabOnly = exam === null;
   const questions = exam?.questions ?? [];
@@ -621,6 +626,8 @@ export function ExamScreen({
         pausingSession={pausingSession}
         paused={paused}
         onTogglePause={canPause || paused ? togglePause : undefined}
+        onLock={onLock}
+        locking={locking}
       />
 
       {onSwitchSession ? (

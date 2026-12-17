@@ -1,6 +1,7 @@
 import { useState } from 'react';
 
 import { CheckResultList } from '../components/CheckResultList.tsx';
+import { LockButton } from '../components/LockScreenGate.tsx';
 import { formatElapsed, formatWhen } from '../lib/history.ts';
 import type { CheckResultWire, HistoryDetail } from '../lib/types.ts';
 
@@ -22,6 +23,8 @@ function isExerciseDetail(value: unknown): value is ExerciseAttemptDetail {
 interface HistoryDetailScreenProps {
   detail: HistoryDetail;
   onBack: () => void;
+  onLock?: () => void;
+  locking?: boolean;
 }
 
 /**
@@ -29,17 +32,20 @@ interface HistoryDetailScreenProps {
  * breakdown (with a suggestion per question); a lab opens to a collapsed
  * summary that expands to its per-task checks and the learner's note.
  */
-export function HistoryDetailScreen({ detail, onBack }: HistoryDetailScreenProps) {
+export function HistoryDetailScreen({ detail, onBack, onLock, locking = false }: HistoryDetailScreenProps) {
   return (
     <div className="min-h-full bg-ink px-6 py-10 sm:px-10 sm:py-14">
       <div className="mx-auto max-w-3xl">
-        <button
-          type="button"
-          onClick={onBack}
-          className="rounded border border-ink-3 px-2.5 py-1 text-[12px] text-inv-muted transition-colors hover:bg-white/5 hover:text-inv"
-        >
-          ← Back to history
-        </button>
+        <div className="flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="rounded border border-ink-3 px-2.5 py-1 text-[12px] text-inv-muted transition-colors hover:bg-white/5 hover:text-inv"
+          >
+            ← Back to history
+          </button>
+          {onLock ? <LockButton onLock={onLock} locking={locking} /> : null}
+        </div>
 
         <header className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2">
           <span className="font-mono text-[11px] uppercase tracking-[0.16em] text-inv-muted">
