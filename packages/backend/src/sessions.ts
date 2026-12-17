@@ -7,7 +7,7 @@
 
 import { randomUUID } from 'node:crypto';
 
-import type { ClusterHandle, ClusterManager } from './cluster/kind.ts';
+import type { ClusterHandle, ClusterManagerLike } from './cluster/kind.ts';
 import { sessionClusterName } from './cluster/kind.ts';
 import type { ContentBundle } from './content.ts';
 import { startExam, pauseExam, resumeExam, type ExamState } from './exam.ts';
@@ -81,13 +81,25 @@ export interface CreateSessionOptions {
 }
 
 export interface SessionManagerDeps {
-  clusters: ClusterManager;
+  clusters: ClusterManagerLike;
   content: ContentBundle;
   makeClient: (handle: ClusterHandle) => ClusterClient;
   newId?: () => string;
   now?: () => Date;
   /** Durable store; when absent (tests) sessions stay in-memory only. */
   store?: Store;
+  /** When true (Preview mock mode), compute virtual workspace paths without mkdirSync on disk. */
+  virtualWorkspace?: boolean;
+  /**
+   * Optional request-store flush hook (Neon mode) invoked before launching background
+   * exam prep so the initial `preparing` row is durable before background updates run.
+   */
+  flushStore?: () => Promise<void>;
+  /**
+   * Optional background-task store runner (Neon mode) that wraps background store
+   * mutations in a fresh request context and flushes them durably.
+   */
+  runWithBackgroundStore?: <T>(fn: () => Promise<T> | T) => Promise<T>;
 }
 
 export class SessionManager {
@@ -160,6 +172,31 @@ export class SessionManager {
     this.deps.store?.updateSessionStatus(session.id, status, this.now().toISOString());
   }
 
+  /**
+   * Persist a session status transition from an asynchronous background task (such as
+   * `runPrep`) inside a fresh store context + flush when `runWithBackgroundStore` is
+   * provided. Never throws so background tasks cannot emit unhandled rejections.
+   */
+  private async persistBackground(
+    session: Session,
+    status: 'preparing' | 'running' | 'paused' | 'grading' | 'completed' | 'failed' | 'interrupted',
+  ): Promise<void> {
+    session.status = status;
+    if (!this.deps.store) return;
+    const when = this.now().toISOString();
+    try {
+      if (this.deps.runWithBackgroundStore) {
+        await this.deps.runWithBackgroundStore(() => {
+          this.deps.store?.updateSessionStatus(session.id, status, when);
+        });
+      } else {
+        this.deps.store.updateSessionStatus(session.id, status, when);
+      }
+    } catch {
+      // Background persistence failure must never trigger an unhandled promise rejection.
+    }
+  }
+
   /** Stamp a session as terminal (`completed`) on disk after a submit. */
   markCompleted(id: string): void {
     const session = this.sessions.get(id);
@@ -186,7 +223,7 @@ export class SessionManager {
     };
     if (options.exam) {
       session.pendingExam = { ...options.exam };
-      session.workspaceDir = ensureMockWorkspace(resolveWorkspaceRoot(), options.exam.examId, startedAt);
+      session.workspaceDir = this.workspaceForMock(options.exam.examId, startedAt);
       session.prep = {
         status: 'running',
         startedAt: this.now().toISOString(),
@@ -203,7 +240,7 @@ export class SessionManager {
       session.exerciseNumber = options.exerciseNumber;
       session.workspaceDir = this.workspaceForExercise(options.exerciseNumber);
     } else if (!options.exam) {
-      session.workspaceDir = ensureBlankWorkspace(resolveWorkspaceRoot(), id);
+      session.workspaceDir = this.workspaceForBlank(id);
     }
     if (options.planPath && options.planPath.length > 0) {
       session.planPath = [...options.planPath];
@@ -223,6 +260,9 @@ export class SessionManager {
       updatedAt: session.createdAt,
     });
     if (session.prep) {
+      if (this.deps.flushStore) {
+        await this.deps.flushStore();
+      }
       const task = this.runPrep(session);
       this.prepTasks.set(id, task);
       void task;
@@ -234,49 +274,56 @@ export class SessionManager {
   private async runPrep(session: Session): Promise<void> {
     const prep = session.prep;
     if (!prep) return;
-    // Yield to the event loop before seeding: the create response must still
-    // report every step as `pending`, so prep may not advance synchronously.
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    this.persist(session, 'running');
     try {
-      await prepareExamEnvironment(session.client, EXAM_PREP_STEPS, {
-        now: () => this.now(),
-        onStepStart: (_step: PrepStep, index: number) => {
-          const state = prep.steps[index];
-          if (state) state.status = 'running';
-        },
-        onStepDone: (result: PrepStepResult, index: number) => {
-          const state = prep.steps[index];
-          if (!state) return;
-          if (result.ok) {
-            state.status = 'ok';
-            delete state.error;
-          } else {
+      // Yield to the event loop before seeding: the create response must still
+      // report every step as `pending`, so prep may not advance synchronously.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await this.persistBackground(session, 'running');
+      try {
+        await prepareExamEnvironment(session.client, EXAM_PREP_STEPS, {
+          now: () => this.now(),
+          onStepStart: (_step: PrepStep, index: number) => {
+            const state = prep.steps[index];
+            if (state) state.status = 'running';
+          },
+          onStepDone: (result: PrepStepResult, index: number) => {
+            const state = prep.steps[index];
+            if (!state) return;
+            if (result.ok) {
+              state.status = 'ok';
+              delete state.error;
+            } else {
+              state.status = 'failed';
+              state.error = result.result.stderr.trim() || `exit code ${result.result.code}`;
+            }
+          },
+        });
+      } catch {
+        // A throwing `shell` must not leave prep stuck in `running`.
+        for (const state of prep.steps) {
+          if (state.status === 'pending' || state.status === 'running') {
             state.status = 'failed';
-            state.error = result.result.stderr.trim() || `exit code ${result.result.code}`;
+            state.error = 'preparation aborted';
           }
-        },
-      });
-    } catch {
-      // A throwing `shell` must not leave prep stuck in `running`.
-      for (const state of prep.steps) {
-        if (state.status === 'pending' || state.status === 'running') {
-          state.status = 'failed';
-          state.error = 'preparation aborted';
+        }
+      } finally {
+        const finishedAt = this.now();
+        // Flush `running` status before flipping `prep.status = 'done'` so callers
+        // that poll `/prep` and immediately request a terminal ticket always observe
+        // the durable `running` row in Neon.
+        await this.persistBackground(session, 'running');
+        prep.status = 'done';
+        prep.finishedAt = finishedAt.toISOString();
+        prep.ok = prep.steps.every((step) => step.status === 'ok');
+        // The exam runs whether or not every prep step succeeded (a failed step is
+        // surfaced via `prep`), so the session is live either way.
+        if (session.pendingExam) {
+          session.exam = startExam({ ...session.pendingExam, now: finishedAt.getTime() });
+          session.pendingExam = undefined;
         }
       }
-    } finally {
-      const finishedAt = this.now();
-      prep.status = 'done';
-      prep.finishedAt = finishedAt.toISOString();
-      prep.ok = prep.steps.every((step) => step.status === 'ok');
-      // The exam runs whether or not every prep step succeeded (a failed step is
-      // surfaced via `prep`), so the session is live either way.
-      this.persist(session, 'running');
-      if (session.pendingExam) {
-        session.exam = startExam({ ...session.pendingExam, now: finishedAt.getTime() });
-        session.pendingExam = undefined;
-      }
+    } catch {
+      // Belt-and-suspenders guard: background prep must never emit an unhandled rejection.
     }
   }
 
@@ -319,7 +366,7 @@ export class SessionManager {
       workspaceDir:
         row.exerciseNumber !== null
           ? this.workspaceForExercise(row.exerciseNumber)
-          : ensureBlankWorkspace(resolveWorkspaceRoot(), row.id),
+          : this.workspaceForBlank(row.id),
       ...(row.exerciseNumber !== null ? { exerciseNumber: row.exerciseNumber } : {}),
     };
     this.sessions.set(row.id, session);
@@ -334,7 +381,25 @@ export class SessionManager {
    */
   private workspaceForExercise(exerciseNumber: number): string {
     const ex = this.deps.content?.exercises?.find((e) => e.number === exerciseNumber);
+    if (this.deps.virtualWorkspace) {
+      const num = String(exerciseNumber).padStart(2, '0');
+      return `/preview-workspace/lab-${num}`;
+    }
     return ensureLabWorkspace(resolveWorkspaceRoot(), exerciseNumber, ex?.title ?? `lab-${exerciseNumber}`);
+  }
+
+  private workspaceForMock(examId: string, startedAt: Date): string {
+    if (this.deps.virtualWorkspace) {
+      return `/preview-workspace/mock-exam/${examId}`;
+    }
+    return ensureMockWorkspace(resolveWorkspaceRoot(), examId, startedAt);
+  }
+
+  private workspaceForBlank(id: string): string {
+    if (this.deps.virtualWorkspace) {
+      return `/preview-workspace/blank-${id.slice(0, 8)}`;
+    }
+    return ensureBlankWorkspace(resolveWorkspaceRoot(), id);
   }
 
   setExercise(id: string, exerciseNumber: number): Session | null {
@@ -482,7 +547,7 @@ export class SessionManager {
   }
 
   /** Re-attach an existing Docker/kind cluster as an active Session. */
-  async attachCluster(clusterName: string): Promise<Session> {
+  async attachCluster(clusterName: string, accountId?: string): Promise<Session> {
     for (const s of this.sessions.values()) {
       if (s.cluster?.name === clusterName && (s.status === 'running' || s.status === 'paused')) {
         if (s.status === 'paused') {
@@ -511,12 +576,12 @@ export class SessionManager {
       cluster: handle,
       client: this.deps.makeClient(handle),
       title,
-      workspaceDir: ensureBlankWorkspace(resolveWorkspaceRoot(), id),
+      workspaceDir: this.workspaceForBlank(id),
     };
     this.sessions.set(id, session);
     this.deps.store?.createSession({
       id,
-      accountId: null,
+      accountId: accountId ?? null,
       kind: 'exercise',
       examId: null,
       exerciseNumber: null,
@@ -586,7 +651,10 @@ export class SessionManager {
   }
 
   /** Provision a fresh blank kind cluster and register it as an active session. */
-  async createBlankCluster(customTitle?: string): Promise<{ id: string; name: string; context: string; kubeconfig: string; title: string }> {
+  async createBlankCluster(
+    customTitle?: string,
+    accountId?: string,
+  ): Promise<{ id: string; name: string; context: string; kubeconfig: string; title: string }> {
     const id = randomUUID();
     const name = `cka-blank-${id.slice(0, 8)}`;
     const cluster = await this.deps.clusters.create(name);
@@ -599,12 +667,12 @@ export class SessionManager {
       cluster,
       client: this.deps.makeClient(cluster),
       title,
-      workspaceDir: ensureBlankWorkspace(resolveWorkspaceRoot(), id),
+      workspaceDir: this.workspaceForBlank(id),
     };
     this.sessions.set(id, session);
     this.deps.store?.createSession({
       id,
-      accountId: null,
+      accountId: accountId ?? null,
       kind: 'exercise',
       examId: null,
       exerciseNumber: null,

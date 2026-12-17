@@ -9,6 +9,13 @@ import {
   type AutoSyncController,
 } from './lib/driveSync.ts';
 import type { AuthNoticeBanner } from './components/GoogleDriveSyncCard.tsx';
+import {
+  AuthGate,
+  formatBootstrapError,
+  isUnauthorizedApiError,
+  shouldRequireInitialAuthGate,
+  shouldShowAuthGate,
+} from './components/AuthGate.tsx';
 
 import { ExamScreen } from './screens/ExamScreen.tsx';
 import { HistoryDetailScreen } from './screens/HistoryDetailScreen.tsx';
@@ -128,6 +135,7 @@ export function App() {
   const [authSessionError, setAuthSessionError] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<AuthNoticeBanner | null>(null);
   const [autoOpenDrivePreview, setAutoOpenDrivePreview] = useState(false);
+  const [authRequired, setAuthRequired] = useState(() => shouldRequireInitialAuthGate());
 
   const authSessionRef = useRef<AuthSessionWire | null>(null);
   authSessionRef.current = authSession;
@@ -193,6 +201,9 @@ export function App() {
       authSessionRef.current = next;
       setAuthSession(next);
       setAuthSessionError(null);
+      if (next.authenticated) {
+        setAuthRequired(false);
+      }
       if (!canAutoSync(next)) {
         cancelAutoSync();
       }
@@ -206,6 +217,9 @@ export function App() {
       authSessionRef.current = next;
       setAuthSession(next);
       setAuthSessionError(null);
+      if (next.authenticated) {
+        setAuthRequired(false);
+      }
       if (!canAutoSync(next)) {
         cancelAutoSync();
       }
@@ -269,13 +283,28 @@ export function App() {
   studyProgressRef.current = studyProgress;
 
   useEffect(() => {
+    // When Production initially gates unauthenticated users behind AuthGate,
+    // do not fire protected bootstrap calls until Google session check confirms auth.
+    if (authRequired && !authSession?.authenticated) {
+      setLoading(false);
+      return;
+    }
     let active = true;
     listMockExams()
       .then((list) => {
-        if (active) setExams(list);
+        if (!active) return;
+        setExams(list);
+        setAuthRequired(false);
+        setError(null);
       })
       .catch((cause: unknown) => {
-        if (active) setError(`Could not reach the backend. Is it running on 127.0.0.1:5174? (${(cause as Error).message})`);
+        if (!active) return;
+        if (isUnauthorizedApiError(cause)) {
+          setAuthRequired(true);
+          setError(null);
+        } else {
+          setError(formatBootstrapError(cause));
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -283,7 +312,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [authRequired, authSession?.authenticated]);
 
   // The exercise ladder feeds the "Exercise by sequence" section; history feeds
   // both that section's completion badges and the History section.
@@ -345,12 +374,17 @@ export function App() {
   }, [refreshHistory, refreshAttendance, refreshStudyPaths, scheduleAutoSync]);
 
   useEffect(() => {
+    if (authRequired) return;
     let active = true;
     listExercises()
       .then((list) => {
         if (active) setExercises(list);
       })
-      .catch(() => undefined);
+      .catch((cause: unknown) => {
+        if (active && isUnauthorizedApiError(cause)) {
+          setAuthRequired(true);
+        }
+      });
     refreshHistory();
     refreshAttendance();
     // SPEC 4: load study data on mount (profile + progress + paths).
@@ -364,7 +398,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [refreshHistory, refreshAttendance, refreshStudyPaths]);
+  }, [authRequired, authSession?.authenticated, refreshHistory, refreshAttendance, refreshStudyPaths]);
 
   // Restore an in-flight attempt (exam or lab) across a reload.
   useEffect(() => {
@@ -642,6 +676,18 @@ export function App() {
   const handleAfterDriveSync = useCallback(() => {
     refreshWorkspaceAfterChange();
   }, [refreshWorkspaceAfterChange]);
+
+  if (shouldShowAuthGate({ authRequired, authSession })) {
+    return (
+      <AuthGate
+        authSession={authSession}
+        authLoading={authLoading}
+        authNotice={authNotice}
+        authSessionError={authSessionError}
+        onDismissAuthNotice={() => setAuthNotice(null)}
+      />
+    );
+  }
 
   if (historyDetail) {
     return <HistoryDetailScreen detail={historyDetail} onBack={closeHistory} />;

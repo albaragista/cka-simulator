@@ -127,6 +127,7 @@ function makeHarness(options: {
       aud: options.overrideIdTokenAud ?? authEnv.GOOGLE_CLIENT_ID,
       sub: 'google-user-sub-001',
       email: 'cka.learner@example.com',
+      email_verified: true,
       name: 'CKA Candidate',
       picture: 'https://lh3.googleusercontent.com/avatar.png',
       nonce: options.overrideIdTokenNonce ?? nonce,

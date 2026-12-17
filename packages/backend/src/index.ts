@@ -4,7 +4,13 @@
 
 export { loadContent, defaultContentDir, REPO_ROOT, type ContentBundle } from './content.ts';
 
-export { ClusterManager, KIND_NODE_IMAGE, sessionClusterName, type ClusterHandle } from './cluster/kind.ts';
+export { ClusterManager, KIND_NODE_IMAGE, sessionClusterName, type ClusterHandle, type ClusterManagerLike } from './cluster/kind.ts';
+export {
+  PreviewMockClusterManager,
+  createPreviewMockClusterClient,
+  createPreviewMockPty,
+  PREVIEW_MOCK_NODE_VERSION,
+} from './previewMockRunner.ts';
 export { createClusterClient, type ClusterClientOptions } from './cluster/client.ts';
 
 export { SessionManager, type Session, type SessionManagerDeps, type CreateSessionOptions } from './sessions.ts';
@@ -30,6 +36,9 @@ export { createProcessRunner, createRecordedRunner, CommandFailed, type CommandR
 export { parseEncryptionKey, encryptToken, decryptToken, randomToken, sha256Hex, sha256Base64Url } from './crypto.ts';
 export {
   resolveAuthConfig,
+  resolveAllowedCorsOrigin,
+  resolveSanitizedPreviewOrigins,
+  parseVercelPreviewOrigin,
   isValidReturnTo,
   sanitizeReturnTo,
   hasDriveScope,

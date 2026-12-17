@@ -16,6 +16,7 @@ import type {
 } from '../lib/types.ts';
 import { DOMAIN_NAME, domainName } from '../lib/domains.ts';
 import { formatPathMinutes } from '../lib/studyPath.ts';
+import { formatOfficialWeightPercent } from '../lib/scorePrediction.ts';
 import {
   currentStreak,
   longestStreak,
@@ -729,7 +730,7 @@ export function StartScreen({
                         <div className="flex items-baseline justify-between gap-2 text-[12px]">
                           <span className="truncate text-inv">
                             {domainName(dom.domain)}{' '}
-                            <span className="text-inv-muted">({dom.officialWeight}%)</span>
+                            <span className="text-inv-muted">({formatOfficialWeightPercent(dom.officialWeight)}%)</span>
                           </span>
                           <span className="shrink-0 font-mono text-[11.5px] text-inv-muted">
                             {dom.completionPercent}%

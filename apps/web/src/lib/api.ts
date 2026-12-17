@@ -65,11 +65,22 @@ export class ApiRequestError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
-    credentials: 'include',
-    headers: init?.body ? { 'content-type': 'application/json' } : undefined,
+export async function request<T>(
+  path: string,
+  init?: RequestInit,
+  currentOrigin = browserOrigin(),
+  env: RuntimeEnv = runtimeEnv(),
+): Promise<T> {
+  const mergedHeaders = new Headers(init?.headers);
+  if (init?.body && !mergedHeaders.has('content-type')) {
+    mergedHeaders.set('content-type', 'application/json');
+  }
+  const headerEntries = Object.fromEntries(mergedHeaders.entries());
+  const headers = Object.keys(headerEntries).length > 0 ? headerEntries : undefined;
+  const response = await fetch(apiUrl(path, currentOrigin, env), {
     ...init,
+    headers,
+    credentials: 'include',
   });
 
   const text = await response.text();
@@ -113,6 +124,380 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return payload as T;
+}
+
+export interface RuntimeEnv {
+  PROD?: boolean;
+  VITE_API_BASE_URL?: string;
+  VITE_WS_BASE_URL?: string;
+  VITE_PREVIEW_API_BASE_URL?: string;
+  VITE_PREVIEW_WS_BASE_URL?: string;
+  VITE_ALLOWED_PREVIEW_ORIGINS?: string;
+  VITE_VERCEL_URL?: string;
+  VITE_VERCEL_BRANCH_URL?: string;
+  /** Optional override for `<meta name="cka-preview-origins" content="...">` in tests. */
+  META_ALLOWED_PREVIEW_ORIGINS?: string;
+}
+
+const PRODUCTION_ORIGIN = 'https://cka-simulator.duckdns.org';
+const PRODUCTION_WS_ORIGIN = 'wss://cka-simulator.duckdns.org';
+const STATIC_PREVIEW_ORIGINS = [
+  'https://cka-sigma.vercel.app',
+  'https://v0-cka-simulator.vercel.app',
+] as const;
+
+function isLocalHostname(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+}
+
+function isLocalOriginUrl(url: URL): boolean {
+  return (url.protocol === 'http:' || url.protocol === 'https:') && isLocalHostname(url.hostname);
+}
+
+function isLocalBaseUrl(origin: string): boolean {
+  try {
+    return isLocalHostname(new URL(origin).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function toWsOrigin(origin: string): string {
+  const url = new URL(origin);
+  const wsProtocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${wsProtocol}//${url.host}`;
+}
+
+function wsToHttpsOrigin(wsOrigin: string): string {
+  const url = new URL(wsOrigin);
+  return `https://${url.host}`;
+}
+
+function parseStrictOrigin(raw: string): URL | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed !== raw || trimmed.includes('?') || trimmed.includes('#') || trimmed.includes('*')) {
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    (url.protocol !== 'http:' && url.protocol !== 'https:') ||
+    !url.hostname ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    url.pathname !== '/'
+  ) {
+    return null;
+  }
+  return url;
+}
+
+function validatePreviewOrigin(raw: string, sourceLabel: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('*') || trimmed.includes('?') || trimmed.includes('#')) {
+    throw new Error(`Invalid preview origin in ${sourceLabel}: ${raw}`);
+  }
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid preview origin in ${sourceLabel}: ${raw}`);
+  }
+  if (
+    url.protocol !== 'https:' ||
+    !url.hostname ||
+    url.hostname.includes('*') ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    url.pathname !== '/'
+  ) {
+    throw new Error(`Invalid preview origin in ${sourceLabel}: ${raw}`);
+  }
+  const normalized = `${url.protocol}//${url.host}`;
+  if (normalized === PRODUCTION_ORIGIN || isLocalHostname(url.hostname)) {
+    throw new Error(`Preview origin in ${sourceLabel} cannot be a production or local origin: ${normalized}`);
+  }
+  return normalized;
+}
+
+function normalizeVercelPreviewOrigin(raw: string | undefined, sourceLabel: string): string | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('://')) {
+    return validatePreviewOrigin(trimmed, sourceLabel);
+  }
+  if (/[*/\\?#@\s]/.test(trimmed)) {
+    throw new Error(`Invalid preview origin in ${sourceLabel}: ${raw}`);
+  }
+  return validatePreviewOrigin(`https://${trimmed}`, sourceLabel);
+}
+
+function readPreviewOriginsMeta(): string | undefined {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+    return undefined;
+  }
+  const meta = document.querySelector('meta[name="cka-preview-origins"]');
+  const content = meta?.getAttribute('content')?.trim();
+  return content || undefined;
+}
+
+function resolveAllowedPreviewOrigins(env: RuntimeEnv): Set<string> {
+  const allowed = new Set<string>(STATIC_PREVIEW_ORIGINS);
+  const configured = env.VITE_ALLOWED_PREVIEW_ORIGINS;
+  if (configured !== undefined && configured.trim().length > 0) {
+    for (const part of configured.split(',')) {
+      const entry = part.trim();
+      if (!entry) continue;
+      allowed.add(validatePreviewOrigin(entry, 'VITE_ALLOWED_PREVIEW_ORIGINS'));
+    }
+  }
+  const metaOrigins =
+    env.META_ALLOWED_PREVIEW_ORIGINS !== undefined
+      ? env.META_ALLOWED_PREVIEW_ORIGINS
+      : readPreviewOriginsMeta();
+  if (metaOrigins !== undefined && metaOrigins.trim().length > 0) {
+    for (const part of metaOrigins.split(',')) {
+      const entry = part.trim();
+      if (!entry) continue;
+      allowed.add(validatePreviewOrigin(entry, 'meta[name="cka-preview-origins"]'));
+    }
+  }
+  const vercelUrl = normalizeVercelPreviewOrigin(env.VITE_VERCEL_URL, 'VITE_VERCEL_URL');
+  if (vercelUrl) allowed.add(vercelUrl);
+  const vercelBranchUrl = normalizeVercelPreviewOrigin(env.VITE_VERCEL_BRANCH_URL, 'VITE_VERCEL_BRANCH_URL');
+  if (vercelBranchUrl) allowed.add(vercelBranchUrl);
+  return allowed;
+}
+
+export function validateBaseUrl(value: string, kind: 'api' | 'ws'): string {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('?') || trimmed.includes('#') || trimmed.includes('*')) {
+    throw new Error(`Invalid ${kind.toUpperCase()} base URL configuration.`);
+  }
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid ${kind.toUpperCase()} base URL configuration.`);
+  }
+  const protocol = kind === 'api' ? 'https:' : 'wss:';
+  if (
+    url.protocol !== protocol ||
+    !url.hostname ||
+    url.hostname.includes('*') ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    url.pathname !== '/'
+  ) {
+    throw new Error(
+      `${kind.toUpperCase()} base URL must be an origin-only ${protocol.slice(0, -1).toUpperCase()} URL with no path, credentials, query, or fragment.`,
+    );
+  }
+  return `${url.protocol}//${url.host}`;
+}
+
+export function configuredBaseUrl(value: string | undefined, kind: 'api' | 'ws', production: boolean): string {
+  const trimmed = value?.trim();
+  const label = kind === 'api' ? 'API' : 'WebSocket';
+  if (!trimmed) {
+    if (production) throw new Error(`Missing production ${label} base URL configuration.`);
+    return '';
+  }
+  return validateBaseUrl(trimmed, kind);
+}
+
+function runtimeEnv(): RuntimeEnv {
+  const metaEnv = (import.meta as ImportMeta & { env?: RuntimeEnv }).env;
+  if (!metaEnv) return {};
+  return {
+    PROD: import.meta.env.PROD,
+    VITE_API_BASE_URL: import.meta.env.VITE_API_BASE_URL,
+    VITE_WS_BASE_URL: import.meta.env.VITE_WS_BASE_URL,
+    VITE_PREVIEW_API_BASE_URL: import.meta.env.VITE_PREVIEW_API_BASE_URL,
+    VITE_PREVIEW_WS_BASE_URL: import.meta.env.VITE_PREVIEW_WS_BASE_URL,
+    VITE_ALLOWED_PREVIEW_ORIGINS: import.meta.env.VITE_ALLOWED_PREVIEW_ORIGINS,
+    VITE_VERCEL_URL: import.meta.env.VITE_VERCEL_URL,
+    VITE_VERCEL_BRANCH_URL: import.meta.env.VITE_VERCEL_BRANCH_URL,
+  };
+}
+
+function browserOrigin(): string {
+  if (typeof window === 'undefined' || typeof window.location?.origin !== 'string') {
+    return 'http://localhost:5173';
+  }
+  return window.location.origin;
+}
+
+export type WebRuntime = 'production' | 'preview' | 'local';
+
+interface ResolvedRuntime {
+  origin: string;
+  environment: WebRuntime;
+  previewOrigins: Set<string>;
+}
+
+function resolveRuntime(currentOrigin: string, env: RuntimeEnv): ResolvedRuntime {
+  const previewOrigins = resolveAllowedPreviewOrigins(env);
+  const url = parseStrictOrigin(currentOrigin);
+  if (!url) {
+    throw new Error(`Unsupported frontend origin: ${currentOrigin}`);
+  }
+  const normalized = `${url.protocol}//${url.host}`;
+  if (normalized === PRODUCTION_ORIGIN) {
+    return { origin: PRODUCTION_ORIGIN, environment: 'production', previewOrigins };
+  }
+  if (previewOrigins.has(normalized)) {
+    return { origin: normalized, environment: 'preview', previewOrigins };
+  }
+  if (isLocalOriginUrl(url)) {
+    return { origin: normalized, environment: 'local', previewOrigins };
+  }
+  throw new Error(`Unsupported frontend origin: ${currentOrigin}`);
+}
+
+/** Resolve the only API origins the frontend is allowed to use. */
+export function runtimeOrigin(currentOrigin = browserOrigin(), env: RuntimeEnv = runtimeEnv()): string {
+  return resolveRuntime(currentOrigin, env).origin;
+}
+
+export function runtimeEnvironment(currentOrigin = browserOrigin(), env: RuntimeEnv = runtimeEnv()): WebRuntime {
+  return resolveRuntime(currentOrigin, env).environment;
+}
+
+function validateApiPath(path: string): string {
+  if (!path.startsWith('/') || path.startsWith('//') || path.startsWith('/\\')) {
+    throw new Error(`API path must be a root-relative path starting with a single '/': ${path}`);
+  }
+  return path;
+}
+
+function tryValidateConfiguredBase(value: string | undefined, kind: 'api' | 'ws'): string {
+  const trimmed = value?.trim();
+  if (!trimmed) return '';
+  return validateBaseUrl(trimmed, kind);
+}
+
+function resolveApiBase(resolved: ResolvedRuntime, env: RuntimeEnv): string {
+  if (resolved.environment === 'local') return '';
+
+  if (resolved.environment === 'preview') {
+    const previewBase = configuredBaseUrl(env.VITE_PREVIEW_API_BASE_URL, 'api', false);
+    if (!previewBase) return resolved.origin;
+    const prodApiBase = tryValidateConfiguredBase(env.VITE_API_BASE_URL, 'api');
+    const prodWsBase = tryValidateConfiguredBase(env.VITE_WS_BASE_URL, 'ws');
+    if (
+      isLocalBaseUrl(previewBase) ||
+      previewBase === PRODUCTION_ORIGIN ||
+      (prodApiBase && previewBase === prodApiBase) ||
+      (prodWsBase && previewBase === wsToHttpsOrigin(prodWsBase))
+    ) {
+      throw new Error('Preview API base URL cannot share or target a production or local origin.');
+    }
+    return previewBase;
+  }
+
+  const prodApiBase = configuredBaseUrl(env.VITE_API_BASE_URL, 'api', true);
+  const previewApiBase = tryValidateConfiguredBase(env.VITE_PREVIEW_API_BASE_URL, 'api');
+  const previewWsBase = tryValidateConfiguredBase(env.VITE_PREVIEW_WS_BASE_URL, 'ws');
+  if (
+    isLocalBaseUrl(prodApiBase) ||
+    resolved.previewOrigins.has(prodApiBase) ||
+    (previewApiBase && prodApiBase === previewApiBase) ||
+    (previewWsBase && prodApiBase === wsToHttpsOrigin(previewWsBase))
+  ) {
+    throw new Error('Production API base URL cannot share or target a preview or local origin.');
+  }
+  return prodApiBase;
+}
+
+function resolveWsBase(resolved: ResolvedRuntime, env: RuntimeEnv): string {
+  if (resolved.environment === 'local') {
+    return toWsOrigin(resolved.origin);
+  }
+
+  if (resolved.environment === 'preview') {
+    const previewWsBase = configuredBaseUrl(env.VITE_PREVIEW_WS_BASE_URL, 'ws', false);
+    if (!previewWsBase) return toWsOrigin(resolved.origin);
+    const prodWsBase = tryValidateConfiguredBase(env.VITE_WS_BASE_URL, 'ws');
+    const prodApiBase = tryValidateConfiguredBase(env.VITE_API_BASE_URL, 'api');
+    const previewAsHttps = wsToHttpsOrigin(previewWsBase);
+    if (
+      isLocalBaseUrl(previewWsBase) ||
+      previewWsBase === PRODUCTION_WS_ORIGIN ||
+      previewAsHttps === PRODUCTION_ORIGIN ||
+      (prodWsBase && previewWsBase === prodWsBase) ||
+      (prodApiBase && previewAsHttps === prodApiBase)
+    ) {
+      throw new Error('Preview WebSocket base URL cannot share or target a production or local origin.');
+    }
+    return previewWsBase;
+  }
+
+  const prodWsBase = configuredBaseUrl(env.VITE_WS_BASE_URL, 'ws', true);
+  const previewWsBase = tryValidateConfiguredBase(env.VITE_PREVIEW_WS_BASE_URL, 'ws');
+  const previewApiBase = tryValidateConfiguredBase(env.VITE_PREVIEW_API_BASE_URL, 'api');
+  const prodAsHttps = wsToHttpsOrigin(prodWsBase);
+  if (
+    isLocalBaseUrl(prodWsBase) ||
+    resolved.previewOrigins.has(prodAsHttps) ||
+    (previewWsBase && prodWsBase === previewWsBase) ||
+    (previewApiBase && prodAsHttps === previewApiBase)
+  ) {
+    throw new Error('Production WebSocket base URL cannot share or target a preview or local origin.');
+  }
+  return prodWsBase;
+}
+
+export function apiUrl(path: string, currentOrigin = browserOrigin(), env: RuntimeEnv = runtimeEnv()): string {
+  const resolved = resolveRuntime(currentOrigin, env);
+  const safePath = validateApiPath(path);
+  const base = resolveApiBase(resolved, env);
+  if (!base) return safePath;
+  const target = new URL(safePath, base);
+  const expectedOrigin = new URL(base).origin;
+  if (target.origin !== expectedOrigin) {
+    throw new Error(`Resolved API URL escaped configured origin: ${expectedOrigin}`);
+  }
+  return target.toString();
+}
+
+export interface TerminalTicketResponse {
+  ticket: string;
+}
+
+/** First WebSocket frame: ticket only, before any resize/input frames. */
+export function terminalTicketFrame(ticket: string): string {
+  if (!ticket) throw new Error('Terminal ticket is required');
+  return JSON.stringify({ type: 'ticket', ticket });
+}
+
+/** Request a one-use ticket for an owned session; the ticket is never persisted. */
+export function requestTerminalTicket(
+  sessionId: string,
+  currentOrigin = browserOrigin(),
+  env: RuntimeEnv = runtimeEnv(),
+): Promise<TerminalTicketResponse> {
+  return request<TerminalTicketResponse>(
+    `/api/production/sessions/${encodeURIComponent(sessionId)}/terminal-ticket`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ runner: runtimeEnvironment(currentOrigin, env) === 'preview' ? 'mock' : 'production' }),
+    },
+    currentOrigin,
+    env,
+  );
 }
 
 export function listMockExams(): Promise<MockExamSummary[]> {
@@ -276,9 +661,14 @@ export function getSubmittedExam(id: string): Promise<SubmitExamResult> {
 }
 
 /** WebSocket URL for the interactive terminal of a session. */
-export function terminalUrl(sessionId: string): string {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws/terminal?session=${encodeURIComponent(sessionId)}`;
+export function terminalUrl(
+  sessionId: string,
+  currentOrigin = browserOrigin(),
+  env: RuntimeEnv = runtimeEnv(),
+): string {
+  const resolved = resolveRuntime(currentOrigin, env);
+  const base = resolveWsBase(resolved, env);
+  return `${base}/ws/terminal?session=${encodeURIComponent(sessionId)}`;
 }
 
 export function listExercises(): Promise<ExerciseSummary[]> {
@@ -496,19 +886,24 @@ export function getPrerequisites(): Promise<PrerequisitesResponse> {
 // ---- Google Login & Drive Progress Sync ------------------------------------
 
 function normalizeRelativeReturnTo(returnTo?: string): string {
-  if (!returnTo || !returnTo.startsWith('/') || returnTo.startsWith('//')) {
+  if (!returnTo || !returnTo.startsWith('/') || returnTo.startsWith('//') || returnTo.startsWith('/\\')) {
     return '/#settings';
   }
   return returnTo;
 }
 
-/** Build the same-origin OAuth start URL for a full-page browser redirect. */
-export function buildGoogleAuthStartUrl(scope: GoogleAuthScope, returnTo?: string): string {
+/** Build the OAuth start URL routed through `apiUrl()` for a full-page browser redirect. */
+export function buildGoogleAuthStartUrl(
+  scope: GoogleAuthScope,
+  returnTo?: string,
+  currentOrigin = browserOrigin(),
+  env: RuntimeEnv = runtimeEnv(),
+): string {
   const params = new URLSearchParams({
     scope,
     returnTo: normalizeRelativeReturnTo(returnTo),
   });
-  return `/api/auth/google/start?${params.toString()}`;
+  return apiUrl(`/api/auth/google/start?${params.toString()}`, currentOrigin, env);
 }
 
 /** Begin Google OAuth via full-page navigation (never fetch/XHR). */

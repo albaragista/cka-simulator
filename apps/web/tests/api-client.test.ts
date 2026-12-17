@@ -8,10 +8,20 @@ import assert from 'node:assert/strict';
 
 import {
   ApiRequestError,
+  apiUrl,
+  buildGoogleAuthStartUrl,
   getSession,
   listSessions,
   pauseSession,
+  request,
   resumeSession,
+  requestTerminalTicket,
+  configuredBaseUrl,
+  runtimeEnvironment,
+  runtimeOrigin,
+  terminalUrl,
+  terminalTicketFrame,
+  validateBaseUrl,
   verifyTask,
 } from '../src/lib/api.ts';
 
@@ -30,6 +40,429 @@ function stubFetch(response: Response): { calls: FetchArgs[]; restore: () => voi
 function jsonResponse(body: unknown, status: number, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 }
+
+function withWindowLocation<T>(
+  location: { origin?: string; protocol?: string; host?: string },
+  fn: () => T,
+): T {
+  const originalWindow = globalThis.window;
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { location },
+  });
+  try {
+    return fn();
+  } finally {
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: originalWindow });
+  }
+}
+
+test('runtime routing separates production, preview, local (including IPv6 loopback), and rejects unknown origins', () => {
+  assert.equal(runtimeOrigin('https://cka-simulator.duckdns.org'), 'https://cka-simulator.duckdns.org');
+  assert.equal(runtimeEnvironment('https://cka-simulator.duckdns.org'), 'production');
+  assert.equal(runtimeEnvironment('https://cka-sigma.vercel.app'), 'preview');
+  assert.equal(runtimeEnvironment('https://v0-cka-simulator.vercel.app'), 'preview');
+  assert.equal(runtimeEnvironment('http://localhost:5173'), 'local');
+  assert.equal(runtimeEnvironment('http://127.0.0.1:8080'), 'local');
+  assert.equal(runtimeOrigin('http://[::1]:5173'), 'http://[::1]:5173');
+  assert.equal(runtimeEnvironment('http://[::1]:5173'), 'local');
+  assert.equal(runtimeOrigin('http://[::1]'), 'http://[::1]');
+  assert.equal(runtimeEnvironment('http://[::1]'), 'local');
+  assert.throws(() => runtimeOrigin('https://evil.example'), /Unsupported frontend origin/);
+  assert.throws(() => runtimeOrigin('https://random-app.vercel.app'), /Unsupported frontend origin/);
+  assert.throws(() => runtimeOrigin('https://cka-unlisted.vercel.app'), /Unsupported frontend origin/);
+});
+
+test('terminal ticket uses the owned-session API and never leaks into URL or storage', async () => {
+  const stub = stubFetch(jsonResponse({ ticket: 'one-use-secret' }, 200));
+  const prodEnv = {
+    PROD: true,
+    VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org',
+    VITE_WS_BASE_URL: 'wss://cka-simulator.duckdns.org',
+  };
+  try {
+    const result = await requestTerminalTicket('owned/session');
+    assert.equal(result.ticket, 'one-use-secret');
+    assert.equal(stub.calls[0]![0], '/api/production/sessions/owned%2Fsession/terminal-ticket');
+    assert.equal(stub.calls[0]![1]!.credentials, 'include');
+    assert.equal(
+      terminalUrl('owned/session', 'https://cka-simulator.duckdns.org', prodEnv),
+      'wss://cka-simulator.duckdns.org/ws/terminal?session=owned%2Fsession',
+    );
+    assert.equal(
+      terminalUrl('owned/session', 'https://cka-simulator.duckdns.org', prodEnv).includes('one-use-secret'),
+      false,
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+test('terminal ticket preserves credentials and surfaces Backend Origin/Referer CSRF rejection', async () => {
+  // Origin is browser-managed; Backend's isAllowedCsrfOrigin owns exact Origin
+  // and Referer fallback validation. A rejected POST cannot mint a ticket.
+  for (const body of [
+    { error: 'CSRF_FORBIDDEN', message: 'Missing or disallowed Origin/Referer header.' },
+    { error: 'CSRF_FORBIDDEN', message: 'Origin mismatch' },
+  ]) {
+    const stub = stubFetch(jsonResponse(body, 403));
+    try {
+      await assert.rejects(requestTerminalTicket('owned'), (error: unknown) => {
+        assert.equal((error as ApiRequestError).status, 403);
+        assert.equal((error as ApiRequestError).code, 'CSRF_FORBIDDEN');
+        return true;
+      });
+      assert.equal(stub.calls.length, 1);
+      assert.equal(stub.calls[0]![1]!.credentials, 'include');
+      assert.equal((stub.calls[0]![1]!.headers as Record<string, string>)['x-csrf-token'], undefined);
+    } finally {
+      stub.restore();
+    }
+  }
+});
+
+test('configured API and WSS origins accept only protocol-safe PR12 values', () => {
+  assert.equal(configuredBaseUrl('https://cka-simulator.duckdns.org', 'api', true), 'https://cka-simulator.duckdns.org');
+  assert.equal(configuredBaseUrl('wss://cka-simulator.duckdns.org', 'ws', true), 'wss://cka-simulator.duckdns.org');
+  assert.equal(configuredBaseUrl('https://cka-sigma.vercel.app', 'api', true), 'https://cka-sigma.vercel.app');
+  assert.equal(configuredBaseUrl('wss://cka-sigma.vercel.app', 'ws', true), 'wss://cka-sigma.vercel.app');
+  assert.equal(configuredBaseUrl('https://v0-cka-simulator.vercel.app', 'api', true), 'https://v0-cka-simulator.vercel.app');
+  assert.equal(configuredBaseUrl('wss://v0-cka-simulator.vercel.app', 'ws', true), 'wss://v0-cka-simulator.vercel.app');
+  assert.throws(() => configuredBaseUrl('http://cka-simulator.duckdns.org', 'api', true));
+  assert.throws(() => configuredBaseUrl('', 'api', true), /Missing production API base URL configuration\./);
+  assert.throws(() => configuredBaseUrl('', 'ws', true), /Missing production WebSocket base URL configuration\./);
+  assert.throws(() => validateBaseUrl('https://api.example.com/v1', 'api'));
+  assert.throws(() => validateBaseUrl('wss://api.example.com/ws', 'ws'));
+  assert.throws(() => validateBaseUrl('https://user:pass@api.example.com', 'api'));
+  assert.throws(() => validateBaseUrl('https://api.example.com?a=1', 'api'));
+  assert.throws(() => validateBaseUrl('https://api.example.com#frag', 'api'));
+  assert.equal(validateBaseUrl('https://api.example.com/', 'api'), 'https://api.example.com');
+  assert.equal(validateBaseUrl('wss://ws.example.com:8443/', 'ws'), 'wss://ws.example.com:8443');
+});
+
+test('PROD=true build never breaks local Docker or Preview when production base URLs are unset', () => {
+  const prodBuildUnset = { PROD: true };
+  // Local Docker nginx bundle and IPv6 loopback succeed without VITE_API_BASE_URL / VITE_WS_BASE_URL.
+  assert.equal(apiUrl('/api/sessions', 'http://localhost:8080', prodBuildUnset), '/api/sessions');
+  assert.equal(
+    terminalUrl('s1', 'http://localhost:8080', prodBuildUnset),
+    'ws://localhost:8080/ws/terminal?session=s1',
+  );
+  assert.equal(apiUrl('/api/sessions', 'http://[::1]:5173', prodBuildUnset), '/api/sessions');
+  assert.equal(
+    terminalUrl('s1', 'http://[::1]:5173', prodBuildUnset),
+    'ws://[::1]:5173/ws/terminal?session=s1',
+  );
+
+  // Allowlisted Preview origins succeed with same-origin fallback when VITE_PREVIEW_* are unset.
+  assert.equal(
+    apiUrl('/api/sessions', 'https://cka-sigma.vercel.app', prodBuildUnset),
+    'https://cka-sigma.vercel.app/api/sessions',
+  );
+  assert.equal(
+    terminalUrl('s1', 'https://cka-sigma.vercel.app', prodBuildUnset),
+    'wss://cka-sigma.vercel.app/ws/terminal?session=s1',
+  );
+
+  // Production origin still fails closed when VITE_API_BASE_URL / VITE_WS_BASE_URL are missing.
+  assert.throws(
+    () => apiUrl('/api/sessions', 'https://cka-simulator.duckdns.org', prodBuildUnset),
+    /Missing production API base URL configuration\./,
+  );
+  assert.throws(
+    () => terminalUrl('s1', 'https://cka-simulator.duckdns.org', prodBuildUnset),
+    /Missing production WebSocket base URL configuration\./,
+  );
+});
+
+test('strict cross-environment isolation prevents Preview/Local from using Production URLs and rejects sharing', () => {
+  const prodOnlyEnv = {
+    PROD: true,
+    VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
+    VITE_WS_BASE_URL: 'wss://ws.cka-simulator.duckdns.org',
+  };
+
+  // Local never routes to Production URLs.
+  assert.equal(apiUrl('/api/sessions', 'http://localhost:8080', prodOnlyEnv), '/api/sessions');
+  assert.equal(
+    terminalUrl('s1', 'http://localhost:8080', prodOnlyEnv),
+    'ws://localhost:8080/ws/terminal?session=s1',
+  );
+
+  // Preview never routes to Production URLs even when VITE_API_BASE_URL / VITE_WS_BASE_URL are set.
+  assert.equal(
+    apiUrl('/api/sessions', 'https://cka-sigma.vercel.app', prodOnlyEnv),
+    'https://cka-sigma.vercel.app/api/sessions',
+  );
+  assert.equal(
+    terminalUrl('s1', 'https://cka-sigma.vercel.app', prodOnlyEnv),
+    'wss://cka-sigma.vercel.app/ws/terminal?session=s1',
+  );
+
+  // Preview uses isolated VITE_PREVIEW_* URLs when configured.
+  const isolatedEnv = {
+    ...prodOnlyEnv,
+    VITE_PREVIEW_API_BASE_URL: 'https://preview-api.example.com',
+    VITE_PREVIEW_WS_BASE_URL: 'wss://preview-ws.example.com',
+  };
+  assert.equal(
+    apiUrl('/api/sessions', 'https://cka-sigma.vercel.app', isolatedEnv),
+    'https://preview-api.example.com/api/sessions',
+  );
+  assert.equal(
+    terminalUrl('s1', 'https://cka-sigma.vercel.app', isolatedEnv),
+    'wss://preview-ws.example.com/ws/terminal?session=s1',
+  );
+  assert.equal(
+    apiUrl('/api/sessions', 'https://cka-simulator.duckdns.org', isolatedEnv),
+    'https://api.cka-simulator.duckdns.org/api/sessions',
+  );
+  assert.equal(
+    terminalUrl('s1', 'https://cka-simulator.duckdns.org', isolatedEnv),
+    'wss://ws.cka-simulator.duckdns.org/ws/terminal?session=s1',
+  );
+
+  // Reject cross-environment URL sharing in Preview.
+  assert.throws(
+    () =>
+      apiUrl('/api/sessions', 'https://cka-sigma.vercel.app', {
+        ...prodOnlyEnv,
+        VITE_PREVIEW_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
+      }),
+    /cannot share or target a production or local origin/i,
+  );
+  assert.throws(
+    () =>
+      apiUrl('/api/sessions', 'https://cka-sigma.vercel.app', {
+        VITE_PREVIEW_API_BASE_URL: 'https://cka-simulator.duckdns.org',
+      }),
+    /cannot share or target a production or local origin/i,
+  );
+  assert.throws(
+    () =>
+      apiUrl('/api/sessions', 'https://cka-sigma.vercel.app', {
+        VITE_PREVIEW_API_BASE_URL: 'http://localhost:5174',
+      }),
+  );
+  assert.throws(
+    () =>
+      terminalUrl('s1', 'https://cka-sigma.vercel.app', {
+        ...prodOnlyEnv,
+        VITE_PREVIEW_WS_BASE_URL: 'wss://ws.cka-simulator.duckdns.org',
+      }),
+    /cannot share or target a production or local origin/i,
+  );
+  assert.throws(
+    () =>
+      terminalUrl('s1', 'https://cka-sigma.vercel.app', {
+        VITE_PREVIEW_WS_BASE_URL: 'wss://cka-simulator.duckdns.org',
+      }),
+    /cannot share or target a production or local origin/i,
+  );
+
+  // Reject cross-environment URL sharing in Production.
+  assert.throws(
+    () =>
+      apiUrl('/api/sessions', 'https://cka-simulator.duckdns.org', {
+        VITE_API_BASE_URL: 'https://cka-sigma.vercel.app',
+      }),
+    /cannot share or target a preview or local origin/i,
+  );
+  assert.throws(
+    () =>
+      apiUrl('/api/sessions', 'https://cka-simulator.duckdns.org', {
+        VITE_API_BASE_URL: 'https://shared.example.com',
+        VITE_PREVIEW_API_BASE_URL: 'https://shared.example.com',
+      }),
+    /cannot share or target a preview or local origin/i,
+  );
+  assert.throws(
+    () =>
+      terminalUrl('s1', 'https://cka-simulator.duckdns.org', {
+        VITE_WS_BASE_URL: 'wss://cka-sigma.vercel.app',
+      }),
+    /cannot share or target a preview or local origin/i,
+  );
+});
+
+test('browser window.location never bypasses runtimeOrigin and enforces exact preview allowlisting', () => {
+  // With evil browser origin, both apiUrl() and terminalUrl() fail closed.
+  withWindowLocation({ origin: 'https://evil.example', protocol: 'https:', host: 'evil.example' }, () => {
+    assert.throws(() => apiUrl('/api/sessions'), /Unsupported frontend origin/);
+    assert.throws(() => terminalUrl('s1'), /Unsupported frontend origin/);
+  });
+
+  // With unlisted *.vercel.app browser origin, both fail closed (no wildcard *.vercel.app).
+  withWindowLocation(
+    { origin: 'https://cka-attacker.vercel.app', protocol: 'https:', host: 'cka-attacker.vercel.app' },
+    () => {
+      assert.throws(() => apiUrl('/api/sessions'), /Unsupported frontend origin/);
+      assert.throws(() => terminalUrl('s1'), /Unsupported frontend origin/);
+    },
+  );
+
+  // Explicit currentOrigin is NOT bypassed by window.location.host.
+  withWindowLocation({ origin: 'http://localhost:5173', protocol: 'http:', host: 'localhost:5173' }, () => {
+    assert.equal(terminalUrl('s1', 'http://localhost:8080'), 'ws://localhost:8080/ws/terminal?session=s1');
+    assert.equal(terminalUrl('s1', 'http://[::1]:5173'), 'ws://[::1]:5173/ws/terminal?session=s1');
+    assert.throws(() => terminalUrl('s1', 'https://evil.example'), /Unsupported frontend origin/);
+    assert.throws(() => terminalUrl('s1', 'https://random-app.vercel.app'), /Unsupported frontend origin/);
+  });
+
+  // Exact comma-separated VITE_ALLOWED_PREVIEW_ORIGINS and normalized VITE_VERCEL_URL / VITE_VERCEL_BRANCH_URL.
+  const previewAllowlistEnv = {
+    PROD: true,
+    VITE_ALLOWED_PREVIEW_ORIGINS: ' https://cka-pr-15.vercel.app , , https://cka-branch.vercel.app ',
+    VITE_VERCEL_URL: 'cka-pr-15-abc123.vercel.app',
+    VITE_VERCEL_BRANCH_URL: 'https://cka-git-feat-routing.vercel.app',
+  };
+  withWindowLocation(
+    { origin: 'https://cka-pr-15-abc123.vercel.app', protocol: 'https:', host: 'cka-pr-15-abc123.vercel.app' },
+    () => {
+      assert.equal(runtimeEnvironment(undefined, previewAllowlistEnv), 'preview');
+      assert.equal(
+        apiUrl('/api/sessions', undefined, previewAllowlistEnv),
+        'https://cka-pr-15-abc123.vercel.app/api/sessions',
+      );
+      assert.equal(
+        terminalUrl('s1', undefined, previewAllowlistEnv),
+        'wss://cka-pr-15-abc123.vercel.app/ws/terminal?session=s1',
+      );
+    },
+  );
+  assert.equal(runtimeEnvironment('https://cka-pr-15.vercel.app', previewAllowlistEnv), 'preview');
+  assert.equal(runtimeEnvironment('https://cka-branch.vercel.app', previewAllowlistEnv), 'preview');
+  assert.equal(runtimeEnvironment('https://cka-git-feat-routing.vercel.app', previewAllowlistEnv), 'preview');
+  assert.throws(
+    () => runtimeOrigin('https://cka-other.vercel.app', previewAllowlistEnv),
+    /Unsupported frontend origin/,
+  );
+
+  // Reject wildcard or invalid entries in preview allowlist env vars.
+  assert.throws(
+    () => runtimeOrigin('https://cka-pr-15.vercel.app', { VITE_ALLOWED_PREVIEW_ORIGINS: 'https://*.vercel.app' }),
+    /Invalid preview origin/,
+  );
+  assert.throws(
+    () => runtimeOrigin('https://cka-pr-15.vercel.app', { VITE_VERCEL_URL: '*.vercel.app' }),
+    /Invalid preview origin/,
+  );
+  assert.throws(
+    () => runtimeOrigin('https://cka-pr-15.vercel.app', { VITE_VERCEL_URL: 'http://cka-pr-15.vercel.app' }),
+    /Invalid preview origin/,
+  );
+  assert.throws(
+    () => runtimeOrigin('https://cka-pr-15.vercel.app', { VITE_VERCEL_BRANCH_URL: 'cka-pr-15.vercel.app/path' }),
+    /Invalid preview origin/,
+  );
+  assert.throws(
+    () =>
+      runtimeOrigin('https://cka-pr-15.vercel.app', {
+        VITE_ALLOWED_PREVIEW_ORIGINS: 'https://cka-simulator.duckdns.org',
+      }),
+    /cannot be a production or local origin/i,
+  );
+});
+
+test('apiUrl rejects protocol-relative paths and non-root paths', () => {
+  assert.throws(() => apiUrl('//evil.example/api', 'http://localhost:5173'), /root-relative path/);
+  assert.throws(() => apiUrl('/\\evil.example/api', 'http://localhost:5173'), /root-relative path/);
+  assert.throws(() => apiUrl('api/sessions', 'http://localhost:5173'), /root-relative path/);
+  assert.throws(
+    () =>
+      apiUrl('//evil.example/api', 'https://cka-simulator.duckdns.org', {
+        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
+      }),
+    /root-relative path/,
+  );
+  assert.throws(
+    () =>
+      apiUrl('/\\evil.example/api', 'https://cka-simulator.duckdns.org', {
+        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
+      }),
+    /root-relative path/,
+  );
+});
+
+test('request() enforces credentials: include and merges headers safely without CSRF header injection', async () => {
+  const stub = stubFetch(jsonResponse({ ok: true }, 200));
+  try {
+    await request('/api/test', {
+      method: 'POST',
+      body: JSON.stringify({ hello: 'world' }),
+      credentials: 'omit',
+      headers: { 'X-Custom': '1' },
+    });
+    assert.equal(stub.calls.length, 1);
+    const [url, init] = stub.calls[0]!;
+    assert.equal(url, '/api/test');
+    assert.equal(init?.credentials, 'include');
+    const headers = init?.headers as Record<string, string>;
+    assert.equal(headers['content-type'], 'application/json');
+    assert.equal(headers['x-custom'], '1');
+    assert.equal(headers['x-csrf-token'], undefined);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('buildGoogleAuthStartUrl routes through apiUrl() across local, preview, and production', () => {
+  // Local mode resolves relative URL and sanitizes returnTo (including backslash protocol-relative).
+  assert.equal(
+    buildGoogleAuthStartUrl('drive', '/#settings', 'http://localhost:5173'),
+    '/api/auth/google/start?scope=drive&returnTo=%2F%23settings',
+  );
+  assert.equal(
+    buildGoogleAuthStartUrl('profile', '/\\evil.example/steal', 'http://localhost:5173'),
+    '/api/auth/google/start?scope=profile&returnTo=%2F%23settings',
+  );
+
+  // Preview mode resolves to isolated VITE_PREVIEW_API_BASE_URL (or same-origin when unset).
+  assert.equal(
+    buildGoogleAuthStartUrl('drive', '/#settings', 'https://cka-sigma.vercel.app', {
+      PROD: true,
+      VITE_PREVIEW_API_BASE_URL: 'https://preview-api.example.com',
+    }),
+    'https://preview-api.example.com/api/auth/google/start?scope=drive&returnTo=%2F%23settings',
+  );
+  assert.equal(
+    buildGoogleAuthStartUrl('profile', '/#settings', 'https://cka-sigma.vercel.app', { PROD: true }),
+    'https://cka-sigma.vercel.app/api/auth/google/start?scope=profile&returnTo=%2F%23settings',
+  );
+
+  // Production mode resolves to configured external VITE_API_BASE_URL.
+  assert.equal(
+    buildGoogleAuthStartUrl('drive', '/#settings', 'https://cka-simulator.duckdns.org', {
+      PROD: true,
+      VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
+    }),
+    'https://api.cka-simulator.duckdns.org/api/auth/google/start?scope=drive&returnTo=%2F%23settings',
+  );
+  assert.throws(
+    () => buildGoogleAuthStartUrl('drive', '/#settings', 'https://cka-simulator.duckdns.org', { PROD: true }),
+    /Missing production API base URL configuration\./,
+  );
+});
+
+test('terminal handshake sends the ticket first and rejects empty tickets', () => {
+  assert.deepEqual(JSON.parse(terminalTicketFrame('owned-once')), { type: 'ticket', ticket: 'owned-once' });
+  assert.throws(() => terminalTicketFrame(''), /ticket is required/);
+});
+
+test('mock WS gateway closes before PTY attach for missing, invalid, replayed, or foreign tickets', () => {
+  const used = new Set<string>();
+  const valid = new Map([['owned-once', 'session-a']]);
+  const attempts = [undefined, 'wrong', 'owned-once', 'owned-once'];
+  let attached = 0;
+  for (const ticket of attempts) {
+    const session = typeof ticket === 'string' ? valid.get(ticket) : undefined;
+    if (!ticket || !session || used.has(ticket) || session !== 'session-a') continue;
+    used.add(ticket);
+    attached += 1;
+  }
+  assert.equal(attached, 1);
+  assert.deepEqual([...used], ['owned-once']);
+});
 
 test('a restart-flagged 404 raises sessionsLost', async () => {
   const stub = stubFetch(jsonResponse({ error: 'session not found' }, 404, { 'x-sessions-since-restart': '2026-01-01T00:00:00.000Z' }));

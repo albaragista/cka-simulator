@@ -15,6 +15,7 @@ import { generateKeyPairSync, randomBytes, sign as cryptoSign } from 'node:crypt
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createMainServer } from '../src/main.ts';
 
 import { openStore, type AttemptRow, type QuestionResultRow } from '../src/store.ts';
 import {
@@ -393,6 +394,28 @@ test('resolveAuthConfig fails closed if any required variable is missing or malf
   assert.equal(resolveAuthConfig({ ...full, GOOGLE_REDIRECT_URI: 'ftp://bad' }).configured, false);
 });
 
+test('public mode rejects an empty allowlist even on loopback before creating auth state', () => {
+  const dbPath = join(mkdtempSync(join(tmpdir(), 'cka-public-auth-')), 'state.db');
+  const previousHost = process.env.HOST;
+  process.env.HOST = '127.0.0.1';
+  try {
+    assert.throws(
+      () => createMainServer({
+        dbPath,
+        logger: false,
+        authEnv: {
+          CKA_PUBLIC_MODE: 'true',
+          CKA_AUTH_ALLOWED_EMAILS: ' ,  ',
+        },
+      }),
+      /CKA_AUTH_ALLOWED_EMAILS is required when CKA_PUBLIC_MODE=true/,
+    );
+  } finally {
+    if (previousHost === undefined) delete process.env.HOST;
+    else process.env.HOST = previousHost;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 3. returnTo, CSRF allowlist & OIDC JWKS verification
 // ---------------------------------------------------------------------------
@@ -499,6 +522,7 @@ test('verifyGoogleIdToken verifies RSA JWKS signature and strictly validates iss
     aud: clientId,
     sub: 'google-sub-42',
     email: 'learner@example.com',
+    email_verified: true,
     name: 'CKA Learner',
     picture: 'https://lh3.googleusercontent.com/pic.png',
     nonce: expectedNonce,
@@ -523,6 +547,7 @@ test('verifyGoogleIdToken verifies RSA JWKS signature and strictly validates iss
   assert.deepEqual(claims, {
     sub: 'google-sub-42',
     email: 'learner@example.com',
+    emailVerified: true,
     name: 'CKA Learner',
     picture: 'https://lh3.googleusercontent.com/pic.png',
   });

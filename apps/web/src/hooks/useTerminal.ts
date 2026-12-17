@@ -2,9 +2,9 @@ import { useEffect, useRef, type RefObject } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 
-import { terminalUrl } from '../lib/api.ts';
+import { connectTerminalSession, type TerminalStatus } from '../lib/terminalConnection.ts';
 
-export type TerminalStatus = 'connecting' | 'open' | 'closed' | 'error';
+export type { TerminalStatus };
 
 const THEME = {
   background: '#1b1e24',
@@ -31,13 +31,6 @@ const THEME = {
 } as const;
 
 const FONT = "'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
-
-interface TerminalMessage {
-  type: 'input' | 'resize';
-  data?: string;
-  cols?: number;
-  rows?: number;
-}
 
 /**
  * Binds an xterm.js instance to the session's PTY over `/ws/terminal`.
@@ -81,32 +74,18 @@ export function useTerminalSession(
     };
     refit();
 
-    statusRef.current?.('connecting');
+    const connection = connectTerminalSession({
+      sessionId,
+      term,
+      refit,
+      onStatus: (status) => statusRef.current?.(status),
+    });
 
-    const socket = new WebSocket(terminalUrl(sessionId));
-    const send = (message: TerminalMessage) => {
-      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
-    };
-
-    socket.onopen = () => {
-      statusRef.current?.('open');
-      refit();
-      send({ type: 'resize', cols: term.cols, rows: term.rows });
-    };
-    socket.onmessage = (event: MessageEvent<string>) => {
-      term.write(typeof event.data === 'string' ? event.data : '');
-    };
-    socket.onclose = () => {
-      statusRef.current?.('closed');
-      term.write('\r\n\x1b[2m[session closed]\x1b[0m\r\n');
-    };
-    socket.onerror = () => statusRef.current?.('error');
-
-    const inputDisposable = term.onData((data) => send({ type: 'input', data }));
+    const inputDisposable = term.onData((data) => connection.sendInput(data));
 
     const observer = new ResizeObserver(() => {
       refit();
-      send({ type: 'resize', cols: term.cols, rows: term.rows });
+      connection.sendResize(term.cols, term.rows);
     });
     observer.observe(container);
 
@@ -115,7 +94,7 @@ export function useTerminalSession(
     return () => {
       observer.disconnect();
       inputDisposable.dispose();
-      socket.close();
+      connection.dispose();
       term.dispose();
     };
   }, [host, sessionId, reconnectKey]);
