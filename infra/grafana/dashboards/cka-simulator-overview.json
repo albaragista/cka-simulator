@@ -191,12 +191,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (status_class, route_group, environment) (rate(cka_http_requests_total{environment=~\"$environment\"}[5m]))",
+          "expr": "sum by (status_class, route_group, environment) (rate(cka_http_requests_total{environment=~\"$environment\"}[$__rate_interval]))",
           "legendFormat": "{{environment}} {{status_class}} {{route_group}}"
         },
         {
           "refId": "B",
-          "expr": "sum by (status_class, environment) (rate(cka_http_requests_total{environment=~\"$environment\"}[5m]))",
+          "expr": "sum by (status_class, environment) (rate(cka_http_requests_total{environment=~\"$environment\"}[$__rate_interval]))",
           "legendFormat": "{{environment}} total {{status_class}}"
         }
       ]
@@ -229,12 +229,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, environment) (rate(cka_http_request_duration_seconds_bucket{environment=~\"$environment\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le, environment) (rate(cka_http_request_duration_seconds_bucket{environment=~\"$environment\"}[$__rate_interval])))",
           "legendFormat": "p95 {{environment}}"
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le, route_group, environment) (rate(cka_http_request_duration_seconds_bucket{environment=~\"$environment\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le, route_group, environment) (rate(cka_http_request_duration_seconds_bucket{environment=~\"$environment\"}[$__rate_interval])))",
           "legendFormat": "p95 {{environment}} {{route_group}}"
         }
       ]
@@ -312,12 +312,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (result, environment) (increase(cka_lockscreen_unlock_total{environment=~\"$environment\"}[5m]))",
+          "expr": "sum by (result, environment) (increase(cka_lockscreen_unlock_total{environment=~\"$environment\"}[$__rate_interval]))",
           "legendFormat": "unlock {{environment}} {{result}}"
         },
         {
           "refId": "B",
-          "expr": "sum by (status_class, environment) (increase(cka_http_requests_total{route_group=\"lockscreen\", status_class=~\"4xx|5xx\", environment=~\"$environment\"}[5m]))",
+          "expr": "sum by (status_class, environment) (increase(cka_http_requests_total{route_group=\"lockscreen\", status_class=~\"4xx|5xx\", environment=~\"$environment\"}[$__rate_interval]))",
           "legendFormat": "http {{environment}} {{status_class}}"
         }
       ]
@@ -349,7 +349,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (result, environment) (increase(cka_lab_provision_total{environment=~\"$environment\"}[15m]))",
+          "expr": "sum by (result, environment) (increase(cka_lab_provision_total{environment=~\"$environment\"}[$__rate_interval]))",
           "legendFormat": "provision {{environment}} {{result}}"
         },
         {
@@ -363,7 +363,7 @@
       "id": 8,
       "type": "logs",
       "title": "Live Redacted Structured Logs Stream",
-      "description": "Pre-egress redacted logs from local Alloy, Vercel Preview Loki HTTP shipper, and EC2 production systemd journal.",
+      "description": "Pre-egress redacted logs from local Alloy, Vercel Preview Loki HTTP shipper, and EC2 production systemd journal + Nginx.",
       "datasource": {
         "type": "loki",
         "uid": "${DS_LOKI}"
@@ -382,7 +382,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "{service_name=~\"cka-backend|cka-web|jenkins-ci-cd\", environment=~\"$environment\"}",
+          "expr": "{service_name=~\"cka-backend|cka-web|cka-nginx|jenkins-ci-cd\", environment=~\"$environment\"}",
           "queryType": "range"
         }
       ]

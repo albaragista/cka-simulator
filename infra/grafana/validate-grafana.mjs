@@ -15,12 +15,16 @@ function readText(relPath) {
 }
 
 function assertNoHardcodedSecrets(relPath, content) {
-  // Reject real Grafana Cloud tokens (allowing the redaction regex literal glc_[A-Za-z0-9+/=_-]+ and glc_[REDACTED]).
-  const realGlcToken = /glc_(?!\[(?:A-Za-z0-9\+\/=_-|REDACTED)\])[A-Za-z0-9+/=_-]{12,}/;
+  const realGlcToken = /(?:glc|glsa)_(?!\[(?:A-Za-z0-9\+\/=_-|REDACTED)\])[A-Za-z0-9+/=_-]{12,}/;
   assert.doesNotMatch(content, realGlcToken, `Potential hardcoded Grafana API key in ${relPath}`);
   assert.doesNotMatch(
     content,
-    /https:\/\/(?:logs|prometheus)-prod-[^\s"'`]+/,
+    /GOCSPX-(?!\[A-Za-z0-9_-\])[A-Za-z0-9_-]{8,}/,
+    `Potential hardcoded Google OAuth client secret in ${relPath}`,
+  );
+  assert.doesNotMatch(
+    content,
+    /https:\/\/(?:logs|prometheus)-prod-(?!XX)[a-z0-9-]+[^\s"'`]+/,
     `Potential hardcoded Grafana Cloud tenant URL in ${relPath}`,
   );
   assert.doesNotMatch(
@@ -28,6 +32,237 @@ function assertNoHardcodedSecrets(relPath, content) {
     /postgres(?:ql)?:\/\/[^/\s"'`]+:[^@\s"'`]+@/,
     `Potential hardcoded Postgres credentials in ${relPath}`,
   );
+}
+
+/**
+ * Extract stage.replace blocks from a named `loki.process "<name>"` block in an Alloy file
+ * and apply exact Alloy/Loki capture-group-1 replacement semantics.
+ */
+function extractReplaceStages(alloyContent, processName) {
+  const marker = `loki.process "${processName}" {`;
+  const start = alloyContent.indexOf(marker);
+  assert.notEqual(start, -1, `Missing loki.process "${processName}" block`);
+
+  // Find matching closing brace for the loki.process block while ignoring braces inside strings.
+  let depth = 0;
+  let end = -1;
+  let inBacktick = false;
+  let inDoubleQuote = false;
+  for (let i = start; i < alloyContent.length; i += 1) {
+    const ch = alloyContent[i];
+    if (inBacktick) {
+      if (ch === '`') inBacktick = false;
+      continue;
+    }
+    if (inDoubleQuote) {
+      if (ch === '\\') {
+        i += 1;
+      } else if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = true;
+    } else if (ch === '"') {
+      inDoubleQuote = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+  assert.notEqual(end, -1, `Unclosed loki.process "${processName}" block`);
+  const block = alloyContent.slice(start, end + 1);
+
+  const stages = [];
+  const stageRe =
+    /stage\.replace\s*\{\s*expression\s*=\s*`([^`]+)`\s*replace\s*=\s*"([^"]*)"\s*\}/g;
+  for (const match of block.matchAll(stageRe)) {
+    let expr = match[1];
+    let flags = 'g';
+    if (expr.startsWith('(?i)')) {
+      expr = expr.slice(4);
+      flags += 'i';
+    }
+    const re = new RegExp(expr, flags);
+    stages.push({ rawExpr: match[1], re, replace: match[2] });
+  }
+  assert.ok(stages.length > 0, `Expected stage.replace rules inside loki.process "${processName}"`);
+  return stages;
+}
+
+function applyAlloyReplaceStages(line, stages) {
+  let current = line;
+  for (const { re, replace } of stages) {
+    re.lastIndex = 0;
+    current = current.replace(re, (fullMatch, g1, offset) => {
+      if (typeof g1 !== 'string') return fullMatch;
+      const g1Start = fullMatch.indexOf(g1);
+      if (g1Start === -1) return fullMatch;
+      // Verify single-group capture replacement matching Loki/Alloy stage.replace.
+      return `${fullMatch.slice(0, g1Start)}${replace}${fullMatch.slice(g1Start + g1.length)}`;
+    });
+  }
+  return current;
+}
+
+function runRedactionTestSuite(relPath, stages, { includeNginx = false, nginxStages = [] } = {}) {
+  const positiveCases = [
+    {
+      name: 'postgres DSN with commas & semicolons in password',
+      input: 'db error url=postgres://appuser:p,a;s$w0rd@ep-cool-123.us-east-1.aws.neon.tech/neondb?sslmode=require ok',
+      forbidden: ['p,a;s$w0rd', 'ep-cool-123.us-east-1.aws.neon.tech'],
+      expected: 'postgresql://[REDACTED]',
+    },
+    {
+      name: 'scrypt lockscreen passphrase hash',
+      input: 'config hash=scrypt$16384$8$1$0123456789abcdef$fedcba9876543210 loaded',
+      forbidden: ['0123456789abcdef', 'fedcba9876543210'],
+      expected: 'scrypt$[REDACTED]',
+    },
+    {
+      name: 'Bearer header and JSON-logged authorization',
+      input: '{"authorization":"Bearer super-secret-jwt-999"} Authorization: Bearer another-secret-888',
+      forbidden: ['super-secret-jwt-999', 'another-secret-888'],
+      expected: '[REDACTED]',
+    },
+    {
+      name: 'Basic auth header',
+      input: 'Authorization: Basic dXNlcjpzZWNyZXRwYXNz',
+      forbidden: ['dXNlcjpzZWNyZXRwYXNz'],
+      expected: 'Authorization: Basic [REDACTED]',
+    },
+    {
+      name: 'CKA cookies and Set-Cookie header',
+      input: 'cka_unlock=unlockVal123; cka_session=sessVal456; __Host-cka_csrf=csrfVal789 Set-Cookie: cka_session=rawcookie999; HttpOnly',
+      forbidden: ['unlockVal123', 'sessVal456', 'csrfVal789', 'rawcookie999'],
+      expected: '[REDACTED]',
+    },
+    {
+      name: 'OAuth callback and URL query secrets',
+      input: 'GET /api/auth/google/callback?code=4/0AeaSecretCode&access_token=ya29.tok1&refresh_token=1//ref2&client_secret=csSecret3&state=public_state',
+      forbidden: ['4/0AeaSecretCode', 'ya29.tok1', '1//ref2', 'csSecret3'],
+      expected: 'state=public_state',
+    },
+    {
+      name: 'Compound camelCase and snake_case JSON secret fields with escaped quotes',
+      input: JSON.stringify({
+        accessToken: 'at-secret-1',
+        refresh_token: 'rt-secret-2',
+        idToken: 'id-secret-3',
+        session_token: 'st-secret-4',
+        bearerToken: 'bt-secret-5',
+        unlock_token: 'ut-secret-6',
+        csrfToken: 'ct-secret-7',
+        upstash_token: 'up-secret-8',
+        terminalTicket: 'tt-secret-9',
+        code_verifier: 'cv-secret-10',
+        signingSecret: 'ss-secret-11',
+        client_secret: 'cs-secret-12',
+        passphraseHash: 'ph-secret-13',
+        encryption_key: 'ek-secret-14',
+        privateKey: 'pk-secret-15',
+        database_url: 'du-secret-16',
+        neonDatabaseUrlProduction: 'ndu-secret-17',
+        connectionString: 'conn-secret-18',
+        passphrase: 'my"quoted"passphrase-19',
+        apiKey: 'ak-secret-20',
+      }),
+      forbidden: [
+        'at-secret-1',
+        'rt-secret-2',
+        'id-secret-3',
+        'st-secret-4',
+        'bt-secret-5',
+        'ut-secret-6',
+        'ct-secret-7',
+        'up-secret-8',
+        'tt-secret-9',
+        'cv-secret-10',
+        'ss-secret-11',
+        'cs-secret-12',
+        'ph-secret-13',
+        'ek-secret-14',
+        'pk-secret-15',
+        'du-secret-16',
+        'ndu-secret-17',
+        'conn-secret-18',
+        'passphrase-19',
+        'ak-secret-20',
+      ],
+      expected: '[REDACTED]',
+    },
+    {
+      name: 'Grafana glc_/glsa_ and Google GOCSPX- tokens',
+      input: 'leaked glc_eyJvIjoiMTIzNDU2Nzg5MCJ9 and glsa_AbCdEfGhIjKlMnOpQr and GOCSPX-AbCdEf123456',
+      forbidden: ['eyJvIjoiMTIzNDU2Nzg5MCJ9', 'AbCdEfGhIjKlMnOpQr', 'AbCdEf123456'],
+      expected: '[REDACTED]',
+    },
+    {
+      name: 'Explicit ENV_KEY=value dumps',
+      input:
+        'GRAFANA_API_KEY=gkey999 CKA_METRICS_BEARER_TOKEN=mtok888 NEON_DATABASE_URL_PRODUCTION=neonval777 UPSTASH_REDIS_REST_TOKEN_PREVIEW=upval666 GOOGLE_CLIENT_SECRET=gcs555 LOCAL_PREVIEW_HOOK_TOKEN=hook444',
+      forbidden: ['gkey999', 'mtok888', 'neonval777', 'upval666', 'gcs555', 'hook444'],
+      expected: '[REDACTED]',
+    },
+  ];
+
+  for (const tc of positiveCases) {
+    const out = applyAlloyReplaceStages(tc.input, stages);
+    for (const leaked of tc.forbidden) {
+      assert.ok(
+        !out.includes(leaked),
+        `${relPath} failed to redact "${leaked}" in test case "${tc.name}": got ${out}`,
+      );
+    }
+    assert.ok(
+      out.includes(tc.expected),
+      `${relPath} output missing "${tc.expected}" in test case "${tc.name}": got ${out}`,
+    );
+  }
+
+  const negativeCases = [
+    'GET /api/health 200 OK duration_ms=4',
+    '{"level":"info","service":"cka-backend","environment":"production","route_group":"labs","status":200}',
+    'NODE_ENV=production CKA_STORAGE_ADAPTER=neon CKA_METRICS_ENABLED=true',
+  ];
+
+  for (const benign of negativeCases) {
+    const out = applyAlloyReplaceStages(benign, stages);
+    assert.equal(
+      out,
+      benign,
+      `${relPath} unexpectedly altered benign log line:\n  in:  ${benign}\n  out: ${out}`,
+    );
+  }
+
+  if (includeNginx) {
+    const combinedPipeline = [...nginxStages, ...stages];
+    const nginxAccess =
+      '203.0.113.42 - - [18/Dec/2026:03:00:00 +0000] "GET /api/auth/google/callback?code=4/0AeaNginxSecret&state=ok HTTP/1.1" 302 0';
+    const outAccess = applyAlloyReplaceStages(nginxAccess, combinedPipeline);
+    assert.ok(!outAccess.includes('203.0.113.42'), `Nginx IPv4 not anonymized: ${outAccess}`);
+    assert.ok(!outAccess.includes('4/0AeaNginxSecret'), `Nginx OAuth code not redacted: ${outAccess}`);
+    assert.ok(outAccess.includes('[REDACTED_IP]'), `Nginx access missing [REDACTED_IP]: ${outAccess}`);
+    assert.ok(outAccess.includes('state=ok'), `Nginx benign query param should remain: ${outAccess}`);
+
+    const nginxError =
+      '2026/12/18 03:00:00 [error] 123#0: *45 upstream timed out, client: 198.51.100.77, server: cka.example.com';
+    const outError = applyAlloyReplaceStages(nginxError, combinedPipeline);
+    assert.ok(!outError.includes('198.51.100.77'), `Nginx error client IP not anonymized: ${outError}`);
+    assert.ok(outError.includes('client: [REDACTED_IP]'), `Nginx error missing [REDACTED_IP]: ${outError}`);
+
+    const nginxIpv6 =
+      '2001:db8::42 - - [18/Dec/2026:03:00:00 +0000] "GET /api/health HTTP/1.1" 200 15';
+    const outIpv6 = applyAlloyReplaceStages(nginxIpv6, combinedPipeline);
+    assert.ok(!outIpv6.includes('2001:db8::42'), `Nginx IPv6 not anonymized: ${outIpv6}`);
+    assert.ok(outIpv6.includes('[REDACTED_IP]'), `Nginx IPv6 missing [REDACTED_IP]: ${outIpv6}`);
+  }
 }
 
 // 1. Validate Grafana dashboard JSON
@@ -70,7 +305,8 @@ function assertNoHardcodedSecrets(relPath, content) {
 
   const panels = dashboard.panels ?? [];
   assert.ok(panels.length >= 8, `Expected at least 8 panels, found ${panels.length}`);
-  const allExprs = panels.flatMap((p) => (p.targets ?? []).map((t) => String(t.expr ?? ''))).join('\n');
+  const exprList = panels.flatMap((p) => (p.targets ?? []).map((t) => String(t.expr ?? '')));
+  const allExprs = exprList.join('\n');
 
   const requiredQueries = [
     'up{service_name="cka-backend", environment=~"$environment"}',
@@ -81,11 +317,27 @@ function assertNoHardcodedSecrets(relPath, content) {
     'cka_neon_pool_initialized',
     'cka_lockscreen_unlock_total',
     'cka_lab_provision_total',
-    '{service_name=~"cka-backend|cka-web|jenkins-ci-cd", environment=~"$environment"}',
+    '{service_name=~"cka-backend|cka-web|cka-nginx|jenkins-ci-cd", environment=~"$environment"}',
   ];
   for (const needle of requiredQueries) {
     assert.ok(allExprs.includes(needle), `Dashboard panels missing expected query fragment: ${needle}`);
   }
+
+  // QA P1-3: every rate()/increase() query in the dashboard must use [$__rate_interval].
+  for (const expr of exprList) {
+    if (/\b(?:rate|increase)\(/.test(expr)) {
+      assert.ok(
+        expr.includes('[$__rate_interval]'),
+        `Dashboard rate/increase query must use [$__rate_interval]: ${expr}`,
+      );
+      assert.doesNotMatch(
+        expr,
+        /\[5m\]/,
+        `Dashboard rate/increase query must not hardcode [5m] (breaks 300s Preview scrapes): ${expr}`,
+      );
+    }
+  }
+
   assert.doesNotMatch(
     raw,
     /(?:\$env\b|\benv=~|\benv="|\{\{env\}\}|by\s*\([^)]*\benv\b)/,
@@ -123,6 +375,23 @@ function assertNoHardcodedSecrets(relPath, content) {
   assert.equal(runbookMatches.length, 6, 'All 6 alert rules must include a runbook annotation');
   const severityMatches = raw.match(/^\s+severity:\s*(?:critical|warning)\b/gm) ?? [];
   assert.equal(severityMatches.length, 6, 'All 6 alert rules must declare critical or warning severity');
+
+  // QA P1-1: CKANeonIdleWakeRegression must use `unless` (not `and ... absent(...)`).
+  assert.ok(
+    raw.includes(
+      '(max by (environment) (cka_neon_pool_initialized{environment=~"preview|production"}) == 1) unless (sum by (environment) (increase(cka_http_requests_total{route_group!~"health|metrics|static_spa", environment=~"preview|production"}[15m])) > 0)',
+    ),
+    'CKANeonIdleWakeRegression must use unless-based PromQL without absent()',
+  );
+  assert.doesNotMatch(raw, /\babsent\(/, 'Alerts YAML must not use absent() in CKANeonIdleWakeRegression');
+
+  // QA P1-3: Zero preview-covering alert rules may use [5m] on rate()/increase().
+  assert.doesNotMatch(
+    raw,
+    /(?:rate|increase)\([^)]+\[5m\]\)/,
+    'Preview-covering alert rules must not use [5m] range selectors on rate()/increase()',
+  );
+
   assert.doesNotMatch(
     raw,
     /(?:\benv=~|\benv="|\benv:\s|by\s*\([^)]*\benv\b)/,
@@ -130,20 +399,29 @@ function assertNoHardcodedSecrets(relPath, content) {
   );
 }
 
-// 3. Validate Grafana provisioning files
+// 3. Validate Grafana provisioning files (QA P2-1: query base URLs, never /push)
 {
   const dsPath = 'infra/grafana/provisioning/datasources/grafana-cloud.yaml';
   const dsRaw = readText(dsPath);
   assertNoHardcodedSecrets(dsPath, dsRaw);
   assert.match(dsRaw, /^apiVersion:\s*1\b/m);
   for (const envPlaceholder of [
-    '${GRAFANA_PROMETHEUS_URL}',
+    '${GRAFANA_PROMETHEUS_QUERY_URL}',
     '${GRAFANA_PROMETHEUS_USER}',
-    '${GRAFANA_LOKI_URL}',
+    '${GRAFANA_LOKI_QUERY_URL}',
     '${GRAFANA_LOKI_USER}',
     '${GRAFANA_API_KEY}',
   ]) {
     assert.ok(dsRaw.includes(envPlaceholder), `Datasources YAML missing placeholder ${envPlaceholder}`);
+  }
+  const urlLines = dsRaw.match(/^\s*url:\s*.+$/gm) ?? [];
+  assert.equal(urlLines.length, 2, 'Datasources YAML must define 2 datasource URLs');
+  for (const line of urlLines) {
+    assert.doesNotMatch(
+      line,
+      /\/push\b|GRAFANA_(?:PROMETHEUS|LOKI)_URL\}/,
+      `Datasource provisioning URL must use query base URL, never /push ingestion endpoint: ${line}`,
+    );
   }
 
   const dashPath = 'infra/grafana/provisioning/dashboards/dashboards.yaml';
@@ -209,17 +487,13 @@ function assertCommonAlloyHardening(relPath, raw) {
     `${relPath} must set drop_counter_reason = "too_old_for_loki_retention"`,
   );
 
-  // Verify all 5 required redaction stages exist
-  const redactionFragments = [
-    'Authorization:\\s*Bearer\\s+',
-    'cka_session|cka_lockscreen',
-    'postgres(?:ql)?://',
-    'passphrase|password|token|secret|apiKey|api_key',
-    'glc_[A-Za-z0-9+/=_-]+',
-  ];
-  for (const frag of redactionFragments) {
-    assert.ok(raw.includes(frag), `${relPath} missing redaction rule fragment: ${frag}`);
-  }
+  // QA P3-1: drop duplicate exported_environment before remote_write.
+  assert.ok(
+    raw.includes('prometheus.relabel "drop_exported_environment"'),
+    `${relPath} must define prometheus.relabel "drop_exported_environment"`,
+  );
+  assert.match(raw, /action\s*=\s*"labeldrop"/, `${relPath} must drop exported_environment with labeldrop`);
+  assert.match(raw, /regex\s*=\s*"\^exported_environment\$"/, `${relPath} must match ^exported_environment$`);
 
   assert.ok(
     raw.includes('coalesce(sys.env("GRAFANA_PROMETHEUS_URL")'),
@@ -233,6 +507,9 @@ function assertCommonAlloyHardening(relPath, raw) {
   const relPath = 'alloy-config.alloy';
   const raw = readText(relPath);
   assertCommonAlloyHardening(relPath, raw);
+
+  const stages = extractReplaceStages(raw, 'sanitize_and_drop_stale');
+  runRedactionTestSuite(relPath, stages);
 
   assert.ok(
     raw.includes('^/(jenkins-ci-cd|cka-simulator.*|cka-.*)$'),
@@ -265,11 +542,18 @@ function assertCommonAlloyHardening(relPath, raw) {
   const raw = readText(relPath);
   assertCommonAlloyHardening(relPath, raw);
 
+  const stages = extractReplaceStages(raw, 'sanitize_and_drop_stale');
+  const nginxStages = extractReplaceStages(raw, 'anonymize_nginx_ip');
+  runRedactionTestSuite(relPath, stages, { includeNginx: true, nginxStages });
+
   assert.ok(raw.includes('loki.source.journal'), 'alloy-production.alloy must tail systemd journal');
   assert.ok(
     raw.includes('_SYSTEMD_UNIT=cka-simulator.service'),
     'alloy-production.alloy must filter journal to cka-simulator.service',
   );
+  assert.ok(raw.includes('/var/log/nginx/access.log'), 'alloy-production.alloy must tail Nginx access.log');
+  assert.ok(raw.includes('/var/log/nginx/error.log'), 'alloy-production.alloy must tail Nginx error.log');
+  assert.match(raw, /service_name\s*=\s*"cka-nginx"/, 'alloy-production.alloy must label Nginx logs cka-nginx');
   assert.match(raw, /environment\s*=\s*"production"/, 'alloy-production.alloy must label logs environment = "production"');
   assert.ok(raw.includes('127.0.0.1:5174'), 'alloy-production.alloy must scrape loopback 127.0.0.1:5174');
   assert.match(raw, /scrape_interval\s*=\s*"60s"/, 'Production scrape interval must be 60s');
@@ -281,7 +565,7 @@ function assertCommonAlloyHardening(relPath, raw) {
   );
 }
 
-// 6. Validate EC2 systemd unit & installer script
+// 6. Validate EC2 systemd unit & installer script (QA P1-2 + SEC-33-01b + SEC-33-03)
 {
   const unitPath = 'infra/grafana/ec2/cka-alloy.service';
   const unitRaw = readText(unitPath);
@@ -289,6 +573,7 @@ function assertCommonAlloyHardening(relPath, raw) {
 
   for (const directive of [
     'User=alloy',
+    'SupplementaryGroups=systemd-journal adm',
     'MemoryHigh=96M',
     'MemoryMax=128M',
     'CPUQuota=15%',
@@ -297,6 +582,7 @@ function assertCommonAlloyHardening(relPath, raw) {
     'ProtectHome=true',
     'EnvironmentFile=/etc/cka-alloy/alloy.env',
     '--server.http.listen-addr=127.0.0.1:12345',
+    'ReadOnlyPaths=/etc/cka-alloy -/var/log/journal -/run/log/journal -/var/log/nginx',
   ]) {
     assert.ok(unitRaw.includes(directive), `cka-alloy.service missing required directive: ${directive}`);
   }
@@ -306,6 +592,16 @@ function assertCommonAlloyHardening(relPath, raw) {
   assertNoHardcodedSecrets(installerPath, installerRaw);
 
   assert.match(installerRaw, /ALLOY_PINNED_VERSION=.*1\.11\.2-1/, 'Installer must pin explicit Alloy version');
+  assert.match(
+    installerRaw,
+    /GRAFANA_GPG_FINGERPRINT=.*B53AE77BADB630A683046005963FA27710458545/,
+    'Installer must pin official Grafana APT GPG fingerprint',
+  );
+  assert.match(
+    installerRaw,
+    /gpg --show-keys --with-colons/,
+    'Installer must verify GPG fingerprint via gpg --show-keys --with-colons',
+  );
   assert.match(installerRaw, /chmod 0600 "\$ENV_FILE"/, 'Installer must enforce 0600 permissions on alloy.env');
   assert.doesNotMatch(installerRaw, /\bufw\s+allow\b/, 'Installer must never run ufw allow');
   assert.doesNotMatch(
@@ -315,23 +611,43 @@ function assertCommonAlloyHardening(relPath, raw) {
   );
 }
 
-// 7. Validate .env.example & run.sh observability additions
+// 7. Validate .env.example (SEC-33-02) & run.sh observability additions
 {
   const envRaw = readText('.env.example');
   assertNoHardcodedSecrets('.env.example', envRaw);
-  for (const key of [
-    'CKA_TOKEN_ENCRYPTION_KEY=',
-    'CKA_ALLOWED_ORIGINS=',
-    'GRAFANA_LOKI_URL=',
-    'GRAFANA_LOKI_USER=',
-    'GRAFANA_PROMETHEUS_URL=',
-    'GRAFANA_PROMETHEUS_USER=',
-    'GRAFANA_API_KEY=',
-    'CKA_METRICS_ENABLED=true',
-    'CKA_METRICS_BEARER_TOKEN=',
-    'CKA_PREVIEW_METRICS_BEARER_TOKEN=',
+  assert.match(envRaw, /^CKA_TOKEN_ENCRYPTION_KEY=/m, '.env.example must keep CKA_TOKEN_ENCRYPTION_KEY=');
+  assert.match(envRaw, /^CKA_ALLOWED_ORIGINS=/m, '.env.example must keep CKA_ALLOWED_ORIGINS=');
+  assert.match(envRaw, /^CKA_METRICS_ENABLED=true$/m, '.env.example must set CKA_METRICS_ENABLED=true');
+
+  // SEC-33-02: Optional bearer token / API key placeholders must NOT be uncommented empty exports.
+  assert.doesNotMatch(
+    envRaw,
+    /^CKA_METRICS_BEARER_TOKEN=\s*$/m,
+    '.env.example must not export empty CKA_METRICS_BEARER_TOKEN= (breaks strict startup validation)',
+  );
+  assert.doesNotMatch(
+    envRaw,
+    /^CKA_PREVIEW_METRICS_BEARER_TOKEN=\s*$/m,
+    '.env.example must not export empty CKA_PREVIEW_METRICS_BEARER_TOKEN=',
+  );
+  assert.doesNotMatch(
+    envRaw,
+    /^GRAFANA_API_KEY=\s*$/m,
+    '.env.example must not export empty GRAFANA_API_KEY=',
+  );
+
+  for (const commentedKey of [
+    '# GRAFANA_LOKI_URL=',
+    '# GRAFANA_LOKI_USER=',
+    '# GRAFANA_PROMETHEUS_URL=',
+    '# GRAFANA_PROMETHEUS_USER=',
+    '# GRAFANA_API_KEY=',
+    '# GRAFANA_PROMETHEUS_QUERY_URL=',
+    '# GRAFANA_LOKI_QUERY_URL=',
+    '# CKA_METRICS_BEARER_TOKEN=',
+    '# CKA_PREVIEW_METRICS_BEARER_TOKEN=',
   ]) {
-    assert.ok(envRaw.includes(key), `.env.example missing expected key: ${key}`);
+    assert.ok(envRaw.includes(commentedKey), `.env.example missing documented placeholder: ${commentedKey}`);
   }
 
   const runRaw = readText('run.sh');
@@ -341,4 +657,6 @@ function assertCommonAlloyHardening(relPath, raw) {
   assert.ok(runRaw.includes('web.log'), 'run.sh must tee web logs');
 }
 
-console.log('All Grafana Cloud observability configs, dashboard, alerts, and EC2 Alloy hardening checks passed.');
+console.log(
+  'All Grafana Cloud observability configs, redaction tests, dashboard, alerts, and EC2 Alloy hardening checks passed.',
+);

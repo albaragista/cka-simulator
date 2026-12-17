@@ -88,34 +88,67 @@ loki.process "sanitize_and_drop_stale" {
 		drop_counter_reason = "too_old_for_loki_retention"
 	}
 
-	// Redact Authorization: Bearer tokens before leaving host.
+	// Redact PostgreSQL / Neon DSNs (including commas/semicolons in passwords through @host).
 	stage.replace {
-		expression = `(?i)Authorization:\s*Bearer\s+([^\s"']+)`
-		replace    = "[REDACTED]"
-	}
-
-	// Redact CKA session and lockscreen cookies.
-	stage.replace {
-		expression = `(?:cka_session|cka_lockscreen|cka_unlock|__Host-cka_[A-Za-z0-9_-]+)=([^;\s"']+)`
-		replace    = "[REDACTED]"
-	}
-
-	// Redact PostgreSQL / Neon connection strings.
-	stage.replace {
-		expression = `(postgres(?:ql)?://[^\s"']+)`
+		expression = `(postgres(?:ql)?://(?:[^\s"'<>/@]*@)?[^\s"',;<>}\]]+)`
 		replace    = "postgresql://[REDACTED]"
 	}
 
-	// Redact JSON secret / credential fields.
+	// Redact scrypt lockscreen passphrase hashes.
 	stage.replace {
-		expression = `"?(?:passphrase|password|token|secret|apiKey|api_key)"?\s*:\s*"([^"]+)"`
+		expression = `(scrypt\$[^\s"',;<>}\]]+)`
+		replace    = "scrypt$[REDACTED]"
+	}
+
+	// Redact standalone Bearer and Basic credentials (headers and JSON values).
+	stage.replace {
+		expression = `(?i)\bBearer\s+([^\s"',;}\]]+)`
 		replace    = "[REDACTED]"
 	}
 
-	// Redact Grafana Cloud API keys (glc_*).
 	stage.replace {
-		expression = `(glc_[A-Za-z0-9+/=_-]+)`
-		replace    = "glc_[REDACTED]"
+		expression = `(?i)\bBasic\s+([^\s"',;}\]]+)`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact CKA session/lockscreen cookies and full Cookie / Set-Cookie header values.
+	stage.replace {
+		expression = `(?:cka_unlock|cka_session|cka_lockscreen|__Host-cka_[^=\s;]+)=([^;\s"',;}\]]+)`
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = `(?i)(?:Set-)?Cookie:\s*([^\r\n"']+)`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact OAuth callback & URL query string secrets.
+	stage.replace {
+		expression = `(?i)[?&](?:code|access_token|refresh_token|id_token|token|passphrase|client_secret)=([^&\s"',;}\]]+)`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact case-insensitive camelCase & snake_case JSON secret fields (handling escaped quotes).
+	stage.replace {
+		expression = `(?i)"?(?:accessToken|access_token|refreshToken|refresh_token|idToken|id_token|sessionToken|session_token|bearerToken|bearer_token|unlockToken|unlock_token|csrfToken|csrf_token|upstashToken|upstash_token|terminalTicket|terminal_ticket|ticket|code_verifier|codeVerifier|code|signingSecret|signing_secret|clientSecret|client_secret|passphraseHash|passphrase_hash|passwordHash|password_hash|encryptionKey|encryption_key|privateKey|private_key|authorization|set-cookie|cookie|databaseUrl|database_url|neonDatabaseUrl[A-Za-z0-9_]*|neon_database_url[A-Za-z0-9_]*|dsn|connectionString|connection_string|passphrase|password|token|secret|apiKey|api_key)"?\s*:\s*"((?:\\.|[^"\\])+)"`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact Grafana Cloud (glc_*, glsa_*) and Google OAuth (GOCSPX-*) tokens.
+	stage.replace {
+		expression = `((?:glc|glsa)_[A-Za-z0-9+/=_-]+)`
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = `(GOCSPX-[A-Za-z0-9_-]+)`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact explicit ENV_KEY=value secret dumps.
+	stage.replace {
+		expression = `\b(?:GRAFANA_API_KEY|CKA_[A-Z0-9_]*(?:SECRET|TOKEN|KEY|HASH)|NEON_DATABASE_URL[A-Z0-9_]*|UPSTASH_REDIS_REST_TOKEN[A-Z0-9_]*|GOOGLE_CLIENT_SECRET|LOCAL_PREVIEW_HOOK_TOKEN[A-Z0-9_]*)=([^\s"',;}\]]+)`
+		replace    = "[REDACTED]"
 	}
 
 	forward_to = [loki.write.grafana_cloud.receiver]
@@ -152,7 +185,7 @@ prometheus.scrape "cka_local_backend" {
 	scrape_interval = "30s"
 	scrape_timeout  = "10s"
 	bearer_token    = sys.env("CKA_METRICS_BEARER_TOKEN")
-	forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+	forward_to      = [prometheus.relabel.drop_exported_environment.receiver]
 }
 
 prometheus.scrape "cka_preview_vercel" {
@@ -169,7 +202,17 @@ prometheus.scrape "cka_preview_vercel" {
 	scrape_interval = "300s"
 	scrape_timeout  = "15s"
 	bearer_token    = coalesce(sys.env("CKA_PREVIEW_METRICS_BEARER_TOKEN"), sys.env("CKA_METRICS_BEARER_TOKEN"))
-	forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+	forward_to      = [prometheus.relabel.drop_exported_environment.receiver]
+}
+
+// Drop duplicate exported_environment so Alloy's target-bound environment label stays authoritative.
+prometheus.relabel "drop_exported_environment" {
+	rule {
+		action = "labeldrop"
+		regex  = "^exported_environment$"
+	}
+
+	forward_to = [prometheus.remote_write.grafana_cloud.receiver]
 }
 
 prometheus.remote_write "grafana_cloud" {

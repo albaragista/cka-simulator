@@ -8,6 +8,8 @@ Wants=network-online.target
 Type=simple
 User=alloy
 Group=alloy
+# SupplementaryGroups grants non-root alloy read access to systemd journal and
+# Ubuntu /var/log/nginx/*.log (0640 www-data:adm).
 SupplementaryGroups=systemd-journal adm
 EnvironmentFile=/etc/cka-alloy/alloy.env
 ExecStart=/usr/bin/alloy run --server.http.listen-addr=127.0.0.1:12345 --storage.path=/var/lib/cka-alloy /etc/cka-alloy/alloy-production.alloy
@@ -32,7 +34,9 @@ RestrictNamespaces=true
 LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 ReadWritePaths=/var/lib/cka-alloy
-ReadOnlyPaths=/etc/cka-alloy /var/log/journal /run/log/journal
+# Prefix optional log directories with '-' so systemd never aborts with 226/NAMESPACE
+# when /run/log/journal, /var/log/journal, or /var/log/nginx is absent on disk.
+ReadOnlyPaths=/etc/cka-alloy -/var/log/journal -/run/log/journal -/var/log/nginx
 
 [Install]
 WantedBy=multi-user.target

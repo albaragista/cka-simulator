@@ -65,21 +65,21 @@ groups:
           service: cka-backend
         annotations:
           summary: "CKA Simulator HTTP 5xx error ratio exceeds 5%"
-          description: "More than 5% of HTTP requests returned 5xx status codes over the last 5 minutes."
+          description: "More than 5% of HTTP requests returned 5xx status codes over the last 15 minutes (widened to support 300s Preview scrapes)."
           runbook: "Inspect Loki stream {service_name=\"cka-backend\", environment=~\"production|preview\"} |= \"5xx\" and check Neon / storage error counters (cka_storage_errors_total)."
         data:
           - refId: A
             relativeTimeRange:
-              from: 600
+              from: 900
               to: 0
             datasourceUid: "${DS_PROMETHEUS}"
             model:
-              expr: 'sum by (environment) (rate(cka_http_requests_total{status_class="5xx", environment=~"production|preview"}[5m])) / clamp_min(sum by (environment) (rate(cka_http_requests_total{environment=~"production|preview"}[5m])), 1e-9)'
+              expr: 'sum by (environment) (rate(cka_http_requests_total{status_class="5xx", environment=~"production|preview"}[15m])) / clamp_min(sum by (environment) (rate(cka_http_requests_total{environment=~"production|preview"}[15m])), 1e-9)'
               instant: true
               refId: A
           - refId: B
             relativeTimeRange:
-              from: 600
+              from: 900
               to: 0
             datasourceUid: "__expr__"
             model:
@@ -89,7 +89,7 @@ groups:
               refId: B
           - refId: C
             relativeTimeRange:
-              from: 600
+              from: 900
               to: 0
             datasourceUid: "__expr__"
             model:
@@ -160,22 +160,22 @@ groups:
           service: cka-backend
           category: security
         annotations:
-          summary: "Lock Screen HTTP 429 rate-limit spike detected (>10 in 5m)"
-          description: "Admin Passphrase Lock Screen returned more than 10 rate_limited_429 responses in a 5-minute window."
+          summary: "Lock Screen HTTP 429 rate-limit spike detected (>10 in 15m)"
+          description: "Admin Passphrase Lock Screen returned more than 10 rate_limited_429 responses in a 15-minute window (widened to support 300s Preview scrapes)."
           runbook: "Inspect redacted Loki lockscreen audit logs for source patterns and verify whether brute-force attempts or a misconfigured client triggered rate limiting."
         data:
           - refId: A
             relativeTimeRange:
-              from: 600
+              from: 900
               to: 0
             datasourceUid: "${DS_PROMETHEUS}"
             model:
-              expr: 'sum by (environment) (increase(cka_lockscreen_unlock_total{result="rate_limited_429"}[5m]))'
+              expr: 'sum by (environment) (increase(cka_lockscreen_unlock_total{result="rate_limited_429"}[15m]))'
               instant: true
               refId: A
           - refId: B
             relativeTimeRange:
-              from: 600
+              from: 900
               to: 0
             datasourceUid: "__expr__"
             model:
@@ -185,7 +185,7 @@ groups:
               refId: B
           - refId: C
             relativeTimeRange:
-              from: 600
+              from: 900
               to: 0
             datasourceUid: "__expr__"
             model:
@@ -209,21 +209,21 @@ groups:
           category: labs
         annotations:
           summary: "kind cluster / lab session provisioning failures detected"
-          description: "One or more lab/kind cluster provisioning attempts failed over the last 5 minutes."
+          description: "One or more lab/kind cluster provisioning attempts failed over the last 15 minutes (widened to support 300s Preview scrapes)."
           runbook: "Check EC2 host RAM/disk pressure, Docker daemon health, and kind container logs via AWS SSM; review redacted backend logs for runner error details."
         data:
           - refId: A
             relativeTimeRange:
-              from: 600
+              from: 900
               to: 0
             datasourceUid: "${DS_PROMETHEUS}"
             model:
-              expr: 'sum by (environment) (increase(cka_lab_provision_total{result="error"}[5m]))'
+              expr: 'sum by (environment) (increase(cka_lab_provision_total{result="error"}[15m]))'
               instant: true
               refId: A
           - refId: B
             relativeTimeRange:
-              from: 600
+              from: 900
               to: 0
             datasourceUid: "__expr__"
             model:
@@ -233,7 +233,7 @@ groups:
               refId: B
           - refId: C
             relativeTimeRange:
-              from: 600
+              from: 900
               to: 0
             datasourceUid: "__expr__"
             model:
@@ -257,7 +257,7 @@ groups:
           category: cost-guard
         annotations:
           summary: "Neon PostgreSQL pool remained initialized with zero user API traffic"
-          description: "cka_neon_pool_initialized stayed at 1 for 10 minutes despite zero non-health/non-metrics user API requests, risking Neon Free Tier 100 CU-hours/month exhaustion."
+          description: "cka_neon_pool_initialized stayed at 1 for 10 minutes despite zero non-health/non-metrics user API requests over 15 minutes, risking Neon Free Tier 100 CU-hours/month exhaustion."
           runbook: "Audit recent changes to /api/health, /api/ready, /api/metrics, and middleware to confirm zero DB queries or background timers wake the Neon compute."
         data:
           - refId: A
@@ -266,7 +266,7 @@ groups:
               to: 0
             datasourceUid: "${DS_PROMETHEUS}"
             model:
-              expr: '(max by (environment) (cka_neon_pool_initialized{environment=~"preview|production"}) == 1) and ((sum by (environment) (increase(cka_http_requests_total{route_group!~"health|metrics|static_spa", environment=~"preview|production"}[10m])) == 0) or absent(cka_http_requests_total{route_group!~"health|metrics|static_spa", environment=~"preview|production"}))'
+              expr: '(max by (environment) (cka_neon_pool_initialized{environment=~"preview|production"}) == 1) unless (sum by (environment) (increase(cka_http_requests_total{route_group!~"health|metrics|static_spa", environment=~"preview|production"}[15m])) > 0)'
               instant: true
               refId: A
           - refId: B

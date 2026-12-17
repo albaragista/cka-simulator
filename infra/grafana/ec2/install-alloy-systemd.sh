@@ -8,6 +8,9 @@ ALLOY_PINNED_VERSION="${ALLOY_PINNED_VERSION:-1.11.2-1}"
 GRAFANA_GPG_URL="https://apt.grafana.com/gpg.key"
 GRAFANA_KEYRING="/usr/share/keyrings/grafana-archive-keyring.gpg"
 GRAFANA_APT_LIST="/etc/apt/sources.list.d/grafana.list"
+# Official Grafana Labs APT signing key fingerprint (verified from apt.grafana.com/gpg.key).
+# Override GRAFANA_GPG_FINGERPRINT or set GRAFANA_GPG_SHA256 if Grafana rotates the signing key.
+GRAFANA_GPG_FINGERPRINT="${GRAFANA_GPG_FINGERPRINT:-B53AE77BADB630A683046005963FA27710458545}"
 GRAFANA_GPG_SHA256="${GRAFANA_GPG_SHA256:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -58,11 +61,17 @@ curl -fsSL --proto '=https' --tlsv1.2 "$GRAFANA_GPG_URL" -o "$tmp_key"
 
 if [[ -n "$GRAFANA_GPG_SHA256" ]]; then
   echo "${GRAFANA_GPG_SHA256}  ${tmp_key}" | sha256sum -c -
+else
+  expected_fpr="$(printf '%s' "$GRAFANA_GPG_FINGERPRINT" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+  actual_fprs="$(gpg --show-keys --with-colons "$tmp_key" | awk -F: '/^fpr:/ {print toupper($10)}')"
+  if [[ -z "$expected_fpr" ]] || ! printf '%s\n' "$actual_fprs" | grep -Fxq "$expected_fpr"; then
+    echo "Refusing to trust Grafana APT GPG key: expected fingerprint ${expected_fpr} not found." >&2
+    exit 1
+  fi
 fi
 
 gpg --batch --yes --dearmor -o "$GRAFANA_KEYRING" "$tmp_key"
 chmod 0644 "$GRAFANA_KEYRING"
-gpg --show-keys --with-fingerprint "$GRAFANA_KEYRING" >/dev/null
 
 cat >"$GRAFANA_APT_LIST" <<EOF
 deb [signed-by=${GRAFANA_KEYRING}] https://apt.grafana.com stable main
@@ -77,6 +86,7 @@ apt-mark hold alloy >/dev/null
 if ! id -u alloy >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin alloy
 fi
+# Grant read-only access to systemd journal (systemd-journal) and Ubuntu Nginx logs (adm: 0640 www-data:adm).
 usermod -aG systemd-journal,adm alloy
 
 echo "Provisioning hardened Alloy configuration and state directories..."

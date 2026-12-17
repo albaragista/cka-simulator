@@ -1,8 +1,8 @@
 // Grafana Alloy configuration for AWS EC2 Production (t3.small, Ubuntu 24.04).
-// Tails cka-simulator.service from systemd journal and scrapes loopback
-// http://127.0.0.1:5174/api/metrics with zero new EC2 Security Group ports opened.
-// Memory is strictly bounded (systemd MemoryHigh=96M, MemoryMax=128M) to protect
-// kind + kube-apiserver RAM headroom.
+// Tails cka-simulator.service from systemd journal, tails redacted Nginx access/error
+// logs, and scrapes loopback http://127.0.0.1:5174/api/metrics with zero new EC2
+// Security Group ports opened. Memory is strictly bounded (systemd MemoryHigh=96M,
+// MemoryMax=128M) to protect kind + kube-apiserver RAM headroom.
 
 // ---------------------------------------------------------------------------
 // 1. Systemd journal tailing for cka-simulator.service
@@ -35,7 +35,59 @@ loki.source.journal "cka_simulator" {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Log sanitization & stale timestamp drop pipeline (pre-egress)
+// 2. Nginx access/error log tailing with pre-egress client-IP anonymization
+// ---------------------------------------------------------------------------
+
+local.file_match "cka_nginx_logs" {
+	path_targets = [
+		{
+			__path__     = "/var/log/nginx/access.log",
+			service_name = "cka-nginx",
+			environment  = "production",
+			source       = "nginx_file",
+			stream       = "access",
+		},
+		{
+			__path__     = "/var/log/nginx/error.log",
+			service_name = "cka-nginx",
+			environment  = "production",
+			source       = "nginx_file",
+			stream       = "error",
+		},
+	]
+	sync_period = "10s"
+}
+
+loki.source.file "cka_nginx_logs" {
+	targets       = local.file_match.cka_nginx_logs.targets
+	forward_to    = [loki.process.anonymize_nginx_ip.receiver]
+	tail_from_end = true
+}
+
+loki.process "anonymize_nginx_ip" {
+	// Anonymize leading client IPv4 address in Nginx access logs.
+	stage.replace {
+		expression = `^((?:\d{1,3}\.){3}\d{1,3})\b`
+		replace    = "[REDACTED_IP]"
+	}
+
+	// Anonymize leading client IPv6 address in Nginx access logs.
+	stage.replace {
+		expression = `^([0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:]+)\s`
+		replace    = "[REDACTED_IP]"
+	}
+
+	// Anonymize client: <ip> fields in Nginx error logs.
+	stage.replace {
+		expression = `\bclient:\s*((?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:]+)`
+		replace    = "[REDACTED_IP]"
+	}
+
+	forward_to = [loki.process.sanitize_and_drop_stale.receiver]
+}
+
+// ---------------------------------------------------------------------------
+// 3. Log sanitization & stale timestamp drop pipeline (pre-egress)
 // ---------------------------------------------------------------------------
 
 loki.process "sanitize_and_drop_stale" {
@@ -45,41 +97,74 @@ loki.process "sanitize_and_drop_stale" {
 		drop_counter_reason = "too_old_for_loki_retention"
 	}
 
-	// Redact Authorization: Bearer tokens before leaving host.
+	// Redact PostgreSQL / Neon DSNs (including commas/semicolons in passwords through @host).
 	stage.replace {
-		expression = `(?i)Authorization:\s*Bearer\s+([^\s"']+)`
-		replace    = "[REDACTED]"
-	}
-
-	// Redact CKA session and lockscreen cookies.
-	stage.replace {
-		expression = `(?:cka_session|cka_lockscreen|cka_unlock|__Host-cka_[A-Za-z0-9_-]+)=([^;\s"']+)`
-		replace    = "[REDACTED]"
-	}
-
-	// Redact PostgreSQL / Neon connection strings.
-	stage.replace {
-		expression = `(postgres(?:ql)?://[^\s"']+)`
+		expression = `(postgres(?:ql)?://(?:[^\s"'<>/@]*@)?[^\s"',;<>}\]]+)`
 		replace    = "postgresql://[REDACTED]"
 	}
 
-	// Redact JSON secret / credential fields.
+	// Redact scrypt lockscreen passphrase hashes.
 	stage.replace {
-		expression = `"?(?:passphrase|password|token|secret|apiKey|api_key)"?\s*:\s*"([^"]+)"`
+		expression = `(scrypt\$[^\s"',;<>}\]]+)`
+		replace    = "scrypt$[REDACTED]"
+	}
+
+	// Redact standalone Bearer and Basic credentials (headers and JSON values).
+	stage.replace {
+		expression = `(?i)\bBearer\s+([^\s"',;}\]]+)`
 		replace    = "[REDACTED]"
 	}
 
-	// Redact Grafana Cloud API keys (glc_*).
 	stage.replace {
-		expression = `(glc_[A-Za-z0-9+/=_-]+)`
-		replace    = "glc_[REDACTED]"
+		expression = `(?i)\bBasic\s+([^\s"',;}\]]+)`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact CKA session/lockscreen cookies and full Cookie / Set-Cookie header values.
+	stage.replace {
+		expression = `(?:cka_unlock|cka_session|cka_lockscreen|__Host-cka_[^=\s;]+)=([^;\s"',;}\]]+)`
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = `(?i)(?:Set-)?Cookie:\s*([^\r\n"']+)`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact OAuth callback & URL query string secrets.
+	stage.replace {
+		expression = `(?i)[?&](?:code|access_token|refresh_token|id_token|token|passphrase|client_secret)=([^&\s"',;}\]]+)`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact case-insensitive camelCase & snake_case JSON secret fields (handling escaped quotes).
+	stage.replace {
+		expression = `(?i)"?(?:accessToken|access_token|refreshToken|refresh_token|idToken|id_token|sessionToken|session_token|bearerToken|bearer_token|unlockToken|unlock_token|csrfToken|csrf_token|upstashToken|upstash_token|terminalTicket|terminal_ticket|ticket|code_verifier|codeVerifier|code|signingSecret|signing_secret|clientSecret|client_secret|passphraseHash|passphrase_hash|passwordHash|password_hash|encryptionKey|encryption_key|privateKey|private_key|authorization|set-cookie|cookie|databaseUrl|database_url|neonDatabaseUrl[A-Za-z0-9_]*|neon_database_url[A-Za-z0-9_]*|dsn|connectionString|connection_string|passphrase|password|token|secret|apiKey|api_key)"?\s*:\s*"((?:\\.|[^"\\])+)"`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact Grafana Cloud (glc_*, glsa_*) and Google OAuth (GOCSPX-*) tokens.
+	stage.replace {
+		expression = `((?:glc|glsa)_[A-Za-z0-9+/=_-]+)`
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = `(GOCSPX-[A-Za-z0-9_-]+)`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact explicit ENV_KEY=value secret dumps.
+	stage.replace {
+		expression = `\b(?:GRAFANA_API_KEY|CKA_[A-Z0-9_]*(?:SECRET|TOKEN|KEY|HASH)|NEON_DATABASE_URL[A-Z0-9_]*|UPSTASH_REDIS_REST_TOKEN[A-Z0-9_]*|GOOGLE_CLIENT_SECRET|LOCAL_PREVIEW_HOOK_TOKEN[A-Z0-9_]*)=([^\s"',;}\]]+)`
+		replace    = "[REDACTED]"
 	}
 
 	forward_to = [loki.write.grafana_cloud.receiver]
 }
 
 // ---------------------------------------------------------------------------
-// 3. Grafana Cloud Loki writer
+// 4. Grafana Cloud Loki writer
 // ---------------------------------------------------------------------------
 
 loki.write "grafana_cloud" {
@@ -94,7 +179,7 @@ loki.write "grafana_cloud" {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Loopback-only Zero-DB Prometheus metrics scraping (0 new SG ports)
+// 5. Loopback-only Zero-DB Prometheus metrics scraping (0 new SG ports)
 // ---------------------------------------------------------------------------
 
 prometheus.scrape "cka_production_backend" {
@@ -110,7 +195,17 @@ prometheus.scrape "cka_production_backend" {
 	scrape_interval = "60s"
 	scrape_timeout  = "10s"
 	bearer_token    = sys.env("CKA_METRICS_BEARER_TOKEN")
-	forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+	forward_to      = [prometheus.relabel.drop_exported_environment.receiver]
+}
+
+// Drop duplicate exported_environment so Alloy's target-bound environment label stays authoritative.
+prometheus.relabel "drop_exported_environment" {
+	rule {
+		action = "labeldrop"
+		regex  = "^exported_environment$"
+	}
+
+	forward_to = [prometheus.remote_write.grafana_cloud.receiver]
 }
 
 prometheus.remote_write "grafana_cloud" {
