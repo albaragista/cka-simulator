@@ -1,0 +1,1573 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import {
+  DEFAULT_JENKINS_REQUEST_TIMEOUT_MS,
+  DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS,
+  createTelegramJenkinsBridge,
+  escapeTelegramHtml,
+  escapeTelegramHtmlBounded,
+  formatApprovalCardMessage,
+  formatBuildStartedMessage,
+  formatBuildVerdictMessage,
+  isPublicHttpsButtonUrl,
+  loadBridgeConfigFromEnv,
+  redactBridgeSecrets,
+  sanitizeCancelReason,
+  signCallbackData,
+  validateBridgeSecrets,
+  validateListenHost,
+  validatePrivateDmIds,
+} from './telegram-jenkins-bridge.mjs';
+
+const SHA_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const SHA_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const OWNER_ID = '987654321';
+
+// Constructed dynamically so secret scanners do not false-positive on test fixtures.
+function makeTestBotToken(id = '123456789', suffix = 'testTokenValue123456789012345678') {
+  return `${id}:${['AAH', '_', suffix].join('')}`;
+}
+
+function makeValidSecrets() {
+  return {
+    botToken: makeTestBotToken(),
+    callbackSigningSecret: ['cb', 'sign', 'secret', '0'.repeat(28)].join('-'),
+    hookToken: ['hook', 'bearer', 'token', '1'.repeat(28)].join('-'),
+    jenkinsApiToken: ['jenkins', 'api', 'token', '2'.repeat(16)].join('-'),
+  };
+}
+
+function makeTempDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'cka-tg-bridge-test-'));
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  for await (const chunk of req) {
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8');
+  return raw ? JSON.parse(raw) : {};
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
+  res.writeHead(statusCode, { 'Content-Type': 'application/json', ...extraHeaders });
+  res.end(JSON.stringify(payload));
+}
+
+async function startMockTelegramServer() {
+  const calls = [];
+  const queuedUpdates = [];
+  const pollResponses = [];
+  let messageSeq = 100;
+
+  const server = http.createServer(async (req, res) => {
+    const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const methodMatch = /^\/bot[^/]+\/([A-Za-z0-9_]+)$/.exec(parsedUrl.pathname);
+    const method = methodMatch ? methodMatch[1] : parsedUrl.pathname;
+    const body = await readJsonBody(req);
+    calls.push({ method, body, pathname: parsedUrl.pathname });
+
+    if (method === 'getUpdates') {
+      if (pollResponses.length > 0) {
+        const next = pollResponses.shift();
+        sendJson(res, next.status, next.body);
+        return;
+      }
+      const batch = queuedUpdates.splice(0, queuedUpdates.length);
+      sendJson(res, 200, { ok: true, result: batch });
+      return;
+    }
+
+    if (method === 'sendMessage') {
+      messageSeq += 1;
+      sendJson(res, 200, { ok: true, result: { message_id: messageSeq, chat: { id: Number(body.chat_id), type: 'private' }, text: body.text } });
+      return;
+    }
+
+    if (method === 'editMessageText') {
+      sendJson(res, 200, { ok: true, result: { message_id: body.message_id, text: body.text } });
+      return;
+    }
+
+    if (method === 'answerCallbackQuery') {
+      sendJson(res, 200, { ok: true, result: true });
+      return;
+    }
+
+    sendJson(res, 404, { ok: false, description: `Unknown Telegram method ${method}` });
+  });
+
+  const address = await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(server.address()));
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    calls,
+    pushUpdate: (u) => queuedUpdates.push(u),
+    pushPollResponse: (status, body) => pollResponses.push({ status, body }),
+    close: () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+async function startMockJenkinsServer() {
+  const calls = [];
+  let healthStatus = 200;
+  let crumbEnabled = true;
+  let answerConflict = false;
+  let answerOverrideStatus = null;
+  const questions = new Map();
+  let questionsListSequence = null;
+
+  const server = http.createServer(async (req, res) => {
+    const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const body = req.method === 'POST' ? await readJsonBody(req) : null;
+    calls.push({
+      method: req.method,
+      pathname: parsedUrl.pathname,
+      headers: req.headers,
+      body,
+    });
+
+    if (req.method === 'GET' && parsedUrl.pathname === '/interactive-input/api/v1/health') {
+      sendJson(res, healthStatus, healthStatus === 200 ? { status: 'UP' } : { status: 'DOWN' });
+      return;
+    }
+
+    if (req.method === 'GET' && parsedUrl.pathname === '/crumbIssuer/api/json') {
+      if (!crumbEnabled) {
+        sendJson(res, 404, { error: 'disabled' });
+        return;
+      }
+      sendJson(
+        res,
+        200,
+        { crumbRequestField: 'Jenkins-Crumb', crumb: 'mock-crumb-value' },
+        { 'Set-Cookie': 'JSESSIONID.mock=session123; Path=/; HttpOnly' }
+      );
+      return;
+    }
+
+    if (req.method === 'GET' && parsedUrl.pathname === '/interactive-input/api/v1/questions') {
+      if (Array.isArray(questionsListSequence) && questionsListSequence.length > 0) {
+        const nextList = questionsListSequence.shift();
+        sendJson(res, 200, { questions: nextList });
+        return;
+      }
+      sendJson(res, 200, { questions: [...questions.values()] });
+      return;
+    }
+
+    const getQ = /^\/interactive-input\/api\/v1\/questions\/([^/]+)$/.exec(parsedUrl.pathname);
+    if (req.method === 'GET' && getQ) {
+      const id = decodeURIComponent(getQ[1]);
+      const q = questions.get(id);
+      if (!q) {
+        sendJson(res, 404, { error: 'not found' });
+        return;
+      }
+      sendJson(res, 200, q);
+      return;
+    }
+
+    const answerQ = /^\/interactive-input\/api\/v1\/questions\/([^/]+)\/answer$/.exec(parsedUrl.pathname);
+    if (req.method === 'POST' && answerQ) {
+      const id = decodeURIComponent(answerQ[1]);
+      if (answerOverrideStatus !== null) {
+        sendJson(res, answerOverrideStatus, { error: `Simulated HTTP ${answerOverrideStatus}` });
+        return;
+      }
+      const q = questions.get(id);
+      if (!q) {
+        sendJson(res, 404, { error: 'not found' });
+        return;
+      }
+      if (answerConflict || q.status !== 'PENDING') {
+        sendJson(res, 409, { error: 'Already answered' });
+        return;
+      }
+      q.status = 'ANSWERED';
+      q.answer = body;
+      sendJson(res, 200, { ok: true, id, status: 'ANSWERED' });
+      return;
+    }
+
+    sendJson(res, 404, { error: `Unknown Jenkins route ${req.method} ${parsedUrl.pathname}` });
+  });
+
+  const address = await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(server.address()));
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    calls,
+    setHealthStatus: (s) => { healthStatus = s; },
+    setCrumbEnabled: (v) => { crumbEnabled = v; },
+    setAnswerConflict: (v) => { answerConflict = v; },
+    setAnswerOverrideStatus: (s) => { answerOverrideStatus = s; },
+    setQuestion: (q) => questions.set(q.id, q),
+    setQuestionsListSequence: (seq) => { questionsListSequence = [...seq]; },
+    close: () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+async function postEvent(port, hookToken, payload, { contentType = 'application/json', rawBody } = {}) {
+  const headers = {};
+  if (hookToken !== null) headers.Authorization = `Bearer ${hookToken}`;
+  if (contentType !== null) headers['Content-Type'] = contentType;
+  const res = await fetch(`http://127.0.0.1:${port}/v1/telegram-event`, {
+    method: 'POST',
+    headers,
+    body: rawBody !== undefined ? rawBody : JSON.stringify(payload),
+  });
+  const json = await res.json().catch(() => null);
+  return { status: res.status, json };
+}
+
+test('1. Startup fail-closed validation (loopback host, 1:1 DM lock, secrets, non-sample job, HTTP guardrails)', async () => {
+  const secrets = makeValidSecrets();
+
+  // Non-loopback bind hosts must fail closed
+  for (const badHost of ['0.0.0.0', '::', '192.168.1.10', 'example.com']) {
+    assert.throws(() => validateListenHost(badHost), /Refusing to bind non-loopback host/);
+  }
+  assert.equal(validateListenHost('127.0.0.1'), '127.0.0.1');
+
+  // Negative group/channel IDs, 0, handles, and mismatched IDs must fail closed
+  for (const badId of ['-100123456789', '-42', '0', '@mychannel', '123 abc', '']) {
+    assert.throws(() => validatePrivateDmIds(badId, OWNER_ID), /Invalid TELEGRAM_CHAT_ID/);
+  }
+  assert.throws(() => validatePrivateDmIds(OWNER_ID, '111222333'), /Private 1:1 DM invariant violated/);
+  assert.deepEqual(validatePrivateDmIds(OWNER_ID, OWNER_ID), {
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+  });
+
+  // Weak or duplicate secrets must fail closed
+  assert.throws(() => validateBridgeSecrets({ ...secrets, botToken: 'bad-token' }), /Invalid TELEGRAM_BOT_TOKEN/);
+  assert.throws(() => validateBridgeSecrets({ ...secrets, callbackSigningSecret: 'short' }), /Invalid TELEGRAM_CALLBACK_SIGNING_SECRET/);
+  assert.throws(() => validateBridgeSecrets({ ...secrets, hookToken: 'short' }), /Invalid TELEGRAM_BRIDGE_HOOK_TOKEN/);
+  assert.throws(() => validateBridgeSecrets({ ...secrets, jenkinsApiToken: 'short' }), /Invalid JENKINS_APPROVAL_API_TOKEN/);
+  assert.throws(
+    () => validateBridgeSecrets({ ...secrets, hookToken: secrets.callbackSigningSecret }),
+    /pairwise distinct/
+  );
+
+  // Startup via createTelegramJenkinsBridge rejects 0.0.0.0 and non-sample jobs
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  let bridge;
+  try {
+    assert.throws(
+      () => createTelegramJenkinsBridge({
+        host: '0.0.0.0',
+        port: 0,
+        allowZeroPort: true,
+        stateDir,
+        telegramChatId: OWNER_ID,
+        telegramAllowedUserId: OWNER_ID,
+        ...secrets,
+        jenkinsBaseUrl: jk.baseUrl,
+        telegramApiBase: tg.baseUrl,
+        pollEnabled: false,
+      }),
+      /non-loopback/
+    );
+
+    bridge = createTelegramJenkinsBridge({
+      host: '127.0.0.1',
+      port: 0,
+      allowZeroPort: true,
+      stateDir,
+      telegramChatId: OWNER_ID,
+      telegramAllowedUserId: OWNER_ID,
+      ...secrets,
+      jenkinsBaseUrl: jk.baseUrl,
+      telegramApiBase: tg.baseUrl,
+      pollEnabled: false,
+    });
+    const addr = await bridge.start();
+
+    // Non-sample job rejected with 403 and zero Telegram calls
+    const badJobRes = await postEvent(addr.port, secrets.hookToken, {
+      event: 'build_started',
+      job: 'other-job',
+      buildNumber: 1,
+      headSha: SHA_A,
+    });
+    assert.equal(badJobRes.status, 403);
+    assert.equal(badJobRes.json.error, 'FORBIDDEN_JOB');
+    assert.equal(tg.calls.length, 0);
+
+    // 401 unauthorized, 405 method not allowed, 415 wrong content type, 413 payload > 32 KiB
+    const unauth = await postEvent(addr.port, 'wrong-token-' + 'x'.repeat(32), { event: 'build_started', job: 'sample', buildNumber: 1 });
+    assert.equal(unauth.status, 401);
+
+    const wrongMethod = await fetch(`http://127.0.0.1:${addr.port}/v1/telegram-event`, { method: 'GET' });
+    assert.equal(wrongMethod.status, 405);
+
+    const wrongCt = await postEvent(addr.port, secrets.hookToken, { event: 'build_started', job: 'sample', buildNumber: 1 }, { contentType: 'text/plain' });
+    assert.equal(wrongCt.status, 415);
+
+    const tooLarge = await postEvent(addr.port, secrets.hookToken, null, { rawBody: JSON.stringify({ pad: 'x'.repeat(34_000) }) });
+    assert.equal(tooLarge.status, 413);
+  } finally {
+    if (bridge) await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('2. Unauthorized Telegram user / non-private chat rejected with zero Jenkins REST calls', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  jk.setQuestion({ id: 'q-10', jobFullName: 'sample', runNumber: 10, status: 'PENDING' });
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    pollEnabled: false,
+  });
+
+  try {
+    const addr = await bridge.start();
+    const ev = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 10,
+      prNumber: 40,
+      headBranch: 'feat/test',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(ev.status, 200);
+    const sendCall = tg.calls.find((c) => c.method === 'sendMessage');
+    const approveCb = sendCall.body.reply_markup.inline_keyboard[0][0].callback_data;
+
+    // Foreign user ID in private chat
+    await bridge.processUpdate({
+      update_id: 1,
+      callback_query: {
+        id: 'cb-foreign',
+        from: { id: 555555, is_bot: false },
+        message: { message_id: sendCall.body.message_id || 101, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approveCb,
+      },
+    });
+
+    // Owner ID in a group chat (non-private)
+    await bridge.processUpdate({
+      update_id: 2,
+      callback_query: {
+        id: 'cb-group',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: 101, chat: { id: -100999999, type: 'supergroup' } },
+        data: approveCb,
+      },
+    });
+
+    const answers = tg.calls.filter((c) => c.method === 'answerCallbackQuery');
+    assert.equal(answers.length, 2);
+    assert.equal(answers[0].body.text, 'Unauthorized');
+    assert.equal(answers[1].body.text, 'Unauthorized');
+    assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
+    assert.equal(bridge.getState().gates['10'].consumed, false);
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('3. callback_data <= 64 bytes, valid HMAC approval, tampered/expired/replay rejection, and HTTP 409 dual-UI race', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  let fakeNow = 1_700_000_000_000;
+
+  jk.setQuestion({ id: 'q-11', jobFullName: 'sample', runNumber: 11, status: 'PENDING' });
+  jk.setQuestion({ id: 'q-12', jobFullName: 'sample', runNumber: 12, status: 'PENDING' });
+  jk.setQuestion({ id: 'q-13', jobFullName: 'sample', runNumber: 13, status: 'PENDING' });
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    pollEnabled: false,
+    now: () => fakeNow,
+  });
+
+  try {
+    const addr = await bridge.start();
+    const ev = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 11,
+      prNumber: 41,
+      headBranch: 'feat/approve',
+      baseBranch: 'development',
+      headSha: SHA_A,
+      localPreviewUrl: 'http://localhost:5173',
+      githubPrUrl: 'https://github.com/albaragista/cka-simulator/pull/41',
+      vercelPreviewUrl: 'https://cka-pr41.vercel.app',
+    });
+    assert.equal(ev.status, 200);
+    assert.equal(ev.json.queued, false);
+    assert.equal(ev.json.questionId, 'q-11');
+
+    const cardMsg = tg.calls.find((c) => c.method === 'sendMessage');
+    const allButtons = cardMsg.body.reply_markup.inline_keyboard.flat();
+    for (const btn of allButtons) {
+      if (btn.callback_data) {
+        assert.ok(Buffer.byteLength(btn.callback_data, 'utf8') <= 64, `callback_data too long: ${btn.callback_data}`);
+      }
+      if (btn.url) {
+        assert.ok(btn.url.startsWith('https://'), `button URL must be public https: ${btn.url}`);
+        assert.equal(btn.url.includes('localhost'), false);
+      }
+    }
+    const approveCb = cardMsg.body.reply_markup.inline_keyboard[0][0].callback_data;
+
+    // 3a. Tampered MAC rejected with 0 Jenkins /answer calls
+    const tamperedCb = approveCb.slice(0, -1) + (approveCb.endsWith('0') ? '1' : '0');
+    await bridge.processUpdate({
+      update_id: 10,
+      callback_query: {
+        id: 'cb-tampered',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: tamperedCb,
+      },
+    });
+    assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
+
+    // 3b. Callback signed against wrong SHA rejected
+    const gate11 = bridge.getState().gates['11'];
+    const wrongShaCb = signCallbackData({
+      secret: secrets.callbackSigningSecret,
+      job: 'sample',
+      buildNumber: 11,
+      actionCode: 'a',
+      headSha: SHA_B,
+      baseBranch: 'development',
+      expiresAtMs: gate11.expiresAtMs,
+      nonce: gate11.nonce,
+    });
+    await bridge.processUpdate({
+      update_id: 11,
+      callback_query: {
+        id: 'cb-wrong-sha',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: wrongShaCb,
+      },
+    });
+    assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
+
+    // 3b-ii (SEC-34-03a). Valid HMAC callback submitted from a mismatched message_id is rejected
+    await bridge.processUpdate({
+      update_id: 110,
+      callback_query: {
+        id: 'cb-stale-msg',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId + 999, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approveCb,
+      },
+    });
+    const staleAnswer = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-stale-msg');
+    assert.ok(staleAnswer);
+    assert.equal(staleAnswer.body.text, 'Invalid or stale approval card');
+    assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
+    assert.equal(bridge.getState().gates['11'].consumed, false);
+    assert.equal(bridge.getState().gates['11'].mainConfirmArmed, false);
+
+    // 3c. Valid approval submits to Jenkins /answer + CSRF crumb + locks Telegram card + records latency
+    await bridge.processUpdate({
+      update_id: 12,
+      callback_query: {
+        id: 'cb-approve-ok',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approveCb,
+      },
+    });
+    const answerCalls = jk.calls.filter((c) => c.pathname === '/interactive-input/api/v1/questions/q-11/answer');
+    assert.equal(answerCalls.length, 1);
+    assert.deepEqual(answerCalls[0].body, {
+      parameters: { DECISION: 'Approve & Merge', CANCEL_REASON: '' },
+    });
+    assert.equal(answerCalls[0].headers['jenkins-crumb'], 'mock-crumb-value');
+    assert.match(String(answerCalls[0].headers.cookie || ''), /JSESSIONID\.mock=session123/);
+
+    const editCalls = tg.calls.filter((c) => c.method === 'editMessageText' && c.body.message_id === ev.json.messageId);
+    assert.equal(editCalls.length, 1);
+    assert.deepEqual(editCalls[0].body.reply_markup, { inline_keyboard: [] });
+
+    const health = await bridge.getHealthSnapshot();
+    assert.equal(typeof health.body.dispatchLatencyMs.last, 'number');
+    assert.equal(typeof health.body.dispatchLatencyMs.p95, 'number');
+
+    // 3d. Single-use nonce replay rejected with 0 additional Jenkins calls
+    await bridge.processUpdate({
+      update_id: 13,
+      callback_query: {
+        id: 'cb-replay',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approveCb,
+      },
+    });
+    assert.equal(jk.calls.filter((c) => c.pathname === '/interactive-input/api/v1/questions/q-11/answer').length, 1);
+
+    // 3e. Expired TTL rejected with 0 Jenkins calls
+    const ev12 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 12,
+      prNumber: 42,
+      headBranch: 'feat/expire',
+      baseBranch: 'development',
+      headSha: SHA_A,
+      slaMinutes: 10,
+    });
+    const send12 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const approve12Cb = send12.body.reply_markup.inline_keyboard[0][0].callback_data;
+    fakeNow += 11 * 60_000;
+    await bridge.processUpdate({
+      update_id: 14,
+      callback_query: {
+        id: 'cb-expired',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev12.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approve12Cb,
+      },
+    });
+    assert.equal(jk.calls.filter((c) => c.pathname === '/interactive-input/api/v1/questions/q-12/answer').length, 0);
+
+    // 3f. Jenkins HTTP 409 Conflict (already answered in Jenkins Web UI) locks Telegram buttons cleanly
+    const ev13 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 13,
+      prNumber: 43,
+      headBranch: 'feat/race',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    const send13 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const approve13Cb = send13.body.reply_markup.inline_keyboard[0][0].callback_data;
+    jk.setAnswerConflict(true);
+    await bridge.processUpdate({
+      update_id: 15,
+      callback_query: {
+        id: 'cb-409',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev13.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approve13Cb,
+      },
+    });
+    const cb409Answer = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-409');
+    assert.equal(cb409Answer.body.text, 'Already resolved in Jenkins Web UI');
+    const edit13 = tg.calls.find((c) => c.method === 'editMessageText' && c.body.message_id === ev13.json.messageId);
+    assert.deepEqual(edit13.body.reply_markup, { inline_keyboard: [] });
+    assert.equal(bridge.getState().gates['13'].consumed, true);
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('4. 2-tap confirmation guard on main and ENABLE_SSM_DEPLOY=true (p before m fails closed)', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  jk.setCrumbEnabled(false); // Also verifies 404 crumbIssuer graceful fallback
+  jk.setQuestion({ id: 'q-20', jobFullName: 'sample', runNumber: 20, status: 'PENDING' });
+  jk.setQuestion({ id: 'q-21', jobFullName: 'sample', runNumber: 21, status: 'PENDING' });
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    pollEnabled: false,
+  });
+
+  try {
+    const addr = await bridge.start();
+    const ev = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 20,
+      prNumber: 50,
+      headBranch: 'development',
+      baseBranch: 'main',
+      headSha: SHA_A,
+    });
+    assert.equal(ev.status, 200);
+
+    const cardMsg = tg.calls.find((c) => c.method === 'sendMessage');
+    const step1Cb = cardMsg.body.reply_markup.inline_keyboard[0][0].callback_data;
+    assert.ok(step1Cb.startsWith('cka:m:20:'));
+
+    // Forged/premature 'p' BEFORE tapping 'm' must fail closed!
+    const gate20 = bridge.getState().gates['20'];
+    const directPCb = signCallbackData({
+      secret: secrets.callbackSigningSecret,
+      job: 'sample',
+      buildNumber: 20,
+      actionCode: 'p',
+      headSha: SHA_A,
+      baseBranch: 'main',
+      expiresAtMs: gate20.expiresAtMs,
+      nonce: gate20.nonce,
+    });
+    const directACb = signCallbackData({
+      secret: secrets.callbackSigningSecret,
+      job: 'sample',
+      buildNumber: 20,
+      actionCode: 'a',
+      headSha: SHA_A,
+      baseBranch: 'main',
+      expiresAtMs: gate20.expiresAtMs,
+      nonce: gate20.nonce,
+    });
+
+    await bridge.processUpdate({
+      update_id: 20,
+      callback_query: {
+        id: 'cb-premature-p',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: directPCb,
+      },
+    });
+    await bridge.processUpdate({
+      update_id: 21,
+      callback_query: {
+        id: 'cb-forged-a',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: directACb,
+      },
+    });
+    assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
+
+    // Step 1: tap 'm' -> arms step 2, edits keyboard to 'p' + 'b', 0 Jenkins calls
+    await bridge.processUpdate({
+      update_id: 22,
+      callback_query: {
+        id: 'cb-step1',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: step1Cb,
+      },
+    });
+    assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
+    assert.equal(bridge.getState().gates['20'].mainConfirmArmed, true);
+    const armedEdit = tg.calls.filter((c) => c.method === 'editMessageText').at(-1);
+    const confirmBtn = armedEdit.body.reply_markup.inline_keyboard[0][0];
+    const confirmCb = confirmBtn.callback_data;
+    const backCb = armedEdit.body.reply_markup.inline_keyboard[0][1].callback_data;
+    assert.equal(confirmBtn.text, `✅ Confirm main @ ${SHA_A.slice(0, 8)}`);
+    assert.ok(confirmCb.startsWith('cka:p:20:'));
+    assert.ok(backCb.startsWith('cka:b:20:'));
+
+    // Tap 'b' -> disarms
+    await bridge.processUpdate({
+      update_id: 23,
+      callback_query: {
+        id: 'cb-back',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: backCb,
+      },
+    });
+    assert.equal(bridge.getState().gates['20'].mainConfirmArmed, false);
+
+    // Re-arm 'm' then confirm 'p' -> submits Approve & Merge to Jenkins!
+    await bridge.processUpdate({
+      update_id: 24,
+      callback_query: {
+        id: 'cb-step1-again',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: step1Cb,
+      },
+    });
+    await bridge.processUpdate({
+      update_id: 25,
+      callback_query: {
+        id: 'cb-step2-confirm',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: confirmCb,
+      },
+    });
+    const prodAnswers = jk.calls.filter((c) => c.pathname === '/interactive-input/api/v1/questions/q-20/answer');
+    assert.equal(prodAnswers.length, 1);
+    assert.deepEqual(prodAnswers[0].body, {
+      parameters: { DECISION: 'Approve & Merge', CANCEL_REASON: '' },
+    });
+
+    // Also verify enableSsmDeploy=true on development enforces 2-tap guard
+    const ev21 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 21,
+      prNumber: 51,
+      headBranch: 'feat/ssm-flag',
+      baseBranch: 'development',
+      headSha: SHA_A,
+      enableSsmDeploy: true,
+    });
+    assert.equal(ev21.status, 200);
+    const card21 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    assert.ok(card21.body.reply_markup.inline_keyboard[0][0].callback_data.startsWith('cka:m:21:'));
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('5. ForceReply cancel reason sanitization (<=500 chars, HTML escaping, control-char strip) & immediate cancel (x)', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  jk.setQuestion({ id: 'q-30', jobFullName: 'sample', runNumber: 30, status: 'PENDING' });
+  jk.setQuestion({ id: 'q-31', jobFullName: 'sample', runNumber: 31, status: 'PENDING' });
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    pollEnabled: false,
+  });
+
+  try {
+    const addr = await bridge.start();
+    const ev30 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 30,
+      prNumber: 60,
+      headBranch: 'feat/cancel-reason',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    const send30 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const reasonCb = send30.body.reply_markup.inline_keyboard[1][0].callback_data;
+    assert.ok(reasonCb.startsWith('cka:r:30:'));
+
+    // Tap 'r' -> ForceReply prompt sent
+    await bridge.processUpdate({
+      update_id: 30,
+      callback_query: {
+        id: 'cb-reason',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev30.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: reasonCb,
+      },
+    });
+    const forceReplyMsg = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    assert.equal(forceReplyMsg.body.reply_markup.force_reply, true);
+    assert.equal(forceReplyMsg.body.reply_markup.selective, true);
+    const forceReplyMsgId = bridge.getState().gates['30'].pendingForceReplyMessageId;
+    assert.ok(Number.isInteger(forceReplyMsgId));
+
+    // Foreign reply to ForceReply must be ignored
+    await bridge.processUpdate({
+      update_id: 31,
+      message: {
+        message_id: 500,
+        from: { id: 11111, is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        reply_to_message: { message_id: forceReplyMsgId },
+        text: 'Unauthorized cancel attempt',
+      },
+    });
+    assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
+
+    // Owner replies with > 500 chars + HTML special chars + control chars
+    const rawReason = `Broken <script> & "quote" > tag\u0000\u0007\nline2 ` + 'z'.repeat(600);
+    await bridge.processUpdate({
+      update_id: 32,
+      message: {
+        message_id: 501,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        reply_to_message: { message_id: forceReplyMsgId },
+        text: rawReason,
+      },
+    });
+
+    const cancelAnswer = jk.calls.find((c) => c.pathname === '/interactive-input/api/v1/questions/q-30/answer');
+    assert.ok(cancelAnswer);
+    assert.equal(cancelAnswer.body.parameters.DECISION, 'Cancel Merge');
+    const submittedReason = cancelAnswer.body.parameters.CANCEL_REASON;
+    assert.ok(submittedReason.length <= 500);
+    assert.equal(/[\u0000-\u001f\u007f]/.test(submittedReason), false);
+    assert.ok(submittedReason.startsWith('Broken <script> & "quote" > tag line2 '));
+
+    // Telegram card edit must HTML-escape & < > "
+    const editedCard = tg.calls.filter((c) => c.method === 'editMessageText' && c.body.message_id === ev30.json.messageId).at(-1);
+    assert.ok(editedCard.body.text.includes('Broken &lt;script&gt; &amp; &quot;quote&quot; &gt; tag line2'));
+    assert.deepEqual(editedCard.body.reply_markup, { inline_keyboard: [] });
+
+    // Immediate cancel 'x' on build 31
+    const ev31 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 31,
+      prNumber: 61,
+      headBranch: 'feat/cancel-now',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    const send31 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const immediateCancelCb = send31.body.reply_markup.inline_keyboard[1][1].callback_data;
+    assert.ok(immediateCancelCb.startsWith('cka:x:31:'));
+    await bridge.processUpdate({
+      update_id: 33,
+      callback_query: {
+        id: 'cb-x',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev31.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: immediateCancelCb,
+      },
+    });
+    const immediateAnswer = jk.calls.find((c) => c.pathname === '/interactive-input/api/v1/questions/q-31/answer');
+    assert.deepEqual(immediateAnswer.body, {
+      parameters: {
+        DECISION: 'Cancel Merge',
+        CANCEL_REASON: 'Cancelled via Telegram inline button',
+      },
+    });
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('6. HTML cards (build_started, queued approval_requested, build_verdict), localhost URL safety & Telegram token redaction', async () => {
+  // Pre-egress Telegram token redaction regex verification (dynamic token construction)
+  const testToken = makeTestBotToken('123456789', 'testTokenValue123456789012345678');
+  const leakUrl = `https://api.telegram.org/bot${testToken}/getUpdates`;
+  const redactedUrl = redactBridgeSecrets(leakUrl);
+  assert.equal(redactedUrl.includes(testToken), false);
+  assert.equal(redactedUrl.includes('123456789'), false);
+  assert.equal(redactedUrl, 'https://api.telegram.org/[REDACTED_TELEGRAM_TOKEN]/getUpdates');
+
+  // SRE P1-2: Trailing-hyphen Telegram tokens in URL paths and standalone strings must also be scrubbed
+  const hyphenToken = makeTestBotToken('123456789', 'testSecretTokenValue_0123456789abcde-');
+  const redactedHyphenUrl = redactBridgeSecrets(`https://api.telegram.org/bot${hyphenToken}/sendMessage`);
+  assert.equal(redactedHyphenUrl.includes(hyphenToken), false);
+  assert.equal(redactedHyphenUrl, 'https://api.telegram.org/[REDACTED_TELEGRAM_TOKEN]/sendMessage');
+  const redactedHyphenStandalone = redactBridgeSecrets(`failed token=${hyphenToken} end`);
+  assert.equal(redactedHyphenStandalone.includes(hyphenToken), false);
+  assert.equal(redactedHyphenStandalone, 'failed token=[REDACTED_TELEGRAM_TOKEN] end');
+
+  assert.equal(escapeTelegramHtml('<a & "b">'), '&lt;a &amp; &quot;b&quot;&gt;');
+  assert.equal(sanitizeCancelReason(' a\x00\nb '), 'a b');
+  assert.equal(isPublicHttpsButtonUrl('http://localhost:5173'), null);
+  assert.equal(isPublicHttpsButtonUrl('http://127.0.0.1:8080/job/sample/1/'), null);
+  assert.equal(isPublicHttpsButtonUrl('http://host.docker.internal:15176'), null);
+  assert.equal(isPublicHttpsButtonUrl('https://github.com/albaragista/cka-simulator/pull/1'), 'https://github.com/albaragista/cka-simulator/pull/1');
+
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  // First list returns empty (before askInteractive registers), second returns PENDING question
+  jk.setQuestionsListSequence([
+    [],
+    [{ id: 'q-42', jobFullName: 'sample', runNumber: 42, status: 'PENDING' }],
+  ]);
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    pollEnabled: false,
+    questionPollIntervalsMs: [15, 15],
+    questionPollTimeoutMs: 2000,
+  });
+
+  try {
+    const addr = await bridge.start();
+
+    // 6a. build_started with localhost buildUrl and HTML-sensitive title
+    const started = await postEvent(addr.port, secrets.hookToken, {
+      event: 'build_started',
+      job: 'sample',
+      buildNumber: 42,
+      prNumber: 70,
+      prTitle: 'Fix <Modal> & "Header"',
+      headBranch: 'feat/ui',
+      baseBranch: 'development',
+      headSha: SHA_A,
+      buildUrl: 'http://localhost:8080/job/sample/42/',
+      githubPrUrl: 'https://github.com/albaragista/cka-simulator/pull/70',
+    });
+    assert.equal(started.status, 200);
+
+    // 6b. approval_requested queued -> background watcher polls and delivers card
+    const queuedRes = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 42,
+      prNumber: 70,
+      headBranch: 'feat/ui',
+      baseBranch: 'development',
+      headSha: SHA_A,
+      localPreviewUrl: 'http://localhost:5173',
+      buildUrl: 'http://localhost:8080/job/sample/42/',
+      vercelPreviewUrl: 'http://127.0.0.1:3000/bad-local-url',
+      githubPrUrl: 'https://github.com/albaragista/cka-simulator/pull/70',
+    });
+    assert.equal(queuedRes.status, 200);
+    assert.equal(queuedRes.json.queued, true);
+
+    // Wait briefly for background question watcher to bind q-42 and send the card
+    for (let i = 0; i < 40; i += 1) {
+      if (bridge.getState().gates['42']?.messageId) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const gate42 = bridge.getState().gates['42'];
+    assert.equal(gate42.questionId, 'q-42');
+    assert.ok(Number.isInteger(gate42.messageId));
+
+    // 6c. build_verdict (SUCCESS + merged) locks the open approval card AND sends final verdict
+    const verdictOk = await postEvent(addr.port, secrets.hookToken, {
+      event: 'build_verdict',
+      job: 'sample',
+      buildNumber: 42,
+      prNumber: 70,
+      headBranch: 'feat/ui',
+      baseBranch: 'development',
+      headSha: SHA_A,
+      result: 'SUCCESS',
+      flowMode: 'pr',
+      merged: true,
+      mergeCommitSha: SHA_B,
+      decidedBy: 'admin',
+      localPreviewStatus: 'synced_post_merge',
+      githubPrUrl: 'https://github.com/albaragista/cka-simulator/pull/70',
+      vercelPreviewUrl: 'https://cka-pr70.vercel.app',
+    });
+    assert.equal(verdictOk.status, 200);
+    assert.equal(verdictOk.json.lockedApprovalMessageId, gate42.messageId);
+
+    // 6d. build_verdict for FAILURE and ABORTED
+    const verdictFail = await postEvent(addr.port, secrets.hookToken, {
+      event: 'build_verdict',
+      job: 'sample',
+      buildNumber: 43,
+      result: 'FAILURE',
+      failedStage: 'Verify GitHub CI & Vercel Preview Checks',
+    });
+    assert.equal(verdictFail.status, 200);
+
+    const verdictAbort = await postEvent(addr.port, secrets.hookToken, {
+      event: 'build_verdict',
+      job: 'sample',
+      buildNumber: 44,
+      result: 'ABORTED',
+      cancelReason: 'Needs <CSS> tweak',
+    });
+    assert.equal(verdictAbort.status, 200);
+
+    // Assert invariants across ALL sendMessage & editMessageText calls
+    const renderCalls = tg.calls.filter((c) => c.method === 'sendMessage' || c.method === 'editMessageText');
+    assert.ok(renderCalls.length >= 6);
+    for (const c of renderCalls) {
+      assert.equal(c.body.parse_mode, 'HTML');
+      assert.deepEqual(c.body.link_preview_options, { is_disabled: true });
+      const buttons = (c.body.reply_markup?.inline_keyboard || []).flat();
+      for (const btn of buttons) {
+        if (btn.url) {
+          assert.equal(btn.url.includes('localhost'), false, `localhost URL forbidden in button: ${btn.url}`);
+          assert.equal(btn.url.includes('127.0.0.1'), false, `127.0.0.1 URL forbidden in button: ${btn.url}`);
+          assert.ok(btn.url.startsWith('https://'));
+        }
+      }
+    }
+
+    const sendTexts = tg.calls.filter((c) => c.method === 'sendMessage').map((c) => c.body.text);
+    assert.ok(sendTexts[0].includes('Fix &lt;Modal&gt; &amp; &quot;Header&quot;'));
+    assert.ok(sendTexts[0].includes('<code>http://localhost:8080/job/sample/42/</code>'));
+    assert.ok(sendTexts[1].includes('<code>http://localhost:5173</code>'));
+    assert.ok(sendTexts[2].includes('BUILD SUCCESS &amp; MERGED'));
+    assert.ok(sendTexts[3].includes('BUILD FAILED'));
+    assert.ok(sendTexts[4].includes('MERGE CANCELLED (ABORTED)'));
+    assert.ok(sendTexts[4].includes('Needs &lt;CSS&gt; tweak'));
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('7. Atomic 0600 update_id + 1 persistence across restart, /healthz nominal vs 503 degraded, and 429 retry_after backoff', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+
+  // Push update_id 777 so first bridge persists offset 778
+  tg.pushUpdate({
+    update_id: 777,
+    message: {
+      message_id: 1,
+      from: { id: Number(OWNER_ID), is_bot: false },
+      chat: { id: Number(OWNER_ID), type: 'private' },
+      text: 'hello',
+    },
+  });
+
+  const bridge1 = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    pollEnabled: true,
+    pollTimeoutSeconds: 1,
+    pollHttpTimeoutMs: 5000,
+    jenkinsHealthCacheMs: 0,
+  });
+
+  try {
+    const addr1 = await bridge1.start();
+    for (let i = 0; i < 40; i += 1) {
+      if (bridge1.getState().lastUpdateOffset === 778) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(bridge1.getState().lastUpdateOffset, 778);
+
+    // Verify state.json mode 0600 on POSIX
+    const stat = fs.statSync(bridge1.stateFilePath);
+    assert.equal(stat.mode & 0o777, 0o600);
+
+    // /healthz returns 200 nominal
+    const h1 = await fetch(`http://127.0.0.1:${addr1.port}/healthz`);
+    assert.equal(h1.status, 200);
+    const h1Json = await h1.json();
+    assert.equal(h1Json.ok, true);
+    assert.equal(h1Json.status, 'nominal');
+    assert.equal(h1Json.pollLiveness.lastUpdateOffset, 778);
+    assert.equal(h1Json.jenkinsReachable, true);
+  } finally {
+    await bridge1.stop();
+    await tg.close();
+  }
+
+  // Restart bridge2 from same stateDir against a fresh mock Telegram server so no
+  // aborted in-flight socket from bridge1 can consume bridge2's queued poll responses.
+  const tg2 = await startMockTelegramServer();
+  const recordedSleeps = [];
+  let reached4thFailure;
+  const waitFor4thFailure = new Promise((r) => { reached4thFailure = r; });
+  let release4thFailure;
+  const holdAt4thFailure = new Promise((r) => { release4thFailure = r; });
+
+  tg2.pushPollResponse(500, { ok: false, description: 'Internal error 1' });
+  tg2.pushPollResponse(502, { ok: false, description: 'Bad gateway 2' });
+  tg2.pushPollResponse(503, { ok: false, description: 'Unavailable 3' });
+  tg2.pushPollResponse(429, { ok: false, description: 'Too Many Requests', parameters: { retry_after: 2 } });
+
+  const bridge2 = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg2.baseUrl,
+    pollEnabled: true,
+    pollTimeoutSeconds: 1,
+    pollHttpTimeoutMs: 5000,
+    pollBaseBackoffMs: 10,
+    pollMaxBackoffMs: 100,
+    pollJitterMaxMs: 0,
+    jenkinsHealthCacheMs: 0,
+    random: () => 0,
+    sleep: async (ms, signal) => {
+      recordedSleeps.push(ms);
+      if (recordedSleeps.length === 4) {
+        reached4thFailure();
+        await Promise.race([
+          holdAt4thFailure,
+          new Promise((r) => signal?.addEventListener('abort', r, { once: true })),
+        ]);
+      }
+    },
+  });
+
+  try {
+    const addr2 = await bridge2.start();
+
+    // Wait deterministically until 4th failure (429 with retry_after: 2) is reached
+    await waitFor4thFailure;
+    assert.equal(recordedSleeps.length, 4);
+    // 4th failure was HTTP 429 with retry_after: 2 -> waitMs must be >= 2000ms
+    assert.ok(recordedSleeps[3] >= 2000, `Expected 429 retry_after >= 2000ms, got ${recordedSleeps[3]}`);
+
+    // First getUpdates after restart must have sent persisted offset 778!
+    const firstPollAfterRestart = tg2.calls.find((c) => c.method === 'getUpdates');
+    assert.equal(firstPollAfterRestart.body.offset, 778);
+
+    // /healthz must return 503 degraded while consecutiveFailures > 3
+    const degradedRes = await fetch(`http://127.0.0.1:${addr2.port}/healthz`);
+    assert.equal(degradedRes.status, 503);
+    const degradedJson = await degradedRes.json();
+    assert.equal(degradedJson.ok, false);
+    assert.equal(degradedJson.status, 'degraded');
+    assert.equal(degradedJson.pollLiveness.consecutiveFailures, 4);
+
+    // Release 429 backoff -> next 200 OK resets consecutiveFailures to 0 -> 200 nominal!
+    release4thFailure();
+    for (let i = 0; i < 60; i += 1) {
+      const snap = await bridge2.getHealthSnapshot();
+      if (snap.statusCode === 200) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const recoveredRes = await fetch(`http://127.0.0.1:${addr2.port}/healthz`);
+    assert.equal(recoveredRes.status, 200);
+    const recoveredJson = await recoveredRes.json();
+    assert.equal(recoveredJson.pollLiveness.consecutiveFailures, 0);
+
+    // Jenkins unreachable -> /healthz returns 503 degraded
+    jk.setHealthStatus(500);
+    const jkDownRes = await fetch(`http://127.0.0.1:${addr2.port}/healthz`);
+    assert.equal(jkDownRes.status, 503);
+    const jkDownJson = await jkDownRes.json();
+    assert.equal(jkDownJson.jenkinsReachable, false);
+  } finally {
+    release4thFailure();
+    await bridge2.stop();
+    await tg2.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('8. SEC-34-02(a): All outbound Telegram and Jenkins fetch calls enforce redirect: error', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  jk.setQuestion({ id: 'q-88', jobFullName: 'sample', runNumber: 88, status: 'PENDING' });
+
+  const observedFetches = [];
+  const spyFetch = async (url, init = {}) => {
+    observedFetches.push({ url: String(url), redirect: init.redirect });
+    return fetch(url, init);
+  };
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    pollEnabled: false,
+    jenkinsHealthCacheMs: 0,
+    fetchImpl: spyFetch,
+  });
+
+  try {
+    const addr = await bridge.start();
+    const health = await bridge.getHealthSnapshot();
+    assert.equal(health.statusCode, 200);
+
+    const ev = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 88,
+      prNumber: 88,
+      headBranch: 'feat/redirect-guard',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(ev.status, 200);
+
+    const cardMsg = tg.calls.find((c) => c.method === 'sendMessage');
+    const approveCb = cardMsg.body.reply_markup.inline_keyboard[0][0].callback_data;
+    await bridge.processUpdate({
+      update_id: 880,
+      callback_query: {
+        id: 'cb-88',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approveCb,
+      },
+    });
+
+    assert.ok(observedFetches.length >= 6, `Expected >= 6 outbound fetches, got ${observedFetches.length}`);
+    assert.ok(observedFetches.some((f) => f.url.startsWith(tg.baseUrl)), 'Expected outbound Telegram fetches');
+    assert.ok(observedFetches.some((f) => f.url.startsWith(jk.baseUrl)), 'Expected outbound Jenkins fetches');
+    for (const call of observedFetches) {
+      assert.equal(call.redirect, 'error', `Expected redirect: 'error' on outbound fetch to ${call.url}`);
+    }
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('9. SRE P1-1, P2-1, P2-3, P3-1: clean-env setup URL check, <=5s timeouts, transient Jenkins 503 retry, and 0600 secret mode enforcement', async () => {
+  // SRE P2-1: Dispatch timeout budgets strictly <= 5000ms
+  assert.ok(DEFAULT_JENKINS_REQUEST_TIMEOUT_MS <= 5000, `Expected Jenkins timeout <= 5000ms, got ${DEFAULT_JENKINS_REQUEST_TIMEOUT_MS}`);
+  assert.ok(DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS <= 5000, `Expected Telegram timeout <= 5000ms, got ${DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS}`);
+
+  // SRE P1-1: setup-telegram-jenkins.sh URL validation succeeds in clean `env -i` shell
+  const setupScriptPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), 'setup-telegram-jenkins.sh');
+  const setupSrc = fs.readFileSync(setupScriptPath, 'utf8');
+  assert.ok(setupSrc.includes('export JENKINS_BASE_URL'), 'setup-telegram-jenkins.sh must export JENKINS_BASE_URL');
+  assert.doesNotMatch(setupSrc, /'\s+JENKINS_BASE_URL=/, 'JENKINS_BASE_URL must be set before node -e, never as trailing argv');
+  const urlCheckMatch = setupSrc.match(
+    /(# Validate JENKINS_BASE_URL is strictly loopback\.[\s\S]*?process\.exit\(1\);\s*\}\s*')/
+  );
+  assert.ok(urlCheckMatch, 'Could not locate JENKINS_BASE_URL validation block in setup-telegram-jenkins.sh');
+  const cleanSnippet = [
+    'set -euo pipefail',
+    `NODE_BIN="${process.execPath}"`,
+    'JENKINS_BASE_URL="${JENKINS_BASE_URL:-http://127.0.0.1:8080}"',
+    'JENKINS_BASE_URL="${JENKINS_BASE_URL%/}"',
+    urlCheckMatch[1],
+  ].join('\n');
+  execFileSync('env', ['-i', `PATH=${process.env.PATH || '/usr/bin:/bin'}`, `HOME=${os.homedir()}`, 'bash', '-c', cleanSnippet], {
+    stdio: 'pipe',
+  });
+  assert.throws(() => {
+    execFileSync(
+      'env',
+      ['-i', `PATH=${process.env.PATH || '/usr/bin:/bin'}`, `HOME=${os.homedir()}`, 'JENKINS_BASE_URL=https://evil.example.com', 'bash', '-c', cleanSnippet],
+      { stdio: 'pipe' }
+    );
+  }, 'Non-loopback JENKINS_BASE_URL must fail closed in setup-telegram-jenkins.sh');
+
+  // SRE P3-1: Secret files with group/world permissions (0644/0640) fail closed; 0600 succeeds
+  const secrets = makeValidSecrets();
+  const permDir = makeTempDir();
+  try {
+    fs.writeFileSync(path.join(permDir, 'config.env'), `TELEGRAM_CHAT_ID=${OWNER_ID}\nTELEGRAM_ALLOWED_USER_ID=${OWNER_ID}\n`, { mode: 0o600 });
+    fs.writeFileSync(path.join(permDir, 'bot.token'), `${secrets.botToken}\n`, { mode: 0o600 });
+    fs.writeFileSync(path.join(permDir, 'callback.secret'), `${secrets.callbackSigningSecret}\n`, { mode: 0o600 });
+    fs.writeFileSync(path.join(permDir, 'jenkins.token'), `${secrets.jenkinsApiToken}\n`, { mode: 0o600 });
+    const hookFile = path.join(permDir, 'hook.token');
+    fs.writeFileSync(hookFile, `${secrets.hookToken}\n`, { mode: 0o600 });
+
+    if (process.platform !== 'win32') {
+      fs.chmodSync(hookFile, 0o644);
+      assert.throws(
+        () => loadBridgeConfigFromEnv({ TELEGRAM_BRIDGE_HOME: permDir }),
+        /insecure permissions 0644/i
+      );
+      fs.chmodSync(hookFile, 0o640);
+      assert.throws(
+        () => loadBridgeConfigFromEnv({ TELEGRAM_BRIDGE_HOME: permDir }),
+        /insecure permissions 0640/i
+      );
+      fs.chmodSync(hookFile, 0o600);
+    }
+    const loaded = loadBridgeConfigFromEnv({ TELEGRAM_BRIDGE_HOME: permDir });
+    assert.equal(loaded.hookToken, secrets.hookToken);
+    assert.equal(loaded.botToken, secrets.botToken);
+  } finally {
+    fs.rmSync(permDir, { recursive: true, force: true });
+  }
+
+  // SRE P2-3: Transient Jenkins 503 answers callback query (no spinner hang), preserves gate, and allows retry
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  jk.setQuestion({ id: 'q-99', jobFullName: 'sample', runNumber: 99, status: 'PENDING' });
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    pollEnabled: false,
+  });
+
+  try {
+    const addr = await bridge.start();
+    const ev = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 99,
+      prNumber: 99,
+      headBranch: 'feat/retry-503',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(ev.status, 200);
+    const cardMsg = tg.calls.find((c) => c.method === 'sendMessage');
+    const approveCb = cardMsg.body.reply_markup.inline_keyboard[0][0].callback_data;
+
+    // 1st tap: Jenkins returns 503 -> callback answered with retry hint, gate remains unconsumed & unlocked
+    jk.setAnswerOverrideStatus(503);
+    await bridge.processUpdate({
+      update_id: 990,
+      callback_query: {
+        id: 'cb-503-first',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approveCb,
+      },
+    });
+    const retryToast = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-503-first');
+    assert.ok(retryToast, 'Expected answerCallbackQuery on transient Jenkins 503 so Telegram spinner does not hang');
+    assert.match(retryToast.body.text, /temporarily unreachable.*retry/i);
+    assert.equal(bridge.getState().gates['99'].consumed, false);
+    assert.equal(bridge.getState().gates['99'].buttonsLocked, false);
+
+    // 2nd tap after Jenkins recovers -> succeeds, consumes gate, locks buttons
+    jk.setAnswerOverrideStatus(null);
+    await bridge.processUpdate({
+      update_id: 991,
+      callback_query: {
+        id: 'cb-503-retry-ok',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approveCb,
+      },
+    });
+    const okToast = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-503-retry-ok');
+    assert.ok(okToast);
+    assert.match(okToast.body.text, /Approved/i);
+    assert.equal(bridge.getState().gates['99'].consumed, true);
+    assert.equal(bridge.getState().gates['99'].buttonsLocked, true);
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('10. QA P2-2 & QA P3: Pre-escape HTML truncation (balanced tags, zero broken entities) and distinct 5m ForceReply timeout vs 60m gate', async () => {
+  // QA P2-2: > 4500-char inputs packed with ", <, >, & across all 3 card formatters
+  const secrets = makeValidSecrets();
+  const hostileChunk = '"<>&"'.repeat(1000); // 5000 chars of HTML-expanding characters
+  assert.ok(hostileChunk.length > 4500);
+
+  const startedCard = formatBuildStartedMessage({
+    job: 'sample',
+    buildNumber: 501,
+    prNumber: 77,
+    prTitle: hostileChunk,
+    headBranch: `feat/${hostileChunk}`,
+    baseBranch: 'development',
+    headSha: SHA_A,
+    buildUrl: `http://localhost:8080/job/sample/501/?q=${hostileChunk}`,
+  });
+
+  const approvalCard = formatApprovalCardMessage(
+    {
+      job: 'sample',
+      buildNumber: 502,
+      prNumber: 78,
+      prTitle: hostileChunk,
+      headBranch: `feat/${hostileChunk}`,
+      baseBranch: 'development',
+      headSha: SHA_A,
+      localPreviewUrl: `http://localhost:5173/${hostileChunk}`,
+      buildUrl: `http://localhost:8080/job/sample/502/`,
+      checksSummary: hostileChunk,
+      enableSsmDeploy: false,
+      nonce: '0123456789abcdef',
+      expiresAtMs: Date.now() + 60_000,
+      consumed: false,
+      mainConfirmArmed: false,
+    },
+    { secret: secrets.callbackSigningSecret }
+  );
+
+  const verdictCard = formatBuildVerdictMessage({
+    job: 'sample',
+    buildNumber: 503,
+    prNumber: 79,
+    prTitle: hostileChunk,
+    headBranch: `feat/${hostileChunk}`,
+    baseBranch: 'development',
+    headSha: SHA_A,
+    result: 'ABORTED',
+    flowMode: 'pr',
+    merged: false,
+    decidedBy: hostileChunk,
+    cancelReason: hostileChunk,
+    failedStage: hostileChunk,
+    localPreviewStatus: hostileChunk,
+    localPreviewUrl: `http://localhost:5173/${hostileChunk}`,
+    buildUrl: `http://localhost:8080/job/sample/503/`,
+  });
+
+  for (const [label, html] of [
+    ['build_started', startedCard.text],
+    ['approval_requested', approvalCard.text],
+    ['build_verdict', verdictCard.text],
+  ]) {
+    assert.ok(html.length <= 4000, `${label} exceeded 4000 chars (${html.length})`);
+    for (const tag of ['b', 'code', 'pre']) {
+      const opens = (html.match(new RegExp(`<${tag}>`, 'g')) || []).length;
+      const closes = (html.match(new RegExp(`</${tag}>`, 'g')) || []).length;
+      assert.equal(opens, closes, `${label} has unbalanced <${tag}> tags (open=${opens}, close=${closes})`);
+    }
+    assert.doesNotMatch(html, /&(?!(?:amp|lt|gt|quot);)/, `${label} contains broken/unescaped HTML entity`);
+    assert.doesNotMatch(html, /&[a-z]*$/, `${label} ends with truncated HTML entity`);
+  }
+
+  // Boundary check on escapeTelegramHtmlBounded
+  const bounded = escapeTelegramHtmlBounded('""""""', 10);
+  assert.ok(bounded.length <= 10);
+  assert.doesNotMatch(bounded, /&(?!(?:amp|lt|gt|quot);)/);
+
+  // QA P3: Expired 5m ForceReply prompt while 60m gate is still open emits distinct timeout notice
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  let fakeNow = 1_700_000_000_000;
+  jk.setQuestion({ id: 'q-105', jobFullName: 'sample', runNumber: 105, status: 'PENDING' });
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    pollEnabled: false,
+    now: () => fakeNow,
+  });
+
+  try {
+    const addr = await bridge.start();
+    const ev = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 105,
+      prNumber: 105,
+      headBranch: 'feat/forcereply-timeout',
+      baseBranch: 'development',
+      headSha: SHA_A,
+      slaMinutes: 60,
+    });
+    const send105 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const reasonCb = send105.body.reply_markup.inline_keyboard[1][0].callback_data;
+
+    await bridge.processUpdate({
+      update_id: 1050,
+      callback_query: {
+        id: 'cb-r-105',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: reasonCb,
+      },
+    });
+    const forceReplyMsgId = bridge.getState().gates['105'].pendingForceReplyMessageId;
+    assert.ok(Number.isInteger(forceReplyMsgId));
+
+    // Advance 6 minutes (> 5m ForceReply window, < 60m gate SLA)
+    fakeNow += 6 * 60_000;
+    await bridge.processUpdate({
+      update_id: 1051,
+      message: {
+        message_id: 9001,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        reply_to_message: { message_id: forceReplyMsgId },
+        text: 'Too late for 5m prompt',
+      },
+    });
+
+    const timeoutNotice = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    assert.match(timeoutNotice.body.text, /Cancel-reason prompt timed out/i);
+    assert.match(timeoutNotice.body.text, /still awaiting approval/i);
+    assert.equal(bridge.getState().gates['105'].consumed, false);
+    assert.equal(bridge.getState().gates['105'].pendingForceReplyMessageId, null);
+    assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

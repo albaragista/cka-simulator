@@ -7,6 +7,7 @@ import {
   formatChecksReport,
   formatInteractiveContextMarkdown,
   mergePullRequest,
+  notifyTelegramBridge,
   pinShaCheckout,
   redactSecrets,
   reportCancelled,
@@ -16,6 +17,7 @@ import {
   validateLocalPreviewUrl,
   validatePr,
   validateRepoSlug,
+  validateTelegramBridgeUrl,
   waitForChecks,
 } from './jenkins-github-flow.mjs';
 
@@ -1208,6 +1210,187 @@ async function runTests() {
       } finally {
         console.warn = origWarn;
       }
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 16. validateTelegramBridgeUrl SSRF / token-exfiltration guard & notifyTelegramBridge
+  {
+    assert.equal(validateTelegramBridgeUrl(''), 'http://host.docker.internal:15176/v1/telegram-event');
+    assert.equal(validateTelegramBridgeUrl(undefined), 'http://host.docker.internal:15176/v1/telegram-event');
+    for (const goodUrl of [
+      'http://127.0.0.1:15176/v1/telegram-event',
+      'http://localhost:15176/v1/telegram-event',
+      'http://[::1]:15176/v1/telegram-event',
+      'https://host.docker.internal:15176/v1/telegram-event',
+    ]) {
+      assert.ok(validateTelegramBridgeUrl(goodUrl));
+    }
+    for (const badUrl of [
+      'https://evil.example.com/v1/telegram-event',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://host.docker.internal.evil.test/v1/telegram-event',
+      'http://user:pass@localhost:15176/v1/telegram-event',
+      'http://127.0.0.1:15176/v1/telegram-event?leak=1',
+      'http://127.0.0.1:15176/v1/telegram-event#frag',
+      'file:///etc/passwd',
+      'not-a-url',
+    ]) {
+      assert.throws(() => validateTelegramBridgeUrl(badUrl), `Expected TELEGRAM_BRIDGE_URL '${badUrl}' to be rejected`);
+    }
+
+    const stateDir = makeTempStateDir();
+    const hookToken = ['tg', 'bridge', 'hook', 'token', '9'.repeat(28)].join('-');
+    const fakeTgToken = `123456789:${['AAH', '_testTokenValue123456789012345678'].join('')}`;
+    try {
+      fs.writeFileSync(
+        path.join(stateDir, 'resolved-target.json'),
+        JSON.stringify({
+          mode: 'pr',
+          repo: 'albaragista/cka-simulator',
+          prNumber: 45,
+          prTitle: 'Add Telegram bridge',
+          prUrl: 'https://github.com/albaragista/cka-simulator/pull/45',
+          headBranch: 'feat/jenkins-telegram-bot-bridge',
+          baseBranch: 'development',
+          headSha: SHA_A,
+        })
+      );
+      fs.writeFileSync(
+        path.join(stateDir, 'github-checks-report.json'),
+        JSON.stringify({
+          previewUrl: 'https://cka-pr45.vercel.app',
+          localPreviewUrl: 'http://localhost:5173',
+          summary: 'All 6 required checks passed',
+        })
+      );
+      fs.writeFileSync(
+        path.join(stateDir, 'merge-result.json'),
+        JSON.stringify({
+          merged: true,
+          mergeCommitSha: SHA_B,
+        })
+      );
+
+      // Non-sample job is skipped cleanly with zero HTTP calls
+      let called = false;
+      const skipped = await notifyTelegramBridge(
+        {
+          CI_STATE_DIR: stateDir,
+          JOB_NAME: 'other-pipeline',
+          TELEGRAM_EVENT: 'build_started',
+          BUILD_NUMBER: '7',
+          TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+        },
+        {
+          fetchImpl: async () => {
+            called = true;
+            return mockResponse(200, { ok: true });
+          },
+        }
+      );
+      assert.equal(skipped.skipped, true);
+      assert.equal(called, false);
+
+      // Valid build_verdict sends Bearer auth, redirect: 'error', and enriched payload
+      const router = createRouter({
+        'POST /v1/telegram-event': ({ init }) => {
+          assert.equal(init.headers.Authorization, `Bearer ${hookToken}`);
+          assert.equal(init.redirect, 'error', "Expected redirect: 'error' on notifyTelegramBridge fetch");
+          return mockResponse(200, { ok: true, event: 'build_verdict', messageId: 123 });
+        },
+      });
+      const verdictRes = await notifyTelegramBridge(
+        {
+          CI_STATE_DIR: stateDir,
+          JOB_NAME: 'sample',
+          TELEGRAM_EVENT: 'build_verdict',
+          BUILD_NUMBER: '88',
+          BUILD_URL: 'http://localhost:8080/job/sample/88/',
+          BUILD_RESULT: 'SUCCESS',
+          DECIDED_BY: 'admin',
+          LOCAL_PREVIEW_STATUS: 'synced_post_merge',
+          TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+          TELEGRAM_BRIDGE_URL: 'http://127.0.0.1:15176/v1/telegram-event',
+        },
+        { fetchImpl: router.fetchImpl }
+      );
+      assert.equal(verdictRes.ok, true);
+      assert.equal(verdictRes.messageId, 123);
+      assert.equal(router.calls.length, 1);
+      assert.equal(router.calls[0].body.job, 'sample');
+      assert.equal(router.calls[0].body.buildNumber, 88);
+      assert.equal(router.calls[0].body.prNumber, 45);
+      assert.equal(router.calls[0].body.merged, true);
+      assert.equal(router.calls[0].body.mergeCommitSha, SHA_B);
+      assert.equal(router.calls[0].body.vercelPreviewUrl, 'https://cka-pr45.vercel.app');
+
+      // Best-effort outage warns and redacts BOTH hookToken and Telegram bot token URL without throwing
+      const warnings = [];
+      const origWarn = console.warn;
+      console.warn = (...args) => warnings.push(args.join(' '));
+      try {
+        const warnRes = await notifyTelegramBridge(
+          {
+            CI_STATE_DIR: stateDir,
+            JOB_NAME: 'sample',
+            TELEGRAM_EVENT: 'approval_requested',
+            BUILD_NUMBER: '89',
+            TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+          },
+          {
+            fetchImpl: async () => {
+              throw new Error(`connect failed ${hookToken} https://api.telegram.org/bot${fakeTgToken}/getUpdates`);
+            },
+          }
+        );
+        assert.equal(warnRes.ok, false);
+        assert.equal(warnings.length > 0, true);
+        assert.equal(warnings[0].includes(hookToken), false);
+        assert.equal(warnings[0].includes(fakeTgToken), false);
+        assert.equal(warnings[0].includes('[REDACTED]'), true);
+        assert.equal(warnings[0].includes('[REDACTED_TELEGRAM_TOKEN]'), true);
+      } finally {
+        console.warn = origWarn;
+      }
+
+      // Fail-closed when REQUIRE_TELEGRAM_BRIDGE=true
+      await assert.rejects(
+        () => notifyTelegramBridge(
+          {
+            CI_STATE_DIR: stateDir,
+            JOB_NAME: 'sample',
+            TELEGRAM_EVENT: 'build_started',
+            BUILD_NUMBER: '90',
+            TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+            REQUIRE_TELEGRAM_BRIDGE: 'true',
+          },
+          { fetchImpl: async () => mockResponse(503, { ok: false, error: `degraded ${hookToken}` }) }
+        ),
+        (err) => {
+          assert.match(err.message, /HTTP 503/);
+          assert.equal(err.message.includes(hookToken), false);
+          assert.equal(err.message.includes('[REDACTED]'), true);
+          return true;
+        }
+      );
+
+      // Invalid external URL always fails closed even when REQUIRE_TELEGRAM_BRIDGE=false
+      await assert.rejects(
+        () => notifyTelegramBridge(
+          {
+            CI_STATE_DIR: stateDir,
+            JOB_NAME: 'sample',
+            TELEGRAM_EVENT: 'build_started',
+            BUILD_NUMBER: '91',
+            TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+            TELEGRAM_BRIDGE_URL: 'https://attacker.example/hook',
+          },
+          { fetchImpl: router.fetchImpl }
+        ),
+        /Refusing non-local TELEGRAM_BRIDGE_URL/
+      );
     } finally {
       fs.rmSync(stateDir, { recursive: true, force: true });
     }

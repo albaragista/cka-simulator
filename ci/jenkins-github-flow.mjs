@@ -10,9 +10,17 @@ export const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
 export const DEFAULT_LOCAL_PREVIEW_HOOK_URL = 'http://host.docker.internal:15175/v1/preview-deploy';
 export const DEFAULT_LOCAL_PREVIEW_WEB_URL = 'http://localhost:5173';
 export const DEFAULT_LOCAL_PREVIEW_API_HEALTH_URL = 'http://localhost:5174/api/health';
+export const DEFAULT_TELEGRAM_BRIDGE_URL = 'http://host.docker.internal:15176/v1/telegram-event';
+export const DEFAULT_TELEGRAM_BRIDGE_TIMEOUT_MS = 5000;
 export const DEFAULT_POLL_SECONDS = 15;
 export const DEFAULT_TIMEOUT_SECONDS = 900;
 export const ALLOWED_BASE_BRANCHES = new Set(['development', 'main']);
+export const ALLOWED_TELEGRAM_JOBS = new Set(['sample']);
+export const VALID_TELEGRAM_EVENTS = new Set([
+  'build_started',
+  'approval_requested',
+  'build_verdict',
+]);
 export const ALLOWED_LOCAL_PREVIEW_HOSTS = new Set([
   '127.0.0.1',
   'localhost',
@@ -64,13 +72,15 @@ const PR_PATTERN = /^[0-9]{0,6}$/;
 const BRANCH_PATTERN = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[A-Za-z0-9._/-]{1,120}$/;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
+const TELEGRAM_TOKEN_LOG_REGEX = /(?:\bbot|\b)([0-9]{6,15}:[A-Za-z0-9_-]{30,60})(?![A-Za-z0-9_-])/g;
 
 export function redactSecrets(text, secrets = []) {
   let result = String(text ?? '');
-  for (const secret of secrets) {
-    if (typeof secret === 'string' && secret.length > 0) {
-      result = result.split(secret).join('[REDACTED]');
-    }
+  result = result.replace(TELEGRAM_TOKEN_LOG_REGEX, '[REDACTED_TELEGRAM_TOKEN]');
+  const uniqueSecrets = [...new Set(secrets.filter((s) => typeof s === 'string' && s.length > 0))]
+    .sort((a, b) => b.length - a.length);
+  for (const secret of uniqueSecrets) {
+    result = result.split(secret).join('[REDACTED]');
   }
   return result;
 }
@@ -207,6 +217,35 @@ export function validateLocalPreviewUrl(raw) {
   if (!ALLOWED_LOCAL_PREVIEW_HOSTS.has(hostname)) {
     throw new Error(
       `Refusing non-local LOCAL_PREVIEW_HOOK_URL host '${hostname}'. ` +
+      'Allowed hosts: 127.0.0.1, localhost, ::1, [::1], host.docker.internal.'
+    );
+  }
+  return parsed.toString();
+}
+
+export function validateTelegramBridgeUrl(raw) {
+  const value = (raw == null || String(raw).trim() === '')
+    ? DEFAULT_TELEGRAM_BRIDGE_URL
+    : String(raw).trim();
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error('Invalid TELEGRAM_BRIDGE_URL: must be a valid URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Invalid TELEGRAM_BRIDGE_URL: protocol must be http: or https:.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Invalid TELEGRAM_BRIDGE_URL: embedded credentials are not allowed.');
+  }
+  if (parsed.search || parsed.hash || value.includes('?') || value.includes('#')) {
+    throw new Error('Invalid TELEGRAM_BRIDGE_URL: query strings and fragments are not allowed.');
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!ALLOWED_LOCAL_PREVIEW_HOSTS.has(hostname)) {
+    throw new Error(
+      `Refusing non-local TELEGRAM_BRIDGE_URL host '${hostname}'. ` +
       'Allowed hosts: 127.0.0.1, localhost, ::1, [::1], host.docker.internal.'
     );
   }
@@ -1298,7 +1337,7 @@ export async function mergePullRequest(env = process.env, { fetchImpl = fetch } 
     }
   }
 
-  return {
+  const mergeResult = {
     merged: true,
     prNumber: target.prNumber,
     mergeMethod,
@@ -1309,6 +1348,9 @@ export async function mergePullRequest(env = process.env, { fetchImpl = fetch } 
     branchDeleted,
     webhookPosted,
   };
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'merge-result.json'), `${JSON.stringify(mergeResult, null, 2)}\n`, 'utf8');
+  return mergeResult;
 }
 
 export async function reportCancelled(env = process.env, { fetchImpl = fetch } = {}) {
@@ -1433,6 +1475,152 @@ export async function reportCancelled(env = process.env, { fetchImpl = fetch } =
   return result;
 }
 
+function readOptionalJson(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export async function notifyTelegramBridge(env = process.env, { fetchImpl = fetch } = {}) {
+  const event = String(env.TELEGRAM_EVENT || '').trim();
+  if (!VALID_TELEGRAM_EVENTS.has(event)) {
+    throw new Error(
+      `Invalid TELEGRAM_EVENT '${event}': must be one of 'build_started', 'approval_requested', 'build_verdict'.`
+    );
+  }
+
+  const job = String(env.JOB_NAME || 'sample').trim();
+  if (!ALLOWED_TELEGRAM_JOBS.has(job)) {
+    return {
+      ok: true,
+      skipped: true,
+      event,
+      reason: `Job '${job}' is outside Telegram bridge scope (sample only).`,
+    };
+  }
+
+  const bridgeUrl = validateTelegramBridgeUrl(env.TELEGRAM_BRIDGE_URL);
+  const requireBridge = String(env.REQUIRE_TELEGRAM_BRIDGE || 'false').toLowerCase() === 'true';
+  const token = String(env.TELEGRAM_BRIDGE_HOOK_TOKEN || '').trim();
+  if (!token) {
+    const msg = 'TELEGRAM_BRIDGE_HOOK_TOKEN environment variable is not set for telegram-notify.';
+    if (requireBridge) {
+      throw new Error(msg);
+    }
+    console.warn(`Warning: ${msg}`);
+    return { ok: false, skipped: true, event, warning: msg };
+  }
+
+  const buildNumber = parsePositiveInt(env.BUILD_NUMBER, null, 'BUILD_NUMBER');
+  if (!buildNumber) {
+    throw new Error('BUILD_NUMBER environment variable is required and must be a positive integer for telegram-notify.');
+  }
+  const timeoutMs = parsePositiveInt(
+    env.TELEGRAM_BRIDGE_TIMEOUT_MS,
+    DEFAULT_TELEGRAM_BRIDGE_TIMEOUT_MS,
+    'TELEGRAM_BRIDGE_TIMEOUT_MS'
+  );
+
+  const stateDir = getStateDir(env);
+  const target = readOptionalJson(path.join(stateDir, 'resolved-target.json'));
+  const checksReport = readOptionalJson(path.join(stateDir, 'github-checks-report.json'));
+  const mergeResult = readOptionalJson(path.join(stateDir, 'merge-result.json'));
+
+  const prNumberRaw = target?.prNumber ?? (env.PR_NUMBER ? validatePr(env.PR_NUMBER) : null);
+  const headSha = String(target?.headSha || env.HEAD_SHA || '').trim();
+  const baseBranch = String(target?.baseBranch || env.BASE_BRANCH || '').trim();
+  const headBranch = String(target?.headBranch || env.HEAD_BRANCH || '').trim();
+  const flowMode = String(target?.mode || env.FLOW_MODE || '').trim();
+
+  const payload = {
+    event,
+    job,
+    buildNumber,
+    buildUrl: String(env.BUILD_URL || '').trim(),
+    flowMode,
+    prNumber: prNumberRaw,
+    prTitle: String(target?.prTitle || env.PR_TITLE || '').trim(),
+    githubPrUrl: String(target?.prUrl || env.PR_URL || '').trim(),
+    headBranch,
+    baseBranch,
+    headSha,
+    vercelPreviewUrl: String(checksReport?.previewUrl || env.PREVIEW_URL || '').trim(),
+    localPreviewUrl: String(env.LOCAL_PREVIEW_WEB_URL || checksReport?.localPreviewUrl || '').trim(),
+    checksSummary: String(checksReport?.summary || '').trim(),
+    enableSsmDeploy: String(env.ENABLE_SSM_DEPLOY || 'false').toLowerCase() === 'true',
+  };
+
+  if (env.TELEGRAM_APPROVAL_SLA_MINUTES) {
+    payload.slaMinutes = parsePositiveInt(env.TELEGRAM_APPROVAL_SLA_MINUTES, 60, 'TELEGRAM_APPROVAL_SLA_MINUTES');
+  }
+  if (env.TELEGRAM_QUESTION_ID) {
+    payload.questionId = String(env.TELEGRAM_QUESTION_ID).trim();
+  }
+
+  if (event === 'build_verdict') {
+    payload.result = String(env.BUILD_RESULT || 'SUCCESS').trim().toUpperCase();
+    payload.merged = String(env.MERGE_COMPLETED || '').toLowerCase() === 'true' || Boolean(mergeResult?.merged);
+    payload.mergeCommitSha = String(env.MERGE_COMMIT_SHA || mergeResult?.mergeCommitSha || '').trim();
+    payload.decidedBy = String(env.DECIDED_BY || env.APPROVED_BY || env.CANCELLED_BY || '').trim();
+    payload.cancelReason = String(env.CANCEL_REASON || '').trim();
+    payload.failedStage = String(env.FAILED_STAGE || '').trim();
+    payload.localPreviewStatus = String(env.LOCAL_PREVIEW_STATUS || '').trim();
+  }
+
+  const handleFailure = (rawMessage) => {
+    const safeMsg = redactSecrets(rawMessage, [token]);
+    if (requireBridge) {
+      throw new Error(safeMsg);
+    }
+    console.warn(`Warning: ${safeMsg}`);
+    return { ok: false, event, warning: safeMsg };
+  };
+
+  let response;
+  try {
+    response = await fetchImpl(bridgeUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    return handleFailure(`Telegram bridge notification failed (${event}): ${error?.message || String(error)}`);
+  }
+
+  const rawText = await response.text();
+  const safeText = redactSecrets(rawText, [token]);
+  let json = null;
+  if (rawText) {
+    try {
+      json = JSON.parse(rawText);
+    } catch {
+      json = null;
+    }
+  }
+
+  if (!response.ok || !json?.ok) {
+    const detail = json?.message || json?.error || safeText.trim() || 'unknown error';
+    return handleFailure(`Telegram bridge rejected '${event}' with HTTP ${response.status}: ${detail}`);
+  }
+
+  return {
+    ok: true,
+    event,
+    queued: Boolean(json.queued),
+    messageId: json.messageId ?? null,
+    questionId: json.questionId ?? null,
+  };
+}
+
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const command = argv[0];
   switch (command) {
@@ -1476,9 +1664,18 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       console.log(cancelled.message);
       return cancelled;
     }
+    case 'telegram-notify': {
+      const notified = await notifyTelegramBridge(env);
+      if (notified.skipped) {
+        console.log(`Telegram notification skipped (${notified.event}): ${notified.reason || notified.warning}`);
+      } else if (notified.ok) {
+        console.log(`Telegram bridge notified (${notified.event}${notified.queued ? ', queued' : ''}).`);
+      }
+      return notified;
+    }
     default:
       throw new Error(
-        `Unknown subcommand '${command || ''}'. Expected one of: resolve, pin-sha, wait-checks, local-preview, merge, report-cancelled.`
+        `Unknown subcommand '${command || ''}'. Expected one of: resolve, pin-sha, wait-checks, local-preview, merge, report-cancelled, telegram-notify.`
       );
   }
 }
@@ -1490,6 +1687,7 @@ if (isDirectExecution) {
       process.env.GITHUB_TOKEN,
       process.env.ORCA_WEBHOOK_URL,
       process.env.LOCAL_PREVIEW_HOOK_TOKEN,
+      process.env.TELEGRAM_BRIDGE_HOOK_TOKEN,
     ]);
     console.error(safeMessage);
     process.exit(1);
