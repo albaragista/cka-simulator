@@ -21,6 +21,11 @@ pipeline {
       defaultValue: 'development',
       description: 'Git branch name to check out & validate (must match PR head branch when PR is set).'
     )
+    booleanParam(
+      name: 'DEPLOY_LOCALHOST_PREVIEW',
+      defaultValue: true,
+      description: 'Deploy PR head SHA to localhost ./run.sh preview before owner approval (development PRs only).'
+    )
   }
   environment {
     GITHUB_REPO = 'albaragista/cka-simulator'
@@ -60,6 +65,9 @@ pipeline {
           env.GIT_COMMIT = env.HEAD_SHA
           env.MERGE_APPROVED = 'false'
           env.SSM_DEPLOYED = 'false'
+          env.LOCAL_PREVIEW_ACTIVE = 'false'
+          env.LOCAL_PREVIEW_SYNCED = 'false'
+          env.LOCAL_PREVIEW_WEB_URL = ''
         }
       }
     }
@@ -102,6 +110,48 @@ pipeline {
       }
     }
 
+    stage('Deploy Localhost Preview & Health Check') {
+      when {
+        expression {
+          env.FLOW_MODE == 'pr' &&
+            env.BASE_BRANCH == 'development' &&
+            String.valueOf(params.DEPLOY_LOCALHOST_PREVIEW) != 'false' &&
+            (env.DEPLOY_LOCALHOST_PREVIEW ?: 'true') != 'false'
+        }
+      }
+      steps {
+        script {
+          def previewCredId = env.LOCAL_PREVIEW_CREDENTIAL_ID ?: 'local-preview-hook-token'
+          try {
+            withCredentials([string(credentialsId: previewCredId, variable: 'LOCAL_PREVIEW_HOOK_TOKEN')]) {
+              env.LOCAL_PREVIEW_ACTIVE = 'true'
+              sh '''
+                set -eu
+                LOCAL_PREVIEW_MODE=pr-preview node ./ci/jenkins-github-flow.mjs local-preview
+              '''
+              env.LOCAL_PREVIEW_WEB_URL = 'http://localhost:5173'
+              if (fileExists('.ci/local-preview.env')) {
+                for (def rawLine : readFile('.ci/local-preview.env').split('\n')) {
+                  def idx = rawLine.indexOf('=')
+                  if (idx > 0 && rawLine.substring(0, idx).trim() == 'LOCAL_PREVIEW_WEB_URL') {
+                    def urlVal = rawLine.substring(idx + 1).trim()
+                    if (urlVal) {
+                      env.LOCAL_PREVIEW_WEB_URL = urlVal
+                    }
+                  }
+                }
+              }
+            }
+          } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException e) {
+            if ((env.REQUIRE_LOCAL_PREVIEW ?: 'true') != 'false') {
+              throw e
+            }
+            echo "Skipping localhost preview deploy: credential '${previewCredId}' not found and REQUIRE_LOCAL_PREVIEW=false."
+          }
+        }
+      }
+    }
+
     stage('Owner Preview Approval Gate') {
       when {
         expression { env.FLOW_MODE == 'pr' }
@@ -112,11 +162,36 @@ pipeline {
           if (fileExists('.ci/github-checks-summary.txt')) {
             summaryText = readFile('.ci/github-checks-summary.txt').trim()
           }
-          def previewLine = 'Preview URL: (see Vercel inspect link in summary)'
-          if (env.PREVIEW_URL) {
-            previewLine = "Preview URL: ${env.PREVIEW_URL}"
+          def localPreviewLine = env.LOCAL_PREVIEW_WEB_URL
+            ? "Localhost Preview (./run.sh): ${env.LOCAL_PREVIEW_WEB_URL} (Backend Health 200 OK: http://localhost:5174/api/health)"
+            : 'Localhost Preview: (not enabled for this build)'
+          def previewLine = env.PREVIEW_URL
+            ? "Vercel Cloud Preview: ${env.PREVIEW_URL}"
+            : 'Vercel Cloud Preview: (see Vercel inspect link in summary)'
+          def gateMessage = "Owner Preview Approval Gate for PR #${env.PR_NUMBER}\n${localPreviewLine}\n${previewLine}\n\n${summaryText}\n\nReview http://localhost:5173 and Vercel Preview above, then choose Approve & Merge or Cancel Merge."
+
+          def contextMd = ''
+          if (fileExists('.ci/interactive-context.md')) {
+            contextMd = readFile('.ci/interactive-context.md').trim()
+          } else {
+            def mdLines = [
+              '### Owner Preview Approval Summary',
+              '',
+            ]
+            if (env.LOCAL_PREVIEW_WEB_URL) {
+              mdLines.add("- **Localhost Preview (`./run.sh`):** [${env.LOCAL_PREVIEW_WEB_URL}](${env.LOCAL_PREVIEW_WEB_URL}) *(Backend Health `200 OK`: `http://localhost:5174/api/health`)*")
+            }
+            if (env.PREVIEW_URL) {
+              mdLines.add("- **Vercel Cloud Preview:** [${env.PREVIEW_URL}](${env.PREVIEW_URL})")
+            }
+            def prMd = env.PR_URL ? "[PR #${env.PR_NUMBER}](${env.PR_URL})" : "PR #${env.PR_NUMBER}"
+            mdLines.add("- **Pull Request:** ${prMd} (`${env.HEAD_BRANCH}` -> `${env.BASE_BRANCH}`, pinned SHA `${env.HEAD_SHA}`)")
+            mdLines.add('')
+            mdLines.add('```text')
+            mdLines.add(summaryText)
+            mdLines.add('```')
+            contextMd = mdLines.join('\n')
           }
-          def gateMessage = "Owner Preview Approval Gate for PR #${env.PR_NUMBER}\n${previewLine}\n\n${summaryText}\n\nReview the live Preview above, then choose Approve & Merge or Cancel Merge."
 
           def decision = 'Cancel Merge'
           def cancelReason = ''
@@ -124,25 +199,56 @@ pipeline {
           def abortedByException = false
 
           try {
-            def response = input(
-              id: 'owner-preview-approval',
-              message: gateMessage,
-              ok: 'Submit Decision',
-              submitter: 'cka-simulator-owners',
-              submitterParameter: 'APPROVED_BY',
-              parameters: [
-                choice(
-                  name: 'DECISION',
-                  choices: ['Approve & Merge', 'Cancel Merge'],
-                  description: 'Approve after reviewing live Preview, or Cancel Merge'
-                ),
-                string(
-                  name: 'CANCEL_REASON',
-                  defaultValue: '',
-                  description: 'If cancelling, optionally share why (if blank, pipeline will ask why on PR/chat)'
-                )
-              ]
-            )
+            def response = null
+            def useFallbackInput = false
+            try {
+              response = askInteractive(
+                prompt: "Approve & Merge PR #${env.PR_NUMBER} (${env.HEAD_BRANCH} -> ${env.BASE_BRANCH})?",
+                contextMarkdown: contextMd,
+                slaMinutes: 60,
+                submitterFilter: 'cka-simulator-owners',
+                parameters: [
+                  choice(
+                    name: 'DECISION',
+                    choices: ['Approve & Merge', 'Cancel Merge'],
+                    description: 'Review http://localhost:5173 and Vercel Preview above, then choose'
+                  ),
+                  string(
+                    name: 'CANCEL_REASON',
+                    defaultValue: '',
+                    description: 'If cancelling, optionally share why (if blank, pipeline asks why on PR/chat)'
+                  )
+                ]
+              )
+            } catch (NoSuchMethodError ignored) {
+              useFallbackInput = true
+            } catch (MissingMethodException ignored) {
+              useFallbackInput = true
+            }
+
+            if (useFallbackInput) {
+              echo 'askInteractive step is unavailable; falling back to Jenkins input step.'
+              response = input(
+                id: 'owner-preview-approval',
+                message: gateMessage,
+                ok: 'Submit Decision',
+                submitter: 'cka-simulator-owners',
+                submitterParameter: 'APPROVED_BY',
+                parameters: [
+                  choice(
+                    name: 'DECISION',
+                    choices: ['Approve & Merge', 'Cancel Merge'],
+                    description: 'Review http://localhost:5173 and Vercel Preview above, then choose'
+                  ),
+                  string(
+                    name: 'CANCEL_REASON',
+                    defaultValue: '',
+                    description: 'If cancelling, optionally share why (if blank, pipeline asks why on PR/chat)'
+                  )
+                ]
+              )
+            }
+
             if (response instanceof Map) {
               decision = response['DECISION'] ?: 'Cancel Merge'
               cancelReason = response['CANCEL_REASON'] ?: ''
@@ -154,7 +260,12 @@ pipeline {
             abortedByException = true
             decision = 'Cancel Merge'
             cancelReason = ''
-            echo 'Owner Preview Approval Gate was aborted or rejected.'
+            echo 'Owner Preview Approval Gate was aborted or denied.'
+          } catch (java.util.concurrent.TimeoutException ignored) {
+            abortedByException = true
+            decision = 'Cancel Merge'
+            cancelReason = ''
+            echo 'Owner Preview Approval Gate timed out (SLA expired); failing closed to Cancel Merge.'
           }
 
           if (decision == 'Approve & Merge' && !abortedByException) {
@@ -163,6 +274,20 @@ pipeline {
             echo "Owner preview gate approved by '${decidedBy ?: 'owner'}' for PR #${env.PR_NUMBER} @ ${env.HEAD_SHA}."
           } else {
             env.MERGE_APPROVED = 'false'
+            if (env.LOCAL_PREVIEW_ACTIVE == 'true' && env.LOCAL_PREVIEW_SYNCED != 'true') {
+              def previewCredId = env.LOCAL_PREVIEW_CREDENTIAL_ID ?: 'local-preview-hook-token'
+              try {
+                withCredentials([string(credentialsId: previewCredId, variable: 'LOCAL_PREVIEW_HOOK_TOKEN')]) {
+                  sh '''
+                    set -eu
+                    LOCAL_PREVIEW_MODE=rollback-development node ./ci/jenkins-github-flow.mjs local-preview
+                  '''
+                  env.LOCAL_PREVIEW_SYNCED = 'true'
+                }
+              } catch (Throwable err) {
+                echo "Localhost rollback warning: ${err.message ?: err}"
+              }
+            }
             def githubCredId = env.GITHUB_CREDENTIAL_ID ?: 'github-pat-cka'
             def webhookCredId = env.ORCA_WEBHOOK_CREDENTIAL_ID ?: 'orca-webhook-url'
             withEnv([
@@ -201,11 +326,32 @@ pipeline {
       steps {
         script {
           def githubCredId = env.GITHUB_CREDENTIAL_ID ?: 'github-pat-cka'
+          def webhookCredId = env.ORCA_WEBHOOK_CREDENTIAL_ID ?: 'orca-webhook-url'
           withCredentials([string(credentialsId: githubCredId, variable: 'GITHUB_TOKEN')]) {
-            sh '''
-              set -eu
-              node ./ci/jenkins-github-flow.mjs merge
-            '''
+            try {
+              withCredentials([string(credentialsId: webhookCredId, variable: 'ORCA_WEBHOOK_URL')]) {
+                sh '''
+                  set -eu
+                  node ./ci/jenkins-github-flow.mjs merge
+                '''
+              }
+            } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException ignored) {
+              sh '''
+                set -eu
+                node ./ci/jenkins-github-flow.mjs merge
+              '''
+            }
+          }
+
+          if (env.LOCAL_PREVIEW_ACTIVE == 'true') {
+            def previewCredId = env.LOCAL_PREVIEW_CREDENTIAL_ID ?: 'local-preview-hook-token'
+            withCredentials([string(credentialsId: previewCredId, variable: 'LOCAL_PREVIEW_HOOK_TOKEN')]) {
+              sh '''
+                set -eu
+                LOCAL_PREVIEW_MODE=post-merge node ./ci/jenkins-github-flow.mjs local-preview
+              '''
+              env.LOCAL_PREVIEW_SYNCED = 'true'
+            }
           }
         }
       }
@@ -251,6 +397,22 @@ pipeline {
   }
   post {
     always {
+      script {
+        if (env.LOCAL_PREVIEW_ACTIVE == 'true' && env.LOCAL_PREVIEW_SYNCED != 'true') {
+          def previewCredId = env.LOCAL_PREVIEW_CREDENTIAL_ID ?: 'local-preview-hook-token'
+          try {
+            withCredentials([string(credentialsId: previewCredId, variable: 'LOCAL_PREVIEW_HOOK_TOKEN')]) {
+              sh '''
+                set -eu
+                LOCAL_PREVIEW_MODE=rollback-development node ./ci/jenkins-github-flow.mjs local-preview
+              '''
+              env.LOCAL_PREVIEW_SYNCED = 'true'
+            }
+          } catch (Throwable err) {
+            echo "Localhost rollback warning: ${err.message ?: err}"
+          }
+        }
+      }
       deleteDir()
     }
   }
