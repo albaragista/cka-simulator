@@ -8,21 +8,18 @@ typecheck, and starts the backend and web dev server. `compose.yaml` is a
 local convenience for inspecting build artifacts; it is not a deployment
 mechanism for the backend or labs.
 
-## Private Jenkins pipeline
+## Private Jenkins pipeline & GitHub-authoritative CI
 
-`Jenkinsfile` is intended for a private/local Jenkins controller and agents
-only (no public ingress). It runs secret/leak scanning, `npm ci`, high-severity
-dependency audit, tests, typecheck, production web build, Docker backend/web
-builds, backend health verification, and shell/config validation. The
-Dockerfile is a build and health artifact; it is not a deployment contract.
+GitHub Actions is the single authoritative runner for heavy CI validation (shell/config policy, `npm ci`, typecheck, unit tests, topology acceptance matrix, production web build, Docker backend/web image builds + container health check, Gitleaks secret scan, and `npm audit --audit-level=high`) across pull requests and pushes to `development` and `main`. The Dockerfile is a build and health artifact; it is not a deployment contract.
 
-The pipeline deliberately does not provision AWS/Vercel/DNS, merge branches,
-publish images, or deploy Compose. Development should map to a Vercel Preview
-with isolated state and mock-runner-only smoke tests. Promotion from
-development to main requires owner approval and protected-branch controls.
-Production deployment, when separately enabled by an owner, must run from
-main through AWS SSM using short-lived least-privilege credentials (OIDC or
-role assumption; never static keys).
+`Jenkinsfile` is intended for a private/local Jenkins controller (`agent any` with `tools { nodejs 'NodeJS' }`, no `docker`/`jq`/`gh` required) and orchestrates dynamic parameterized (`PR`, `BRANCH_NAME`) preflight, GitHub/Vercel check verification, owner preview approval, and SHA-locked merging via `ci/jenkins-github-flow.mjs`:
+
+1. **Resolve PR / BRANCH_NAME & Pin SHA**: validates `PR` and `BRANCH_NAME` (failing closed if both are provided and mismatch `headRefName`), resolves open PRs or standalone branch commits via the GitHub API using the `github-pat-cka` Jenkins Secret Text credential (overridable via `GITHUB_CREDENTIAL_ID`), checks out the exact pinned 40-char `HEAD_SHA`, and initializes the content submodule.
+2. **Jenkins-First Preflight & Preview Smoke**: verifies Node runtime, content submodule fixture, `./ci/validate-shell-config.sh`, and opt-in `./ci/preview-mock-runner-smoke.sh` (zero duplicate `npm ci` / Gitleaks / Docker builds).
+3. **Verify GitHub CI & Vercel Preview Checks**: polls GitHub Check Runs (`Typecheck, Test & Build`, `Docker Build & Health Validation`, `Secret & Token Leak Scan`, `Dependency & Security Patch Audit`) and Vercel status contexts (`Vercel`, `Vercel CI`) on exact `HEAD_SHA`, failing fast on check failures, merge conflicts, or SHA drift.
+4. **Owner Preview Approval Gate** (`FLOW_MODE=pr` only): presents the consolidated check summary and live Vercel Preview URL to `cka-simulator-owners` with `Approve & Merge` or `Cancel Merge` plus optional `CANCEL_REASON`. Cancelling or aborting executes zero merge/deploy, records the cancellation (and prompts for a reason if blank) on the PR and optional `ORCA_WEBHOOK_URL`, and marks the build `ABORTED`.
+5. **SHA-Locked PR Merge** (only after owner approval): merges the exact pinned `HEAD_SHA` via `squash` into `development` (with best-effort source branch cleanup) or `merge` into `main` (preserving `development -> main` ancestry).
+6. **AWS SSM deploy from main (explicit opt-in)** & **Post-deploy smoke gates (mandatory for production)**: production deployment only runs when explicitly enabled (`ENABLE_SSM_DEPLOY=true`) from `main` through AWS SSM using short-lived least-privilege credentials (OIDC or role assumption; never static keys). Development maps to a Vercel Preview with isolated state and mock-runner-only smoke tests.
 
 ### Remaining prerequisites and gates
 

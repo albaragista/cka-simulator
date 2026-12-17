@@ -1,0 +1,893 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  evaluateCommitChecks,
+  mergePullRequest,
+  pinShaCheckout,
+  redactSecrets,
+  reportCancelled,
+  resolveTarget,
+  validateBranchName,
+  validatePr,
+  validateRepoSlug,
+  waitForChecks,
+} from './jenkins-github-flow.mjs';
+
+const SHA_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const SHA_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const FAKE_TOKEN = 'test-redaction-sentinel-value';
+
+function makeTempStateDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'cka-jenkins-flow-test-'));
+}
+
+function mockResponse(status, body) {
+  const text = typeof body === 'string' ? body : JSON.stringify(body);
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    text: async () => text,
+  };
+}
+
+function createRouter(routes) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const method = (init.method || 'GET').toUpperCase();
+    const parsed = new URL(url);
+    const key = `${method} ${parsed.pathname}${parsed.search}`;
+    const pathOnlyKey = `${method} ${parsed.pathname}`;
+    calls.push({ method, url, pathname: parsed.pathname, search: parsed.search, body: init.body ? JSON.parse(init.body) : null, headers: init.headers || {} });
+    const handler = routes[key] || routes[pathOnlyKey];
+    if (!handler) {
+      return mockResponse(404, { message: `No mock route for ${key}` });
+    }
+    return typeof handler === 'function' ? handler({ url, parsed, init, calls }) : handler;
+  };
+  return { fetchImpl, calls };
+}
+
+async function runTests() {
+  // 1. Validation & CWE-78 / secret redaction tests
+  assert.equal(validatePr(''), null);
+  assert.equal(validatePr('1'), 1);
+  assert.equal(validatePr('28'), 28);
+  assert.equal(validatePr('999999'), 999999);
+  for (const badPr of ['0', '00', '01', '-1', '1000000', '28; id', '28$(whoami)', ' 28', 'abc']) {
+    assert.throws(() => validatePr(badPr), `Expected PR '${badPr}' to fail validation`);
+  }
+
+  for (const goodBranch of ['development', 'main', 'feat/backend-admin-lockscreen', 'ci/dynamic-jenkins-github-merge-flow', 'release_1.2.3']) {
+    assert.equal(validateBranchName(goodBranch), goodBranch);
+  }
+  assert.equal(validateBranchName('', { allowEmpty: true }), '');
+  for (const badBranch of [
+    '',
+    '-leading-dash',
+    'feat/../main',
+    'feat//double',
+    'feat@{1}',
+    '/leading-slash',
+    'trailing-slash/',
+    'branch.lock',
+    'dir/sub.lock/name',
+    '.hidden',
+    'dir/.hidden',
+    'feat;rm -rf /',
+    'feat$(id)',
+    'feat with space',
+    'a'.repeat(121),
+  ]) {
+    assert.throws(() => validateBranchName(badBranch), `Expected branch '${badBranch}' to fail validation`);
+  }
+
+  assert.equal(validateRepoSlug('albaragista/cka-simulator'), 'albaragista/cka-simulator');
+  assert.throws(() => validateRepoSlug('albaragista/cka-simulator;id'));
+  assert.throws(() => validateRepoSlug('noslash'));
+  assert.equal(redactSecrets(`error with ${FAKE_TOKEN} inside`, [FAKE_TOKEN]), 'error with [REDACTED] inside');
+
+  // 2. resolve: PR + matching BRANCH_NAME
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      const { fetchImpl } = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'open',
+          title: 'Add lockscreen',
+          html_url: 'https://github.com/albaragista/cka-simulator/pull/28',
+          head: { ref: 'feat/backend-admin-lockscreen', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+      });
+      const resolved = await resolveTarget(
+        {
+          CI_STATE_DIR: stateDir,
+          GITHUB_TOKEN: FAKE_TOKEN,
+          PARAM_PR: '28',
+          PARAM_BRANCH_NAME: 'feat/backend-admin-lockscreen',
+        },
+        { fetchImpl }
+      );
+      assert.equal(resolved.mode, 'pr');
+      assert.equal(resolved.prNumber, 28);
+      assert.equal(resolved.headBranch, 'feat/backend-admin-lockscreen');
+      assert.equal(resolved.baseBranch, 'development');
+      assert.equal(resolved.headSha, SHA_A);
+      const writtenJson = fs.readFileSync(path.join(stateDir, 'resolved-target.json'), 'utf8');
+      const writtenEnv = fs.readFileSync(path.join(stateDir, 'resolved-target.env'), 'utf8');
+      assert.equal(writtenJson.includes(FAKE_TOKEN), false);
+      assert.equal(writtenEnv.includes(FAKE_TOKEN), false);
+      assert.match(writtenEnv, /FLOW_MODE=pr/);
+      assert.match(writtenEnv, new RegExp(`HEAD_SHA=${SHA_A}`));
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. resolve: PR + mismatched BRANCH_NAME fails closed with actionable guidance
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      const { fetchImpl } = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'open',
+          title: 'Add lockscreen',
+          html_url: 'https://github.com/albaragista/cka-simulator/pull/28',
+          head: { ref: 'feat/backend-admin-lockscreen', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+      });
+      await assert.rejects(
+        () => resolveTarget(
+          {
+            CI_STATE_DIR: stateDir,
+            GITHUB_TOKEN: FAKE_TOKEN,
+            PARAM_PR: '28',
+            PARAM_BRANCH_NAME: 'development',
+          },
+          { fetchImpl }
+        ),
+        /PR #28 head branch is 'feat\/backend-admin-lockscreen' but BRANCH_NAME='development'/
+      );
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. resolve: closed PR fails closed
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      const { fetchImpl } = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'closed',
+          head: { ref: 'feat/x', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+      });
+      await assert.rejects(
+        () => resolveTarget({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, PARAM_PR: '28', PARAM_BRANCH_NAME: '' }, { fetchImpl }),
+        /not open/
+      );
+
+      // Unsupported PR base branch (e.g. staging) must fail closed in resolveTarget
+      const badBaseRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'open',
+          head: { ref: 'feat/x', sha: SHA_A },
+          base: { ref: 'staging' },
+        }),
+      });
+      await assert.rejects(
+        () => resolveTarget({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, PARAM_PR: '28', PARAM_BRANCH_NAME: 'feat/x' }, { fetchImpl: badBaseRouter.fetchImpl }),
+        /Unsupported PR #28 base\.ref 'staging'/
+      );
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 5. resolve: branch-only with open PR auto-resolves PR mode; branch with no PR resolves branch mode
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      const { fetchImpl } = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls?state=open&head=albaragista%3Afeat%2Fauto&per_page=10': mockResponse(200, [
+          {
+            number: 31,
+            state: 'open',
+            title: 'Auto PR',
+            html_url: 'https://github.com/albaragista/cka-simulator/pull/31',
+            head: { ref: 'feat/auto', sha: SHA_A },
+            base: { ref: 'development' },
+          },
+        ]),
+        'GET /repos/albaragista/cka-simulator/pulls?state=open&head=albaragista%3Adevelopment&per_page=10': mockResponse(200, []),
+        'GET /repos/albaragista/cka-simulator/commits/development': mockResponse(200, { sha: SHA_B }),
+      });
+
+      const prResolved = await resolveTarget(
+        { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, PARAM_PR: '', PARAM_BRANCH_NAME: 'feat/auto' },
+        { fetchImpl }
+      );
+      assert.equal(prResolved.mode, 'pr');
+      assert.equal(prResolved.prNumber, 31);
+
+      const branchResolved = await resolveTarget(
+        { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, PARAM_PR: '', PARAM_BRANCH_NAME: '', GIT_BRANCH: 'origin/development' },
+        { fetchImpl }
+      );
+      assert.equal(branchResolved.mode, 'branch');
+      assert.equal(branchResolved.headBranch, 'development');
+      assert.equal(branchResolved.headSha, SHA_B);
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 6. pinShaCheckout uses execFile with zero shell interpolation and never puts token in argv
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      fs.writeFileSync(
+        path.join(stateDir, 'resolved-target.json'),
+        JSON.stringify({ mode: 'pr', repo: 'albaragista/cka-simulator', prNumber: 28, headBranch: 'feat/x', baseBranch: 'development', headSha: SHA_A })
+      );
+      const invocations = [];
+      const fakeExecFile = (cmd, args, opts) => {
+        invocations.push({ cmd, args, opts });
+        for (const arg of args) {
+          assert.equal(String(arg).includes(FAKE_TOKEN), false, 'Token must never be passed in CLI args');
+        }
+        if (args[0] === 'cat-file') throw new Error('missing commit locally');
+      };
+      pinShaCheckout({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN }, { execFile: fakeExecFile });
+      assert.deepEqual(
+        invocations.map((i) => [i.cmd, i.args]),
+        [
+          ['git', ['cat-file', '-e', `${SHA_A}^{commit}`]],
+          ['git', ['fetch', '--no-tags', 'origin', SHA_A]],
+          ['git', ['checkout', '--detach', SHA_A]],
+          ['git', ['submodule', 'update', '--init', '--recursive']],
+        ]
+      );
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 7. evaluateCommitChecks + waitForChecks: PR mode polling pending -> green, deduplicating reruns, discovering previewUrl
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      fs.writeFileSync(
+        path.join(stateDir, 'resolved-target.json'),
+        JSON.stringify({
+          mode: 'pr',
+          repo: 'albaragista/cka-simulator',
+          prNumber: 28,
+          prUrl: 'https://github.com/albaragista/cka-simulator/pull/28',
+          headBranch: 'feat/x',
+          baseBranch: 'development',
+          headSha: SHA_A,
+        })
+      );
+      let pollCount = 0;
+      const { fetchImpl } = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': () => mockResponse(200, {
+          number: 28,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'feat/x', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: () => {
+          pollCount += 1;
+          if (pollCount === 1) {
+            return mockResponse(200, {
+              check_runs: [
+                { id: 1, name: 'Typecheck, Test & Build', status: 'in_progress', conclusion: null },
+              ],
+            });
+          }
+          return mockResponse(200, {
+            check_runs: [
+              { id: 1, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'failure' },
+              { id: 2, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/2' },
+              { id: 3, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/3' },
+              { id: 4, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/4' },
+              { id: 5, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/5' },
+            ],
+          });
+        },
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status`]: () => mockResponse(200, {
+          statuses: [
+            { context: 'Vercel', state: 'success', target_url: 'https://vercel.com/team/cka/inspect', description: 'Deployment ready' },
+            { context: 'Vercel CI', state: 'success', target_url: 'https://vercel.com/team/cka/ci', description: 'Passed' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/deployments?sha=${SHA_A}&per_page=20`]: mockResponse(200, [{ id: 901 }]),
+        'GET /repos/albaragista/cka-simulator/deployments/901/statuses?per_page=10': mockResponse(200, [
+          { state: 'success', environment_url: 'https://cka-simulator-git-feat-x.vercel.app' },
+        ]),
+      });
+
+      const report = await waitForChecks(
+        { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+        { fetchImpl, sleep: async () => {} }
+      );
+      assert.equal(pollCount, 2);
+      assert.equal(report.overallStatus, 'passed');
+      assert.equal(report.previewUrl, 'https://cka-simulator-git-feat-x.vercel.app');
+      assert.equal(report.vercelInspectUrl, 'https://vercel.com/team/cka/inspect');
+      assert.equal(report.checks.length, 6);
+      assert.equal(fs.existsSync(path.join(stateDir, 'github-checks-report.json')), true);
+      assert.match(fs.readFileSync(path.join(stateDir, 'github-checks-summary.txt'), 'utf8'), /Preview URL: https:\/\/cka-simulator-git-feat-x\.vercel\.app/);
+
+      // Verify DOCKERHUB deployment does not shadow vercel[bot] PR comment preview URL
+      const commentFallbackRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'feat/x', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
+          check_runs: [
+            { id: 2, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success' },
+            { id: 3, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success' },
+            { id: 4, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success' },
+            { id: 5, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, {
+          statuses: [
+            { context: 'Vercel', state: 'success', target_url: 'https://vercel.com/team/cka/inspect', description: 'Deployment has completed' },
+            { context: 'Vercel CI', state: 'success', target_url: 'https://vercel.com/team/cka/ci', description: '2 tasks passed' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/deployments?sha=${SHA_A}&per_page=20`]: mockResponse(200, [{ id: 8637, environment: 'DOCKERHUB' }]),
+        'GET /repos/albaragista/cka-simulator/deployments/8637/statuses?per_page=10': mockResponse(200, [
+          { state: 'success', environment_url: 'https://hub.docker.com/r/example/app' },
+        ]),
+        'GET /repos/albaragista/cka-simulator/issues/28/comments?per_page=50': mockResponse(200, [
+          { user: { login: 'vercel[bot]' }, body: '| cka | [Ready] | [Preview](https://cka-git-feat-x-team.vercel.app) |' },
+          { user: { login: 'vercel-spoof' }, body: 'Fake preview https://spoofed-attacker.vercel.app' },
+          { user: { login: 'random-user' }, body: 'Another link https://untrusted.vercel.app' },
+        ]),
+      });
+      const fallbackReport = await waitForChecks(
+        { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+        { fetchImpl: commentFallbackRouter.fetchImpl, sleep: async () => {} }
+      );
+      assert.equal(fallbackReport.previewUrl, 'https://cka-git-feat-x-team.vercel.app');
+      assert.equal(
+        commentFallbackRouter.calls.some((c) => c.pathname === `/repos/albaragista/cka-simulator/commits/${SHA_A}/status` && c.search === '?per_page=100'),
+        true,
+        'Expected commit status fetch to request ?per_page=100'
+      );
+
+      // Non-vercel[bot] comment alone must NOT be trusted as previewUrl
+      const untrustedCommentRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'feat/x', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
+          check_runs: [
+            { id: 2, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success' },
+            { id: 3, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success' },
+            { id: 4, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success' },
+            { id: 5, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, {
+          statuses: [
+            { context: 'Vercel', state: 'success', target_url: 'https://vercel.com/team/cka/inspect', description: 'Deployment has completed' },
+            { context: 'Vercel CI', state: 'success', target_url: 'https://vercel.com/team/cka/ci', description: '2 tasks passed' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/deployments?sha=${SHA_A}&per_page=20`]: mockResponse(200, []),
+        'GET /repos/albaragista/cka-simulator/issues/28/comments?per_page=50': mockResponse(200, [
+          { user: { login: 'not-vercel-bot' }, body: 'Click https://evil-phish.vercel.app' },
+        ]),
+      });
+      const untrustedReport = await waitForChecks(
+        { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+        { fetchImpl: untrustedCommentRouter.fetchImpl, sleep: async () => {} }
+      );
+      assert.equal(untrustedReport.previewUrl, 'https://vercel.com/team/cka/inspect');
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 8. waitForChecks: fails fast on check failure and on SHA drift
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      fs.writeFileSync(
+        path.join(stateDir, 'resolved-target.json'),
+        JSON.stringify({ mode: 'pr', repo: 'albaragista/cka-simulator', prNumber: 28, headBranch: 'feat/x', baseBranch: 'development', headSha: SHA_A })
+      );
+      const failRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: true, head: { ref: 'feat/x', sha: SHA_A }, base: { ref: 'development' } }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
+          check_runs: [{ id: 10, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'failure' }],
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status`]: mockResponse(200, { statuses: [] }),
+        [`GET /repos/albaragista/cka-simulator/deployments?sha=${SHA_A}&per_page=20`]: mockResponse(200, []),
+        'GET /repos/albaragista/cka-simulator/issues/28/comments?per_page=50': mockResponse(200, []),
+      });
+      await assert.rejects(
+        () => waitForChecks({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0' }, { fetchImpl: failRouter.fetchImpl, sleep: async () => {} }),
+        /Required GitHub checks failed/
+      );
+
+      const driftRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: true, head: { ref: 'feat/x', sha: SHA_B }, base: { ref: 'development' } }),
+      });
+      await assert.rejects(
+        () => waitForChecks({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0' }, { fetchImpl: driftRouter.fetchImpl, sleep: async () => {} }),
+        /SHA drift detected/
+      );
+
+      // Base branch drift (development -> main) during waitForChecks must fail closed
+      const baseDriftRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: true, head: { ref: 'feat/x', sha: SHA_A }, base: { ref: 'main' } }),
+      });
+      await assert.rejects(
+        () => waitForChecks({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0' }, { fetchImpl: baseDriftRouter.fetchImpl, sleep: async () => {} }),
+        /Base branch drift detected on PR #28/
+      );
+
+      // prMergeable === null through deadline must fail closed (timeout) instead of passing
+      let fakeNow = 1000;
+      const nullMergeableRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: null, head: { ref: 'feat/x', sha: SHA_A }, base: { ref: 'development' } }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
+          check_runs: [
+            { id: 2, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success' },
+            { id: 3, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success' },
+            { id: 4, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success' },
+            { id: 5, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, {
+          statuses: [
+            { context: 'Vercel', state: 'success', target_url: 'https://vercel.com/team/cka/inspect', description: 'Ready' },
+            { context: 'Vercel CI', state: 'success', target_url: 'https://vercel.com/team/cka/ci', description: 'Passed' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/deployments?sha=${SHA_A}&per_page=20`]: mockResponse(200, []),
+        'GET /repos/albaragista/cka-simulator/issues/28/comments?per_page=50': mockResponse(200, []),
+      });
+      await assert.rejects(
+        () => waitForChecks(
+          { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '1', GITHUB_CHECKS_TIMEOUT_MS: '50' },
+          {
+            fetchImpl: nullMergeableRouter.fetchImpl,
+            sleep: async () => { fakeNow += 60; },
+            now: () => fakeNow,
+          }
+        ),
+        /Timed out.*PR mergeability calculation/
+      );
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 9. evaluateCommitChecks: branch mode requires CI checks and honors present optional checks
+  {
+    const branchPass = evaluateCommitChecks({
+      mode: 'branch',
+      checkRuns: [
+        { id: 1, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success' },
+        { id: 2, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success' },
+      ],
+      statuses: [],
+    });
+    assert.equal(branchPass.overallStatus, 'passed');
+
+    const branchOptionalFail = evaluateCommitChecks({
+      mode: 'branch',
+      checkRuns: [
+        { id: 1, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success' },
+        { id: 2, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success' },
+        { id: 3, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'failure' },
+      ],
+      statuses: [],
+    });
+    assert.equal(branchOptionalFail.overallStatus, 'failed');
+  }
+
+  // 10. mergePullRequest: squash into development + branch delete; merge into main + keep development; fail on drift
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      fs.writeFileSync(
+        path.join(stateDir, 'resolved-target.json'),
+        JSON.stringify({ mode: 'pr', repo: 'albaragista/cka-simulator', prNumber: 28, headBranch: 'feat/my-feature', baseBranch: 'development', headSha: SHA_A })
+      );
+      const devRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'feat/my-feature', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
+          base: { ref: 'development' },
+        }),
+        'PUT /repos/albaragista/cka-simulator/pulls/28/merge': mockResponse(200, { merged: true, sha: SHA_B }),
+        'DELETE /repos/albaragista/cka-simulator/git/refs/heads/feat/my-feature': mockResponse(204, ''),
+      });
+      const devResult = await mergePullRequest({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN }, { fetchImpl: devRouter.fetchImpl });
+      assert.equal(devResult.mergeMethod, 'squash');
+      assert.equal(devResult.branchDeleted, true);
+      const putCall = devRouter.calls.find((c) => c.method === 'PUT');
+      assert.deepEqual(putCall.body, { sha: SHA_A, merge_method: 'squash' });
+
+      // Promote development -> main uses merge and does NOT delete development
+      fs.writeFileSync(
+        path.join(stateDir, 'resolved-target.json'),
+        JSON.stringify({ mode: 'pr', repo: 'albaragista/cka-simulator', prNumber: 29, headBranch: 'development', baseBranch: 'main', headSha: SHA_A })
+      );
+      const mainRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/29': mockResponse(200, {
+          number: 29,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'development', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
+          base: { ref: 'main' },
+        }),
+        'PUT /repos/albaragista/cka-simulator/pulls/29/merge': mockResponse(200, { merged: true, sha: SHA_B }),
+      });
+      const mainResult = await mergePullRequest({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN }, { fetchImpl: mainRouter.fetchImpl });
+      assert.equal(mainResult.mergeMethod, 'merge');
+      assert.equal(mainResult.branchDeleted, false);
+      assert.equal(mainRouter.calls.some((c) => c.method === 'DELETE'), false);
+
+      // Drift before merge fails closed
+      const driftRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/29': mockResponse(200, {
+          number: 29,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'development', sha: SHA_B },
+          base: { ref: 'main' },
+        }),
+      });
+      await assert.rejects(
+        () => mergePullRequest({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN }, { fetchImpl: driftRouter.fetchImpl }),
+        /SHA drift detected before merge/
+      );
+
+      // Base branch drift before merge (development -> main) fails closed even when head.sha matches
+      fs.writeFileSync(
+        path.join(stateDir, 'resolved-target.json'),
+        JSON.stringify({ mode: 'pr', repo: 'albaragista/cka-simulator', prNumber: 28, headBranch: 'feat/my-feature', baseBranch: 'development', headSha: SHA_A })
+      );
+      const baseDriftMergeRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'feat/my-feature', sha: SHA_A },
+          base: { ref: 'main' },
+        }),
+      });
+      await assert.rejects(
+        () => mergePullRequest({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN }, { fetchImpl: baseDriftMergeRouter.fetchImpl }),
+        /Base branch drift detected before merge on PR #28/
+      );
+      assert.equal(baseDriftMergeRouter.calls.some((c) => c.method === 'PUT'), false);
+
+      // Unsupported base.ref on PR before merge fails closed
+      const badBaseMergeRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'feat/my-feature', sha: SHA_A },
+          base: { ref: 'staging' },
+        }),
+      });
+      await assert.rejects(
+        () => mergePullRequest({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN }, { fetchImpl: badBaseMergeRouter.fetchImpl }),
+        /Unsupported PR #28 base\.ref 'staging'/
+      );
+      assert.equal(badBaseMergeRouter.calls.some((c) => c.method === 'PUT'), false);
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 11. reportCancelled: zero merge, posts PR comment with reason OR asks why when blank, notifies optional webhook
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      fs.writeFileSync(
+        path.join(stateDir, 'resolved-target.json'),
+        JSON.stringify({ mode: 'pr', repo: 'albaragista/cka-simulator', prNumber: 28, headBranch: 'feat/x', baseBranch: 'development', headSha: SHA_A })
+      );
+      fs.writeFileSync(
+        path.join(stateDir, 'github-checks-report.json'),
+        JSON.stringify({ previewUrl: 'https://cka-preview.vercel.app' })
+      );
+
+      const { fetchImpl, calls } = createRouter({
+        'POST /repos/albaragista/cka-simulator/issues/28/comments': mockResponse(201, { id: 1 }),
+        'POST /webhook': mockResponse(200, { ok: true }),
+      });
+
+      const withReason = await reportCancelled(
+        {
+          CI_STATE_DIR: stateDir,
+          GITHUB_TOKEN: FAKE_TOKEN,
+          BUILD_NUMBER: '42',
+          CANCEL_REASON: 'Header layout broken on mobile',
+          ORCA_WEBHOOK_URL: 'http://127.0.0.1:9999/webhook',
+        },
+        { fetchImpl }
+      );
+      assert.equal(withReason.merged, false);
+      assert.equal(withReason.deployed, false);
+      assert.equal(withReason.prCommentPosted, true);
+      assert.equal(withReason.webhookPosted, true);
+      assert.equal(withReason.needsReasonFollowUp, false);
+      assert.match(withReason.message, /Reason provided: Header layout broken on mobile/);
+      assert.equal(calls.some((c) => c.pathname.endsWith('/merge')), false);
+
+      const withoutReason = await reportCancelled(
+        {
+          CI_STATE_DIR: stateDir,
+          GITHUB_TOKEN: FAKE_TOKEN,
+          BUILD_NUMBER: '43',
+          CANCEL_REASON: '',
+          POST_PR_CANCEL_COMMENT: 'true',
+        },
+        { fetchImpl }
+      );
+      assert.equal(withoutReason.needsReasonFollowUp, true);
+      assert.match(withoutReason.message, /Merge cancelled at Jenkins Owner Preview Gate without a reason/);
+
+      // Webhook network error must redact secret ORCA_WEBHOOK_URL from console warnings
+      const secretWebhook = 'https://hooks.example.test/services/secret-webhook-path-token';
+      const warnings = [];
+      const origWarn = console.warn;
+      console.warn = (...args) => warnings.push(args.join(' '));
+      try {
+        const errFetch = async (url, init = {}) => {
+          if (String(url) === secretWebhook) {
+            throw new Error(`connect ECONNREFUSED ${secretWebhook} with ${FAKE_TOKEN}`);
+          }
+          return fetchImpl(url, init);
+        };
+        const failedWebhook = await reportCancelled(
+          {
+            CI_STATE_DIR: stateDir,
+            GITHUB_TOKEN: FAKE_TOKEN,
+            BUILD_NUMBER: '44',
+            CANCEL_REASON: 'Needs fix',
+            ORCA_WEBHOOK_URL: secretWebhook,
+          },
+          { fetchImpl: errFetch }
+        );
+        assert.equal(failedWebhook.webhookPosted, false);
+        assert.equal(warnings.length > 0, true);
+        for (const line of warnings) {
+          assert.equal(line.includes(secretWebhook), false, 'Webhook URL must be redacted from error logs');
+          assert.equal(line.includes(FAKE_TOKEN), false, 'Token must be redacted from error logs');
+        }
+        assert.equal(warnings.some((line) => line.includes('[REDACTED]')), true);
+      } finally {
+        console.warn = origWarn;
+      }
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 12. waitForChecks: Fine-Grained PAT fallback when check-runs returns HTTP 403
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      fs.writeFileSync(
+        path.join(stateDir, 'resolved-target.json'),
+        JSON.stringify({
+          mode: 'pr',
+          repo: 'albaragista/cka-simulator',
+          prNumber: 29,
+          prUrl: 'https://github.com/albaragista/cka-simulator/pull/29',
+          headBranch: 'ci/dynamic-jenkins-github-merge-flow',
+          baseBranch: 'development',
+          headSha: SHA_A,
+        })
+      );
+
+      // 12a. check-runs HTTP 403 -> falls back to /actions/runs + /actions/runs/<id>/jobs, filters head_sha strictly, and passes when all 4 Actions jobs + 2 Vercel statuses succeed
+      const fallbackPassRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/29': mockResponse(200, {
+          number: 29,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(403, {
+          message: 'Resource not accessible by personal access token',
+        }),
+        [`GET /repos/albaragista/cka-simulator/actions/runs?head_sha=${SHA_A}&per_page=100`]: mockResponse(200, {
+          workflow_runs: [
+            { id: 101, head_sha: SHA_A },
+            { id: 102, head_sha: SHA_A },
+            { id: 999, head_sha: SHA_B }, // wrong SHA — must be ignored
+            { id: 0, head_sha: SHA_A }, // invalid id — must be ignored
+            { id: -3, head_sha: SHA_A }, // invalid id — must be ignored
+            { id: 'bad', head_sha: SHA_A }, // invalid id — must be ignored
+            { id: true, head_sha: SHA_A }, // boolean id — must be ignored
+          ],
+        }),
+        'GET /repos/albaragista/cka-simulator/actions/runs/101/jobs?filter=latest&per_page=100': mockResponse(200, {
+          jobs: [
+            { id: 1001, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/run/1001' },
+            { id: 1002, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/1002' },
+          ],
+        }),
+        'GET /repos/albaragista/cka-simulator/actions/runs/102/jobs?filter=latest&per_page=100': mockResponse(200, {
+          jobs: [
+            { id: 2001, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/2001' },
+            { id: 2003, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/2003' },
+            { id: 2004, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/2004' },
+          ],
+        }),
+        'GET /repos/albaragista/cka-simulator/actions/runs/999/jobs?filter=latest&per_page=100': () => {
+          throw new Error('Must NOT fetch jobs for workflow run with mismatched head_sha');
+        },
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, {
+          statuses: [
+            { context: 'Vercel', state: 'success', target_url: 'https://vercel.com/team/cka/inspect', description: 'Deployment ready' },
+            { context: 'Vercel CI', state: 'success', target_url: 'https://vercel.com/team/cka/ci', description: 'Passed' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/deployments?sha=${SHA_A}&per_page=20`]: mockResponse(200, []),
+        'GET /repos/albaragista/cka-simulator/issues/29/comments?per_page=50': mockResponse(200, []),
+      });
+
+      const passReport = await waitForChecks(
+        { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+        { fetchImpl: fallbackPassRouter.fetchImpl, sleep: async () => {} }
+      );
+      assert.equal(passReport.overallStatus, 'passed');
+      assert.equal(passReport.checks.length, 6);
+      assert.equal(
+        fallbackPassRouter.calls.some((c) => c.pathname === `/repos/albaragista/cka-simulator/actions/runs` && c.search === `?head_sha=${SHA_A}&per_page=100`),
+        true,
+        'Expected fallback to query /actions/runs with head_sha and per_page=100'
+      );
+      assert.equal(
+        fallbackPassRouter.calls.some((c) => c.pathname === '/repos/albaragista/cka-simulator/actions/runs/999/jobs'),
+        false,
+        'Expected mismatched head_sha workflow run to be filtered out'
+      );
+
+      // 12b. check-runs HTTP 403 -> fallback fails closed when any Actions job fails
+      const fallbackFailJobRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/29': mockResponse(200, {
+          number: 29,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(403, {
+          message: 'Resource not accessible by personal access token',
+        }),
+        [`GET /repos/albaragista/cka-simulator/actions/runs?head_sha=${SHA_A}&per_page=100`]: mockResponse(200, {
+          workflow_runs: [{ id: 301, head_sha: SHA_A }],
+        }),
+        'GET /repos/albaragista/cka-simulator/actions/runs/301/jobs?filter=latest&per_page=100': mockResponse(200, {
+          jobs: [
+            { id: 3001, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/3001' },
+            { id: 3002, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/run/3002' },
+            { id: 3003, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/3003' },
+            { id: 3004, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/3004' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, {
+          statuses: [
+            { context: 'Vercel', state: 'success', target_url: 'https://vercel.com/team/cka/inspect', description: 'Deployment ready' },
+            { context: 'Vercel CI', state: 'success', target_url: 'https://vercel.com/team/cka/ci', description: 'Passed' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/deployments?sha=${SHA_A}&per_page=20`]: mockResponse(200, []),
+        'GET /repos/albaragista/cka-simulator/issues/29/comments?per_page=50': mockResponse(200, []),
+      });
+      await assert.rejects(
+        () => waitForChecks(
+          { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+          { fetchImpl: fallbackFailJobRouter.fetchImpl, sleep: async () => {} }
+        ),
+        /Required GitHub checks failed.*Docker Build & Health Validation \(failure\)/
+      );
+
+      // 12c. check-runs HTTP 403 AND /actions/runs HTTP 403 -> fails closed with clear error and redacted token
+      const double403Router = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/29': mockResponse(200, {
+          number: 29,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(403, {
+          message: `Forbidden for ${FAKE_TOKEN}`,
+        }),
+        [`GET /repos/albaragista/cka-simulator/actions/runs?head_sha=${SHA_A}&per_page=100`]: mockResponse(403, {
+          message: `Resource not accessible by personal access token (${FAKE_TOKEN})`,
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, { statuses: [] }),
+      });
+      await assert.rejects(
+        () => waitForChecks(
+          { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+          { fetchImpl: double403Router.fetchImpl, sleep: async () => {} }
+        ),
+        (err) => {
+          assert.match(err.message, /Fetching Actions workflow runs for .* \(after check-runs HTTP 403\) failed with HTTP 403/);
+          assert.equal(err.message.includes(FAKE_TOKEN), false, 'Error message must never leak GITHUB_TOKEN');
+          assert.equal(err.message.includes('[REDACTED]'), true, 'Error message must redact echoed token');
+          return true;
+        }
+      );
+
+      // 12d. check-runs HTTP 401 and HTTP 500 -> fail closed immediately without calling /actions/runs
+      for (const statusCode of [401, 500]) {
+        const errRouter = createRouter({
+          'GET /repos/albaragista/cka-simulator/pulls/29': mockResponse(200, {
+            number: 29,
+            state: 'open',
+            mergeable: true,
+            head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A },
+            base: { ref: 'development' },
+          }),
+          [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(statusCode, {
+            message: statusCode === 401 ? 'Bad credentials' : 'Internal Server Error',
+          }),
+          [`GET /repos/albaragista/cka-simulator/actions/runs?head_sha=${SHA_A}&per_page=100`]: () => {
+            throw new Error(`Must NOT fall back to /actions/runs on HTTP ${statusCode}`);
+          },
+          [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, { statuses: [] }),
+        });
+        await assert.rejects(
+          () => waitForChecks(
+            { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+            { fetchImpl: errRouter.fetchImpl, sleep: async () => {} }
+          ),
+          new RegExp(`Fetching check-runs for ${SHA_A} failed with HTTP ${statusCode}`)
+        );
+        assert.equal(
+          errRouter.calls.some((c) => c.pathname.endsWith('/actions/runs')),
+          false,
+          `Must NOT call /actions/runs when check-runs returns HTTP ${statusCode}`
+        );
+      }
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  console.log('Jenkins-GitHub dynamic flow unit tests passed.');
+}
+
+await runTests();
