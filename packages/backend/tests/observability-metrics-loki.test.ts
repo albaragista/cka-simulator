@@ -1483,7 +1483,8 @@ test('Loki shipper bounded drop-oldest ring buffer never grows unbounded and swa
     if (mode === 'throw') {
       throw new TypeError('fetch failed: ECONNREFUSED');
     }
-    // Hang until AbortSignal fires
+    // Hang until AbortSignal fires (hold a ref'd timer like a real HTTP socket so
+    // Node's event loop stays alive until unref'd AbortSignal.timeout fires).
     return new Promise((_resolve, reject) => {
       const signal = init?.signal;
       if (signal?.aborted) {
@@ -1491,10 +1492,18 @@ test('Loki shipper bounded drop-oldest ring buffer never grows unbounded and swa
         reject(signal.reason ?? new Error('aborted'));
         return;
       }
-      signal?.addEventListener('abort', () => {
-        abortedCount += 1;
-        reject(signal.reason ?? new Error('aborted'));
-      });
+      const socketHold = setTimeout(() => {
+        reject(new Error('unexpected_test_hang'));
+      }, 2_000);
+      signal?.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(socketHold);
+          abortedCount += 1;
+          reject(signal.reason ?? new Error('aborted'));
+        },
+        { once: true },
+      );
     });
   };
 
