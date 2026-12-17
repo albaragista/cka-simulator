@@ -27,7 +27,7 @@ loki.source.journal "cka_simulator" {
 	max_age       = "167h"
 	relabel_rules = loki.relabel.journal.rules
 	labels        = {
-		env          = "production",
+		environment  = "production",
 		service_name = "cka-backend",
 		source       = "systemd_journal",
 	}
@@ -101,7 +101,7 @@ prometheus.scrape "cka_production_backend" {
 	targets = [
 		{
 			"__address__"  = "127.0.0.1:5174",
-			"env"          = "production",
+			"environment"  = "production",
 			"service_name" = "cka-backend",
 		},
 	]

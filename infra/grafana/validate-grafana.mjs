@@ -46,15 +46,19 @@ function assertNoHardcodedSecrets(relPath, content) {
   );
 
   const vars = dashboard.templating?.list ?? [];
-  const envVar = vars.find((v) => v.name === 'env');
-  assert.ok(envVar, 'Dashboard must define $env template variable');
-  assert.equal(envVar.includeAll, true, '$env variable must include All option');
+  const envVar = vars.find((v) => v.name === 'environment');
+  assert.ok(envVar, 'Dashboard must define $environment template variable');
+  assert.equal(envVar.includeAll, true, '$environment variable must include All option');
   for (const envName of ['local', 'preview', 'production']) {
     assert.ok(
       String(envVar.query ?? '').includes(envName),
-      `$env variable must include ${envName}`,
+      `$environment variable must include ${envName}`,
     );
   }
+  assert.ok(
+    !vars.some((v) => v.name === 'env'),
+    'Dashboard must use $environment (not legacy $env)',
+  );
   assert.ok(
     vars.some((v) => v.name === 'DS_PROMETHEUS' && v.type === 'datasource'),
     'Dashboard must define DS_PROMETHEUS datasource variable',
@@ -69,7 +73,7 @@ function assertNoHardcodedSecrets(relPath, content) {
   const allExprs = panels.flatMap((p) => (p.targets ?? []).map((t) => String(t.expr ?? ''))).join('\n');
 
   const requiredQueries = [
-    'up{service_name="cka-backend", env=~"$env"}',
+    'up{service_name="cka-backend", environment=~"$environment"}',
     'cka_http_requests_total',
     'histogram_quantile(0.95',
     'cka_http_request_duration_seconds_bucket',
@@ -77,11 +81,16 @@ function assertNoHardcodedSecrets(relPath, content) {
     'cka_neon_pool_initialized',
     'cka_lockscreen_unlock_total',
     'cka_lab_provision_total',
-    '{service_name=~"cka-backend|cka-web|jenkins-ci-cd", env=~"$env"}',
+    '{service_name=~"cka-backend|cka-web|jenkins-ci-cd", environment=~"$environment"}',
   ];
   for (const needle of requiredQueries) {
     assert.ok(allExprs.includes(needle), `Dashboard panels missing expected query fragment: ${needle}`);
   }
+  assert.doesNotMatch(
+    raw,
+    /(?:\$env\b|\benv=~|\benv="|\{\{env\}\}|by\s*\([^)]*\benv\b)/,
+    'Dashboard must standardize strictly on environment / $environment (never env / $env)',
+  );
   assert.ok(
     panels.some((p) => p.type === 'logs' && p.datasource?.uid === '${DS_LOKI}'),
     'Dashboard must include a Loki logs panel bound to ${DS_LOKI}',
@@ -114,6 +123,11 @@ function assertNoHardcodedSecrets(relPath, content) {
   assert.equal(runbookMatches.length, 6, 'All 6 alert rules must include a runbook annotation');
   const severityMatches = raw.match(/^\s+severity:\s*(?:critical|warning)\b/gm) ?? [];
   assert.equal(severityMatches.length, 6, 'All 6 alert rules must declare critical or warning severity');
+  assert.doesNotMatch(
+    raw,
+    /(?:\benv=~|\benv="|\benv:\s|by\s*\([^)]*\benv\b)/,
+    'Alerts YAML must standardize strictly on environment label (never env)',
+  );
 }
 
 // 3. Validate Grafana provisioning files
@@ -235,8 +249,15 @@ function assertCommonAlloyHardening(relPath, raw) {
     raw.includes('coalesce(sys.env("CKA_PREVIEW_METRICS_BEARER_TOKEN"), sys.env("CKA_METRICS_BEARER_TOKEN"))'),
     'Preview scrape must prefer CKA_PREVIEW_METRICS_BEARER_TOKEN with fallback to CKA_METRICS_BEARER_TOKEN',
   );
-  assert.match(raw, /"env"\s*=\s*"local"/, 'Local metrics scrape must label env = "local"');
-  assert.match(raw, /"env"\s*=\s*"preview"/, 'Preview metrics scrape must label env = "preview"');
+  assert.match(raw, /target_label\s*=\s*"environment"/, 'Docker container relabel must set target_label = "environment"');
+  assert.match(raw, /environment\s*=\s*"local"/, 'Native log targets must label environment = "local"');
+  assert.match(raw, /"environment"\s*=\s*"local"/, 'Local metrics scrape must label environment = "local"');
+  assert.match(raw, /"environment"\s*=\s*"preview"/, 'Preview metrics scrape must label environment = "preview"');
+  assert.doesNotMatch(
+    raw,
+    /(?:target_label\s*=\s*"env"|\b"env"\s*=|^\s*env\s*=)/m,
+    'alloy-config.alloy must standardize strictly on environment label (never env)',
+  );
 }
 
 {
@@ -249,10 +270,15 @@ function assertCommonAlloyHardening(relPath, raw) {
     raw.includes('_SYSTEMD_UNIT=cka-simulator.service'),
     'alloy-production.alloy must filter journal to cka-simulator.service',
   );
-  assert.match(raw, /env\s*=\s*"production"/, 'alloy-production.alloy must label logs env = "production"');
+  assert.match(raw, /environment\s*=\s*"production"/, 'alloy-production.alloy must label logs environment = "production"');
   assert.ok(raw.includes('127.0.0.1:5174'), 'alloy-production.alloy must scrape loopback 127.0.0.1:5174');
   assert.match(raw, /scrape_interval\s*=\s*"60s"/, 'Production scrape interval must be 60s');
-  assert.match(raw, /"env"\s*=\s*"production"/, 'Production metrics scrape must label env = "production"');
+  assert.match(raw, /"environment"\s*=\s*"production"/, 'Production metrics scrape must label environment = "production"');
+  assert.doesNotMatch(
+    raw,
+    /(?:target_label\s*=\s*"env"|\b"env"\s*=|^\s*env\s*=)/m,
+    'alloy-production.alloy must standardize strictly on environment label (never env)',
+  );
 }
 
 // 6. Validate EC2 systemd unit & installer script

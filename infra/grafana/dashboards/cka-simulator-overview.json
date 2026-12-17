@@ -107,8 +107,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "up{service_name=\"cka-backend\", env=~\"$env\"}",
-          "legendFormat": "{{env}} ({{instance}})"
+          "expr": "up{service_name=\"cka-backend\", environment=~\"$environment\"}",
+          "legendFormat": "{{environment}} ({{instance}})"
         }
       ]
     },
@@ -158,8 +158,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (env) (cka_neon_pool_initialized{env=~\"$env\"})",
-          "legendFormat": "{{env}}"
+          "expr": "max by (environment) (cka_neon_pool_initialized{environment=~\"$environment\"})",
+          "legendFormat": "{{environment}}"
         }
       ]
     },
@@ -191,13 +191,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (status_class, route_group, env) (rate(cka_http_requests_total{env=~\"$env\"}[5m]))",
-          "legendFormat": "{{env}} {{status_class}} {{route_group}}"
+          "expr": "sum by (status_class, route_group, environment) (rate(cka_http_requests_total{environment=~\"$environment\"}[5m]))",
+          "legendFormat": "{{environment}} {{status_class}} {{route_group}}"
         },
         {
           "refId": "B",
-          "expr": "sum by (status_class, env) (rate(cka_http_requests_total{env=~\"$env\"}[5m]))",
-          "legendFormat": "{{env}} total {{status_class}}"
+          "expr": "sum by (status_class, environment) (rate(cka_http_requests_total{environment=~\"$environment\"}[5m]))",
+          "legendFormat": "{{environment}} total {{status_class}}"
         }
       ]
     },
@@ -229,13 +229,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, env) (rate(cka_http_request_duration_seconds_bucket{env=~\"$env\"}[5m])))",
-          "legendFormat": "p95 {{env}}"
+          "expr": "histogram_quantile(0.95, sum by (le, environment) (rate(cka_http_request_duration_seconds_bucket{environment=~\"$environment\"}[5m])))",
+          "legendFormat": "p95 {{environment}}"
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le, route_group, env) (rate(cka_http_request_duration_seconds_bucket{env=~\"$env\"}[5m])))",
-          "legendFormat": "p95 {{env}} {{route_group}}"
+          "expr": "histogram_quantile(0.95, sum by (le, route_group, environment) (rate(cka_http_request_duration_seconds_bucket{environment=~\"$environment\"}[5m])))",
+          "legendFormat": "p95 {{environment}} {{route_group}}"
         }
       ]
     },
@@ -275,13 +275,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "process_resident_memory_bytes{service_name=\"cka-backend\", env=~\"$env\"} or cka_process_resident_memory_bytes{env=~\"$env\"}",
-          "legendFormat": "RSS {{env}}"
+          "expr": "process_resident_memory_bytes{service_name=\"cka-backend\", environment=~\"$environment\"} or cka_process_resident_memory_bytes{environment=~\"$environment\"}",
+          "legendFormat": "RSS {{environment}}"
         },
         {
           "refId": "B",
-          "expr": "nodejs_heap_used_bytes{service_name=\"cka-backend\", env=~\"$env\"}",
-          "legendFormat": "Heap Used {{env}}"
+          "expr": "nodejs_heap_used_bytes{service_name=\"cka-backend\", environment=~\"$environment\"}",
+          "legendFormat": "Heap Used {{environment}}"
         }
       ]
     },
@@ -312,13 +312,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (result, env) (increase(cka_lockscreen_unlock_total{env=~\"$env\"}[5m]))",
-          "legendFormat": "unlock {{env}} {{result}}"
+          "expr": "sum by (result, environment) (increase(cka_lockscreen_unlock_total{environment=~\"$environment\"}[5m]))",
+          "legendFormat": "unlock {{environment}} {{result}}"
         },
         {
           "refId": "B",
-          "expr": "sum by (status_class, env) (increase(cka_http_requests_total{route_group=\"lockscreen\", status_class=~\"4xx|5xx\", env=~\"$env\"}[5m]))",
-          "legendFormat": "http {{env}} {{status_class}}"
+          "expr": "sum by (status_class, environment) (increase(cka_http_requests_total{route_group=\"lockscreen\", status_class=~\"4xx|5xx\", environment=~\"$environment\"}[5m]))",
+          "legendFormat": "http {{environment}} {{status_class}}"
         }
       ]
     },
@@ -349,13 +349,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (result, env) (increase(cka_lab_provision_total{env=~\"$env\"}[15m]))",
-          "legendFormat": "provision {{env}} {{result}}"
+          "expr": "sum by (result, environment) (increase(cka_lab_provision_total{environment=~\"$environment\"}[15m]))",
+          "legendFormat": "provision {{environment}} {{result}}"
         },
         {
           "refId": "B",
-          "expr": "max by (env) (cka_lab_sessions_active{env=~\"$env\"})",
-          "legendFormat": "active sessions {{env}}"
+          "expr": "max by (environment) (cka_lab_sessions_active{environment=~\"$environment\"})",
+          "legendFormat": "active sessions {{environment}}"
         }
       ]
     },
@@ -382,7 +382,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "{service_name=~\"cka-backend|cka-web|jenkins-ci-cd\", env=~\"$env\"}",
+          "expr": "{service_name=~\"cka-backend|cka-web|jenkins-ci-cd\", environment=~\"$environment\"}",
           "queryType": "range"
         }
       ]
@@ -414,7 +414,7 @@
         "refresh": 1
       },
       {
-        "name": "env",
+        "name": "environment",
         "label": "Environment",
         "type": "custom",
         "query": "local,preview,production",

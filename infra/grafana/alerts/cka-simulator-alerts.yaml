@@ -15,10 +15,10 @@ groups:
         labels:
           severity: critical
           service: cka-backend
-          env: production
+          environment: production
         annotations:
           summary: "CKA Simulator production API scrape target is down"
-          description: "Prometheus target up{service_name=\"cka-backend\", env=\"production\"} has been 0 for more than 2 minutes."
+          description: "Prometheus target up{service_name=\"cka-backend\", environment=\"production\"} has been 0 for more than 2 minutes."
           runbook: "Check cka-simulator.service and cka-alloy.service via AWS SSM (`systemctl status cka-simulator cka-alloy`) and verify loopback http://127.0.0.1:5174/api/health."
         data:
           - refId: A
@@ -27,7 +27,7 @@ groups:
               to: 0
             datasourceUid: "${DS_PROMETHEUS}"
             model:
-              expr: 'up{service_name="cka-backend", env="production"}'
+              expr: 'up{service_name="cka-backend", environment="production"}'
               instant: true
               refId: A
           - refId: B
@@ -66,7 +66,7 @@ groups:
         annotations:
           summary: "CKA Simulator HTTP 5xx error ratio exceeds 5%"
           description: "More than 5% of HTTP requests returned 5xx status codes over the last 5 minutes."
-          runbook: "Inspect Loki stream {service_name=\"cka-backend\", env=~\"production|preview\"} |= \"5xx\" and check Neon / storage error counters (cka_storage_errors_total)."
+          runbook: "Inspect Loki stream {service_name=\"cka-backend\", environment=~\"production|preview\"} |= \"5xx\" and check Neon / storage error counters (cka_storage_errors_total)."
         data:
           - refId: A
             relativeTimeRange:
@@ -74,7 +74,7 @@ groups:
               to: 0
             datasourceUid: "${DS_PROMETHEUS}"
             model:
-              expr: 'sum by (env) (rate(cka_http_requests_total{status_class="5xx", env=~"production|preview"}[5m])) / clamp_min(sum by (env) (rate(cka_http_requests_total{env=~"production|preview"}[5m])), 1e-9)'
+              expr: 'sum by (environment) (rate(cka_http_requests_total{status_class="5xx", environment=~"production|preview"}[5m])) / clamp_min(sum by (environment) (rate(cka_http_requests_total{environment=~"production|preview"}[5m])), 1e-9)'
               instant: true
               refId: A
           - refId: B
@@ -110,7 +110,7 @@ groups:
         labels:
           severity: warning
           service: cka-backend
-          env: production
+          environment: production
         annotations:
           summary: "CKA Simulator backend RSS exceeds 80% of memory budget (400 MiB)"
           description: "Backend process resident memory has stayed above 400 MiB (80% of 512 MiB t3.small backend budget) for 5 minutes."
@@ -122,7 +122,7 @@ groups:
               to: 0
             datasourceUid: "${DS_PROMETHEUS}"
             model:
-              expr: 'process_resident_memory_bytes{service_name="cka-backend", env="production"} or cka_process_resident_memory_bytes{env="production"}'
+              expr: 'process_resident_memory_bytes{service_name="cka-backend", environment="production"} or cka_process_resident_memory_bytes{environment="production"}'
               instant: true
               refId: A
           - refId: B
@@ -170,7 +170,7 @@ groups:
               to: 0
             datasourceUid: "${DS_PROMETHEUS}"
             model:
-              expr: 'sum by (env) (increase(cka_lockscreen_unlock_total{result="rate_limited_429"}[5m]))'
+              expr: 'sum by (environment) (increase(cka_lockscreen_unlock_total{result="rate_limited_429"}[5m]))'
               instant: true
               refId: A
           - refId: B
@@ -218,7 +218,7 @@ groups:
               to: 0
             datasourceUid: "${DS_PROMETHEUS}"
             model:
-              expr: 'sum by (env) (increase(cka_lab_provision_total{result="error"}[5m]))'
+              expr: 'sum by (environment) (increase(cka_lab_provision_total{result="error"}[5m]))'
               instant: true
               refId: A
           - refId: B
@@ -266,7 +266,7 @@ groups:
               to: 0
             datasourceUid: "${DS_PROMETHEUS}"
             model:
-              expr: '(max by (env) (cka_neon_pool_initialized{env=~"preview|production"}) == 1) and ((sum by (env) (increase(cka_http_requests_total{route_group!~"health|metrics|static_spa", env=~"preview|production"}[10m])) == 0) or absent(cka_http_requests_total{route_group!~"health|metrics|static_spa", env=~"preview|production"}))'
+              expr: '(max by (environment) (cka_neon_pool_initialized{environment=~"preview|production"}) == 1) and ((sum by (environment) (increase(cka_http_requests_total{route_group!~"health|metrics|static_spa", environment=~"preview|production"}[10m])) == 0) or absent(cka_http_requests_total{route_group!~"health|metrics|static_spa", environment=~"preview|production"}))'
               instant: true
               refId: A
           - refId: B

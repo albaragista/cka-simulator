@@ -39,7 +39,7 @@ discovery.relabel "containers" {
 	rule {
 		action       = "replace"
 		replacement  = "local"
-		target_label = "env"
+		target_label = "environment"
 	}
 }
 
@@ -58,13 +58,13 @@ local.file_match "native_cka_logs" {
 		{
 			__path__     = "/var/log/cka-simulator/backend.log",
 			service_name = "cka-backend",
-			env          = "local",
+			environment  = "local",
 			source       = "run_sh",
 		},
 		{
 			__path__     = "/var/log/cka-simulator/web.log",
 			service_name = "cka-web",
-			env          = "local",
+			environment  = "local",
 			source       = "run_sh",
 		},
 	]
@@ -144,7 +144,7 @@ prometheus.scrape "cka_local_backend" {
 	targets = [
 		{
 			"__address__"  = "host.docker.internal:5174",
-			"env"          = "local",
+			"environment"  = "local",
 			"service_name" = "cka-backend",
 		},
 	]
@@ -159,7 +159,7 @@ prometheus.scrape "cka_preview_vercel" {
 	targets = [
 		{
 			"__address__"  = "cka-sigma.vercel.app",
-			"env"          = "preview",
+			"environment"  = "preview",
 			"service_name" = "cka-backend",
 		},
 	]
