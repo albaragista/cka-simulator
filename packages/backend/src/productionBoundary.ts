@@ -442,7 +442,7 @@ export function requireStrongSecret(name: string, value: string | undefined): st
 }
 
 /**
- * Fail closed if runner, callback, or lockscreen signing secrets are identical
+ * Fail closed if runner, callback, lockscreen, auth, or metrics secrets are identical
  * within an environment or across Production and Preview.
  */
 export function assertDistinctSigningSecrets(env: NodeJS.ProcessEnv = process.env): void {
@@ -453,6 +453,12 @@ export function assertDistinctSigningSecrets(env: NodeJS.ProcessEnv = process.en
   const lockscreen = env.CKA_LOCKSCREEN_SIGNING_SECRET?.trim() ?? '';
   const prodLockscreen = env.CKA_PRODUCTION_LOCKSCREEN_SIGNING_SECRET?.trim() ?? '';
   const previewLockscreen = env.CKA_PREVIEW_LOCKSCREEN_SIGNING_SECRET?.trim() ?? '';
+  const authSigning = env.CKA_AUTH_SIGNING_SECRET?.trim() ?? '';
+  const tokenEncryption = env.CKA_TOKEN_ENCRYPTION_KEY?.trim() ?? '';
+  const metricsBearer = env.CKA_METRICS_BEARER_TOKEN?.trim() ?? '';
+  const prodMetricsBearer = env.CKA_PRODUCTION_METRICS_BEARER_TOKEN?.trim() ?? '';
+  const previewMetricsBearer = env.CKA_PREVIEW_METRICS_BEARER_TOKEN?.trim() ?? '';
+  const grafanaApiKey = env.GRAFANA_API_KEY?.trim() ?? '';
 
   if (prodRunner && prodCallback && prodRunner === prodCallback) {
     throw new Error('CKA_RUNNER_SIGNING_SECRET and CKA_CALLBACK_SIGNING_SECRET must be distinct');
@@ -460,9 +466,14 @@ export function assertDistinctSigningSecrets(env: NodeJS.ProcessEnv = process.en
   if (previewRunner && previewCallback && previewRunner === previewCallback) {
     throw new Error('CKA_PREVIEW_RUNNER_SIGNING_SECRET and CKA_PREVIEW_CALLBACK_SIGNING_SECRET must be distinct');
   }
+  if (prodMetricsBearer && previewMetricsBearer && prodMetricsBearer === previewMetricsBearer) {
+    throw new Error(
+      'CKA_PRODUCTION_METRICS_BEARER_TOKEN and CKA_PREVIEW_METRICS_BEARER_TOKEN must be distinct',
+    );
+  }
 
-  const prodSecrets = [prodRunner, prodCallback, prodLockscreen].filter(Boolean);
-  const previewSecrets = [previewRunner, previewCallback, previewLockscreen].filter(Boolean);
+  const prodSecrets = [prodRunner, prodCallback, prodLockscreen, prodMetricsBearer].filter(Boolean);
+  const previewSecrets = [previewRunner, previewCallback, previewLockscreen, previewMetricsBearer].filter(Boolean);
   for (const prodSecret of prodSecrets) {
     for (const previewSecret of previewSecrets) {
       if (prodSecret === previewSecret) {
@@ -479,6 +490,12 @@ export function assertDistinctSigningSecrets(env: NodeJS.ProcessEnv = process.en
     ['CKA_LOCKSCREEN_SIGNING_SECRET', lockscreen],
     ['CKA_PRODUCTION_LOCKSCREEN_SIGNING_SECRET', prodLockscreen],
     ['CKA_PREVIEW_LOCKSCREEN_SIGNING_SECRET', previewLockscreen],
+    ['CKA_AUTH_SIGNING_SECRET', authSigning],
+    ['CKA_TOKEN_ENCRYPTION_KEY', tokenEncryption],
+    ['CKA_METRICS_BEARER_TOKEN', metricsBearer],
+    ['CKA_PRODUCTION_METRICS_BEARER_TOKEN', prodMetricsBearer],
+    ['CKA_PREVIEW_METRICS_BEARER_TOKEN', previewMetricsBearer],
+    ['GRAFANA_API_KEY', grafanaApiKey],
   ];
   for (let i = 0; i < namedSecrets.length; i += 1) {
     const [nameA, valA] = namedSecrets[i]!;
