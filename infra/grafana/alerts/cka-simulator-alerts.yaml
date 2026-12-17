@@ -1,0 +1,294 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: cka-simulator-core-alerts
+    folder: CKA Simulator
+    interval: 1m
+    rules:
+      - uid: cka-api-down
+        title: CKAApiDown
+        condition: C
+        for: 2m
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: cka-backend
+          env: production
+        annotations:
+          summary: "CKA Simulator production API scrape target is down"
+          description: "Prometheus target up{service_name=\"cka-backend\", env=\"production\"} has been 0 for more than 2 minutes."
+          runbook: "Check cka-simulator.service and cka-alloy.service via AWS SSM (`systemctl status cka-simulator cka-alloy`) and verify loopback http://127.0.0.1:5174/api/health."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "${DS_PROMETHEUS}"
+            model:
+              expr: 'up{service_name="cka-backend", env="production"}'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "__expr__"
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: lt
+                    params: [1]
+              refId: C
+
+      - uid: cka-high-5xx-error-rate
+        title: CKAHigh5xxErrorRate
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: cka-backend
+        annotations:
+          summary: "CKA Simulator HTTP 5xx error ratio exceeds 5%"
+          description: "More than 5% of HTTP requests returned 5xx status codes over the last 5 minutes."
+          runbook: "Inspect Loki stream {service_name=\"cka-backend\", env=~\"production|preview\"} |= \"5xx\" and check Neon / storage error counters (cka_storage_errors_total)."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "${DS_PROMETHEUS}"
+            model:
+              expr: 'sum by (env) (rate(cka_http_requests_total{status_class="5xx", env=~"production|preview"}[5m])) / clamp_min(sum by (env) (rate(cka_http_requests_total{env=~"production|preview"}[5m])), 1e-9)'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "__expr__"
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0.05]
+              refId: C
+
+      - uid: cka-high-memory-usage
+        title: CKAHighMemoryUsage
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: cka-backend
+          env: production
+        annotations:
+          summary: "CKA Simulator backend RSS exceeds 80% of memory budget (400 MiB)"
+          description: "Backend process resident memory has stayed above 400 MiB (80% of 512 MiB t3.small backend budget) for 5 minutes."
+          runbook: "Check active kind lab sessions and Node.js heap usage (nodejs_heap_used_bytes); verify cka-alloy.service remains below MemoryMax=128M so kube-apiserver is protected from OOM."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "${DS_PROMETHEUS}"
+            model:
+              expr: 'process_resident_memory_bytes{service_name="cka-backend", env="production"} or cka_process_resident_memory_bytes{env="production"}'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "__expr__"
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [419430400]
+              refId: C
+
+      - uid: cka-lockscreen-rate-limit-spike
+        title: CKALockscreenRateLimitSpike
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: cka-backend
+          category: security
+        annotations:
+          summary: "Lock Screen HTTP 429 rate-limit spike detected (>10 in 5m)"
+          description: "Admin Passphrase Lock Screen returned more than 10 rate_limited_429 responses in a 5-minute window."
+          runbook: "Inspect redacted Loki lockscreen audit logs for source patterns and verify whether brute-force attempts or a misconfigured client triggered rate limiting."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "${DS_PROMETHEUS}"
+            model:
+              expr: 'sum by (env) (increase(cka_lockscreen_unlock_total{result="rate_limited_429"}[5m]))'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "__expr__"
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [10]
+              refId: C
+
+      - uid: cka-kind-provision-failures
+        title: CKAKindProvisionFailures
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: cka-backend
+          category: labs
+        annotations:
+          summary: "kind cluster / lab session provisioning failures detected"
+          description: "One or more lab/kind cluster provisioning attempts failed over the last 5 minutes."
+          runbook: "Check EC2 host RAM/disk pressure, Docker daemon health, and kind container logs via AWS SSM; review redacted backend logs for runner error details."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "${DS_PROMETHEUS}"
+            model:
+              expr: 'sum by (env) (increase(cka_lab_provision_total{result="error"}[5m]))'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "__expr__"
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+              refId: C
+
+      - uid: cka-neon-idle-wake-regression
+        title: CKANeonIdleWakeRegression
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: cka-backend
+          category: cost-guard
+        annotations:
+          summary: "Neon PostgreSQL pool remained initialized with zero user API traffic"
+          description: "cka_neon_pool_initialized stayed at 1 for 10 minutes despite zero non-health/non-metrics user API requests, risking Neon Free Tier 100 CU-hours/month exhaustion."
+          runbook: "Audit recent changes to /api/health, /api/ready, /api/metrics, and middleware to confirm zero DB queries or background timers wake the Neon compute."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: "${DS_PROMETHEUS}"
+            model:
+              expr: '(max by (env) (cka_neon_pool_initialized{env=~"preview|production"}) == 1) and ((sum by (env) (increase(cka_http_requests_total{route_group!~"health|metrics|static_spa", env=~"preview|production"}[10m])) == 0) or absent(cka_http_requests_total{route_group!~"health|metrics|static_spa", env=~"preview|production"}))'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: "__expr__"
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
+          - refId: C
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+              refId: C

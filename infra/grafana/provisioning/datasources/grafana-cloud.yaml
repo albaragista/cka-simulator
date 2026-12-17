@@ -1,0 +1,31 @@
+apiVersion: 1
+
+datasources:
+  - name: Grafana Cloud Prometheus
+    uid: "${DS_PROMETHEUS}"
+    type: prometheus
+    access: proxy
+    url: "${GRAFANA_PROMETHEUS_URL}"
+    isDefault: true
+    basicAuth: true
+    basicAuthUser: "${GRAFANA_PROMETHEUS_USER}"
+    secureJsonData:
+      basicAuthPassword: "${GRAFANA_API_KEY}"
+    jsonData:
+      httpMethod: POST
+      timeInterval: "30s"
+    editable: false
+
+  - name: Grafana Cloud Loki
+    uid: "${DS_LOKI}"
+    type: loki
+    access: proxy
+    url: "${GRAFANA_LOKI_URL}"
+    isDefault: false
+    basicAuth: true
+    basicAuthUser: "${GRAFANA_LOKI_USER}"
+    secureJsonData:
+      basicAuthPassword: "${GRAFANA_API_KEY}"
+    jsonData:
+      maxLines: 1000
+    editable: false

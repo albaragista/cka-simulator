@@ -104,3 +104,22 @@ Neon Free suspends idle compute after 5 minutes of inactivity. To preserve the 1
 - `GET /health`, `GET /ready`, `GET /api/health`, `GET /api/ready`, non-API static paths, bad-HMAC runner requests, missing/disallowed CSRF Origin requests, and unauthenticated requests without a `cka_session` cookie execute **zero** PostgreSQL queries and **never** instantiate a `pg.Pool`.
 - The Neon `pg.Pool` is created lazily on the first actual database operation with `min: 0`, short `idleTimeoutMillis` (default `10000` ms via `CKA_PG_IDLE_TIMEOUT_MS`, capped `<= 30000` ms), `max: 5` (`CKA_PG_POOL_MAX`), `connectionTimeoutMillis: 5000` (`CKA_PG_CONNECTION_TIMEOUT_MS`), `allowExitOnIdle: true`, and strict `ssl: { rejectUnauthorized: true }` (with query-string `sslmode`/`ssl`/`uselibpqcompat` stripped before passing to `pg`).
 - Expired nonces and terminal tickets are pruned opportunistically during write operations (`consume`, `issue`) with zero `setInterval`/cron DB polling so idle instances issue zero queries and let Neon auto-suspend cleanly.
+
+## All-Environment Grafana Cloud Observability
+
+`cka-simulator` ships redacted logs and zero-DB Prometheus metrics to Grafana Cloud across all three environments without waking idle Neon databases or opening new public ports:
+
+| Environment | Logs Pipeline | Metrics Pipeline | Cost & RAM Guardrails |
+| :--- | :--- | :--- | :--- |
+| **Local (`env="local"`)** | `./run.sh` tees to `.cka/logs/{backend,web}.log` (10 MiB startup rotation, `chmod 700`), tailed alongside allowlisted Docker containers (`^/(jenkins-ci-cd\|cka-simulator.*\|cka-.*)$`) by local Grafana Alloy ([grafana-docker-compose.yaml](grafana-docker-compose.yaml) + [alloy-config.alloy](alloy-config.alloy)). | Alloy scrapes `http://host.docker.internal:5174/api/metrics` every `30s`. | Pinned `grafana/alloy:v1.11.2`, loopback-only `127.0.0.1:12345`, `mem_limit: 192m`, `167h` stale-log drop + pre-egress secret redaction. |
+| **Vercel Preview (`env="preview"`)** | Backend opt-in redacted Loki HTTP batch shipper pushes directly to Grafana Cloud Loki when `GRAFANA_LOKI_*` env vars are configured. | Optional `300s` HTTPS scrape of `cka-sigma.vercel.app/api/metrics` (using distinct `CKA_PREVIEW_METRICS_BEARER_TOKEN`) from local Alloy. | `300s` scrape interval + zero-DB `/api/metrics` protects Vercel Hobby Fluid Compute and Neon 5-minute auto-suspend. |
+| **AWS EC2 Production (`env="production"`)** | Hardened systemd Alloy ([alloy-production.alloy](infra/grafana/ec2/alloy-production.alloy)) tails `systemd-journal` for `cka-simulator.service` with `167h` drop + secret redaction. | Alloy scrapes loopback `http://127.0.0.1:5174/api/metrics` every `60s` (`CKA_METRICS_BEARER_TOKEN` from `0600` `/etc/cka-alloy/alloy.env`). | Zero new EC2 Security Group / UFW ports; [cka-alloy.service](infra/grafana/ec2/cka-alloy.service) enforces `MemoryHigh=96M`, `MemoryMax=128M`, and `CPUQuota=15%` to protect `kind` + `kube-apiserver` on `t3.small`. |
+
+### Provisioning, Dashboards, Alerts & Validation
+
+- **Dashboard**: [infra/grafana/dashboards/cka-simulator-overview.json](infra/grafana/dashboards/cka-simulator-overview.json) (`uid: cka-simulator-overview`) covers API availability, request rate/status breakdown, HTTP p95 latency, RSS vs budget, Neon zero-DB idle-wake guard (`cka_neon_pool_initialized`), Lock Screen `429`/`423` activity, `kind`/lab provisioning outcomes, and live redacted Loki logs filtered by `$env`.
+- **Unified Alerting (6 rules)**: [infra/grafana/alerts/cka-simulator-alerts.yaml](infra/grafana/alerts/cka-simulator-alerts.yaml) defines `CKAApiDown`, `CKAHigh5xxErrorRate`, `CKAHighMemoryUsage`, `CKALockscreenRateLimitSpike`, `CKAKindProvisionFailures`, and `CKANeonIdleWakeRegression`.
+- **Provisioning & EC2 Installer**: Env-substituted datasource/dashboard provisioning lives under [infra/grafana/provisioning/](infra/grafana/provisioning/), and the idempotent Ubuntu 24.04 SSM installer lives at [infra/grafana/ec2/install-alloy-systemd.sh](infra/grafana/ec2/install-alloy-systemd.sh).
+- **Local stack & validation**:
+  - Start local Alloy (after setting `GRAFANA_*` and `CKA_METRICS_BEARER_TOKEN` in gitignored `.env`): `docker compose -f grafana-docker-compose.yaml up -d`
+  - Validate observability artifacts locally: `node ./infra/grafana/validate-grafana.mjs`

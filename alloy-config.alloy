@@ -1,0 +1,189 @@
+// Grafana Alloy configuration for local CKA Simulator observability.
+// Ships allowlisted Docker container logs, native ./run.sh host logs, and
+// zero-DB Prometheus metrics to Grafana Cloud with pre-egress secret redaction
+// and stale-timestamp protection (<168h Loki retention limit).
+
+// ---------------------------------------------------------------------------
+// 1. Scoped Docker container log discovery (local)
+// ---------------------------------------------------------------------------
+
+discovery.docker "containers" {
+	host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "containers" {
+	targets = discovery.docker.containers.targets
+
+	// Keep only allowlisted CKA Simulator and local Jenkins containers.
+	// Excludes unrelated or stale containers (e.g., kind-control-plane).
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "^/(jenkins-ci-cd|cka-simulator.*|cka-.*)$"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.*)"
+		replacement   = "$1"
+		target_label  = "service_name"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.*)"
+		replacement   = "$1"
+		target_label  = "container"
+	}
+
+	rule {
+		action       = "replace"
+		replacement  = "local"
+		target_label = "env"
+	}
+}
+
+loki.source.docker "containers" {
+	host       = "unix:///var/run/docker.sock"
+	targets    = discovery.relabel.containers.output
+	forward_to = [loki.process.sanitize_and_drop_stale.receiver]
+}
+
+// ---------------------------------------------------------------------------
+// 2. Native ./run.sh host logs (.cka/logs/*.log -> /var/log/cka-simulator/*.log)
+// ---------------------------------------------------------------------------
+
+local.file_match "native_cka_logs" {
+	path_targets = [
+		{
+			__path__     = "/var/log/cka-simulator/backend.log",
+			service_name = "cka-backend",
+			env          = "local",
+			source       = "run_sh",
+		},
+		{
+			__path__     = "/var/log/cka-simulator/web.log",
+			service_name = "cka-web",
+			env          = "local",
+			source       = "run_sh",
+		},
+	]
+	sync_period = "5s"
+}
+
+loki.source.file "native_cka_logs" {
+	targets       = local.file_match.native_cka_logs.targets
+	forward_to    = [loki.process.sanitize_and_drop_stale.receiver]
+	tail_from_end = true
+}
+
+// ---------------------------------------------------------------------------
+// 3. Log sanitization & stale timestamp drop pipeline (pre-egress)
+// ---------------------------------------------------------------------------
+
+loki.process "sanitize_and_drop_stale" {
+	// Prevent Grafana Cloud Loki HTTP 400 "timestamp too old" (>168h) batch drops.
+	stage.drop {
+		older_than          = "167h"
+		drop_counter_reason = "too_old_for_loki_retention"
+	}
+
+	// Redact Authorization: Bearer tokens before leaving host.
+	stage.replace {
+		expression = `(?i)Authorization:\s*Bearer\s+([^\s"']+)`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact CKA session and lockscreen cookies.
+	stage.replace {
+		expression = `(?:cka_session|cka_lockscreen|cka_unlock|__Host-cka_[A-Za-z0-9_-]+)=([^;\s"']+)`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact PostgreSQL / Neon connection strings.
+	stage.replace {
+		expression = `(postgres(?:ql)?://[^\s"']+)`
+		replace    = "postgresql://[REDACTED]"
+	}
+
+	// Redact JSON secret / credential fields.
+	stage.replace {
+		expression = `"?(?:passphrase|password|token|secret|apiKey|api_key)"?\s*:\s*"([^"]+)"`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact Grafana Cloud API keys (glc_*).
+	stage.replace {
+		expression = `(glc_[A-Za-z0-9+/=_-]+)`
+		replace    = "glc_[REDACTED]"
+	}
+
+	forward_to = [loki.write.grafana_cloud.receiver]
+}
+
+// ---------------------------------------------------------------------------
+// 4. Grafana Cloud Loki writer
+// ---------------------------------------------------------------------------
+
+loki.write "grafana_cloud" {
+	endpoint {
+		url = coalesce(sys.env("GRAFANA_LOKI_URL"), "http://127.0.0.1:12345/loki/api/v1/noop-disabled")
+
+		basic_auth {
+			username = sys.env("GRAFANA_LOKI_USER")
+			password = sys.env("GRAFANA_API_KEY")
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 5. Zero-DB Prometheus metrics scraping (local + optional 300s Vercel Preview)
+// ---------------------------------------------------------------------------
+
+prometheus.scrape "cka_local_backend" {
+	targets = [
+		{
+			"__address__"  = "host.docker.internal:5174",
+			"env"          = "local",
+			"service_name" = "cka-backend",
+		},
+	]
+	metrics_path    = "/api/metrics"
+	scrape_interval = "30s"
+	scrape_timeout  = "10s"
+	bearer_token    = sys.env("CKA_METRICS_BEARER_TOKEN")
+	forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.scrape "cka_preview_vercel" {
+	targets = [
+		{
+			"__address__"  = "cka-sigma.vercel.app",
+			"env"          = "preview",
+			"service_name" = "cka-backend",
+		},
+	]
+	scheme       = "https"
+	metrics_path = "/api/metrics"
+	// 300s interval protects Vercel Hobby Fluid Compute and Neon 5-min auto-suspend.
+	scrape_interval = "300s"
+	scrape_timeout  = "15s"
+	bearer_token    = coalesce(sys.env("CKA_PREVIEW_METRICS_BEARER_TOKEN"), sys.env("CKA_METRICS_BEARER_TOKEN"))
+	forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.remote_write "grafana_cloud" {
+	endpoint {
+		url = coalesce(sys.env("GRAFANA_PROMETHEUS_URL"), "http://127.0.0.1:12345/api/v1/noop-disabled")
+
+		basic_auth {
+			username = sys.env("GRAFANA_PROMETHEUS_USER")
+			password = sys.env("GRAFANA_API_KEY")
+		}
+
+		queue_config {
+			max_samples_per_send = 500
+			capacity             = 2500
+		}
+	}
+}

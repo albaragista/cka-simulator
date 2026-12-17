@@ -1,0 +1,39 @@
+name: cka-simulator-observability
+
+services:
+  alloy:
+    image: grafana/alloy:v1.11.2
+    container_name: cka-alloy
+    init: true
+    restart: unless-stopped
+    mem_limit: 192m
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      GRAFANA_LOKI_URL: ${GRAFANA_LOKI_URL:-}
+      GRAFANA_LOKI_USER: ${GRAFANA_LOKI_USER:-}
+      GRAFANA_API_KEY: ${GRAFANA_API_KEY:-}
+      GRAFANA_PROMETHEUS_URL: ${GRAFANA_PROMETHEUS_URL:-}
+      GRAFANA_PROMETHEUS_USER: ${GRAFANA_PROMETHEUS_USER:-}
+      CKA_METRICS_BEARER_TOKEN: ${CKA_METRICS_BEARER_TOKEN:-}
+      CKA_PREVIEW_METRICS_BEARER_TOKEN: ${CKA_PREVIEW_METRICS_BEARER_TOKEN:-}
+    ports:
+      - "127.0.0.1:12345:12345"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./alloy-config.alloy:/etc/alloy/config.alloy:ro
+      - ./.cka/logs:/var/log/cka-simulator:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy-data:/var/lib/alloy/data
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+
+volumes:
+  alloy-data:

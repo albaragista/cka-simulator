@@ -1,0 +1,130 @@
+// Grafana Alloy configuration for AWS EC2 Production (t3.small, Ubuntu 24.04).
+// Tails cka-simulator.service from systemd journal and scrapes loopback
+// http://127.0.0.1:5174/api/metrics with zero new EC2 Security Group ports opened.
+// Memory is strictly bounded (systemd MemoryHigh=96M, MemoryMax=128M) to protect
+// kind + kube-apiserver RAM headroom.
+
+// ---------------------------------------------------------------------------
+// 1. Systemd journal tailing for cka-simulator.service
+// ---------------------------------------------------------------------------
+
+loki.relabel "journal" {
+	forward_to = []
+
+	rule {
+		source_labels = ["__journal__systemd_unit"]
+		target_label  = "unit"
+	}
+
+	rule {
+		source_labels = ["__journal_priority_keyword"]
+		target_label  = "level"
+	}
+}
+
+loki.source.journal "cka_simulator" {
+	matches       = "_SYSTEMD_UNIT=cka-simulator.service"
+	max_age       = "167h"
+	relabel_rules = loki.relabel.journal.rules
+	labels        = {
+		env          = "production",
+		service_name = "cka-backend",
+		source       = "systemd_journal",
+	}
+	forward_to = [loki.process.sanitize_and_drop_stale.receiver]
+}
+
+// ---------------------------------------------------------------------------
+// 2. Log sanitization & stale timestamp drop pipeline (pre-egress)
+// ---------------------------------------------------------------------------
+
+loki.process "sanitize_and_drop_stale" {
+	// Prevent Grafana Cloud Loki HTTP 400 "timestamp too old" (>168h) rejections.
+	stage.drop {
+		older_than          = "167h"
+		drop_counter_reason = "too_old_for_loki_retention"
+	}
+
+	// Redact Authorization: Bearer tokens before leaving host.
+	stage.replace {
+		expression = `(?i)Authorization:\s*Bearer\s+([^\s"']+)`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact CKA session and lockscreen cookies.
+	stage.replace {
+		expression = `(?:cka_session|cka_lockscreen|cka_unlock|__Host-cka_[A-Za-z0-9_-]+)=([^;\s"']+)`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact PostgreSQL / Neon connection strings.
+	stage.replace {
+		expression = `(postgres(?:ql)?://[^\s"']+)`
+		replace    = "postgresql://[REDACTED]"
+	}
+
+	// Redact JSON secret / credential fields.
+	stage.replace {
+		expression = `"?(?:passphrase|password|token|secret|apiKey|api_key)"?\s*:\s*"([^"]+)"`
+		replace    = "[REDACTED]"
+	}
+
+	// Redact Grafana Cloud API keys (glc_*).
+	stage.replace {
+		expression = `(glc_[A-Za-z0-9+/=_-]+)`
+		replace    = "glc_[REDACTED]"
+	}
+
+	forward_to = [loki.write.grafana_cloud.receiver]
+}
+
+// ---------------------------------------------------------------------------
+// 3. Grafana Cloud Loki writer
+// ---------------------------------------------------------------------------
+
+loki.write "grafana_cloud" {
+	endpoint {
+		url = coalesce(sys.env("GRAFANA_LOKI_URL"), "http://127.0.0.1:12345/loki/api/v1/noop-disabled")
+
+		basic_auth {
+			username = sys.env("GRAFANA_LOKI_USER")
+			password = sys.env("GRAFANA_API_KEY")
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 4. Loopback-only Zero-DB Prometheus metrics scraping (0 new SG ports)
+// ---------------------------------------------------------------------------
+
+prometheus.scrape "cka_production_backend" {
+	targets = [
+		{
+			"__address__"  = "127.0.0.1:5174",
+			"env"          = "production",
+			"service_name" = "cka-backend",
+		},
+	]
+	scheme          = "http"
+	metrics_path    = "/api/metrics"
+	scrape_interval = "60s"
+	scrape_timeout  = "10s"
+	bearer_token    = sys.env("CKA_METRICS_BEARER_TOKEN")
+	forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.remote_write "grafana_cloud" {
+	endpoint {
+		url = coalesce(sys.env("GRAFANA_PROMETHEUS_URL"), "http://127.0.0.1:12345/api/v1/noop-disabled")
+
+		basic_auth {
+			username = sys.env("GRAFANA_PROMETHEUS_USER")
+			password = sys.env("GRAFANA_API_KEY")
+		}
+
+		queue_config {
+			max_samples_per_send = 500
+			capacity             = 2500
+		}
+	}
+}
