@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { ApiRequestError } from '../src/lib/api.ts';
 import {
   connectTerminalSession,
   type TerminalLike,
@@ -314,6 +315,88 @@ test('local mode connects directly without terminal-ticket API or ticket frame a
     ws.triggerMessage('file.yaml\r\n');
     assert.deepEqual(term.output, ['file.yaml\r\n']);
 
+    handle.dispose();
+  }
+});
+
+test('terminal connection invokes onLockRequired and halts immediately on ticket 423 or WS close 1008 LOCKSCREEN_REQUIRED', async () => {
+  // 1. Ticket request fails with 423 LOCKSCREEN_REQUIRED -> no WebSocket created, onLockRequired called, halted
+  {
+    const term = new FakeTerminal();
+    const statuses: TerminalStatus[] = [];
+    let wsCreated = 0;
+    let lockNotifications = 0;
+
+    const handle = connectTerminalSession({
+      sessionId: 'sess-locked-ticket',
+      term,
+      refit: () => {},
+      onStatus: (status) => statuses.push(status),
+      onLockRequired: () => {
+        lockNotifications += 1;
+      },
+      currentOrigin: 'https://cka-sigma.vercel.app',
+      env: { PROD: true },
+      requestTicket: async () => {
+        throw new ApiRequestError('LOCKSCREEN_REQUIRED', 423, 'LOCKSCREEN_REQUIRED');
+      },
+      createWebSocket: (url) => {
+        wsCreated += 1;
+        return new FakeSocket(url);
+      },
+      openReadyState: WS_OPEN,
+    });
+
+    await flushMicrotasks();
+    assert.equal(wsCreated, 0);
+    assert.equal(lockNotifications, 1);
+    assert.deepEqual(statuses, ['connecting', 'closed']);
+    handle.dispose();
+  }
+
+  // 2. Active WebSocket closed by server with 1008 LOCKSCREEN_REQUIRED -> invokes onLockRequired, blocks further sends
+  {
+    const term = new FakeTerminal();
+    const statuses: TerminalStatus[] = [];
+    const sockets: FakeSocket[] = [];
+    let lockNotifications = 0;
+
+    const handle = connectTerminalSession({
+      sessionId: 'sess-locked-ws',
+      term,
+      refit: () => {},
+      onStatus: (status) => statuses.push(status),
+      onLockRequired: () => {
+        lockNotifications += 1;
+      },
+      currentOrigin: 'https://cka-sigma.vercel.app',
+      env: { PROD: true },
+      requestTicket: async () => ({ ticket: 'valid-ticket' }),
+      createWebSocket: (url) => {
+        const ws = new FakeSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      openReadyState: WS_OPEN,
+    });
+
+    await flushMicrotasks();
+    assert.equal(sockets.length, 1);
+    const ws = sockets[0]!;
+    ws.triggerOpen();
+    ws.triggerMessage('root@controlplane:~# ');
+    assert.deepEqual(statuses, ['connecting', 'open']);
+
+    ws.triggerClose(1008, 'LOCKSCREEN_REQUIRED');
+    assert.equal(lockNotifications, 1);
+    assert.deepEqual(statuses, ['connecting', 'open', 'closed']);
+
+    // Further input/resize frames must be dropped after lock
+    const sentBefore = ws.sent.length;
+    handle.sendInput('kubectl get nodes\n');
+    handle.sendResize(100, 30);
+    assert.equal(ws.sent.length, sentBefore);
+    assert.equal(sockets.length, 1);
     handle.dispose();
   }
 });

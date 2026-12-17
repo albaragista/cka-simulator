@@ -1,6 +1,7 @@
 import { ApiRequestError, buildGoogleAuthStartUrl, runtimeEnvironment, type RuntimeEnv, type WebRuntime } from '../lib/api.ts';
 import type { AuthSessionWire } from '../lib/types.ts';
 import type { AuthNoticeBanner } from './GoogleDriveSyncCard.tsx';
+import { LockButton } from './LockScreenGate.tsx';
 
 export interface AuthGateProps {
   authSession: AuthSessionWire | null;
@@ -8,6 +9,8 @@ export interface AuthGateProps {
   authNotice?: AuthNoticeBanner | null;
   authSessionError?: string | null;
   onDismissAuthNotice?: () => void;
+  onLock?: () => void;
+  locking?: boolean;
   returnTo?: string;
   /** Optional origin/env overrides for SSR and unit tests. */
   currentOrigin?: string;
@@ -57,6 +60,8 @@ export function AuthGate({
   authNotice,
   authSessionError,
   onDismissAuthNotice,
+  onLock,
+  locking = false,
   returnTo = '/',
   currentOrigin,
   env,
@@ -90,6 +95,7 @@ export function AuthGate({
           <span className="font-mono text-[11px] font-semibold tracking-[0.16em] text-inv">
             CKA SIMULATOR
           </span>
+          {onLock ? <LockButton onLock={onLock} locking={locking} className="ml-auto" /> : null}
         </div>
 
         <h1 className="mt-5 text-[22px] font-semibold tracking-tight text-inv">

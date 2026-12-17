@@ -10,8 +10,12 @@ import {
   ApiRequestError,
   apiUrl,
   buildGoogleAuthStartUrl,
+  getLockscreenStatus,
   getSession,
+  isLockscreenRequiredError,
   listSessions,
+  lockLockscreen,
+  onLockscreenRequired,
   pauseSession,
   request,
   resumeSession,
@@ -21,6 +25,7 @@ import {
   runtimeOrigin,
   terminalUrl,
   terminalTicketFrame,
+  unlockLockscreen,
   validateBaseUrl,
   verifyTask,
 } from '../src/lib/api.ts';
@@ -554,5 +559,99 @@ test('listSessions, pauseSession and resumeSession hit canonical /api/sessions r
     assert.equal(resumeStub.calls[0]![1]!.method, 'POST');
   } finally {
     resumeStub.restore();
+  }
+});
+
+test('lockscreen endpoints enforce credentials: include, parse retryAfterSeconds/Retry-After, and notify 423 listeners', async () => {
+  // 1. GET /api/lockscreen/status
+  {
+    const stub = stubFetch(jsonResponse({ enabled: true, unlocked: false }, 200));
+    try {
+      const status = await getLockscreenStatus('https://cka-sigma.vercel.app', { PROD: true });
+      assert.deepEqual(status, { enabled: true, unlocked: false });
+      assert.equal(stub.calls[0]![0], 'https://cka-sigma.vercel.app/api/lockscreen/status');
+      assert.equal(stub.calls[0]![1]!.credentials, 'include');
+    } finally {
+      stub.restore();
+    }
+  }
+
+  // 2. POST /api/lockscreen/unlock with 429 JSON retryAfterSeconds
+  {
+    const stub = stubFetch(jsonResponse({ error: 'LOCKSCREEN_RATE_LIMITED', retryAfterSeconds: 42.2 }, 429));
+    try {
+      await assert.rejects(
+        unlockLockscreen('wrong', 'https://cka-sigma.vercel.app', { PROD: true }),
+        (error: unknown) => {
+          assert.ok(error instanceof ApiRequestError);
+          assert.equal(error.status, 429);
+          assert.equal(error.code, 'LOCKSCREEN_RATE_LIMITED');
+          assert.equal(error.retryAfterSeconds, 43);
+          return true;
+        },
+      );
+      assert.equal(stub.calls[0]![1]!.method, 'POST');
+      assert.equal(stub.calls[0]![1]!.credentials, 'include');
+    } finally {
+      stub.restore();
+    }
+  }
+
+  // 3. POST /api/lockscreen/unlock with 429 Retry-After HTTP header fallback
+  {
+    const stub = stubFetch(
+      jsonResponse({ error: 'LOCKSCREEN_RATE_LIMITED' }, 429, { 'Retry-After': '900' }),
+    );
+    try {
+      await assert.rejects(
+        unlockLockscreen('wrong', 'http://localhost:5173', {}),
+        (error: unknown) => {
+          assert.ok(error instanceof ApiRequestError);
+          assert.equal(error.status, 429);
+          assert.equal(error.code, 'LOCKSCREEN_RATE_LIMITED');
+          assert.equal(error.retryAfterSeconds, 900);
+          return true;
+        },
+      );
+    } finally {
+      stub.restore();
+    }
+  }
+
+  // 4. POST /api/lockscreen/lock omits body and Content-Type header (Fastify compatibility)
+  {
+    const stub = stubFetch(jsonResponse({ unlocked: false }, 200));
+    try {
+      const res = await lockLockscreen('http://localhost:5173', {});
+      assert.deepEqual(res, { unlocked: false });
+      assert.equal(stub.calls[0]![0], '/api/lockscreen/lock');
+      assert.equal(stub.calls[0]![1]!.method, 'POST');
+      assert.equal(stub.calls[0]![1]!.credentials, 'include');
+      assert.equal(stub.calls[0]![1]!.body, undefined);
+      assert.equal((stub.calls[0]![1]!.headers as Record<string, string> | undefined)?.['content-type'], undefined);
+    } finally {
+      stub.restore();
+    }
+  }
+
+  // 5. 423 LOCKSCREEN_REQUIRED triggers global onLockscreenRequired listeners before throwing
+  {
+    let notified = 0;
+    const unsubscribe = onLockscreenRequired(() => {
+      notified += 1;
+    });
+    const stub = stubFetch(jsonResponse({ error: 'LOCKSCREEN_REQUIRED' }, 423));
+    try {
+      await assert.rejects(getSession('s1'), (error: unknown) => {
+        assert.equal(isLockscreenRequiredError(error), true);
+        assert.equal((error as ApiRequestError).status, 423);
+        assert.equal((error as ApiRequestError).code, 'LOCKSCREEN_REQUIRED');
+        return true;
+      });
+      assert.equal(notified, 1);
+    } finally {
+      unsubscribe();
+      stub.restore();
+    }
   }
 });
