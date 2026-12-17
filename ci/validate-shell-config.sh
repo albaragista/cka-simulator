@@ -4,6 +4,7 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 while IFS= read -r -d '' file; do bash -n "$file"; done < <(find . -path './node_modules' -prune -o -path './.git' -prune -o -type f -name '*.sh' -print0)
 ./ci/test-deploy-policy.sh
+node ./ci/test-local-preview-daemon.mjs
 test -f .env.example
 test ! -e .env || { echo 'Refusing to validate a real .env in CI workspace'; exit 1; }
 grep -q '^CKA_TOKEN_ENCRYPTION_KEY=' .env.example

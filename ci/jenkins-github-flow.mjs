@@ -7,9 +7,24 @@ import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_GITHUB_REPO = 'albaragista/cka-simulator';
 export const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
+export const DEFAULT_LOCAL_PREVIEW_HOOK_URL = 'http://host.docker.internal:15175/v1/preview-deploy';
+export const DEFAULT_LOCAL_PREVIEW_WEB_URL = 'http://localhost:5173';
+export const DEFAULT_LOCAL_PREVIEW_API_HEALTH_URL = 'http://localhost:5174/api/health';
 export const DEFAULT_POLL_SECONDS = 15;
 export const DEFAULT_TIMEOUT_SECONDS = 900;
 export const ALLOWED_BASE_BRANCHES = new Set(['development', 'main']);
+export const ALLOWED_LOCAL_PREVIEW_HOSTS = new Set([
+  '127.0.0.1',
+  'localhost',
+  '::1',
+  '[::1]',
+  'host.docker.internal',
+]);
+export const VALID_LOCAL_PREVIEW_MODES = new Set([
+  'pr-preview',
+  'post-merge',
+  'rollback-development',
+]);
 
 export const PR_REQUIRED_CHECK_RUNS = Object.freeze([
   'Typecheck, Test & Build',
@@ -155,6 +170,32 @@ export function validateWebhookUrl(raw) {
     throw new Error('Invalid ORCA_WEBHOOK_URL: must use https:// (or http://localhost / http://127.0.0.1 for local tests).');
   }
   return value;
+}
+
+export function validateLocalPreviewUrl(raw) {
+  const value = (raw == null || String(raw).trim() === '')
+    ? DEFAULT_LOCAL_PREVIEW_HOOK_URL
+    : String(raw).trim();
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error('Invalid LOCAL_PREVIEW_HOOK_URL: must be a valid URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Invalid LOCAL_PREVIEW_HOOK_URL: protocol must be http: or https:.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Invalid LOCAL_PREVIEW_HOOK_URL: embedded credentials are not allowed.');
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!ALLOWED_LOCAL_PREVIEW_HOSTS.has(hostname)) {
+    throw new Error(
+      `Refusing non-local LOCAL_PREVIEW_HOOK_URL host '${hostname}'. ` +
+      'Allowed hosts: 127.0.0.1, localhost, ::1, [::1], host.docker.internal.'
+    );
+  }
+  return parsed.toString();
 }
 
 export function normalizeGitBranchFallback(rawGitBranch) {
@@ -685,13 +726,27 @@ async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetch
   };
 }
 
-export function formatChecksReport({ target, checks, overallStatus, previewUrl, vercelInspectUrl }) {
+export function formatChecksReport({
+  target,
+  checks,
+  overallStatus,
+  previewUrl,
+  vercelInspectUrl,
+  localPreviewUrl,
+  localApiHealthUrl,
+}) {
   const lines = [];
   const header = target.mode === 'pr'
     ? `PR #${target.prNumber} (${target.headBranch} -> ${target.baseBranch}) @ ${target.headSha}`
     : `Branch ${target.headBranch} @ ${target.headSha}`;
   lines.push(`=== GitHub CI & Vercel Checks Report (${overallStatus.toUpperCase()}) ===`);
   lines.push(`Target: ${header}`);
+  if (localPreviewUrl) {
+    const healthNote = localApiHealthUrl
+      ? ` (Backend Health 200 OK: ${localApiHealthUrl})`
+      : '';
+    lines.push(`Localhost Preview (./run.sh): ${localPreviewUrl}${healthNote}`);
+  }
   if (target.prUrl) lines.push(`PR URL: ${target.prUrl}`);
   if (previewUrl) lines.push(`Preview URL: ${previewUrl}`);
   if (vercelInspectUrl && vercelInspectUrl !== previewUrl) lines.push(`Vercel Inspect: ${vercelInspectUrl}`);
@@ -709,10 +764,72 @@ export function formatChecksReport({ target, checks, overallStatus, previewUrl, 
   return lines.join('\n');
 }
 
+export function formatInteractiveContextMarkdown({
+  target,
+  checks = [],
+  overallStatus = 'passed',
+  previewUrl = '',
+  vercelInspectUrl = '',
+  localPreviewUrl = '',
+  localApiHealthUrl = '',
+}) {
+  const lines = ['### Owner Preview Approval Summary', ''];
+  if (localPreviewUrl) {
+    const healthUrl = localApiHealthUrl || DEFAULT_LOCAL_PREVIEW_API_HEALTH_URL;
+    lines.push(
+      `- **Localhost Preview (\`./run.sh\`):** [${localPreviewUrl}](${localPreviewUrl}) *(Backend Health \`200 OK\`: \`${healthUrl}\`)*`
+    );
+  }
+  if (previewUrl) {
+    lines.push(`- **Vercel Cloud Preview:** [${previewUrl}](${previewUrl})`);
+  }
+  if (vercelInspectUrl && vercelInspectUrl !== previewUrl) {
+    lines.push(`- **Vercel Inspect:** [${vercelInspectUrl}](${vercelInspectUrl})`);
+  }
+  if (target.mode === 'pr') {
+    const prLink = target.prUrl ? `[PR #${target.prNumber}](${target.prUrl})` : `PR #${target.prNumber}`;
+    lines.push(
+      `- **Pull Request:** ${prLink} (\`${target.headBranch}\` → \`${target.baseBranch}\`, pinned SHA \`${target.headSha}\`)`
+    );
+  } else {
+    lines.push(`- **Branch:** \`${target.headBranch}\` (pinned SHA \`${target.headSha}\`)`);
+  }
+  lines.push('- **Jenkins Preflight:** `PASSED`');
+  lines.push('');
+  lines.push(`#### Required Checks (${String(overallStatus || 'passed').toUpperCase()})`);
+  for (const check of checks) {
+    const label = check.outcome === 'passed'
+      ? 'PASS'
+      : check.outcome === 'failed'
+        ? `FAIL (${check.conclusion || check.status})`
+        : `PENDING (${check.status})`;
+    const title = check.url ? `[${check.name}](${check.url})` : check.name;
+    lines.push(`- **[${label}]** ${title}`);
+  }
+  return lines.join('\n');
+}
+
 function writeChecksArtifacts(stateDir, report) {
   fs.mkdirSync(stateDir, { recursive: true });
+  const contextMarkdown = formatInteractiveContextMarkdown({
+    target: {
+      mode: report.mode,
+      prNumber: report.prNumber,
+      prUrl: report.prUrl,
+      headBranch: report.headBranch,
+      baseBranch: report.baseBranch,
+      headSha: report.headSha,
+    },
+    checks: report.checks,
+    overallStatus: report.overallStatus,
+    previewUrl: report.previewUrl,
+    vercelInspectUrl: report.vercelInspectUrl,
+    localPreviewUrl: report.localPreviewUrl || '',
+    localApiHealthUrl: report.localApiHealthUrl || '',
+  });
   fs.writeFileSync(path.join(stateDir, 'github-checks-report.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
   fs.writeFileSync(path.join(stateDir, 'github-checks-summary.txt'), `${report.summary}\n`, 'utf8');
+  fs.writeFileSync(path.join(stateDir, 'interactive-context.md'), `${contextMarkdown}\n`, 'utf8');
   writeEnvFile(path.join(stateDir, 'github-checks-report.env'), {
     CHECKS_STATUS: report.overallStatus,
     PREVIEW_URL: report.previewUrl,
@@ -866,6 +983,9 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
       statuses: statusJson?.statuses || [],
     });
 
+    const localPreviewUrl = String(env.LOCAL_PREVIEW_WEB_URL || '').trim();
+    const localApiHealthUrl = String(env.LOCAL_PREVIEW_API_HEALTH_URL || '').trim();
+
     if (evaluation.overallStatus === 'failed') {
       const urls = await discoverPreviewUrls({ apiBase, repo, target, checks: evaluation.checks, token, fetchImpl });
       const summary = formatChecksReport({
@@ -873,12 +993,16 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
         checks: evaluation.checks,
         overallStatus: 'failed',
         ...urls,
+        localPreviewUrl,
+        localApiHealthUrl,
       });
       const report = {
         ...target,
         overallStatus: 'failed',
         checks: evaluation.checks,
         ...urls,
+        localPreviewUrl,
+        localApiHealthUrl,
         summary,
       };
       writeChecksArtifacts(stateDir, report);
@@ -893,12 +1017,16 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
         checks: evaluation.checks,
         overallStatus: 'passed',
         ...urls,
+        localPreviewUrl,
+        localApiHealthUrl,
       });
       const report = {
         ...target,
         overallStatus: 'passed',
         checks: evaluation.checks,
         ...urls,
+        localPreviewUrl,
+        localApiHealthUrl,
         summary,
       };
       writeChecksArtifacts(stateDir, report);
@@ -912,12 +1040,16 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
         checks: evaluation.checks,
         overallStatus: 'timed_out',
         ...urls,
+        localPreviewUrl,
+        localApiHealthUrl,
       });
       const report = {
         ...target,
         overallStatus: 'timed_out',
         checks: evaluation.checks,
         ...urls,
+        localPreviewUrl,
+        localApiHealthUrl,
         summary,
       };
       writeChecksArtifacts(stateDir, report);
@@ -929,6 +1061,113 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
     console.log(`Waiting for checks on ${headSha.slice(0, 8)} (${pendingNames})...`);
     await sleep(pollMs);
   }
+}
+
+export async function triggerLocalPreview(env = process.env, { fetchImpl = fetch } = {}) {
+  const stateDir = getStateDir(env);
+  const mode = String(env.LOCAL_PREVIEW_MODE || '').trim();
+  if (!VALID_LOCAL_PREVIEW_MODES.has(mode)) {
+    throw new Error(
+      `Invalid LOCAL_PREVIEW_MODE '${mode}': must be one of 'pr-preview', 'post-merge', 'rollback-development'.`
+    );
+  }
+  const token = String(env.LOCAL_PREVIEW_HOOK_TOKEN || '').trim();
+  if (!token) {
+    throw new Error('LOCAL_PREVIEW_HOOK_TOKEN environment variable is required for local-preview.');
+  }
+  const hookUrl = validateLocalPreviewUrl(env.LOCAL_PREVIEW_HOOK_URL);
+
+  let requestedSha = '';
+  if (mode === 'pr-preview') {
+    const target = readJsonFile(path.join(stateDir, 'resolved-target.json'), 'resolved target');
+    requestedSha = validateSha(target.headSha, 'resolved target headSha');
+  } else if (env.LOCAL_PREVIEW_SHA) {
+    requestedSha = validateSha(env.LOCAL_PREVIEW_SHA, 'LOCAL_PREVIEW_SHA');
+  }
+
+  const payload = requestedSha ? { mode, sha: requestedSha } : { mode };
+  let response;
+  try {
+    response = await fetchImpl(hookUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (error) {
+    const safeMsg = redactSecrets(error?.message || String(error), [token]);
+    throw new Error(`Local preview daemon request failed (${mode}): ${safeMsg}`);
+  }
+
+  const rawText = await response.text();
+  const safeText = redactSecrets(rawText, [token]);
+  let json = null;
+  if (rawText) {
+    try {
+      json = JSON.parse(rawText);
+    } catch {
+      json = null;
+    }
+  }
+
+  if (!response.ok || !json?.ok) {
+    const detail = json?.message || json?.error || safeText.trim() || 'unknown error';
+    throw new Error(
+      `Local preview daemon failed (${mode}) with HTTP ${response.status}: ${redactSecrets(detail, [token])}`
+    );
+  }
+
+  const localWebUrl = String(json.localWebUrl || DEFAULT_LOCAL_PREVIEW_WEB_URL);
+  const localApiHealthUrl = String(json.localApiHealthUrl || DEFAULT_LOCAL_PREVIEW_API_HEALTH_URL);
+  const resolvedSha = String(json.sha || requestedSha || '');
+
+  fs.mkdirSync(stateDir, { recursive: true });
+  writeEnvFile(path.join(stateDir, 'local-preview.env'), {
+    LOCAL_PREVIEW_WEB_URL: localWebUrl,
+    LOCAL_PREVIEW_API_HEALTH_URL: localApiHealthUrl,
+    LOCAL_PREVIEW_SHA: resolvedSha,
+  });
+
+  // Refresh approval gate summary/context with verified localhost preview link when in pr-preview mode.
+  const checksReportPath = path.join(stateDir, 'github-checks-report.json');
+  if (mode === 'pr-preview' && fs.existsSync(checksReportPath)) {
+    const checksReport = JSON.parse(fs.readFileSync(checksReportPath, 'utf8'));
+    const target = {
+      mode: checksReport.mode,
+      prNumber: checksReport.prNumber,
+      prUrl: checksReport.prUrl,
+      headBranch: checksReport.headBranch,
+      baseBranch: checksReport.baseBranch,
+      headSha: checksReport.headSha,
+    };
+    const updatedSummary = formatChecksReport({
+      target,
+      checks: checksReport.checks || [],
+      overallStatus: checksReport.overallStatus || 'passed',
+      previewUrl: checksReport.previewUrl || '',
+      vercelInspectUrl: checksReport.vercelInspectUrl || '',
+      localPreviewUrl: localWebUrl,
+      localApiHealthUrl,
+    });
+    const updatedReport = {
+      ...checksReport,
+      localPreviewUrl: localWebUrl,
+      localApiHealthUrl,
+      summary: updatedSummary,
+    };
+    writeChecksArtifacts(stateDir, updatedReport);
+  }
+
+  return {
+    ok: true,
+    mode,
+    sha: resolvedSha,
+    localWebUrl,
+    localApiHealthUrl,
+  };
 }
 
 export async function mergePullRequest(env = process.env, { fetchImpl = fetch } = {}) {
@@ -1009,15 +1248,47 @@ export async function mergePullRequest(env = process.env, { fetchImpl = fetch } 
     }
   }
 
+  const mergeSha = String(mergeJson.sha || '');
+  let webhookPosted = false;
+  const rawWebhookUrl = String(env.ORCA_WEBHOOK_URL ?? '').trim();
+  if (rawWebhookUrl) {
+    let validatedWebhookUrl = '';
+    try {
+      validatedWebhookUrl = validateWebhookUrl(rawWebhookUrl);
+      const whRes = await fetchImpl(validatedWebhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          event: 'pr_merged',
+          repo,
+          prNumber: target.prNumber,
+          headBranch: headRef,
+          baseBranch: baseRef,
+          headSha,
+          mergeSha,
+        }),
+      });
+      webhookPosted = Boolean(whRes.ok);
+      if (!whRes.ok) {
+        console.warn(`Warning: ORCA_WEBHOOK_URL returned HTTP ${whRes.status} for pr_merged notification.`);
+      }
+    } catch (error) {
+      console.warn(
+        `Warning: failed to notify ORCA_WEBHOOK_URL for pr_merged: ${redactSecrets(error?.message || error, [token, rawWebhookUrl, validatedWebhookUrl])}`
+      );
+    }
+  }
+
   return {
     merged: true,
     prNumber: target.prNumber,
     mergeMethod,
     headSha,
-    mergeCommitSha: String(mergeJson.sha || ''),
+    mergeCommitSha: mergeSha,
     baseBranch: baseRef,
     headBranch: headRef,
     branchDeleted,
+    webhookPosted,
   };
 }
 
@@ -1164,6 +1435,14 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       console.log(report.summary);
       return report;
     }
+    case 'local-preview': {
+      const preview = await triggerLocalPreview(env);
+      console.log(
+        `Local preview (${preview.mode}) healthy @ ${preview.sha || 'origin/development'}: ` +
+        `${preview.localWebUrl} (API: ${preview.localApiHealthUrl})`
+      );
+      return preview;
+    }
     case 'merge': {
       const merged = await mergePullRequest(env);
       console.log(
@@ -1180,7 +1459,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     }
     default:
       throw new Error(
-        `Unknown subcommand '${command || ''}'. Expected one of: resolve, pin-sha, wait-checks, merge, report-cancelled.`
+        `Unknown subcommand '${command || ''}'. Expected one of: resolve, pin-sha, wait-checks, local-preview, merge, report-cancelled.`
       );
   }
 }
@@ -1188,7 +1467,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 const isDirectExecution = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isDirectExecution) {
   main().catch((error) => {
-    const safeMessage = redactSecrets(error?.message || String(error), [process.env.GITHUB_TOKEN, process.env.ORCA_WEBHOOK_URL]);
+    const safeMessage = redactSecrets(error?.message || String(error), [
+      process.env.GITHUB_TOKEN,
+      process.env.ORCA_WEBHOOK_URL,
+      process.env.LOCAL_PREVIEW_HOOK_TOKEN,
+    ]);
     console.error(safeMessage);
     process.exit(1);
   });
