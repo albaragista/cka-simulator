@@ -1,0 +1,34 @@
+apiVersion: 1
+
+# Datasource provisioning uses Grafana Cloud QUERY base URLs (never /push ingestion endpoints):
+#   GRAFANA_PROMETHEUS_QUERY_URL = https://prometheus-prod-XX-prod-XX.grafana.net/api/prom
+#   GRAFANA_LOKI_QUERY_URL       = https://logs-prod-XX.grafana.net
+datasources:
+  - name: Grafana Cloud Prometheus
+    uid: "${DS_PROMETHEUS}"
+    type: prometheus
+    access: proxy
+    url: "${GRAFANA_PROMETHEUS_QUERY_URL}"
+    isDefault: true
+    basicAuth: true
+    basicAuthUser: "${GRAFANA_PROMETHEUS_USER}"
+    secureJsonData:
+      basicAuthPassword: "${GRAFANA_API_KEY}"
+    jsonData:
+      httpMethod: POST
+      timeInterval: "30s"
+    editable: false
+
+  - name: Grafana Cloud Loki
+    uid: "${DS_LOKI}"
+    type: loki
+    access: proxy
+    url: "${GRAFANA_LOKI_QUERY_URL}"
+    isDefault: false
+    basicAuth: true
+    basicAuthUser: "${GRAFANA_LOKI_USER}"
+    secureJsonData:
+      basicAuthPassword: "${GRAFANA_API_KEY}"
+    jsonData:
+      maxLines: 1000
+    editable: false
