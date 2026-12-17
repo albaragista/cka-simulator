@@ -84,10 +84,14 @@ export interface CliServeOptions extends MainServerOptions {
 export async function createCliServer(options: CliServeOptions = {}) {
   const runtimeEnv = options.env ?? process.env;
   const runner = options.runner ?? createProcessRunner();
+  const previewMockRunner =
+    runtimeEnv.CKA_ENVIRONMENT === 'preview' &&
+    runtimeEnv.CKA_PREVIEW_MOCK_RUNNER === 'true' &&
+    runtimeEnv.CKA_PRODUCTION_BOUNDARY !== 'true';
   const kubectl =
     options.kubectlBinary !== undefined
       ? options.kubectlBinary
-      : options.skipKubectlDetection
+      : options.skipKubectlDetection || previewMockRunner
         ? undefined
         : await detectKubectl(runner, runtimeEnv);
 

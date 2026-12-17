@@ -6,8 +6,8 @@
  * and open an interactive terminal over `/ws/terminal`.
  */
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { posix, resolve, sep } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { extname, posix, resolve, sep } from 'node:path';
 
 import Fastify, { type FastifyInstance } from 'fastify';
 
@@ -27,7 +27,16 @@ import { summariseInsight, summariseMapping, summariseUsage } from './summary.ts
 import { setupExercise } from './tasks/setup.ts';
 import { attachTerminal, prepareTerminalShell, type PtyProcessLike, type TerminalShell, type TerminalSocket } from './terminal.ts';
 import { registerAuthAndSyncRoutes, resolveAuthenticatedAccount } from './auth/routes.ts';
-import { isAllowedCsrfOrigin, parseCookies, resolveAuthConfig, SESSION_COOKIE_NAME, type AuthEnvInput, type FetchLike } from './auth/google.ts';
+import {
+  isAllowedCsrfOrigin,
+  parseCookies,
+  resolveAllowedCorsOrigin,
+  resolveAuthConfig,
+  resolveSanitizedPreviewOrigins,
+  SESSION_COOKIE_NAME,
+  type AuthEnvInput,
+  type FetchLike,
+} from './auth/google.ts';
 import { sha256Hex } from './crypto.ts';
 import {
   applyKnowledgeReadingTick,
@@ -93,6 +102,10 @@ export interface ServerDeps {
   authNow?: () => Date;
   /** Optional timeout (ms) for receiving the first WS `{ type: "ticket" }` frame in boundary mode (default 5000ms). */
   terminalTicketHandshakeTimeoutMs?: number;
+  /** Optional compiled frontend dist directory (`index.html` + `assets/*`); `null` disables static SPA serving. */
+  webDistDir?: string | null;
+  /** True only when `CKA_ENVIRONMENT=preview` and `CKA_PREVIEW_MOCK_RUNNER=true`. */
+  previewMockRunner?: boolean;
   logger?: boolean;
   /** Production/Preview runner boundary adapters; omitted by local dev and unit fixtures. */
   productionBoundary?: {
@@ -462,6 +475,97 @@ function isHealthPath(rawUrl: string): boolean {
   return path === '/health' || path === '/ready' || path === '/api/health' || path === '/api/ready';
 }
 
+function isNonDbReadPath(method: string, pathname: string): boolean {
+  const upper = method.toUpperCase();
+  if (upper !== 'GET' && upper !== 'HEAD') return false;
+  return (
+    pathname === '/api/prerequisites' ||
+    pathname === '/api/exercises' ||
+    pathname === '/api/mock-exams' ||
+    pathname.startsWith('/api/mock-exams/') ||
+    pathname === '/api/changelog' ||
+    pathname.startsWith('/api/docs/') ||
+    pathname === '/api/study/paths'
+  );
+}
+
+const STATIC_MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.cjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+};
+
+function mimeTypeForPath(filePath: string): string {
+  return STATIC_MIME_TYPES[extname(filePath).toLowerCase()] ?? 'application/octet-stream';
+}
+
+function resolveWebDistDir(explicit: string | null | undefined): string | null {
+  if (explicit === null) return null;
+  const candidates =
+    explicit !== undefined
+      ? [resolve(explicit)]
+      : [resolve(REPO_ROOT, 'apps', 'web', 'dist'), '/app/apps/web/dist'];
+  for (const candidate of candidates) {
+    const indexPath = resolve(candidate, 'index.html');
+    if (!existsSync(indexPath)) continue;
+    try {
+      const realDir = realpathSync(candidate);
+      const realIndex = realpathSync(indexPath);
+      if (realIndex.startsWith(`${realDir}${sep}`) && statSync(realIndex).isFile()) {
+        return realDir;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function injectPreviewOriginsMeta(html: string, origins: string[]): string {
+  if (origins.length === 0) return html;
+  const content = origins.join(',');
+  if (/["'<>&\s]/.test(content)) return html;
+  const metaTag = `<meta name="cka-preview-origins" content="${content}" />`;
+  if (/<\/head>/i.test(html)) {
+    return html.replace(/<\/head>/i, `    ${metaTag}\n  </head>`);
+  }
+  return `${metaTag}\n${html}`;
+}
+
+function hasPathTraversalAttempt(rawPathname: string): boolean {
+  if (
+    rawPathname.includes('\0') ||
+    /%00/i.test(rawPathname) ||
+    rawPathname.includes('\\') ||
+    /%5c/i.test(rawPathname) ||
+    /%25(?:2e|2f|5c|00)/i.test(rawPathname) ||
+    /(?:^|\/|%2f)(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:\/|%2f|$)/i.test(rawPathname)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function requiresCsrfBeforeDb(method: string, pathname: string): boolean {
   const upper = method.toUpperCase();
   if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') return false;
@@ -527,18 +631,45 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   }
 
   app.addHook('onRequest', async (request, reply) => {
+    const authEnv = deps.authEnv ?? process.env;
+    const { allowedOrigins } = resolveAuthConfig(authEnv);
+    const corsOrigin = resolveAllowedCorsOrigin(request.headers, allowedOrigins);
+    if (request.headers.origin !== undefined) {
+      reply.header('vary', 'Origin');
+    }
+    if (corsOrigin) {
+      reply.header('access-control-allow-origin', corsOrigin);
+      reply.header('access-control-allow-credentials', 'true');
+      reply.header('vary', 'Origin');
+    }
+
+    if (request.method === 'OPTIONS') {
+      reply.header('vary', 'Origin');
+      if (!corsOrigin) {
+        return reply.code(403).send({
+          error: 'CORS_FORBIDDEN',
+          message: 'Origin is not allowed.',
+        });
+      }
+      reply.header('access-control-allow-methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS');
+      reply.header('access-control-allow-headers', 'Content-Type, Authorization, X-Requested-With');
+      reply.header('access-control-max-age', '600');
+      return reply.code(204).send();
+    }
+
     const pathname = request.url.split('?', 1)[0] ?? request.url;
-    // Health probes, non-API static paths, and runner HMAC endpoints never touch
-    // Neon via storeSync so idle instances allow Neon Free to auto-suspend cleanly.
+    // Health probes, prerequisites readiness probe, non-API static/SPA paths,
+    // and runner HMAC endpoints never touch Neon via storeSync so idle
+    // instances allow Neon Free to auto-suspend cleanly.
     if (isHealthPath(pathname)) return;
     if (!pathname.startsWith('/api/')) return;
+    if (deps.previewMockRunner && (request.method === 'GET' || request.method === 'HEAD') && pathname === '/api/prerequisites') return;
     if (deps.productionBoundary && pathname.startsWith('/api/runner/')) return;
     if (pathname.startsWith('/api/auth/')) return;
 
     // Zero-DB pre-checks before touching Neon: reject disallowed CSRF origins and
     // unauthenticated requests (missing cka_session cookie) with 0 SQL queries.
     if ((deps.neonStoreSync || publicBind) && requiresCsrfBeforeDb(request.method, pathname)) {
-      const { allowedOrigins } = resolveAuthConfig(deps.authEnv ?? process.env);
       if (!isAllowedCsrfOrigin(request.headers, allowedOrigins)) {
         return reply.code(403).send({
           error: 'CSRF_FORBIDDEN',
@@ -553,6 +684,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
       }
     }
+
+    // Non-DB read routes never need Neon hydration when no public-mode session
+    // validation against the DB is required.
+    if (!publicBind && isNonDbReadPath(request.method, pathname)) return;
 
     if (deps.neonStoreSync) {
       const ctx = requestContexts.get(request);
@@ -1006,7 +1141,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/attach', async (request) => {
-    const session = await deps.sessions.attachCluster(request.params.name);
+    const owner = deps.store
+      ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
+      : undefined;
+    const session = await deps.sessions.attachCluster(request.params.name, owner);
     return sessionView(session, deps.sessions.now().getTime());
   });
 
@@ -1041,8 +1179,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Provision a fresh blank kind cluster with optional custom title. */
   app.post<{ Body?: { title?: string } }>('/api/admin/blank-cluster', async (request, reply) => {
+    const owner = deps.store
+      ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
+      : undefined;
     const title = typeof request.body?.title === 'string' ? request.body.title : undefined;
-    const cluster = await deps.sessions.createBlankCluster(title);
+    const cluster = await deps.sessions.createBlankCluster(title, owner);
     return reply.code(201).send(cluster);
   });
 
@@ -1537,7 +1678,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           body.exerciseNumber !== undefined && deps.content.byNumber.has(Number(body.exerciseNumber))
             ? Number(body.exerciseNumber)
             : planPath[0];
-        const session = await deps.sessions.create({ exerciseNumber: initialLab, planPath });
+        const planOwner = deps.store
+          ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
+          : undefined;
+        const session = await deps.sessions.create({ exerciseNumber: initialLab, planPath, accountId: planOwner });
         return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
       }
 
@@ -1968,12 +2112,22 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     };
 
     try {
-      const shell = prepareTerminalShell({
-        clusterName: session.cluster.name,
-        kubeconfig: session.cluster.kubeconfig,
-        kubectlBinary: deps.kubectlBinary,
-        cwd: session.workspaceDir,
-      });
+      const shell: TerminalShell = deps.previewMockRunner
+        ? {
+            shell: 'preview-mock',
+            args: [],
+            env: {
+              KUBECONFIG: session.cluster.kubeconfig,
+              CKA_CLUSTER: session.cluster.name,
+            },
+            cwd: session.workspaceDir,
+          }
+        : prepareTerminalShell({
+            clusterName: session.cluster.name,
+            kubeconfig: session.cluster.kubeconfig,
+            kubectlBinary: deps.kubectlBinary,
+            cwd: session.workspaceDir,
+          });
       const pty = await createPty(shell);
       let set = activePtys.get(session.id);
       if (!set) {
@@ -2173,6 +2327,119 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       });
     })();
   });
+
+  // ---- Static SPA serving & fallback (when apps/web/dist/index.html exists) -
+  const webDistRoot = resolveWebDistDir(deps.webDistDir);
+  if (webDistRoot) {
+    const indexHtmlRealPath = realpathSync(resolve(webDistRoot, 'index.html'));
+
+    const sendIndexHtml = (reply: import('fastify').FastifyReply) => {
+      let html = readFileSync(indexHtmlRealPath, 'utf8');
+      const authEnv = deps.authEnv ?? process.env;
+      if (authEnv.CKA_ENVIRONMENT === 'preview') {
+        const previewOrigins = resolveSanitizedPreviewOrigins(authEnv);
+        if (previewOrigins.length > 0) {
+          html = injectPreviewOriginsMeta(html, previewOrigins);
+        }
+      }
+      reply.header('cache-control', 'no-cache');
+      return reply.code(200).type('text/html; charset=utf-8').send(html);
+    };
+
+    const serveStaticOrSpa = async (
+      request: import('fastify').FastifyRequest,
+      reply: import('fastify').FastifyReply,
+    ) => {
+      const rawUrl = request.raw.url ?? request.url;
+      const rawPathname = rawUrl.split('?', 1)[0] ?? '/';
+      const fastifyPathname = request.url.split('?', 1)[0] ?? '/';
+      if (hasPathTraversalAttempt(rawPathname) || hasPathTraversalAttempt(fastifyPathname)) {
+        return reply.code(404).send({ error: 'Not Found' });
+      }
+
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(rawPathname);
+      } catch {
+        return reply.code(404).send({ error: 'Not Found' });
+      }
+
+      if (
+        decoded.includes('\0') ||
+        decoded.includes('\\') ||
+        /%2e|%2f|%5c|%00/i.test(decoded) ||
+        decoded.split('/').some((seg) => seg === '..' || seg === '.')
+      ) {
+        return reply.code(404).send({ error: 'Not Found' });
+      }
+
+      // Never SPA-fallback API, WebSocket, or health/readiness endpoints.
+      if (
+        decoded === '/api' ||
+        decoded.startsWith('/api/') ||
+        decoded === '/ws' ||
+        decoded.startsWith('/ws/') ||
+        decoded === '/health' ||
+        decoded === '/ready'
+      ) {
+        return reply.code(404).send({ error: 'Not Found' });
+      }
+
+      if (decoded === '/' || decoded === '/index.html') {
+        return sendIndexHtml(reply);
+      }
+
+      const rel = decoded.replace(/^\/+/, '');
+      const candidate = resolve(webDistRoot, rel);
+      if (candidate !== webDistRoot && !candidate.startsWith(`${webDistRoot}${sep}`)) {
+        return reply.code(404).send({ error: 'Not Found' });
+      }
+
+      if (existsSync(candidate)) {
+        let realTarget: string;
+        try {
+          realTarget = realpathSync(candidate);
+        } catch {
+          return reply.code(404).send({ error: 'Not Found' });
+        }
+        // Reject symlinks or canonical targets escaping distRoot.
+        if (realTarget !== webDistRoot && !realTarget.startsWith(`${webDistRoot}${sep}`)) {
+          return reply.code(404).send({ error: 'Not Found' });
+        }
+        let stat: ReturnType<typeof statSync>;
+        try {
+          stat = statSync(realTarget);
+        } catch {
+          return reply.code(404).send({ error: 'Not Found' });
+        }
+        if (stat.isFile()) {
+          if (realTarget === indexHtmlRealPath) {
+            return sendIndexHtml(reply);
+          }
+          const mime = mimeTypeForPath(realTarget);
+          const cacheControl = decoded.startsWith('/assets/')
+            ? 'public, max-age=31536000, immutable'
+            : mime.startsWith('text/html')
+              ? 'no-cache'
+              : 'public, max-age=3600';
+          reply.header('cache-control', cacheControl);
+          return reply.code(200).type(mime).send(readFileSync(realTarget));
+        }
+      }
+
+      // Missing files under /assets/* or any path with a file extension return 404.
+      const lastSegment = decoded.split('/').filter(Boolean).pop() ?? '';
+      if (decoded.startsWith('/assets/') || extname(lastSegment).length > 0) {
+        return reply.code(404).send({ error: 'Not Found' });
+      }
+
+      // Extensionless UI path outside /api/*, /ws/*, /health, /ready -> SPA fallback.
+      return sendIndexHtml(reply);
+    };
+
+    app.get('/', serveStaticOrSpa);
+    app.get('/*', serveStaticOrSpa);
+  }
 
   app.addHook('onClose', async () => {
     wss.close();

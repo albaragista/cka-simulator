@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -22,6 +22,7 @@ import {
   type TerminalStatus,
 } from '../../src/lib/terminalConnection.ts';
 import { loadContent } from '../../../../packages/backend/src/content.ts';
+import { createMainServer } from '../../../../packages/backend/src/main.ts';
 import { createNeonEnvironmentAdapter } from '../../../../packages/backend/src/neonBoundary.ts';
 import { EnvelopeVerifier } from '../../../../packages/backend/src/productionBoundary.ts';
 import { buildServer } from '../../../../packages/backend/src/server.ts';
@@ -40,6 +41,7 @@ import {
   PROD_RUNNER_SECRET,
   PROD_WS_BASE,
   TopologyFakeNeonPgPool,
+  buildBoundaryEnv,
   makeFakePty,
   seedAccountSession,
 } from '../../../../packages/backend/tests/topology/acceptance-fixtures.ts';
@@ -505,5 +507,125 @@ test('end-to-end local SQLite fallback: frontend connects directly to local back
     await app.close();
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('end-to-end single-container Vercel Preview topology: SPA meta injection -> dynamic preview origin -> mock session + ticketed mock terminal', async () => {
+  const distDir = mkdtempSync(join(tmpdir(), 'cka-topo-preview-dist-'));
+  writeFileSync(
+    join(distDir, 'index.html'),
+    '<!doctype html><html><head><title>CKA</title></head><body><div id="root"></div></body></html>',
+    'utf8',
+  );
+  const dynamicBranchHost = 'cka-git-development-topo.vercel.app';
+  const dynamicBranchOrigin = `https://${dynamicBranchHost}`;
+  const pool = new TopologyFakeNeonPgPool('cka_preview');
+
+  const srv = createMainServer({
+    env: {
+      ...buildBoundaryEnv('preview'),
+      VERCEL_ENV: 'preview',
+      VERCEL_BRANCH_URL: dynamicBranchHost,
+    },
+    runner: {
+      async run(cmd, args) {
+        throw new Error(`Preview topology must never shell out: ${cmd} ${args.join(' ')}`);
+      },
+    },
+    neonPoolFactory: () => pool,
+    webDistDir: distDir,
+    logger: false,
+  });
+
+  await srv.app.listen({ port: 0, host: '127.0.0.1' });
+  const addr = srv.app.server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const localHttpBase = `http://127.0.0.1:${addr.port}`;
+  const localWsBase = `ws://127.0.0.1:${addr.port}`;
+
+  const realFetch = globalThis.fetch;
+  try {
+    // 1. Unauthenticated GET / and GET /api/prerequisites both succeed with 0 Neon SQL
+    const htmlRes = await srv.app.inject({ method: 'GET', url: '/' });
+    assert.equal(htmlRes.statusCode, 200);
+    const metaMatch = htmlRes.body.match(/<meta name="cka-preview-origins" content="([^"]+)" \/>/);
+    assert.ok(metaMatch, 'Preview index.html must inject cka-preview-origins meta tag');
+    const injectedMetaContent = metaMatch[1]!;
+
+    const prereqRes = await srv.app.inject({ method: 'GET', url: '/api/prerequisites' });
+    assert.equal(prereqRes.statusCode, 200);
+    assert.equal(srv.neonPool?.initialized, false);
+    assert.equal(pool.queries.length, 0);
+
+    // 2. Frontend resolveRuntime accepts dynamic Preview origin from injected <meta> (no build-time VITE_VERCEL_* needed)
+    const runtimeEnv: RuntimeEnv = { PROD: true, META_ALLOWED_PREVIEW_ORIGINS: injectedMetaContent };
+    assert.equal(runtimeEnvironment(dynamicBranchOrigin, runtimeEnv), 'preview');
+    assert.equal(
+      buildGoogleAuthStartUrl('profile', '/', dynamicBranchOrigin, runtimeEnv),
+      `${dynamicBranchOrigin}/api/auth/google/start?scope=profile&returnTo=%2F`,
+    );
+    assert.throws(
+      () => runtimeOrigin('https://unlisted-pr.vercel.app', runtimeEnv),
+      /Unsupported frontend origin/,
+    );
+
+    // 3. Authenticated owner creates a Preview mock session and attaches via ticketed WS into Preview mock PTY
+    const owner = seedAccountSession(srv.store, {
+      providerSub: 'sub-topo-preview-owner',
+      email: 'owner@example.com',
+      name: 'Owner',
+      rawToken: 'tok-topo-preview-owner',
+    });
+    await srv.neonStoreSync!.flush();
+
+    const createRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: owner.cookie, origin: dynamicBranchOrigin },
+      payload: { exerciseNumber: 1 },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const sessionId = (createRes.json() as { id: string }).id;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const parsed = new URL(String(input));
+      const headers = new Headers(init?.headers);
+      headers.set('origin', dynamicBranchOrigin);
+      headers.set('cookie', owner.cookie);
+      return realFetch(`${localHttpBase}${parsed.pathname}${parsed.search}`, {
+        ...init,
+        headers,
+      });
+    }) as typeof fetch;
+
+    const output: string[] = [];
+    const statuses: TerminalStatus[] = [];
+    const handle = connectTerminalSession({
+      sessionId,
+      term: { cols: 100, rows: 30, write: (d) => output.push(d) },
+      refit: () => {},
+      onStatus: (s) => statuses.push(s),
+      currentOrigin: dynamicBranchOrigin,
+      env: runtimeEnv,
+      createWebSocket: (url) => {
+        assert.equal(url, `wss://${dynamicBranchHost}/ws/terminal?session=${encodeURIComponent(sessionId)}`);
+        const parsed = new URL(url);
+        return wrapNodeWebSocket(
+          new WebSocket(`${localWsBase}${parsed.pathname}${parsed.search}`, {
+            headers: { origin: dynamicBranchOrigin, cookie: owner.cookie },
+          }),
+        );
+      },
+      openReadyState: WebSocket.OPEN,
+    });
+
+    await waitFor(() => statuses.includes('open') && output.join('').includes('preview@cka:~$ '));
+    handle.sendInput('kubectl get nodes\r');
+    await waitFor(() => output.join('').includes('-control-plane'));
+    handle.dispose();
+  } finally {
+    globalThis.fetch = realFetch;
+    await srv.app.close();
+    rmSync(distDir, { recursive: true, force: true });
   }
 });

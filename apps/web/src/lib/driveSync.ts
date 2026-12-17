@@ -100,6 +100,10 @@ export function formatAuthErrorReason(reason?: string): string {
   switch (reason) {
     case 'access_denied':
       return 'Google sign-in was cancelled or access was denied.';
+    case 'not_allowed':
+      return 'This Google account is not authorized to access this environment.';
+    case 'rate_limited':
+      return 'Too many sign-in attempts. Please wait a moment and try again.';
     case 'invalid_state':
     case 'state_mismatch':
       return 'Sign-in verification expired or did not match. Please try signing in again.';

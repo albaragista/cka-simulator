@@ -16,6 +16,7 @@ import { CommandFailed, type CommandRunner } from '../shell.ts';
 export const KIND_NODE_IMAGE = 'kindest/node:v1.35.1';
 export const DEFAULT_KIND_BINARY = 'kind';
 export const DEFAULT_WAIT = '180s';
+export const PREREQUISITE_CHECK_TIMEOUT_MS = 4000;
 
 /** Minimal kubeconfig shape, enough to splice one context in or out. */
 interface KubeconfigFile {
@@ -35,6 +36,19 @@ export interface ClusterHandle {
   kubeconfig: string;
 }
 
+export interface ClusterManagerLike {
+  contextFor(name: string): string;
+  kubeconfigFor(name: string): string;
+  list(): Promise<string[]>;
+  exists(name: string): Promise<boolean>;
+  create(name: string): Promise<ClusterHandle>;
+  delete(name: string): Promise<void>;
+  checkPrerequisites?(): Promise<{ id: string; label: string; ok: boolean; detail: string }[]>;
+  containerState?(name: string): Promise<'running' | 'stopped' | 'missing'>;
+  stop?(name: string): Promise<void>;
+  start?(name: string, kubeconfig?: string): Promise<void>;
+}
+
 export interface ClusterManagerOptions {
   runner: CommandRunner;
   /** Directory holding per-session kubeconfigs. */
@@ -52,6 +66,9 @@ export class ClusterManager {
   private readonly kubectlBinary: string;
   private readonly nodeImage: string;
   private readonly wait: string;
+  private inFlightPrerequisites:
+    | Promise<{ id: string; label: string; ok: boolean; detail: string }[]>
+    | null = null;
 
   constructor(options: ClusterManagerOptions) {
     this.runner = options.runner;
@@ -168,40 +185,53 @@ export class ClusterManager {
       .filter(Boolean);
   }
 
-  /** Check Docker daemon, kind CLI, and kubectl CLI availability. */
+  /** Check Docker daemon, kind CLI, and kubectl CLI availability (bounded timeout + coalesced in-flight). */
   async checkPrerequisites(): Promise<{ id: string; label: string; ok: boolean; detail: string }[]> {
+    if (this.inFlightPrerequisites) {
+      return this.inFlightPrerequisites;
+    }
     const safeRun = async (cmd: string, args: string[]) => {
       try {
-        return await this.runner.run(cmd, args);
+        return await this.runner.run(cmd, args, { timeoutMs: PREREQUISITE_CHECK_TIMEOUT_MS });
       } catch (err) {
         return { code: 1, stdout: '', stderr: err instanceof Error ? err.message : String(err) };
       }
     };
-    const [dockerRes, kindRes, kubectlRes] = await Promise.all([
-      safeRun('docker', ['info', '--format', '{{.ServerVersion}}']),
-      safeRun(this.kindBinary, ['version']),
-      safeRun(this.kubectlBinary, ['version', '--client']),
-    ]);
-    return [
-      {
-        id: 'docker',
-        label: 'Docker',
-        ok: dockerRes.code === 0,
-        detail: dockerRes.code === 0 ? `v${dockerRes.stdout.trim() || 'running'}` : 'not running',
-      },
-      {
-        id: 'kind',
-        label: 'kind',
-        ok: kindRes.code === 0,
-        detail: kindRes.code === 0 ? (kindRes.stdout.trim().split(/\s+/).slice(0, 2).join(' ') || 'ready') : 'missing',
-      },
-      {
-        id: 'kubectl',
-        label: 'kubectl',
-        ok: kubectlRes.code === 0,
-        detail: kubectlRes.code === 0 ? 'ready' : 'missing',
-      },
-    ];
+    const probe = (async () => {
+      const [dockerRes, kindRes, kubectlRes] = await Promise.all([
+        safeRun('docker', ['info', '--format', '{{.ServerVersion}}']),
+        safeRun(this.kindBinary, ['version']),
+        safeRun(this.kubectlBinary, ['version', '--client']),
+      ]);
+      return [
+        {
+          id: 'docker',
+          label: 'Docker',
+          ok: dockerRes.code === 0,
+          detail: dockerRes.code === 0 ? `v${dockerRes.stdout.trim() || 'running'}` : 'not running',
+        },
+        {
+          id: 'kind',
+          label: 'kind',
+          ok: kindRes.code === 0,
+          detail: kindRes.code === 0 ? (kindRes.stdout.trim().split(/\s+/).slice(0, 2).join(' ') || 'ready') : 'missing',
+        },
+        {
+          id: 'kubectl',
+          label: 'kubectl',
+          ok: kubectlRes.code === 0,
+          detail: kubectlRes.code === 0 ? 'ready' : 'missing',
+        },
+      ];
+    })();
+    this.inFlightPrerequisites = probe;
+    try {
+      return await probe;
+    } finally {
+      if (this.inFlightPrerequisites === probe) {
+        this.inFlightPrerequisites = null;
+      }
+    }
   }
 
   /** Inspect Docker container state for a kind cluster (`running` | `stopped` | `missing`). */

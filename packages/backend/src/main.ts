@@ -13,8 +13,13 @@ import { fileURLToPath } from 'node:url';
 
 import { resolveAuthConfig, type AuthEnvInput } from './auth/google.ts';
 import { createClusterClient } from './cluster/client.ts';
-import { ClusterManager } from './cluster/kind.ts';
+import { ClusterManager, type ClusterManagerLike } from './cluster/kind.ts';
 import { defaultContentDir, loadContent, REPO_ROOT } from './content.ts';
+import {
+  createPreviewMockClusterClient,
+  createPreviewMockPty,
+  PreviewMockClusterManager,
+} from './previewMockRunner.ts';
 import {
   createNeonEnvironmentAdapter,
   type NeonEnvironmentAdapter,
@@ -52,6 +57,10 @@ export interface MainServerOptions {
   neonPoolFactory?: () => PgPoolLike;
   /** Optional terminal ticket WS handshake timeout override (ms) for tests. */
   terminalTicketHandshakeTimeoutMs?: number;
+  /** Optional PTY factory override for tests. */
+  createPty?: ServerDeps['createPty'];
+  /** Optional frontend dist directory override (`null` disables static SPA serving). */
+  webDistDir?: string | null;
 }
 
 export function createMainServer(options: MainServerOptions = {}) {
@@ -228,18 +237,45 @@ export function createMainServer(options: MainServerOptions = {}) {
     }
   }
 
-  const clusters = new ClusterManager({ runner, workDir, kubectlBinary: options.kubectlBinary });
+  const previewMockRunner =
+    !productionEnabled &&
+    previewEnabled &&
+    runtimeEnv.CKA_PREVIEW_MOCK_RUNNER === 'true';
+
+  const clusters: ClusterManagerLike = previewMockRunner
+    ? new PreviewMockClusterManager()
+    : new ClusterManager({ runner, workDir, kubectlBinary: options.kubectlBinary });
   const sessions = new SessionManager({
     clusters,
     content,
-    makeClient: (handle) =>
-      createClusterClient({
-        runner,
-        kubeconfig: handle.kubeconfig,
-        clusterName: handle.name,
-        kubectlBinary: options.kubectlBinary,
-      }),
+    makeClient: previewMockRunner
+      ? (handle) => createPreviewMockClusterClient(handle)
+      : (handle) =>
+          createClusterClient({
+            runner,
+            kubeconfig: handle.kubeconfig,
+            clusterName: handle.name,
+            kubectlBinary: options.kubectlBinary,
+          }),
     store,
+    virtualWorkspace: previewMockRunner,
+    flushStore: neonAdapter
+      ? async () => {
+          if (neonAdapter!.storeSync.isDirty()) {
+            await neonAdapter!.storeSync.flush();
+          }
+        }
+      : undefined,
+    runWithBackgroundStore: neonAdapter
+      ? async (fn) =>
+          neonAdapter!.storeSync.runWithRequest(async () => {
+            const result = await fn();
+            if (neonAdapter!.storeSync.isDirty()) {
+              await neonAdapter!.storeSync.flush();
+            }
+            return result;
+          })
+      : undefined,
   });
 
   const app = buildServer({
@@ -252,6 +288,9 @@ export function createMainServer(options: MainServerOptions = {}) {
     logger: options.logger ?? true,
     productionBoundary,
     terminalTicketHandshakeTimeoutMs: options.terminalTicketHandshakeTimeoutMs,
+    createPty: options.createPty ?? (previewMockRunner ? createPreviewMockPty : undefined),
+    previewMockRunner,
+    webDistDir: options.webDistDir,
   });
 
   app.addHook('onClose', async () => {
