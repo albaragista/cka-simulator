@@ -21,6 +21,11 @@ pipeline {
       defaultValue: 'development',
       description: 'Git branch name to check out & validate (must match PR head branch when PR is set).'
     )
+    booleanParam(
+      name: 'DEPLOY_LOCALHOST_PREVIEW',
+      defaultValue: true,
+      description: 'Deploy PR head SHA to localhost ./run.sh preview before owner approval (development PRs only).'
+    )
   }
   environment {
     GITHUB_REPO = 'albaragista/cka-simulator'
@@ -107,18 +112,23 @@ pipeline {
 
     stage('Deploy Localhost Preview & Health Check') {
       when {
-        expression { env.FLOW_MODE == 'pr' }
+        expression {
+          env.FLOW_MODE == 'pr' &&
+            env.BASE_BRANCH == 'development' &&
+            String.valueOf(params.DEPLOY_LOCALHOST_PREVIEW) != 'false' &&
+            (env.DEPLOY_LOCALHOST_PREVIEW ?: 'true') != 'false'
+        }
       }
       steps {
         script {
           def previewCredId = env.LOCAL_PREVIEW_CREDENTIAL_ID ?: 'local-preview-hook-token'
           try {
             withCredentials([string(credentialsId: previewCredId, variable: 'LOCAL_PREVIEW_HOOK_TOKEN')]) {
+              env.LOCAL_PREVIEW_ACTIVE = 'true'
               sh '''
                 set -eu
                 LOCAL_PREVIEW_MODE=pr-preview node ./ci/jenkins-github-flow.mjs local-preview
               '''
-              env.LOCAL_PREVIEW_ACTIVE = 'true'
               env.LOCAL_PREVIEW_WEB_URL = 'http://localhost:5173'
               if (fileExists('.ci/local-preview.env')) {
                 for (def rawLine : readFile('.ci/local-preview.env').split('\n')) {
@@ -196,7 +206,7 @@ pipeline {
                 prompt: "Approve & Merge PR #${env.PR_NUMBER} (${env.HEAD_BRANCH} -> ${env.BASE_BRANCH})?",
                 contextMarkdown: contextMd,
                 slaMinutes: 60,
-                submitterFilter: 'admin,orca,cka-simulator-owners',
+                submitterFilter: 'cka-simulator-owners',
                 parameters: [
                   choice(
                     name: 'DECISION',

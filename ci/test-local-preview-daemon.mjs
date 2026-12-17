@@ -4,11 +4,15 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
   backupPrimarySqliteDb,
   createPreviewDeployer,
   createPreviewServer,
+  filterPreviewEnvContent,
+  prepareDatabaseEnvironment,
   resolveHookToken,
+  syncPreviewEnvFile,
   validateDeployPayload,
   validateHookToken,
   validateListenHost,
@@ -322,53 +326,172 @@ async function runTests() {
     }
   }
 
-  // 5. SQLite backup snapshot retention (keeps newest 5, mode 0o600)
+  // 5. SQLite backup snapshot retention & WAL-consistent snapshot via node:sqlite (keeps newest 5, mode 0o600)
   {
     const tmp = makeTempDir();
     try {
       const primaryRepoDir = path.join(tmp, 'primary');
+      const worktreeDir = path.join(tmp, 'worktree');
       const dbBackupsDir = path.join(tmp, 'backups');
       fs.mkdirSync(path.join(primaryRepoDir, '.cka'), { recursive: true });
-      fs.writeFileSync(path.join(primaryRepoDir, '.cka', 'simulator.db'), 'sqlite-content-v1');
+      fs.mkdirSync(path.join(worktreeDir, '.cka'), { recursive: true });
 
-      let t = Date.parse('2026-01-01T00:00:00.000Z');
-      const created = [];
-      for (let i = 0; i < 7; i += 1) {
-        t += 1000;
-        const p = backupPrimarySqliteDb({
+      // Create a WAL-mode SQLite DB and insert rows without closing/checkpointing so rows reside in -wal.
+      const primaryDbPath = path.join(primaryRepoDir, '.cka', 'simulator.db');
+      const writer = new DatabaseSync(primaryDbPath);
+      try {
+        writer.exec('PRAGMA journal_mode = WAL;');
+        writer.exec('CREATE TABLE study_notes (id INTEGER PRIMARY KEY, note TEXT NOT NULL);');
+        writer.exec("INSERT INTO study_notes (note) VALUES ('checkpointed-seed');");
+        writer.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        // Now insert rows that stay uncheckpointed inside simulator.db-wal while writer remains open.
+        writer.exec("INSERT INTO study_notes (note) VALUES ('wal-only-row-1'), ('wal-only-row-2');");
+        assert.equal(fs.existsSync(`${primaryDbPath}-wal`), true, 'Expected active -wal file with uncheckpointed rows');
+        assert.ok(fs.statSync(`${primaryDbPath}-wal`).size > 0, 'Expected non-empty -wal file');
+
+        // Seed stale sidecars next to the sandbox DB path to verify they are removed before atomic rename.
+        const sandboxDbPath = path.join(worktreeDir, '.cka', 'simulator.db');
+        fs.writeFileSync(`${sandboxDbPath}-wal`, 'stale-wal-garbage');
+        fs.writeFileSync(`${sandboxDbPath}-shm`, 'stale-shm-garbage');
+
+        let t = Date.parse('2026-01-01T00:00:00.000Z');
+        const created = [];
+        let latestBackupPath = '';
+        for (let i = 0; i < 7; i += 1) {
+          t += 1000;
+          const p = backupPrimarySqliteDb({
+            primaryRepoDir,
+            dbBackupsDir,
+            now: () => new Date(t),
+          });
+          latestBackupPath = p;
+          created.push(path.basename(p));
+          const mode = fs.statSync(p).mode & 0o777;
+          assert.equal(mode, 0o600, 'SQLite backup file must have mode 0o600');
+        }
+
+        const remaining = fs.readdirSync(dbBackupsDir).sort();
+        assert.equal(remaining.length, 5, 'Should retain at most 5 newest SQLite backups');
+        assert.deepEqual(remaining, created.slice(2));
+
+        // Verify the WAL-consistent backup contains the uncheckpointed WAL-resident rows.
+        const backupDb = new DatabaseSync(latestBackupPath, { readOnly: true });
+        try {
+          const backupNotes = backupDb.prepare('SELECT note FROM study_notes ORDER BY id').all().map((r) => r.note);
+          assert.deepEqual(backupNotes, ['checkpointed-seed', 'wal-only-row-1', 'wal-only-row-2']);
+        } finally {
+          backupDb.close();
+        }
+
+        // Verify prepareDatabaseEnvironment (pr-preview) produces a self-contained WAL-consistent sandbox DB (0600)
+        // and removes stale -wal/-shm sidecars before atomic rename.
+        const prep = prepareDatabaseEnvironment({
+          mode: 'pr-preview',
           primaryRepoDir,
-          dbBackupsDir,
-          now: () => new Date(t),
+          worktreeDir,
+          baseEnv: { PATH: process.env.PATH, CKA_PUBLIC_MODE: 'true', LOCAL_PREVIEW_HOOK_TOKEN: TEST_TOKEN },
         });
-        created.push(path.basename(p));
-        const mode = fs.statSync(p).mode & 0o777;
-        assert.equal(mode, 0o600, 'SQLite backup file must have mode 0o600');
-      }
+        assert.equal(prep.dbPath, sandboxDbPath);
+        assert.equal(prep.childEnv.CKA_DB_PATH, sandboxDbPath);
+        assert.equal(prep.childEnv.CKA_PUBLIC_MODE, undefined);
+        assert.equal(prep.childEnv.LOCAL_PREVIEW_HOOK_TOKEN, undefined);
+        assert.equal(fs.statSync(sandboxDbPath).mode & 0o777, 0o600);
+        assert.equal(fs.existsSync(`${sandboxDbPath}-wal`), false, 'Stale sandbox -wal sidecar must be removed');
+        assert.equal(fs.existsSync(`${sandboxDbPath}-shm`), false, 'Stale sandbox -shm sidecar must be removed');
 
-      const remaining = fs.readdirSync(dbBackupsDir).sort();
-      assert.equal(remaining.length, 5, 'Should retain at most 5 newest SQLite backups');
-      assert.deepEqual(remaining, created.slice(2));
+        const sandboxDb = new DatabaseSync(sandboxDbPath, { readOnly: true });
+        try {
+          const sandboxNotes = sandboxDb.prepare('SELECT note FROM study_notes ORDER BY id').all().map((r) => r.note);
+          assert.deepEqual(sandboxNotes, ['checkpointed-seed', 'wal-only-row-1', 'wal-only-row-2']);
+        } finally {
+          sandboxDb.close();
+        }
+      } finally {
+        writer.close();
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   }
 
-  // 6. Full deployer lifecycle: pr-preview -> post-merge -> rollback-development + health-check 502 failure
+  // 5b. .env filtering & atomic 0600 sync strips overriding & token keys while preserving normal/OAuth config
+  {
+    const tmp = makeTempDir();
+    try {
+      const primaryEnvPath = path.join(tmp, 'primary.env');
+      const worktreeEnvPath = path.join(tmp, 'worktree.env');
+      const rawEnv = [
+        '# Local config comment',
+        'DUMMY_CONFIG=local-only',
+        'CKA_AUTH_ALLOWED_EMAILS=owner@example.com',
+        'CKA_DB_PATH=/Users/abay/primary/.cka/simulator.db',
+        '  export   CKA_DB_PATH="/override/path.db"',
+        'CKA_PUBLIC_MODE=true',
+        'export CKA_PUBLIC_MODE=1',
+        `LOCAL_PREVIEW_HOOK_TOKEN=${TEST_TOKEN}`,
+        'LOCAL_PREVIEW_HOOK_TOKEN_FILE=/tmp/hook.token',
+        '  export LOCAL_PREVIEW_HOOK_TOKEN_ALT=placeholder-val',
+        'CKA_GOOGLE_CLIENT_ID=dummy-client-id',
+        '',
+      ].join('\n');
+      fs.writeFileSync(primaryEnvPath, rawEnv, { mode: 0o600 });
+
+      const filtered = filterPreviewEnvContent(rawEnv);
+      assert.equal(filtered.includes('CKA_DB_PATH'), false);
+      assert.equal(filtered.includes('CKA_PUBLIC_MODE'), false);
+      assert.equal(filtered.includes('LOCAL_PREVIEW_HOOK_TOKEN'), false);
+      assert.match(filtered, /DUMMY_CONFIG=local-only/);
+      assert.match(filtered, /CKA_AUTH_ALLOWED_EMAILS=owner@example\.com/);
+      assert.match(filtered, /CKA_GOOGLE_CLIENT_ID=dummy-client-id/);
+
+      assert.equal(syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath), true);
+      assert.equal(fs.statSync(worktreeEnvPath).mode & 0o777, 0o600);
+      const synced = fs.readFileSync(worktreeEnvPath, 'utf8');
+      assert.equal(synced, filtered);
+
+      // If primary .env is removed, syncPreviewEnvFile removes stale worktree .env
+      fs.unlinkSync(primaryEnvPath);
+      assert.equal(syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath), false);
+      assert.equal(fs.existsSync(worktreeEnvPath), false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 6. Full deployer lifecycle: stop-before-backup, --force checkout, WAL snapshot, .env stripping, pr-preview -> post-merge -> rollback-development + 502
   {
     const tmp = makeTempDir();
     try {
       const primaryRepoDir = path.join(tmp, 'primary');
       const previewRootDir = path.join(tmp, 'preview-root');
       const worktreeDir = path.join(previewRootDir, 'worktree');
+      const dbBackupsDir = path.join(previewRootDir, 'db-backups');
 
       fs.mkdirSync(path.join(primaryRepoDir, '.cka'), { recursive: true });
-      fs.writeFileSync(path.join(primaryRepoDir, '.cka', 'simulator.db'), 'primary-sqlite-bytes');
-      fs.writeFileSync(path.join(primaryRepoDir, '.cka', 'simulator.db-wal'), 'primary-wal-bytes');
-      fs.writeFileSync(path.join(primaryRepoDir, '.env'), 'DUMMY_CONFIG=local-only\n', { mode: 0o600 });
+      const primaryDbPath = path.join(primaryRepoDir, '.cka', 'simulator.db');
+      const seedDb = new DatabaseSync(primaryDbPath);
+      seedDb.exec('PRAGMA journal_mode = WAL;');
+      seedDb.exec('CREATE TABLE progress (id INTEGER PRIMARY KEY, label TEXT NOT NULL);');
+      seedDb.exec("INSERT INTO progress (label) VALUES ('primary-row-1');");
+      seedDb.close();
+
+      fs.writeFileSync(
+        path.join(primaryRepoDir, '.env'),
+        [
+          'DUMMY_CONFIG=local-only',
+          'CKA_AUTH_ALLOWED_EMAILS=owner@example.com',
+          'CKA_DB_PATH=/should/be/stripped.db',
+          'export CKA_PUBLIC_MODE=true',
+          `LOCAL_PREVIEW_HOOK_TOKEN=${TEST_TOKEN}`,
+          '',
+        ].join('\n'),
+        { mode: 0o600 }
+      );
 
       const execCalls = [];
       const spawnCalls = [];
       const killCalls = [];
+      let backupsExistingWhenStaleKilled = null;
       let nextPid = 42000;
       let staleLsofPids = ['51111'];
       let healthMode = 'healthy';
@@ -420,6 +543,9 @@ async function runTests() {
       const killImpl = (pid, signal) => {
         killCalls.push({ pid, signal });
         if (pid === 51111) {
+          backupsExistingWhenStaleKilled = fs.existsSync(dbBackupsDir)
+            ? fs.readdirSync(dbBackupsDir).filter((n) => n.endsWith('.bak')).length
+            : 0;
           staleLsofPids = [];
         }
         if (currentChildEmitter && pid === -currentChildEmitter.pid) {
@@ -458,7 +584,7 @@ async function runTests() {
         sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))),
       });
 
-      // 6a. pr-preview: isolated DB copy, .env synced 0600, npm ci runs once, stale port 51111 stopped
+      // 6a. pr-preview: stopExistingPreview before backup, --force checkout, WAL-consistent isolated DB, filtered .env 0600
       const prRes = await deployer.deploy({ mode: 'pr-preview', sha: SHA_PR });
       assert.deepEqual(prRes, {
         ok: true,
@@ -468,32 +594,77 @@ async function runTests() {
         localApiHealthUrl: 'http://localhost:5174/api/health',
       });
 
-      // Never runs git checkout inside primaryRepoDir
+      // stopExistingPreview MUST run before backupPrimarySqliteDb
+      assert.equal(backupsExistingWhenStaleKilled, 0, 'stopExistingPreview() must run before backupPrimarySqliteDb()');
+      assert.equal(fs.readdirSync(dbBackupsDir).filter((n) => n.endsWith('.bak')).length, 1);
+
+      // Never runs git checkout inside primaryRepoDir, and uses --force in worktreeDir
       assert.equal(
         execCalls.some((c) => c.cmd === 'git' && c.args.includes('checkout') && c.cwd === primaryRepoDir),
         false,
         'Must never mutate primaryRepoDir with git checkout'
       );
       assert.equal(
-        execCalls.some((c) => c.cmd === 'git' && c.args.includes('checkout') && c.args.includes(SHA_PR) && c.cwd === worktreeDir),
-        true
+        execCalls.some(
+          (c) =>
+            c.cmd === 'git' &&
+            c.args[0] === 'checkout' &&
+            c.args.includes('--force') &&
+            c.args.includes('--detach') &&
+            c.args.includes(SHA_PR) &&
+            c.cwd === worktreeDir
+        ),
+        true,
+        'Expected git checkout --force --detach <sha> in preview worktree'
       );
       assert.equal(execCalls.filter((c) => c.cmd === 'npm' && c.args[0] === 'ci').length, 1);
 
-      // Isolated SQLite DB copied to worktree/.cka/simulator.db (0600) and passed via CKA_DB_PATH
+      // Isolated SQLite DB snapshotted to worktree/.cka/simulator.db (0600) with zero stale sidecars and passed via CKA_DB_PATH
       const isolatedDbPath = path.join(worktreeDir, '.cka', 'simulator.db');
-      assert.equal(fs.readFileSync(isolatedDbPath, 'utf8'), 'primary-sqlite-bytes');
-      assert.equal(fs.readFileSync(`${isolatedDbPath}-wal`, 'utf8'), 'primary-wal-bytes');
       assert.equal(fs.statSync(isolatedDbPath).mode & 0o777, 0o600);
-      assert.equal(fs.statSync(path.join(worktreeDir, '.env')).mode & 0o777, 0o600);
+      assert.equal(fs.existsSync(`${isolatedDbPath}-wal`), false);
+      assert.equal(fs.existsSync(`${isolatedDbPath}-shm`), false);
+      const checkIsolatedDb = new DatabaseSync(isolatedDbPath, { readOnly: true });
+      try {
+        const rows = checkIsolatedDb.prepare('SELECT label FROM progress ORDER BY id').all().map((r) => r.label);
+        assert.deepEqual(rows, ['primary-row-1']);
+      } finally {
+        checkIsolatedDb.close();
+      }
+
+      // Synced worktree/.env has mode 0600 and strips overriding / token keys while keeping OAuth/normal keys
+      const worktreeEnvPath = path.join(worktreeDir, '.env');
+      assert.equal(fs.statSync(worktreeEnvPath).mode & 0o777, 0o600);
+      const syncedEnvContent = fs.readFileSync(worktreeEnvPath, 'utf8');
+      assert.match(syncedEnvContent, /DUMMY_CONFIG=local-only/);
+      assert.match(syncedEnvContent, /CKA_AUTH_ALLOWED_EMAILS=owner@example\.com/);
+      assert.equal(syncedEnvContent.includes('CKA_DB_PATH'), false);
+      assert.equal(syncedEnvContent.includes('CKA_PUBLIC_MODE'), false);
+      assert.equal(syncedEnvContent.includes('LOCAL_PREVIEW_HOOK_TOKEN'), false);
+      assert.equal(syncedEnvContent.includes(TEST_TOKEN), false);
+
       assert.equal(spawnCalls[0].opts.env.CKA_DB_PATH, isolatedDbPath);
+      assert.equal(spawnCalls[0].opts.env.CKA_PUBLIC_MODE, undefined);
       assert.equal(killCalls.some((k) => k.pid === 51111 && k.signal === 'SIGTERM'), true);
 
-      // 6b. post-merge: uses primaryRepoDir/.cka/simulator.db, strips CKA_PUBLIC_MODE, skips npm ci since lockfile unchanged
+      // 6b. post-merge: uses primaryRepoDir/.cka/simulator.db, strips CKA_PUBLIC_MODE, uses --force checkout, skips npm ci
       const postMergeRes = await deployer.deploy({ mode: 'post-merge', sha: '' });
       assert.equal(postMergeRes.ok, true);
       assert.equal(postMergeRes.mode, 'post-merge');
       assert.equal(postMergeRes.sha, SHA_DEV);
+      assert.equal(
+        execCalls.some(
+          (c) =>
+            c.cmd === 'git' &&
+            c.args[0] === 'checkout' &&
+            c.args.includes('--force') &&
+            c.args.includes('--detach') &&
+            c.args.includes(SHA_DEV) &&
+            c.cwd === worktreeDir
+        ),
+        true,
+        'Expected git checkout --force --detach <origin/development sha> on post-merge'
+      );
       assert.equal(spawnCalls[1].opts.env.CKA_DB_PATH, path.join(primaryRepoDir, '.cka', 'simulator.db'));
       assert.equal(spawnCalls[1].opts.env.CKA_PUBLIC_MODE, undefined, 'CKA_PUBLIC_MODE must be stripped on post-merge');
       assert.equal(execCalls.filter((c) => c.cmd === 'npm' && c.args[0] === 'ci').length, 1, 'npm ci should be skipped when lock hash is unchanged');

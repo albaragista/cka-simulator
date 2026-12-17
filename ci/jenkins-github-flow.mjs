@@ -141,6 +141,18 @@ export function validateAllowedBaseBranch(raw, label = 'base.ref') {
   return baseRef;
 }
 
+export function validateSameRepoPullRequest(pr, repo, label = 'PR') {
+  const headRepoFullName = typeof pr?.head?.repo?.full_name === 'string'
+    ? pr.head.repo.full_name.trim()
+    : '';
+  if (!headRepoFullName || headRepoFullName.toLowerCase() !== repo.toLowerCase()) {
+    throw new Error(
+      `Refusing cross-repository/fork ${label}: head repository '${headRepoFullName || 'unknown'}' does not match '${repo}'.`
+    );
+  }
+  return headRepoFullName;
+}
+
 export function validateApiBase(raw) {
   const value = (raw == null || raw === '') ? DEFAULT_GITHUB_API_BASE : String(raw).replace(/\/+$/, '');
   let parsed;
@@ -187,6 +199,9 @@ export function validateLocalPreviewUrl(raw) {
   }
   if (parsed.username || parsed.password) {
     throw new Error('Invalid LOCAL_PREVIEW_HOOK_URL: embedded credentials are not allowed.');
+  }
+  if (parsed.search || parsed.hash || value.includes('?') || value.includes('#')) {
+    throw new Error('Invalid LOCAL_PREVIEW_HOOK_URL: query strings and fragments are not allowed.');
   }
   const hostname = parsed.hostname.toLowerCase();
   if (!ALLOWED_LOCAL_PREVIEW_HOSTS.has(hostname)) {
@@ -329,6 +344,7 @@ export async function resolveTarget(env = process.env, { fetchImpl = fetch } = {
     if (pr.state !== 'open') {
       throw new Error(`PR #${prNumber} is not open (state='${pr.state}'). Refusing to proceed.`);
     }
+    validateSameRepoPullRequest(pr, repo, `PR #${prNumber}`);
     const headRef = validateBranchName(pr.head?.ref);
     const baseRef = validateAllowedBaseBranch(pr.base?.ref, `PR #${prNumber} base.ref`);
     const headSha = validateSha(pr.head?.sha, `PR #${prNumber} head.sha`);
@@ -368,6 +384,7 @@ export async function resolveTarget(env = process.env, { fetchImpl = fetch } = {
 
     if (matches.length === 1) {
       const pr = matches[0];
+      validateSameRepoPullRequest(pr, repo, `PR #${pr.number}`);
       const headRef = validateBranchName(pr.head?.ref);
       const baseRef = validateAllowedBaseBranch(pr.base?.ref, `PR #${pr.number} base.ref`);
       const headSha = validateSha(pr.head?.sha, `PR #${pr.number} head.sha`);
@@ -940,6 +957,7 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
       if (pr.state !== 'open') {
         throw new Error(`PR #${target.prNumber} is no longer open (state='${pr.state}').`);
       }
+      validateSameRepoPullRequest(pr, repo, `PR #${target.prNumber}`);
       if (pr.head?.sha !== headSha) {
         throw new Error(
           `SHA drift detected on PR #${target.prNumber}: pinned ${headSha} but GitHub head is now ${pr.head?.sha}. ` +
@@ -1191,6 +1209,7 @@ export async function mergePullRequest(env = process.env, { fetchImpl = fetch } 
   if (pr.state !== 'open') {
     throw new Error(`PR #${target.prNumber} is not open (state='${pr.state}'). Refusing merge.`);
   }
+  validateSameRepoPullRequest(pr, repo, `PR #${target.prNumber}`);
   if (pr.head?.sha !== headSha) {
     throw new Error(
       `SHA drift detected before merge on PR #${target.prNumber}: expected ${headSha}, got ${pr.head?.sha}. Refusing merge.`
@@ -1227,7 +1246,7 @@ export async function mergePullRequest(env = process.env, { fetchImpl = fetch } 
   }
 
   let branchDeleted = false;
-  const sameRepo = !pr.head?.repo?.full_name || pr.head.repo.full_name === repo;
+  const sameRepo = pr.head?.repo?.full_name?.toLowerCase() === repo.toLowerCase();
   if (baseRef === 'development' && headRef !== 'development' && headRef !== 'main' && sameRepo) {
     const encodedRef = headRef.split('/').map(encodeURIComponent).join('/');
     try {

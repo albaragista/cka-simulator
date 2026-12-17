@@ -102,7 +102,7 @@ async function runTests() {
           state: 'open',
           title: 'Add lockscreen',
           html_url: 'https://github.com/albaragista/cka-simulator/pull/28',
-          head: { ref: 'feat/backend-admin-lockscreen', sha: SHA_A },
+          head: { ref: 'feat/backend-admin-lockscreen', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'development' },
         }),
       });
@@ -141,7 +141,7 @@ async function runTests() {
           state: 'open',
           title: 'Add lockscreen',
           html_url: 'https://github.com/albaragista/cka-simulator/pull/28',
-          head: { ref: 'feat/backend-admin-lockscreen', sha: SHA_A },
+          head: { ref: 'feat/backend-admin-lockscreen', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'development' },
         }),
       });
@@ -170,7 +170,7 @@ async function runTests() {
         'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
           number: 28,
           state: 'closed',
-          head: { ref: 'feat/x', sha: SHA_A },
+          head: { ref: 'feat/x', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'development' },
         }),
       });
@@ -184,13 +184,40 @@ async function runTests() {
         'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
           number: 28,
           state: 'open',
-          head: { ref: 'feat/x', sha: SHA_A },
+          head: { ref: 'feat/x', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'staging' },
         }),
       });
       await assert.rejects(
         () => resolveTarget({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, PARAM_PR: '28', PARAM_BRANCH_NAME: 'feat/x' }, { fetchImpl: badBaseRouter.fetchImpl }),
         /Unsupported PR #28 base\.ref 'staging'/
+      );
+
+      // Fork / cross-repository PR and deleted-fork (head.repo=null) PR must fail closed in resolveTarget
+      const forkRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'open',
+          head: { ref: 'feat/fork', sha: SHA_A, repo: { full_name: 'attacker/cka-simulator' } },
+          base: { ref: 'development' },
+        }),
+      });
+      await assert.rejects(
+        () => resolveTarget({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, PARAM_PR: '28', PARAM_BRANCH_NAME: 'feat/fork' }, { fetchImpl: forkRouter.fetchImpl }),
+        /Refusing cross-repository\/fork PR #28/
+      );
+
+      const deletedForkRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'open',
+          head: { ref: 'feat/deleted-fork', sha: SHA_A, repo: null },
+          base: { ref: 'development' },
+        }),
+      });
+      await assert.rejects(
+        () => resolveTarget({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, PARAM_PR: '28', PARAM_BRANCH_NAME: 'feat/deleted-fork' }, { fetchImpl: deletedForkRouter.fetchImpl }),
+        /Refusing cross-repository\/fork PR #28/
       );
     } finally {
       fs.rmSync(stateDir, { recursive: true, force: true });
@@ -208,7 +235,7 @@ async function runTests() {
             state: 'open',
             title: 'Auto PR',
             html_url: 'https://github.com/albaragista/cka-simulator/pull/31',
-            head: { ref: 'feat/auto', sha: SHA_A },
+            head: { ref: 'feat/auto', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
             base: { ref: 'development' },
           },
         ]),
@@ -288,7 +315,7 @@ async function runTests() {
           number: 28,
           state: 'open',
           mergeable: true,
-          head: { ref: 'feat/x', sha: SHA_A },
+          head: { ref: 'feat/x', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'development' },
         }),
         [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: () => {
@@ -340,7 +367,7 @@ async function runTests() {
           number: 28,
           state: 'open',
           mergeable: true,
-          head: { ref: 'feat/x', sha: SHA_A },
+          head: { ref: 'feat/x', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'development' },
         }),
         [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
@@ -384,7 +411,7 @@ async function runTests() {
           number: 28,
           state: 'open',
           mergeable: true,
-          head: { ref: 'feat/x', sha: SHA_A },
+          head: { ref: 'feat/x', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'development' },
         }),
         [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
@@ -425,7 +452,7 @@ async function runTests() {
         JSON.stringify({ mode: 'pr', repo: 'albaragista/cka-simulator', prNumber: 28, headBranch: 'feat/x', baseBranch: 'development', headSha: SHA_A })
       );
       const failRouter = createRouter({
-        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: true, head: { ref: 'feat/x', sha: SHA_A }, base: { ref: 'development' } }),
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: true, head: { ref: 'feat/x', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } }, base: { ref: 'development' } }),
         [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
           check_runs: [{ id: 10, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'failure' }],
         }),
@@ -439,16 +466,25 @@ async function runTests() {
       );
 
       const driftRouter = createRouter({
-        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: true, head: { ref: 'feat/x', sha: SHA_B }, base: { ref: 'development' } }),
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: true, head: { ref: 'feat/x', sha: SHA_B, repo: { full_name: 'albaragista/cka-simulator' } }, base: { ref: 'development' } }),
       });
       await assert.rejects(
         () => waitForChecks({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0' }, { fetchImpl: driftRouter.fetchImpl, sleep: async () => {} }),
         /SHA drift detected/
       );
 
+      // Fork / cross-repository PR during waitForChecks must fail closed
+      const forkWaitRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: true, head: { ref: 'feat/x', sha: SHA_A, repo: { full_name: 'evil-fork/cka-simulator' } }, base: { ref: 'development' } }),
+      });
+      await assert.rejects(
+        () => waitForChecks({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0' }, { fetchImpl: forkWaitRouter.fetchImpl, sleep: async () => {} }),
+        /Refusing cross-repository\/fork PR #28/
+      );
+
       // Base branch drift (development -> main) during waitForChecks must fail closed
       const baseDriftRouter = createRouter({
-        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: true, head: { ref: 'feat/x', sha: SHA_A }, base: { ref: 'main' } }),
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: true, head: { ref: 'feat/x', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } }, base: { ref: 'main' } }),
       });
       await assert.rejects(
         () => waitForChecks({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0' }, { fetchImpl: baseDriftRouter.fetchImpl, sleep: async () => {} }),
@@ -458,7 +494,7 @@ async function runTests() {
       // prMergeable === null through deadline must fail closed (timeout) instead of passing
       let fakeNow = 1000;
       const nullMergeableRouter = createRouter({
-        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: null, head: { ref: 'feat/x', sha: SHA_A }, base: { ref: 'development' } }),
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, { number: 28, state: 'open', mergeable: null, head: { ref: 'feat/x', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } }, base: { ref: 'development' } }),
         [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
           check_runs: [
             { id: 2, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success' },
@@ -567,7 +603,7 @@ async function runTests() {
           number: 29,
           state: 'open',
           mergeable: true,
-          head: { ref: 'development', sha: SHA_B },
+          head: { ref: 'development', sha: SHA_B, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'main' },
         }),
       });
@@ -575,6 +611,22 @@ async function runTests() {
         () => mergePullRequest({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN }, { fetchImpl: driftRouter.fetchImpl }),
         /SHA drift detected before merge/
       );
+
+      // Fork / cross-repository PR before merge fails closed without issuing PUT /merge
+      const forkMergeRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/29': mockResponse(200, {
+          number: 29,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'development', sha: SHA_A, repo: { full_name: 'attacker/cka-simulator' } },
+          base: { ref: 'main' },
+        }),
+      });
+      await assert.rejects(
+        () => mergePullRequest({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN }, { fetchImpl: forkMergeRouter.fetchImpl }),
+        /Refusing cross-repository\/fork PR #29/
+      );
+      assert.equal(forkMergeRouter.calls.some((c) => c.method === 'PUT'), false);
 
       // Base branch drift before merge (development -> main) fails closed even when head.sha matches
       fs.writeFileSync(
@@ -586,7 +638,7 @@ async function runTests() {
           number: 28,
           state: 'open',
           mergeable: true,
-          head: { ref: 'feat/my-feature', sha: SHA_A },
+          head: { ref: 'feat/my-feature', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'main' },
         }),
       });
@@ -602,7 +654,7 @@ async function runTests() {
           number: 28,
           state: 'open',
           mergeable: true,
-          head: { ref: 'feat/my-feature', sha: SHA_A },
+          head: { ref: 'feat/my-feature', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'staging' },
         }),
       });
@@ -725,7 +777,7 @@ async function runTests() {
           number: 29,
           state: 'open',
           mergeable: true,
-          head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A },
+          head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'development' },
         }),
         [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(403, {
@@ -791,7 +843,7 @@ async function runTests() {
           number: 29,
           state: 'open',
           mergeable: true,
-          head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A },
+          head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'development' },
         }),
         [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(403, {
@@ -831,7 +883,7 @@ async function runTests() {
           number: 29,
           state: 'open',
           mergeable: true,
-          head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A },
+          head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
           base: { ref: 'development' },
         }),
         [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(403, {
@@ -862,7 +914,7 @@ async function runTests() {
             number: 29,
             state: 'open',
             mergeable: true,
-            head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A },
+            head: { ref: 'ci/dynamic-jenkins-github-merge-flow', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
             base: { ref: 'development' },
           }),
           [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(statusCode, {
@@ -909,6 +961,12 @@ async function runTests() {
       'http://10.0.0.5:15175/v1/preview-deploy',
       'http://host.docker.internal.attacker.test/v1/preview-deploy',
       'http://user:pass@localhost:15175/v1/preview-deploy',
+      'http://user@localhost:15175/v1/preview-deploy',
+      'http://localhost:15175/v1/preview-deploy?foo=bar',
+      'http://127.0.0.1:15175/v1/preview-deploy#frag',
+      'http://host.docker.internal:15175/v1/preview-deploy?a=1#b',
+      'http://localhost:15175/v1/preview-deploy?',
+      'http://localhost:15175/v1/preview-deploy#',
       'file:///etc/passwd',
       'not-a-url',
     ]) {

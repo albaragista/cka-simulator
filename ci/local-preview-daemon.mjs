@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_LISTEN_HOST = '127.0.0.1';
@@ -23,6 +24,7 @@ export const VALID_MODES = new Set(['pr-preview', 'post-merge', 'rollback-develo
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const STRIPPED_PREVIEW_ENV_LINE_PATTERN = /^\s*(?:export\s+)?(?:CKA_DB_PATH|CKA_PUBLIC_MODE|LOCAL_PREVIEW_HOOK_TOKEN[A-Za-z0-9_]*)\s*=/;
 
 export function redactSecrets(text, secrets = []) {
   let result = String(text ?? '');
@@ -169,14 +171,88 @@ function ensurePrivateDir(dirPath, fsModule = fs) {
   }
 }
 
-function copyFileAtomic(srcPath, destPath, mode = 0o600, fsModule = fs) {
-  const dir = path.dirname(destPath);
+export function filterPreviewEnvContent(rawContent) {
+  const raw = String(rawContent ?? '');
+  if (raw === '') return '';
+  const endsWithNewline = raw.endsWith('\n');
+  const lines = raw.split(/\r?\n/);
+  if (endsWithNewline && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+  const kept = lines.filter((line) => !STRIPPED_PREVIEW_ENV_LINE_PATTERN.test(line));
+  if (kept.length === 0) return '';
+  return `${kept.join('\n')}\n`;
+}
+
+export function syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath, { mode = 0o600, fsModule = fs } = {}) {
+  if (!fsModule.existsSync(primaryEnvPath)) {
+    if (fsModule.existsSync(worktreeEnvPath)) {
+      fsModule.unlinkSync(worktreeEnvPath);
+    }
+    return false;
+  }
+  const dir = path.dirname(worktreeEnvPath);
   fsModule.mkdirSync(dir, { recursive: true });
+  const rawContent = fsModule.readFileSync(primaryEnvPath, 'utf8');
+  const filteredContent = filterPreviewEnvContent(rawContent);
+  const nonce = crypto.randomBytes(6).toString('hex');
+  const tmpPath = path.join(dir, `.${path.basename(worktreeEnvPath)}.tmp.${process.pid}.${nonce}`);
+  try {
+    fsModule.writeFileSync(tmpPath, filteredContent, { encoding: 'utf8', mode });
+    fsModule.chmodSync(tmpPath, mode);
+    fsModule.renameSync(tmpPath, worktreeEnvPath);
+  } catch (error) {
+    try {
+      if (fsModule.existsSync(tmpPath)) fsModule.unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp cleanup failure.
+    }
+    throw error;
+  }
+  return true;
+}
+
+export function snapshotSqliteAtomic(srcPath, destPath, { mode = 0o600, fsModule = fs, removeSidecars = false } = {}) {
+  const dir = path.dirname(destPath);
+  ensurePrivateDir(dir, fsModule);
   const nonce = crypto.randomBytes(6).toString('hex');
   const tmpPath = path.join(dir, `.${path.basename(destPath)}.tmp.${process.pid}.${nonce}`);
+  if (tmpPath.includes('\0') || CONTROL_CHAR_PATTERN.test(tmpPath)) {
+    throw new Error('Refusing SQLite snapshot into destination path containing control characters.');
+  }
+
+  let db = null;
   try {
-    fsModule.copyFileSync(srcPath, tmpPath);
+    db = new DatabaseSync(srcPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.prepare('VACUUM INTO ?').run(tmpPath);
+  } catch (error) {
+    try {
+      if (fsModule.existsSync(tmpPath)) fsModule.unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp cleanup failure.
+    }
+    throw error;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // Ignore close failure.
+      }
+    }
+  }
+
+  try {
     fsModule.chmodSync(tmpPath, mode);
+    if (removeSidecars) {
+      for (const ext of ['-wal', '-shm']) {
+        const sidecar = `${destPath}${ext}`;
+        if (fsModule.existsSync(sidecar)) {
+          fsModule.unlinkSync(sidecar);
+        }
+      }
+    }
     fsModule.renameSync(tmpPath, destPath);
   } catch (error) {
     try {
@@ -206,7 +282,7 @@ export function backupPrimarySqliteDb({
   backupSequence += 1;
   const seq = String(backupSequence).padStart(6, '0');
   const backupPath = path.join(dbBackupsDir, `simulator.db.${stamp}.${seq}.bak`);
-  copyFileAtomic(primaryDbPath, backupPath, 0o600, fsModule);
+  snapshotSqliteAtomic(primaryDbPath, backupPath, { mode: 0o600, fsModule });
 
   const entries = fsModule
     .readdirSync(dbBackupsDir)
@@ -233,9 +309,10 @@ export function prepareDatabaseEnvironment({
   fsModule = fs,
 }) {
   const childEnv = { ...baseEnv };
-  // Never expose hook token to previewed application code.
+  // Never expose hook token or public-mode override to previewed application code.
   delete childEnv.LOCAL_PREVIEW_HOOK_TOKEN;
   delete childEnv.LOCAL_PREVIEW_HOOK_TOKEN_FILE;
+  delete childEnv.CKA_PUBLIC_MODE;
 
   const primaryDbPath = path.join(primaryRepoDir, '.cka', 'simulator.db');
   const worktreeCkaDir = path.join(worktreeDir, '.cka');
@@ -243,18 +320,17 @@ export function prepareDatabaseEnvironment({
 
   if (mode === 'pr-preview') {
     const isolatedDbPath = path.join(worktreeCkaDir, 'simulator.db');
-    for (const ext of ['', '-wal', '-shm']) {
-      const targetFile = `${isolatedDbPath}${ext}`;
-      if (fsModule.existsSync(targetFile)) {
-        fsModule.unlinkSync(targetFile);
-      }
-    }
     if (fsModule.existsSync(primaryDbPath)) {
-      copyFileAtomic(primaryDbPath, isolatedDbPath, 0o600, fsModule);
-      for (const ext of ['-wal', '-shm']) {
-        const srcCompanion = `${primaryDbPath}${ext}`;
-        if (fsModule.existsSync(srcCompanion)) {
-          copyFileAtomic(srcCompanion, `${isolatedDbPath}${ext}`, 0o600, fsModule);
+      snapshotSqliteAtomic(primaryDbPath, isolatedDbPath, {
+        mode: 0o600,
+        fsModule,
+        removeSidecars: true,
+      });
+    } else {
+      for (const ext of ['', '-wal', '-shm']) {
+        const targetFile = `${isolatedDbPath}${ext}`;
+        if (fsModule.existsSync(targetFile)) {
+          fsModule.unlinkSync(targetFile);
         }
       }
     }
@@ -264,7 +340,6 @@ export function prepareDatabaseEnvironment({
 
   // post-merge or rollback-development: standard local single-user mode against primary SQLite DB.
   childEnv.CKA_DB_PATH = primaryDbPath;
-  delete childEnv.CKA_PUBLIC_MODE;
   return { childEnv, dbPath: primaryDbPath };
 }
 
@@ -431,7 +506,7 @@ export function createPreviewDeployer(config = {}) {
         cwd: worktreeDir,
         env: gitEnv,
       });
-      await execFileAsync('git', ['checkout', '--detach', requestedSha], {
+      await execFileAsync('git', ['checkout', '--force', '--detach', requestedSha], {
         cwd: worktreeDir,
         env: gitEnv,
       });
@@ -449,7 +524,7 @@ export function createPreviewDeployer(config = {}) {
       if (!SHA_PATTERN.test(candidateSha)) {
         throw new Error(`Resolved origin/development SHA is invalid: '${candidateSha}'.`);
       }
-      await execFileAsync('git', ['checkout', '--detach', candidateSha], {
+      await execFileAsync('git', ['checkout', '--force', '--detach', candidateSha], {
         cwd: worktreeDir,
         env: gitEnv,
       });
@@ -461,12 +536,11 @@ export function createPreviewDeployer(config = {}) {
       env: gitEnv,
     });
 
-    // Sync .env atomically without ever reading or logging its contents.
+    // Sync .env atomically (mode 0600) while stripping keys that would override preview DB/mode isolation
+    // or expose hook tokens, without ever logging .env contents.
     const primaryEnvPath = path.join(primaryRepoDir, '.env');
     const worktreeEnvPath = path.join(worktreeDir, '.env');
-    if (fsModule.existsSync(primaryEnvPath)) {
-      copyFileAtomic(primaryEnvPath, worktreeEnvPath, 0o600, fsModule);
-    }
+    syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath, { mode: 0o600, fsModule });
 
     return resolvedSha;
   }
@@ -550,7 +624,11 @@ export function createPreviewDeployer(config = {}) {
     // 1. Update isolated worktree without mutating primaryRepoDir.
     const resolvedSha = await ensureWorktreeAndCheckout(mode, sha);
 
-    // 2. Snapshot primary SQLite DB before stopping/starting ./run.sh.
+    // 2. Stop existing preview process group & any stale user-owned 5173/5174 listeners
+    //    BEFORE snapshotting SQLite so active processes release locks and flush WAL state.
+    await stopExistingPreview();
+
+    // 3. Create WAL-consistent snapshot of primary SQLite DB before starting ./run.sh.
     backupPrimarySqliteDb({
       primaryRepoDir,
       dbBackupsDir,
@@ -558,10 +636,7 @@ export function createPreviewDeployer(config = {}) {
       fsModule,
     });
 
-    // 3. Stop existing preview process group & any stale user-owned 5173/5174 listeners.
-    await stopExistingPreview();
-
-    // 4. Prepare isolated DB copy (pr-preview) or primary DB single-user env (post-merge/rollback).
+    // 4. Prepare isolated WAL-consistent DB copy (pr-preview) or primary DB single-user env (post-merge/rollback).
     const { childEnv } = prepareDatabaseEnvironment({
       mode,
       primaryRepoDir,
