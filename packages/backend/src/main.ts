@@ -11,7 +11,18 @@
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolveAuthConfig, type AuthEnvInput } from './auth/google.ts';
+import { resolveAuthConfig, type AuthEnvInput, type FetchLike } from './auth/google.ts';
+import {
+  NeonLockscreenStore,
+  SqliteLockscreenStore,
+  UpstashLockscreenStore,
+  resolveLockscreenConfig,
+  resolveLockscreenEnvironment,
+  resolveUpstashConfig,
+  type LockscreenAuditLogger,
+  type LockscreenStore,
+  type ScryptDeriveFn,
+} from './lockscreen.ts';
 import { createClusterClient } from './cluster/client.ts';
 import { ClusterManager, type ClusterManagerLike } from './cluster/kind.ts';
 import { defaultContentDir, loadContent, REPO_ROOT } from './content.ts';
@@ -61,6 +72,16 @@ export interface MainServerOptions {
   createPty?: ServerDeps['createPty'];
   /** Optional frontend dist directory override (`null` disables static SPA serving). */
   webDistDir?: string | null;
+  /** Optional pluggable lockscreen lockout/KV store override for tests. */
+  lockscreenStore?: LockscreenStore;
+  /** Optional `fetch` override for Upstash REST calls in tests. */
+  lockscreenFetchFn?: FetchLike;
+  /** Optional clock override for lockscreen timestamps in tests. */
+  lockscreenNow?: () => Date;
+  /** Optional async scrypt derivation override for tests. */
+  lockscreenScrypt?: ScryptDeriveFn;
+  /** Optional structured redacted audit log callback for tests. */
+  lockscreenAuditLog?: LockscreenAuditLogger;
 }
 
 export function createMainServer(options: MainServerOptions = {}) {
@@ -94,9 +115,13 @@ export function createMainServer(options: MainServerOptions = {}) {
     }
   }
 
-  // Always enforce 2-project isolation and distinct signing secrets whenever configured.
+  // Always enforce 2-project isolation, distinct signing secrets, lockscreen
+  // startup invariants, and optional Upstash KV isolation whenever configured.
   assertSeparateNeonProjects(runtimeEnv);
   assertDistinctSigningSecrets(runtimeEnv);
+  const lockscreenEnvironment = resolveLockscreenEnvironment(runtimeEnv, productionEnabled);
+  const lockscreenConfig = resolveLockscreenConfig(runtimeEnv, lockscreenEnvironment);
+  const upstashConfig = resolveUpstashConfig(runtimeEnv, lockscreenEnvironment);
 
   let neonAdapter: NeonEnvironmentAdapter | undefined;
   let productionBoundary: ServerDeps['productionBoundary'];
@@ -278,6 +303,19 @@ export function createMainServer(options: MainServerOptions = {}) {
       : undefined,
   });
 
+  const lockscreenStore: LockscreenStore =
+    options.lockscreenStore ??
+    (upstashConfig
+      ? new UpstashLockscreenStore({
+          url: upstashConfig.url,
+          token: upstashConfig.token,
+          environment: upstashConfig.environment,
+          fetchFn: options.lockscreenFetchFn,
+        })
+      : neonAdapter
+        ? new NeonLockscreenStore(neonAdapter.pool, neonAdapter.schema, neonAdapter.bootstrapper)
+        : new SqliteLockscreenStore(store.db));
+
   const app = buildServer({
     content,
     sessions,
@@ -291,6 +329,12 @@ export function createMainServer(options: MainServerOptions = {}) {
     createPty: options.createPty ?? (previewMockRunner ? createPreviewMockPty : undefined),
     previewMockRunner,
     webDistDir: options.webDistDir,
+    lockscreen: lockscreenConfig,
+    lockscreenEnv: runtimeEnv,
+    lockscreenStore,
+    lockscreenNow: options.lockscreenNow,
+    lockscreenScrypt: options.lockscreenScrypt,
+    lockscreenAuditLog: options.lockscreenAuditLog,
   });
 
   app.addHook('onClose', async () => {
@@ -300,7 +344,16 @@ export function createMainServer(options: MainServerOptions = {}) {
     }
   });
 
-  return { app, store, sessions, neonPool: neonAdapter?.pool, neonStoreSync: neonAdapter?.storeSync, productionBoundary };
+  return {
+    app,
+    store,
+    sessions,
+    neonPool: neonAdapter?.pool,
+    neonStoreSync: neonAdapter?.storeSync,
+    productionBoundary,
+    lockscreenConfig,
+    lockscreenStore,
+  };
 }
 
 async function main(): Promise<void> {

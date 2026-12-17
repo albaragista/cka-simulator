@@ -408,22 +408,51 @@ export class EnvelopeVerifier implements EnvelopeVerifierLike {
   }
 }
 
+const WEAK_SECRET_WORDS = [
+  'administrator',
+  'cka-simulator',
+  'lockscreen',
+  'passphrase',
+  'placeholder',
+  'password',
+  'callback',
+  'changeme',
+  'default',
+  'runner',
+  'secret',
+  'admin',
+];
+
+function isWeakPlaceholderSecret(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  if (WEAK_SECRET_WORDS.includes(lower)) return true;
+  let stripped = lower;
+  for (const word of WEAK_SECRET_WORDS) {
+    stripped = stripped.split(word).join('');
+  }
+  stripped = stripped.replace(/[\d\s\-_.!@#$%^&*+=]+/g, '');
+  return stripped.length === 0;
+}
+
 export function requireStrongSecret(name: string, value: string | undefined): string {
-  if (!value || value.length < 32 || /^(runner|callback|changeme|secret|default)$/i.test(value)) {
+  if (!value || value.trim().length < 32 || isWeakPlaceholderSecret(value)) {
     throw new Error(`${name} must be configured with a strong secret (at least 32 characters)`);
   }
   return value;
 }
 
 /**
- * Fail closed if runner and callback signing secrets are identical within an environment,
- * or if any Production signing secret matches any Preview signing secret.
+ * Fail closed if runner, callback, or lockscreen signing secrets are identical
+ * within an environment or across Production and Preview.
  */
 export function assertDistinctSigningSecrets(env: NodeJS.ProcessEnv = process.env): void {
   const prodRunner = env.CKA_RUNNER_SIGNING_SECRET?.trim() ?? '';
   const prodCallback = env.CKA_CALLBACK_SIGNING_SECRET?.trim() ?? '';
   const previewRunner = env.CKA_PREVIEW_RUNNER_SIGNING_SECRET?.trim() ?? '';
   const previewCallback = env.CKA_PREVIEW_CALLBACK_SIGNING_SECRET?.trim() ?? '';
+  const lockscreen = env.CKA_LOCKSCREEN_SIGNING_SECRET?.trim() ?? '';
+  const prodLockscreen = env.CKA_PRODUCTION_LOCKSCREEN_SIGNING_SECRET?.trim() ?? '';
+  const previewLockscreen = env.CKA_PREVIEW_LOCKSCREEN_SIGNING_SECRET?.trim() ?? '';
 
   if (prodRunner && prodCallback && prodRunner === prodCallback) {
     throw new Error('CKA_RUNNER_SIGNING_SECRET and CKA_CALLBACK_SIGNING_SECRET must be distinct');
@@ -432,12 +461,33 @@ export function assertDistinctSigningSecrets(env: NodeJS.ProcessEnv = process.en
     throw new Error('CKA_PREVIEW_RUNNER_SIGNING_SECRET and CKA_PREVIEW_CALLBACK_SIGNING_SECRET must be distinct');
   }
 
-  const prodSecrets = [prodRunner, prodCallback].filter(Boolean);
-  const previewSecrets = [previewRunner, previewCallback].filter(Boolean);
+  const prodSecrets = [prodRunner, prodCallback, prodLockscreen].filter(Boolean);
+  const previewSecrets = [previewRunner, previewCallback, previewLockscreen].filter(Boolean);
   for (const prodSecret of prodSecrets) {
     for (const previewSecret of previewSecrets) {
       if (prodSecret === previewSecret) {
         throw new Error('Production and Preview signing secrets must be distinct');
+      }
+    }
+  }
+
+  const namedSecrets: Array<[string, string]> = [
+    ['CKA_RUNNER_SIGNING_SECRET', prodRunner],
+    ['CKA_CALLBACK_SIGNING_SECRET', prodCallback],
+    ['CKA_PREVIEW_RUNNER_SIGNING_SECRET', previewRunner],
+    ['CKA_PREVIEW_CALLBACK_SIGNING_SECRET', previewCallback],
+    ['CKA_LOCKSCREEN_SIGNING_SECRET', lockscreen],
+    ['CKA_PRODUCTION_LOCKSCREEN_SIGNING_SECRET', prodLockscreen],
+    ['CKA_PREVIEW_LOCKSCREEN_SIGNING_SECRET', previewLockscreen],
+  ];
+  for (let i = 0; i < namedSecrets.length; i += 1) {
+    const [nameA, valA] = namedSecrets[i]!;
+    if (!valA) continue;
+    for (let j = i + 1; j < namedSecrets.length; j += 1) {
+      const [nameB, valB] = namedSecrets[j]!;
+      if (!valB) continue;
+      if (valA === valB) {
+        throw new Error(`${nameA} and ${nameB} must be distinct`);
       }
     }
   }

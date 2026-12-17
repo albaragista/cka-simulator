@@ -80,6 +80,29 @@ import {
   type TerminalTicketAdapter,
 } from './productionBoundary.ts';
 import type { NeonRequestContext, NeonStoreSync } from './neonBoundary.ts';
+import {
+  InMemoryLockscreenStore,
+  LOCKSCREEN_COOKIE_NAME,
+  LOCKSCREEN_MAX_PASSPHRASE_BYTES,
+  LockscreenBurstLimiter,
+  SqliteLockscreenStore,
+  buildClearUnlockCookie,
+  buildUnlockCookie,
+  hashClientIp,
+  processKdfSemaphore,
+  resolveClientIp,
+  resolveLockscreenConfigSafe,
+  shouldSetSecureLockscreenCookie,
+  signUnlockToken,
+  verifyPassphrase,
+  verifyUnlockToken,
+  type LockscreenAuditEntry,
+  type LockscreenAuditLogger,
+  type LockscreenConfig,
+  type LockscreenPreCheckResult,
+  type LockscreenStore,
+  type ScryptDeriveFn,
+} from './lockscreen.ts';
 
 export interface ServerDeps {
   content: ContentBundle;
@@ -115,6 +138,18 @@ export interface ServerDeps {
     tickets: TerminalTicketAdapter;
     environment?: Environment;
   };
+  /** Optional pre-resolved admin lockscreen config (typically supplied by `createMainServer`). */
+  lockscreen?: LockscreenConfig;
+  /** Optional runtime env override for lockscreen config, proxy IP resolution, and cookie Secure flag. */
+  lockscreenEnv?: NodeJS.ProcessEnv;
+  /** Optional pluggable lockscreen lockout/KV store. */
+  lockscreenStore?: LockscreenStore;
+  /** Optional clock override for lockscreen timestamps/burst windows in tests. */
+  lockscreenNow?: () => Date;
+  /** Optional async scrypt derivation override for DoS/semaphore/spy tests. */
+  lockscreenScrypt?: ScryptDeriveFn;
+  /** Optional structured redacted audit log callback for tests/observability. */
+  lockscreenAuditLog?: LockscreenAuditLogger;
 }
 
 export const TERMINAL_MAX_CONNECTIONS_PER_SESSION = 4;
@@ -604,6 +639,27 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   // Public binds require a browser session on every application API. Local
   // loopback development retains the historical unauthenticated behavior.
   const publicBind = (deps.authEnv ?? process.env).CKA_PUBLIC_MODE === 'true';
+  const lockscreenRuntimeEnv: NodeJS.ProcessEnv =
+    deps.lockscreenEnv ?? (deps.authEnv as NodeJS.ProcessEnv | undefined) ?? process.env;
+  const lockscreenConfig: LockscreenConfig =
+    deps.lockscreen ??
+    resolveLockscreenConfigSafe(lockscreenRuntimeEnv, deps.productionBoundary?.environment);
+  const lockscreenStore: LockscreenStore =
+    deps.lockscreenStore ??
+    (deps.store && !deps.neonStoreSync
+      ? new SqliteLockscreenStore(deps.store.db)
+      : new InMemoryLockscreenStore());
+  const lockscreenBurstLimiter = new LockscreenBurstLimiter();
+  const lockscreenNowMs = (): number =>
+    (deps.lockscreenNow ?? deps.authNow ?? (() => new Date()))().getTime();
+  const emitLockscreenAudit = (
+    request: import('fastify').FastifyRequest,
+    level: 'info' | 'warn' | 'error',
+    entry: LockscreenAuditEntry,
+  ): void => {
+    deps.lockscreenAuditLog?.(entry);
+    request.log[level](entry, entry.event);
+  };
   const isAllowedAccountEmail = (email: string): boolean => {
     const config = resolveAuthConfig(deps.authEnv ?? process.env);
     if (publicBind || config.allowedEmails.size > 0) {
@@ -658,13 +714,50 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
 
     const pathname = request.url.split('?', 1)[0] ?? request.url;
-    // Health probes, prerequisites readiness probe, non-API static/SPA paths,
-    // and runner HMAC endpoints never touch Neon via storeSync so idle
-    // instances allow Neon Free to auto-suspend cleanly.
+    // Health probes, non-API static/SPA paths, runner HMAC endpoints, and
+    // lockscreen endpoints never trigger the 423 lockscreen gate or Neon
+    // storeSync hydration so idle instances allow Neon Free to auto-suspend.
     if (isHealthPath(pathname)) return;
     if (!pathname.startsWith('/api/')) return;
-    if (deps.previewMockRunner && (request.method === 'GET' || request.method === 'HEAD') && pathname === '/api/prerequisites') return;
     if (deps.productionBoundary && pathname.startsWith('/api/runner/')) return;
+    if (
+      pathname === '/api/lockscreen/status' ||
+      pathname === '/api/lockscreen/unlock' ||
+      pathname === '/api/lockscreen/lock'
+    ) {
+      reply.header('cache-control', 'no-store');
+      if (
+        (pathname === '/api/lockscreen/unlock' || pathname === '/api/lockscreen/lock') &&
+        request.method === 'POST' &&
+        !isAllowedCsrfOrigin(request.headers, allowedOrigins)
+      ) {
+        return reply.code(403).send({
+          error: 'CSRF_FORBIDDEN',
+          message: 'Missing or disallowed Origin/Referer header.',
+        });
+      }
+      return;
+    }
+
+    // Server-enforced Admin Passphrase Lock Screen gate: strictly BEFORE
+    // /api/prerequisites, /api/auth/*, /api/sync/*, requiresCsrfBeforeDb,
+    // neonStoreSync.ensureHydrated(), and all other /api/* routes.
+    if (lockscreenConfig.enabled) {
+      if (!lockscreenConfig.configured) {
+        reply.header('cache-control', 'no-store');
+        return reply.code(503).send({ error: 'LOCKSCREEN_MISCONFIGURED' });
+      }
+      const unlockCookie = parseCookies(request.headers.cookie)[LOCKSCREEN_COOKIE_NAME];
+      const verified = unlockCookie
+        ? verifyUnlockToken(unlockCookie, lockscreenConfig, lockscreenNowMs())
+        : null;
+      if (!verified) {
+        reply.header('cache-control', 'no-store');
+        return reply.code(423).send({ error: 'LOCKSCREEN_REQUIRED' });
+      }
+    }
+
+    if (deps.previewMockRunner && (request.method === 'GET' || request.method === 'HEAD') && pathname === '/api/prerequisites') return;
     if (pathname.startsWith('/api/auth/')) return;
 
     // Zero-DB pre-checks before touching Neon: reject disallowed CSRF origins and
@@ -904,6 +997,247 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       },
     });
   }
+
+  // ---- Admin Passphrase Lock Screen ---------------------------------------
+  app.get('/api/lockscreen/status', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    if (!lockscreenConfig.enabled) {
+      return { enabled: false, unlocked: true };
+    }
+    if (!lockscreenConfig.configured) {
+      return reply.code(503).send({ error: 'LOCKSCREEN_MISCONFIGURED' });
+    }
+    const unlockCookie = parseCookies(request.headers.cookie)[LOCKSCREEN_COOKIE_NAME];
+    const claims = unlockCookie
+      ? verifyUnlockToken(unlockCookie, lockscreenConfig, lockscreenNowMs())
+      : null;
+    if (claims) {
+      return {
+        enabled: true,
+        unlocked: true,
+        expiresAt: new Date(claims.exp * 1000).toISOString(),
+      };
+    }
+    return { enabled: true, unlocked: false };
+  });
+
+  app.post('/api/lockscreen/lock', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    if (!enforceLocalCsrf(request, reply)) return reply;
+    const secure = shouldSetSecureLockscreenCookie(
+      request.protocol,
+      request.headers,
+      lockscreenRuntimeEnv,
+    );
+    reply.header('set-cookie', buildClearUnlockCookie(secure));
+    const ipHash = hashClientIp(resolveClientIp(request, lockscreenRuntimeEnv));
+    emitLockscreenAudit(request, 'info', {
+      event: 'lockscreen_locked',
+      env: lockscreenConfig.environment,
+      ipHashPrefix: ipHash.slice(0, 12),
+      outcome: 'locked',
+    });
+    return { unlocked: false };
+  });
+
+  app.post<{ Body: { passphrase?: unknown } }>('/api/lockscreen/unlock', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    // 1. CSRF check first (0 KDF, 0 DB/KV)
+    if (!enforceLocalCsrf(request, reply)) return reply;
+
+    const nowMs = lockscreenNowMs();
+    const secure = shouldSetSecureLockscreenCookie(
+      request.protocol,
+      request.headers,
+      lockscreenRuntimeEnv,
+    );
+    const ipHash = hashClientIp(resolveClientIp(request, lockscreenRuntimeEnv));
+    const ipHashPrefix = ipHash.slice(0, 12);
+
+    // 2. Misconfigured / disabled check & strict JSON body check (0 KDF, 0 DB/KV)
+    if (!lockscreenConfig.enabled) {
+      return {
+        unlocked: true,
+        expiresAt: new Date(nowMs + lockscreenConfig.ttlSeconds * 1000).toISOString(),
+      };
+    }
+    if (!lockscreenConfig.configured) {
+      return reply.code(503).send({ error: 'LOCKSCREEN_MISCONFIGURED' });
+    }
+
+    const body = request.body as unknown;
+    const passphrase =
+      body !== null &&
+      typeof body === 'object' &&
+      !Array.isArray(body) &&
+      typeof (body as { passphrase?: unknown }).passphrase === 'string'
+        ? (body as { passphrase: string }).passphrase
+        : null;
+    const passphraseBytes = passphrase !== null ? Buffer.byteLength(passphrase, 'utf8') : 0;
+    if (
+      passphrase === null ||
+      passphraseBytes < 1 ||
+      passphraseBytes > LOCKSCREEN_MAX_PASSPHRASE_BYTES
+    ) {
+      reply.header('set-cookie', buildClearUnlockCookie(secure));
+      emitLockscreenAudit(request, 'warn', {
+        event: 'lockscreen_unlock_failed',
+        env: lockscreenConfig.environment,
+        ipHashPrefix,
+        outcome: 'invalid_passphrase',
+      });
+      return reply.code(401).send({ error: 'INVALID_PASSPHRASE' });
+    }
+
+    // 3. In-memory per-IP burst limiter (5 req / 10s, bounded LRU <= 4096; 0 KDF, 0 DB/KV)
+    const burst = lockscreenBurstLimiter.consume(ipHash, nowMs);
+    if (!burst.allowed) {
+      reply.header('retry-after', String(burst.retryAfterSeconds));
+      emitLockscreenAudit(request, 'warn', {
+        event: 'lockscreen_rate_limited',
+        env: lockscreenConfig.environment,
+        ipHashPrefix,
+        outcome: 'burst_limited',
+        retryAfterSeconds: burst.retryAfterSeconds,
+      });
+      return reply.code(429).send({
+        error: 'LOCKSCREEN_RATE_LIMITED',
+        retryAfterSeconds: burst.retryAfterSeconds,
+      });
+    }
+
+    // 4. Persistent LockscreenStore pre-KDF check (emergency_freeze, ttl_seconds, lockout)
+    let preCheck: LockscreenPreCheckResult;
+    try {
+      preCheck = await lockscreenStore.checkBeforeUnlock(ipHash, nowMs);
+    } catch {
+      emitLockscreenAudit(request, 'error', {
+        event: 'lockscreen_store_error',
+        env: lockscreenConfig.environment,
+        ipHashPrefix,
+        outcome: 'store_precheck_failed',
+      });
+      return reply.code(503).send({ error: 'LOCKSCREEN_UNAVAILABLE' });
+    }
+
+    if (preCheck.emergencyFreeze) {
+      emitLockscreenAudit(request, 'warn', {
+        event: 'lockscreen_store_error',
+        env: lockscreenConfig.environment,
+        ipHashPrefix,
+        outcome: 'emergency_freeze',
+      });
+      return reply.code(503).send({ error: 'LOCKSCREEN_UNAVAILABLE' });
+    }
+
+    if (preCheck.lockedUntilMs !== null && preCheck.lockedUntilMs > nowMs) {
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((preCheck.lockedUntilMs - nowMs) / 1000),
+      );
+      reply.header('retry-after', String(retryAfterSeconds));
+      emitLockscreenAudit(request, 'warn', {
+        event: 'lockscreen_rate_limited',
+        env: lockscreenConfig.environment,
+        ipHashPrefix,
+        outcome: 'locked_out',
+        retryAfterSeconds,
+      });
+      return reply.code(429).send({
+        error: 'LOCKSCREEN_RATE_LIMITED',
+        retryAfterSeconds,
+      });
+    }
+
+    const effectiveTtlSeconds =
+      preCheck.ttlSecondsOverride !== null
+        ? Math.min(lockscreenConfig.ttlSeconds, preCheck.ttlSecondsOverride)
+        : lockscreenConfig.ttlSeconds;
+
+    // 5. Async scrypt guarded by process-wide KDF concurrency semaphore (max = 2)
+    const releaseKdf = processKdfSemaphore.tryAcquire();
+    if (!releaseKdf) {
+      reply.header('retry-after', '1');
+      emitLockscreenAudit(request, 'warn', {
+        event: 'lockscreen_rate_limited',
+        env: lockscreenConfig.environment,
+        ipHashPrefix,
+        outcome: 'kdf_concurrency_limited',
+        retryAfterSeconds: 1,
+      });
+      return reply.code(429).send({
+        error: 'LOCKSCREEN_RATE_LIMITED',
+        retryAfterSeconds: 1,
+      });
+    }
+
+    let matched = false;
+    try {
+      matched = await verifyPassphrase(
+        passphrase,
+        lockscreenConfig.passphraseHash,
+        deps.lockscreenScrypt,
+      );
+    } catch {
+      emitLockscreenAudit(request, 'error', {
+        event: 'lockscreen_store_error',
+        env: lockscreenConfig.environment,
+        ipHashPrefix,
+        outcome: 'kdf_error',
+      });
+      return reply.code(503).send({ error: 'LOCKSCREEN_UNAVAILABLE' });
+    } finally {
+      releaseKdf();
+    }
+
+    // 6 & 7. Persist failure or clear failures, set/clear cookie, fail closed on store error
+    if (!matched) {
+      try {
+        await lockscreenStore.recordFailure(ipHash, nowMs);
+      } catch {
+        emitLockscreenAudit(request, 'error', {
+          event: 'lockscreen_store_error',
+          env: lockscreenConfig.environment,
+          ipHashPrefix,
+          outcome: 'store_write_failed',
+        });
+        return reply.code(503).send({ error: 'LOCKSCREEN_UNAVAILABLE' });
+      }
+      reply.header('set-cookie', buildClearUnlockCookie(secure));
+      emitLockscreenAudit(request, 'warn', {
+        event: 'lockscreen_unlock_failed',
+        env: lockscreenConfig.environment,
+        ipHashPrefix,
+        outcome: 'invalid_passphrase',
+      });
+      return reply.code(401).send({ error: 'INVALID_PASSPHRASE' });
+    }
+
+    try {
+      await lockscreenStore.clearFailures(ipHash, nowMs);
+    } catch {
+      emitLockscreenAudit(request, 'error', {
+        event: 'lockscreen_store_error',
+        env: lockscreenConfig.environment,
+        ipHashPrefix,
+        outcome: 'store_clear_failed',
+      });
+      return reply.code(503).send({ error: 'LOCKSCREEN_UNAVAILABLE' });
+    }
+
+    const { token, claims } = signUnlockToken(lockscreenConfig, nowMs, effectiveTtlSeconds);
+    reply.header('set-cookie', buildUnlockCookie(token, effectiveTtlSeconds, secure));
+    emitLockscreenAudit(request, 'info', {
+      event: 'lockscreen_unlock_succeeded',
+      env: lockscreenConfig.environment,
+      ipHashPrefix,
+      outcome: 'unlocked',
+    });
+    return {
+      unlocked: true,
+      expiresAt: new Date(claims.exp * 1000).toISOString(),
+    };
+  });
 
   // ---- Google Login & Drive Progress Sync ---------------------------------
   registerAuthAndSyncRoutes(app, {
@@ -2151,28 +2485,52 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.server.on('upgrade', (request, socket, head) => {
     void (async () => {
       const url = new URL(request.url ?? '/', 'http://localhost');
-      const sessionId = url.searchParams.get('session') ?? '';
-      const session = deps.sessions.get(sessionId);
-      const statusOk = boundary ? session?.status === 'running' : session?.status !== 'paused';
-      if (url.pathname !== '/ws/terminal' || !session || !statusOk) {
+      if (url.pathname !== '/ws/terminal') {
         socket.destroy();
         return;
       }
 
-      // Zero-DB pre-checks before touching Neon: validate Origin, cookie presence,
-      // and connection cap so unauthenticated/wrong-Origin upgrades execute 0 SQL queries.
+      // Zero-DB pre-checks before touching Neon: validate Origin, lockscreen,
+      // session readiness, cookie presence, and connection cap so unauthenticated/
+      // locked/wrong-Origin upgrades execute 0 SQL/KV queries.
       const config = resolveAuthConfig(deps.authEnv ?? process.env);
       const origin = request.headers.origin;
       const originAllowed = !publicBind || (typeof origin === 'string' && origin.startsWith('https://') && config.allowedOrigins.has(origin));
       const boundaryOriginOk = !boundary || isAllowedCsrfOrigin(request.headers, config.allowedOrigins);
-      const requireAuth = publicBind || Boolean(boundary);
+      if (!originAllowed || !boundaryOriginOk) {
+        socket.destroy();
+        return;
+      }
+
       const cookies = parseCookies(request.headers.cookie);
+
+      if (lockscreenConfig.enabled) {
+        const unlockCookie = cookies[LOCKSCREEN_COOKIE_NAME];
+        const verified =
+          lockscreenConfig.configured && unlockCookie
+            ? verifyUnlockToken(unlockCookie, lockscreenConfig, lockscreenNowMs())
+            : null;
+        if (!verified) {
+          wss.handleUpgrade(request, socket, head, (ws) => {
+            ws.close(1008, 'LOCKSCREEN_REQUIRED');
+          });
+          return;
+        }
+      }
+
+      const sessionId = url.searchParams.get('session') ?? '';
+      const session = deps.sessions.get(sessionId);
+      const statusOk = boundary ? session?.status === 'running' : session?.status !== 'paused';
+      if (!session || !statusOk) {
+        socket.destroy();
+        return;
+      }
+
+      const requireAuth = publicBind || Boolean(boundary);
       const rawToken = cookies[SESSION_COOKIE_NAME];
       const connectionCount = activeTerminalConnections.get(session.id) ?? 0;
 
       if (
-        !originAllowed ||
-        !boundaryOriginOk ||
         (requireAuth && !rawToken) ||
         connectionCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION
       ) {
