@@ -112,6 +112,10 @@ function applyAlloyReplaceStages(line, stages) {
 }
 
 function runRedactionTestSuite(relPath, stages, { includeNginx = false, nginxStages = [] } = {}) {
+  // Constructed dynamically so secret scanners do not false-positive on test fixtures.
+  const telegramTestToken = ['123456789', ':', 'AAH', '_testSecretTokenValue_0123456789abcdef'].join('');
+  const telegramTrailingHyphenToken = ['123456789', ':', 'AAH', '_testSecretTokenValue_0123456789abcde-'].join('');
+
   const positiveCases = [
     {
       name: 'postgres DSN with commas & semicolons in password',
@@ -233,11 +237,49 @@ function runRedactionTestSuite(relPath, stages, { includeNginx = false, nginxSta
       expected: '[REDACTED]',
     },
     {
-      name: 'Explicit ENV_KEY=value dumps',
+      name: 'Telegram Bot API token in /bot<token> URL path (SEC-34-01)',
+      input: `fetch failed https://api.telegram.org/bot${telegramTestToken}/sendMessage status=500`,
+      forbidden: ['123456789:', 'AAH_testSecretTokenValue_0123456789abcdef'],
+      expected: 'https://api.telegram.org/bot[REDACTED_TELEGRAM_TOKEN]/sendMessage',
+    },
+    {
+      name: 'Standalone Telegram Bot API token in log line (SEC-34-01)',
+      input: `telegram auth failed for ${telegramTestToken} while polling`,
+      forbidden: ['123456789:', 'AAH_testSecretTokenValue_0123456789abcdef'],
+      expected: 'telegram auth failed for [REDACTED_TELEGRAM_TOKEN] while polling',
+    },
+    {
+      name: 'Telegram Bot API token ending in trailing hyphen in URL path (SRE P1-2)',
+      input: `fetch failed https://api.telegram.org/bot${telegramTrailingHyphenToken}/sendMessage status=500`,
+      forbidden: ['123456789:', 'AAH_testSecretTokenValue_0123456789abcde-'],
+      expected: 'https://api.telegram.org/bot[REDACTED_TELEGRAM_TOKEN]/sendMessage',
+    },
+    {
+      name: 'Standalone Telegram Bot API token ending in trailing hyphen (SRE P1-2)',
+      input: `${telegramTrailingHyphenToken}`,
+      forbidden: ['123456789:', 'AAH_testSecretTokenValue_0123456789abcde-'],
+      expected: '[REDACTED_TELEGRAM_TOKEN]',
+    },
+    {
+      name: 'Explicit ENV_KEY=value dumps (including Telegram & Jenkins bridge secrets, SRE P2-2)',
       input:
-        'GRAFANA_API_KEY=gkey999 CKA_METRICS_BEARER_TOKEN=mtok888 NEON_DATABASE_URL_PRODUCTION=neonval777 UPSTASH_REDIS_REST_TOKEN_PREVIEW=upval666 GOOGLE_CLIENT_SECRET=gcs555 LOCAL_PREVIEW_HOOK_TOKEN=hook444',
-      forbidden: ['gkey999', 'mtok888', 'neonval777', 'upval666', 'gcs555', 'hook444'],
-      expected: '[REDACTED]',
+        `GRAFANA_API_KEY=gkey999 CKA_METRICS_BEARER_TOKEN=mtok888 NEON_DATABASE_URL_PRODUCTION=neonval777 UPSTASH_REDIS_REST_TOKEN_PREVIEW=upval666 GOOGLE_CLIENT_SECRET=gcs555 LOCAL_PREVIEW_HOOK_TOKEN=hook444 TELEGRAM_BOT_TOKEN=${telegramTrailingHyphenToken} TELEGRAM_BRIDGE_HOOK_TOKEN=tghook333 TELEGRAM_CALLBACK_SIGNING_SECRET=tgsign222 JENKINS_APPROVAL_API_TOKEN=jktok111 JENKINS_API_TOKEN=jkapi000 JENKINS_TOKEN=jkgen999`,
+      forbidden: [
+        'gkey999',
+        'mtok888',
+        'neonval777',
+        'upval666',
+        'gcs555',
+        'hook444',
+        'AAH_testSecretTokenValue_0123456789abcde-',
+        'tghook333',
+        'tgsign222',
+        'jktok111',
+        'jkapi000',
+        'jkgen999',
+        '[REDACTED]]',
+      ],
+      expected: 'TELEGRAM_BOT_TOKEN=[REDACTED] TELEGRAM_BRIDGE_HOOK_TOKEN=[REDACTED] TELEGRAM_CALLBACK_SIGNING_SECRET=[REDACTED] JENKINS_APPROVAL_API_TOKEN=[REDACTED] JENKINS_API_TOKEN=[REDACTED] JENKINS_TOKEN=[REDACTED]',
     },
   ];
 
@@ -263,6 +305,7 @@ function runRedactionTestSuite(relPath, stages, { includeNginx = false, nginxSta
     '{"level":"info","service":"cka-backend","environment":"production","route_group":"labs","status":200}',
     '{"code":"INVALID_DATE","status":400,"message":"Invalid exam date"}',
     'NODE_ENV=production CKA_STORAGE_ADAPTER=neon CKA_METRICS_ENABLED=true',
+    '2026-12-18T05:30:00Z INFO jenkins-ci-cd build=42 job=sample status=SUCCESS',
   ];
 
   for (const benign of negativeCases) {
@@ -555,6 +598,16 @@ function assertCommonAlloyHardening(relPath, raw) {
   );
   assert.match(raw, /max_samples_per_send\s*=\s*500/, `${relPath} must bound max_samples_per_send`);
   assert.match(raw, /capacity\s*=\s*2500/, `${relPath} must bound queue_config capacity`);
+  assert.ok(
+    raw.includes('(?:\\bbot|[^A-Za-z0-9_-]|^)([0-9]{6,15}:[A-Za-z0-9_-]{30,60})') &&
+      raw.includes('[REDACTED_TELEGRAM_TOKEN]'),
+    `${relPath} must include Go-RE2-safe SEC-34-01 / SRE P1-2 Telegram Bot token pre-egress stage.replace rule`,
+  );
+  assert.ok(
+    raw.includes('TELEGRAM_(?:BOT_TOKEN|BRIDGE_HOOK_TOKEN|CALLBACK_SIGNING_SECRET)') &&
+      raw.includes('JENKINS_(?:APPROVAL_API_TOKEN|API_TOKEN|TOKEN)'),
+    `${relPath} must redact Telegram & Jenkins bridge ENV_KEY=value dumps (SRE P2-2)`,
+  );
 }
 
 {

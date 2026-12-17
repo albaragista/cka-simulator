@@ -1,0 +1,2269 @@
+#!/usr/bin/env node
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+export const DEFAULT_LISTEN_HOST = '127.0.0.1';
+export const DEFAULT_LISTEN_PORT = 15176;
+export const DEFAULT_JENKINS_BASE_URL = 'http://127.0.0.1:8080';
+export const DEFAULT_JENKINS_APPROVAL_USER = 'admin';
+export const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
+export const DEFAULT_BRIDGE_ROOT_DIR = path.join(os.homedir(), '.orca', 'cka-telegram-bridge');
+
+export const ALLOWED_LISTEN_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+export const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+export const ALLOWED_JENKINS_JOBS = new Set(['sample']);
+export const ALLOWED_BASE_BRANCHES = new Set(['development', 'main']);
+export const VALID_EVENTS = new Set(['build_started', 'approval_requested', 'build_verdict']);
+export const VALID_VERDICT_RESULTS = new Set(['SUCCESS', 'FAILURE', 'ABORTED', 'UNSTABLE']);
+export const VALID_CALLBACK_ACTIONS = new Set(['a', 'm', 'p', 'b', 'r', 'x']);
+
+export const MAX_BODY_BYTES = 32 * 1024;
+export const MAX_APPROVAL_SLA_MINUTES = 60;
+export const FORCE_REPLY_WINDOW_MS = 5 * 60_000;
+export const MAX_CANCEL_REASON_LENGTH = 500;
+export const MAX_CALLBACK_DATA_BYTES = 64;
+export const MAX_TELEGRAM_MESSAGE_CHARS = 4000;
+export const POLL_STALL_THRESHOLD_MS = 90_000;
+export const MAX_CONSECUTIVE_POLL_FAILURES = 3;
+export const GATE_RETENTION_MS = 24 * 60 * 60_000;
+export const MAX_CONSUMED_NONCES = 500;
+export const MAX_LATENCY_SAMPLES = 200;
+export const DEFAULT_JENKINS_REQUEST_TIMEOUT_MS = 4500;
+export const DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS = 4500;
+
+export const MIN_SIGNING_SECRET_LENGTH = 32;
+export const MIN_HOOK_TOKEN_LENGTH = 32;
+export const MIN_JENKINS_TOKEN_LENGTH = 16;
+
+const POSITIVE_NUMERIC_ID_PATTERN = /^[1-9][0-9]{0,19}$/;
+const TELEGRAM_BOT_TOKEN_PATTERN = /^[0-9]{6,15}:[A-Za-z0-9_-]{30,60}$/;
+const TELEGRAM_TOKEN_LOG_REGEX = /(?:\bbot|\b)([0-9]{6,15}:[A-Za-z0-9_-]{30,60})(?![A-Za-z0-9_-])/g;
+const SHA_PATTERN = /^[0-9a-f]{40}$/;
+const CALLBACK_DATA_PATTERN = /^cka:([a-z]):([1-9][0-9]{0,9}):([0-9a-f]{8}):([0-9a-f]{20})$/;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+
+export function redactBridgeSecrets(text, extraSecrets = []) {
+  let result = String(text ?? '');
+  result = result.replace(TELEGRAM_TOKEN_LOG_REGEX, '[REDACTED_TELEGRAM_TOKEN]');
+  const uniqueSecrets = [...new Set(extraSecrets.filter((s) => typeof s === 'string' && s.length > 0))]
+    .sort((a, b) => b.length - a.length);
+  for (const secret of uniqueSecrets) {
+    result = result.split(secret).join('[REDACTED]');
+  }
+  return result;
+}
+
+export function escapeTelegramHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export function escapeTelegramHtmlBounded(value, maxEscapedChars) {
+  const str = String(value ?? '');
+  if (!Number.isFinite(maxEscapedChars) || maxEscapedChars <= 0) return '';
+  const full = escapeTelegramHtml(str);
+  if (full.length <= maxEscapedChars) return full;
+  const ellipsis = maxEscapedChars >= 1 ? '…' : '';
+  const budget = maxEscapedChars - ellipsis.length;
+  let out = '';
+  for (const ch of str) {
+    const escaped = escapeTelegramHtml(ch);
+    if (out.length + escaped.length > budget) break;
+    out += escaped;
+  }
+  return out + ellipsis;
+}
+
+export function sanitizeCancelReason(raw, maxLength = MAX_CANCEL_REASON_LENGTH) {
+  const cleaned = String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim();
+  return cleaned.slice(0, maxLength);
+}
+
+function isPrivateOrLocalHostname(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '0.0.0.0' ||
+    host === 'host.docker.internal' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) {
+    return true;
+  }
+  const m172 = /^172\.(\d{1,3})\./.exec(host);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  if (!host.includes('.')) return true;
+  return false;
+}
+
+export function isPublicHttpsButtonUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (isPrivateOrLocalHostname(parsed.hostname)) return null;
+  return parsed.toString();
+}
+
+export function validateListenHost(raw) {
+  const host = (raw == null || raw === '') ? DEFAULT_LISTEN_HOST : String(raw).trim();
+  if (!ALLOWED_LISTEN_HOSTS.has(host)) {
+    throw new Error(
+      `Refusing to bind non-loopback host '${host}'. Allowed hosts: 127.0.0.1, ::1, localhost.`
+    );
+  }
+  return host;
+}
+
+export function validateListenPort(raw, { allowZero = false } = {}) {
+  if (raw == null || raw === '') return DEFAULT_LISTEN_PORT;
+  const str = String(raw).trim();
+  if (!/^[0-9]+$/.test(str)) {
+    throw new Error(`Invalid TELEGRAM_BRIDGE_PORT '${str}': expected an integer port.`);
+  }
+  const port = Number(str);
+  const minPort = allowZero ? 0 : 1;
+  if (!Number.isInteger(port) || port < minPort || port > 65535) {
+    throw new Error(`Invalid TELEGRAM_BRIDGE_PORT '${str}': must be between ${minPort} and 65535.`);
+  }
+  return port;
+}
+
+export function validatePrivateDmIds(rawChatId, rawAllowedUserId) {
+  const chatId = rawChatId == null ? '' : String(rawChatId);
+  const allowedUserId = rawAllowedUserId == null ? '' : String(rawAllowedUserId);
+  if (!POSITIVE_NUMERIC_ID_PATTERN.test(chatId)) {
+    throw new Error(
+      'Invalid TELEGRAM_CHAT_ID: must be a positive numeric private user chat ID matching /^[1-9][0-9]{0,19}$/ (groups/channels/handles are forbidden).'
+    );
+  }
+  if (!POSITIVE_NUMERIC_ID_PATTERN.test(allowedUserId)) {
+    throw new Error(
+      'Invalid TELEGRAM_ALLOWED_USER_ID: must be a positive numeric Telegram user ID matching /^[1-9][0-9]{0,19}$/.'
+    );
+  }
+  if (chatId !== allowedUserId) {
+    throw new Error(
+      'Private 1:1 DM invariant violated: TELEGRAM_CHAT_ID must equal TELEGRAM_ALLOWED_USER_ID.'
+    );
+  }
+  return { telegramChatId: chatId, telegramAllowedUserId: allowedUserId };
+}
+
+export function validateBridgeSecrets({
+  botToken,
+  callbackSigningSecret,
+  hookToken,
+  jenkinsApiToken,
+} = {}) {
+  const cleanBot = typeof botToken === 'string' ? botToken.trim() : '';
+  const cleanCallback = typeof callbackSigningSecret === 'string' ? callbackSigningSecret.trim() : '';
+  const cleanHook = typeof hookToken === 'string' ? hookToken.trim() : '';
+  const cleanJenkins = typeof jenkinsApiToken === 'string' ? jenkinsApiToken.trim() : '';
+
+  if (!TELEGRAM_BOT_TOKEN_PATTERN.test(cleanBot)) {
+    throw new Error(
+      'Invalid TELEGRAM_BOT_TOKEN: must match /^[0-9]{6,15}:[A-Za-z0-9_-]{30,60}$/.'
+    );
+  }
+  if (cleanCallback.length < MIN_SIGNING_SECRET_LENGTH || /[\s\u0000-\u001f\u007f]/.test(cleanCallback)) {
+    throw new Error(
+      `Invalid TELEGRAM_CALLBACK_SIGNING_SECRET: must be at least ${MIN_SIGNING_SECRET_LENGTH} non-whitespace characters.`
+    );
+  }
+  if (cleanHook.length < MIN_HOOK_TOKEN_LENGTH || /[\s\u0000-\u001f\u007f]/.test(cleanHook)) {
+    throw new Error(
+      `Invalid TELEGRAM_BRIDGE_HOOK_TOKEN: must be at least ${MIN_HOOK_TOKEN_LENGTH} non-whitespace characters.`
+    );
+  }
+  if (cleanJenkins.length < MIN_JENKINS_TOKEN_LENGTH || /[\s\u0000-\u001f\u007f]/.test(cleanJenkins)) {
+    throw new Error(
+      `Invalid JENKINS_APPROVAL_API_TOKEN: must be at least ${MIN_JENKINS_TOKEN_LENGTH} non-whitespace characters.`
+    );
+  }
+
+  const distinct = new Set([cleanBot, cleanCallback, cleanHook, cleanJenkins]);
+  if (distinct.size !== 4) {
+    throw new Error(
+      'All bridge secrets (TELEGRAM_BOT_TOKEN, TELEGRAM_CALLBACK_SIGNING_SECRET, TELEGRAM_BRIDGE_HOOK_TOKEN, JENKINS_APPROVAL_API_TOKEN) must be pairwise distinct.'
+    );
+  }
+
+  return {
+    botToken: cleanBot,
+    callbackSigningSecret: cleanCallback,
+    hookToken: cleanHook,
+    jenkinsApiToken: cleanJenkins,
+  };
+}
+
+export function validateJenkinsBaseUrl(raw) {
+  const value = (raw == null || String(raw).trim() === '')
+    ? DEFAULT_JENKINS_BASE_URL
+    : String(raw).trim().replace(/\/+$/, '');
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error('Invalid JENKINS_BASE_URL: must be a valid URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Invalid JENKINS_BASE_URL: protocol must be http: or https:.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Invalid JENKINS_BASE_URL: embedded credentials are not allowed.');
+  }
+  if (parsed.search || parsed.hash || value.includes('?') || value.includes('#')) {
+    throw new Error('Invalid JENKINS_BASE_URL: query strings and fragments are not allowed.');
+  }
+  if (!ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error(
+      `Refusing non-loopback JENKINS_BASE_URL host '${parsed.hostname}'. Allowed hosts: 127.0.0.1, localhost, ::1, [::1].`
+    );
+  }
+  return value;
+}
+
+export function validateTelegramApiBase(raw) {
+  const value = (raw == null || String(raw).trim() === '')
+    ? DEFAULT_TELEGRAM_API_BASE
+    : String(raw).trim().replace(/\/+$/, '');
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error('Invalid TELEGRAM_API_BASE: must be a valid URL.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Invalid TELEGRAM_API_BASE: embedded credentials are not allowed.');
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const isTelegramOfficial = parsed.protocol === 'https:' && hostname === 'api.telegram.org';
+  const isLocalTest = (parsed.protocol === 'http:' || parsed.protocol === 'https:') && ALLOWED_LOOPBACK_HOSTS.has(hostname);
+  if (!isTelegramOfficial && !isLocalTest) {
+    throw new Error(
+      'Invalid TELEGRAM_API_BASE: must be https://api.telegram.org (or loopback http://127.0.0.1 for local tests).'
+    );
+  }
+  return value;
+}
+
+export function validateJenkinsApprovalUser(raw) {
+  const user = (raw == null || String(raw).trim() === '')
+    ? DEFAULT_JENKINS_APPROVAL_USER
+    : String(raw).trim();
+  if (!user || /[:\s\u0000-\u001f\u007f]/.test(user)) {
+    throw new Error('Invalid JENKINS_APPROVAL_USER: must be a non-empty username without whitespace or colons.');
+  }
+  return user;
+}
+
+export function verifyBearerToken(authHeader, expectedToken) {
+  if (typeof authHeader !== 'string' || typeof expectedToken !== 'string' || expectedToken.length < MIN_HOOK_TOKEN_LENGTH) {
+    return false;
+  }
+  const match = /^Bearer\s+(\S+)$/.exec(authHeader.trim());
+  if (!match) return false;
+  const provided = match[1];
+  const expectedDigest = crypto.createHash('sha256').update(expectedToken, 'utf8').digest();
+  const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+export function signCallbackData({
+  secret,
+  job,
+  buildNumber,
+  actionCode,
+  headSha,
+  baseBranch,
+  expiresAtMs,
+  nonce,
+}) {
+  if (!ALLOWED_JENKINS_JOBS.has(job)) {
+    throw new Error(`Refusing to sign callback for disallowed job '${job}'.`);
+  }
+  if (!VALID_CALLBACK_ACTIONS.has(actionCode)) {
+    throw new Error(`Invalid callback actionCode '${actionCode}'.`);
+  }
+  if (!Number.isInteger(buildNumber) || buildNumber < 1) {
+    throw new Error('Invalid buildNumber for callback signing.');
+  }
+  if (!SHA_PATTERN.test(String(headSha || ''))) {
+    throw new Error('Invalid 40-hex headSha for callback signing.');
+  }
+  if (!ALLOWED_BASE_BRANCHES.has(baseBranch)) {
+    throw new Error(`Invalid baseBranch '${baseBranch}' for callback signing.`);
+  }
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0) {
+    throw new Error('Invalid expiresAtMs for callback signing.');
+  }
+  if (!/^[0-9a-f]{16}$/.test(String(nonce || ''))) {
+    throw new Error('Invalid 16-hex nonce for callback signing.');
+  }
+
+  const signingInput = `v1|${job}|${buildNumber}|${actionCode}|${headSha}|${baseBranch}|${expiresAtMs}|${nonce}`;
+  const mac20 = crypto
+    .createHmac('sha256', secret)
+    .update(signingInput, 'utf8')
+    .digest('hex')
+    .slice(0, 20);
+  const nonce8 = nonce.slice(0, 8);
+  const callbackData = `cka:${actionCode}:${buildNumber}:${nonce8}:${mac20}`;
+  const byteLength = Buffer.byteLength(callbackData, 'utf8');
+  if (byteLength > MAX_CALLBACK_DATA_BYTES) {
+    throw new Error(`Generated callback_data exceeds Telegram 64-byte limit (${byteLength} bytes).`);
+  }
+  return callbackData;
+}
+
+export function parseCallbackData(raw) {
+  if (typeof raw !== 'string') return null;
+  if (Buffer.byteLength(raw, 'utf8') > MAX_CALLBACK_DATA_BYTES) return null;
+  const match = CALLBACK_DATA_PATTERN.exec(raw);
+  if (!match) return null;
+  const actionCode = match[1];
+  const buildNumber = Number(match[2]);
+  const nonce8 = match[3];
+  const mac20 = match[4];
+  if (!VALID_CALLBACK_ACTIONS.has(actionCode) || !Number.isInteger(buildNumber) || buildNumber < 1) {
+    return null;
+  }
+  return { actionCode, buildNumber, nonce8, mac20 };
+}
+
+export function verifyCallbackSignature({ secret, gate, actionCode, nonce8, mac20 }) {
+  if (!gate || typeof gate !== 'object') return false;
+  if (!ALLOWED_JENKINS_JOBS.has(gate.job)) return false;
+  if (typeof gate.nonce !== 'string' || !gate.nonce.startsWith(nonce8)) return false;
+  let expectedCallbackData;
+  try {
+    expectedCallbackData = signCallbackData({
+      secret,
+      job: gate.job,
+      buildNumber: gate.buildNumber,
+      actionCode,
+      headSha: gate.headSha,
+      baseBranch: gate.baseBranch,
+      expiresAtMs: gate.expiresAtMs,
+      nonce: gate.nonce,
+    });
+  } catch {
+    return false;
+  }
+  const parsedExpected = parseCallbackData(expectedCallbackData);
+  if (!parsedExpected) return false;
+  const providedBuf = Buffer.from(String(mac20 || ''), 'utf8');
+  const expectedBuf = Buffer.from(parsedExpected.mac20, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
+
+function parseOptionalString(val, maxLen = 2000) {
+  if (val === undefined || val === null) return '';
+  if (typeof val !== 'string') {
+    throw new Error('Expected string field.');
+  }
+  return val.trim().slice(0, maxLen);
+}
+
+function parsePositiveIntStrict(val, label) {
+  if (typeof val === 'number') {
+    if (!Number.isInteger(val) || val < 1 || val > 999_999_999) {
+      throw new Error(`Invalid '${label}': must be a positive integer.`);
+    }
+    return val;
+  }
+  if (typeof val === 'string' && /^[1-9][0-9]{0,8}$/.test(val.trim())) {
+    return Number(val.trim());
+  }
+  throw new Error(`Invalid '${label}': must be a positive integer.`);
+}
+
+export function validateEventPayload(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw Object.assign(new Error('Request body must be a JSON object.'), { statusCode: 400 });
+  }
+  const event = typeof body.event === 'string' ? body.event.trim() : '';
+  if (!VALID_EVENTS.has(event)) {
+    throw Object.assign(
+      new Error("Invalid 'event': must be one of 'build_started', 'approval_requested', 'build_verdict'."),
+      { statusCode: 400 }
+    );
+  }
+  const job = typeof body.job === 'string' ? body.job.trim() : '';
+  if (!job || CONTROL_CHAR_PATTERN.test(job)) {
+    throw Object.assign(new Error("Invalid 'job': non-empty job name is required."), { statusCode: 400 });
+  }
+  if (!ALLOWED_JENKINS_JOBS.has(job)) {
+    throw Object.assign(
+      new Error(`Refusing event for disallowed Jenkins job '${job}'. Allowed jobs: sample.`),
+      { statusCode: 403, errorCode: 'FORBIDDEN_JOB' }
+    );
+  }
+
+  const buildNumber = parsePositiveIntStrict(body.buildNumber, 'buildNumber');
+
+  const rawHeadSha = body.headSha == null ? '' : String(body.headSha).trim();
+  if (rawHeadSha !== '' && !SHA_PATTERN.test(rawHeadSha)) {
+    throw Object.assign(
+      new Error("Invalid 'headSha': must be a 40-character lowercase hexadecimal SHA."),
+      { statusCode: 400 }
+    );
+  }
+  if (event === 'approval_requested' && !rawHeadSha) {
+    throw Object.assign(
+      new Error("Missing 'headSha': required 40-character hexadecimal SHA for 'approval_requested'."),
+      { statusCode: 400 }
+    );
+  }
+
+  const rawBaseBranch = body.baseBranch == null ? '' : String(body.baseBranch).trim();
+  if (rawBaseBranch !== '' && !ALLOWED_BASE_BRANCHES.has(rawBaseBranch)) {
+    throw Object.assign(
+      new Error(`Invalid 'baseBranch' '${rawBaseBranch}': must be 'development' or 'main'.`),
+      { statusCode: 400 }
+    );
+  }
+  if (event === 'approval_requested' && !rawBaseBranch) {
+    throw Object.assign(
+      new Error("Missing 'baseBranch': required ('development' or 'main') for 'approval_requested'."),
+      { statusCode: 400 }
+    );
+  }
+
+  let prNumber = null;
+  if (body.prNumber !== undefined && body.prNumber !== null && body.prNumber !== '') {
+    prNumber = parsePositiveIntStrict(body.prNumber, 'prNumber');
+  }
+
+  let slaMinutes = MAX_APPROVAL_SLA_MINUTES;
+  if (body.slaMinutes !== undefined && body.slaMinutes !== null && body.slaMinutes !== '') {
+    const parsedSla = Number(body.slaMinutes);
+    if (!Number.isFinite(parsedSla) || parsedSla <= 0) {
+      throw Object.assign(new Error("Invalid 'slaMinutes': must be a positive number."), { statusCode: 400 });
+    }
+    slaMinutes = Math.min(parsedSla, MAX_APPROVAL_SLA_MINUTES);
+  }
+
+  let result = '';
+  if (event === 'build_verdict') {
+    result = typeof body.result === 'string' ? body.result.trim().toUpperCase() : '';
+    if (!VALID_VERDICT_RESULTS.has(result)) {
+      throw Object.assign(
+        new Error("Invalid 'result': must be one of 'SUCCESS', 'FAILURE', 'ABORTED', 'UNSTABLE'."),
+        { statusCode: 400 }
+      );
+    }
+  }
+
+  const mergeCommitSha = body.mergeCommitSha == null ? '' : String(body.mergeCommitSha).trim();
+  if (mergeCommitSha !== '' && !SHA_PATTERN.test(mergeCommitSha)) {
+    throw Object.assign(
+      new Error("Invalid 'mergeCommitSha': must be a 40-character lowercase hexadecimal SHA."),
+      { statusCode: 400 }
+    );
+  }
+
+  return {
+    event,
+    job,
+    buildNumber,
+    buildUrl: parseOptionalString(body.buildUrl, 500),
+    flowMode: parseOptionalString(body.flowMode, 32),
+    prNumber,
+    prTitle: parseOptionalString(body.prTitle, 300),
+    githubPrUrl: parseOptionalString(body.githubPrUrl ?? body.prUrl, 500),
+    headBranch: parseOptionalString(body.headBranch, 160),
+    baseBranch: rawBaseBranch,
+    headSha: rawHeadSha,
+    vercelPreviewUrl: parseOptionalString(body.vercelPreviewUrl ?? body.previewUrl, 500),
+    localPreviewUrl: parseOptionalString(body.localPreviewUrl, 500),
+    checksSummary: parseOptionalString(body.checksSummary, 1600),
+    enableSsmDeploy: body.enableSsmDeploy === true || body.enableSsmDeploy === 'true',
+    slaMinutes,
+    questionId: parseOptionalString(body.questionId, 200),
+    result,
+    merged: body.merged === true || body.merged === 'true',
+    mergeCommitSha,
+    decidedBy: parseOptionalString(body.decidedBy, 120),
+    cancelReason: parseOptionalString(body.cancelReason, MAX_CANCEL_REASON_LENGTH),
+    failedStage: parseOptionalString(body.failedStage, 160),
+    localPreviewStatus: parseOptionalString(body.localPreviewStatus, 160),
+  };
+}
+
+function ensurePrivateDir(dirPath, fsModule = fs) {
+  fsModule.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  try {
+    fsModule.chmodSync(dirPath, 0o700);
+  } catch {
+    // Best-effort permission tightening.
+  }
+}
+
+function writeJsonAtomic0600(filePath, data, fsModule = fs) {
+  const dir = path.dirname(filePath);
+  ensurePrivateDir(dir, fsModule);
+  const nonce = crypto.randomBytes(6).toString('hex');
+  const tmpPath = path.join(dir, `.${path.basename(filePath)}.tmp.${process.pid}.${nonce}`);
+  const serialized = `${JSON.stringify(data, null, 2)}\n`;
+  try {
+    fsModule.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fsModule.chmodSync(tmpPath, 0o600);
+    } catch {
+      // Best-effort chmod.
+    }
+    fsModule.renameSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      if (fsModule.existsSync(tmpPath)) fsModule.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw error;
+  }
+}
+
+function readBoundedBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const contentLengthHeader = req.headers['content-length'];
+    if (contentLengthHeader !== undefined) {
+      const declared = Number(contentLengthHeader);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        reject(Object.assign(new Error('Request payload exceeds maximum allowed size.'), { statusCode: 413, errorCode: 'PAYLOAD_TOO_LARGE' }));
+        req.resume();
+        return;
+      }
+    }
+
+    const chunks = [];
+    let totalBytes = 0;
+    let rejected = false;
+
+    req.on('data', (chunk) => {
+      if (rejected) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        rejected = true;
+        reject(Object.assign(new Error('Request payload exceeds maximum allowed size.'), { statusCode: 413, errorCode: 'PAYLOAD_TOO_LARGE' }));
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (!rejected) {
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      }
+    });
+
+    req.on('error', (error) => {
+      if (!rejected) {
+        rejected = true;
+        reject(error);
+      }
+    });
+  });
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
+  const body = `${JSON.stringify(payload)}\n`;
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function buildCallbackButton(text, callbackData) {
+  const bytes = Buffer.byteLength(callbackData, 'utf8');
+  if (bytes > MAX_CALLBACK_DATA_BYTES) {
+    throw new Error(`Inline button callback_data exceeds ${MAX_CALLBACK_DATA_BYTES} bytes (${bytes}).`);
+  }
+  return { text, callback_data: callbackData };
+}
+
+function buildPublicUrlRow({ githubPrUrl, prNumber, vercelPreviewUrl }) {
+  const row = [];
+  const safePrUrl = isPublicHttpsButtonUrl(githubPrUrl);
+  if (safePrUrl) {
+    row.push({ text: prNumber ? `🔗 PR #${prNumber}` : '🔗 GitHub PR', url: safePrUrl });
+  }
+  const safePreviewUrl = isPublicHttpsButtonUrl(vercelPreviewUrl);
+  if (safePreviewUrl) {
+    row.push({ text: '🌐 Vercel Preview', url: safePreviewUrl });
+  }
+  return row;
+}
+
+function isProdGate(gate) {
+  return gate.baseBranch === 'main' || gate.enableSsmDeploy === true;
+}
+
+function formatBuildUrl(buildUrl, job, buildNumber) {
+  return buildUrl || `http://localhost:8080/job/${job}/${buildNumber}/`;
+}
+
+function formatTargetSummaryLines(payload) {
+  const lines = [];
+  if (payload.prNumber) {
+    const titleSuffix = payload.prTitle ? ` — ${escapeTelegramHtmlBounded(payload.prTitle, 240)}` : '';
+    lines.push(`<b>PR:</b> #${payload.prNumber}${titleSuffix}`);
+  }
+  if (payload.headBranch && payload.baseBranch) {
+    lines.push(
+      `<b>Branch:</b> <code>${escapeTelegramHtmlBounded(payload.headBranch, 160)}</code> → <code>${escapeTelegramHtmlBounded(payload.baseBranch, 64)}</code>`
+    );
+  } else if (payload.headBranch) {
+    lines.push(`<b>Branch:</b> <code>${escapeTelegramHtmlBounded(payload.headBranch, 160)}</code>`);
+  }
+  if (payload.headSha) {
+    lines.push(`<b>SHA:</b> <code>${escapeTelegramHtmlBounded(payload.headSha.slice(0, 12), 16)}</code>`);
+  }
+  return lines;
+}
+
+export function formatBuildStartedMessage(payload) {
+  const lines = [
+    `🔵 <b>BUILD STARTED · Jenkins #${payload.buildNumber}</b>`,
+    '',
+    ...formatTargetSummaryLines(payload),
+    `<b>Job:</b> <code>${escapeTelegramHtmlBounded(payload.job, 64)}</code>`,
+    `<b>Build URL:</b> <code>${escapeTelegramHtmlBounded(formatBuildUrl(payload.buildUrl, payload.job, payload.buildNumber), 300)}</code>`,
+  ];
+  const urlRow = buildPublicUrlRow(payload);
+  return {
+    text: lines.join('\n'),
+    replyMarkup: urlRow.length > 0 ? { inline_keyboard: [urlRow] } : undefined,
+  };
+}
+
+export function formatApprovalCardMessage(gate, { secret, statusNote = '', includeActionButtons = true, forceReplyActive = false } = {}) {
+  const prod = isProdGate(gate);
+  const header = prod
+    ? `🟠 <b>PROD APPROVAL REQUIRED · Jenkins #${gate.buildNumber}</b>`
+    : `🟡 <b>APPROVAL REQUIRED · Jenkins #${gate.buildNumber}</b>`;
+  const lines = [
+    header,
+    '',
+    ...formatTargetSummaryLines(gate),
+  ];
+  if (prod) {
+    lines.push('<b>Environment:</b> <code>PRODUCTION (2-step confirmation required)</code>');
+  }
+  if (gate.localPreviewUrl) {
+    lines.push(`<b>Localhost Preview:</b> <code>${escapeTelegramHtmlBounded(gate.localPreviewUrl, 300)}</code>`);
+  }
+  lines.push(`<b>Jenkins Build:</b> <code>${escapeTelegramHtmlBounded(formatBuildUrl(gate.buildUrl, gate.job, gate.buildNumber), 300)}</code>`);
+
+  const footerLines = statusNote ? ['', statusNote] : [];
+  const fixedLength = lines.join('\n').length + (footerLines.length > 0 ? 1 + footerLines.join('\n').length : 0);
+
+  if (gate.checksSummary) {
+    // Compute exact remaining HTML budget before escaping so <pre>...</pre> and entities are never split.
+    const wrapperOverhead = '\n\n<pre></pre>'.length;
+    const summaryBudget = Math.min(1200, MAX_TELEGRAM_MESSAGE_CHARS - fixedLength - wrapperOverhead);
+    if (summaryBudget > 20) {
+      lines.push('');
+      lines.push(`<pre>${escapeTelegramHtmlBounded(gate.checksSummary, summaryBudget)}</pre>`);
+    }
+  }
+  if (footerLines.length > 0) {
+    lines.push(...footerLines);
+  }
+
+  let replyMarkup = { inline_keyboard: [] };
+  if (includeActionButtons && !gate.consumed) {
+    const makeSignedBtn = (label, actionCode) =>
+      buildCallbackButton(
+        label,
+        signCallbackData({
+          secret,
+          job: gate.job,
+          buildNumber: gate.buildNumber,
+          actionCode,
+          headSha: gate.headSha,
+          baseBranch: gate.baseBranch,
+          expiresAtMs: gate.expiresAtMs,
+          nonce: gate.nonce,
+        })
+      );
+
+    const rows = [];
+    if (prod) {
+      if (gate.mainConfirmArmed) {
+        const sha8 = String(gate.headSha || '').slice(0, 8);
+        const confirmLabel = gate.baseBranch === 'main'
+          ? `✅ Confirm main @ ${sha8}`
+          : `✅ Confirm PROD @ ${sha8}`;
+        rows.push([
+          makeSignedBtn(confirmLabel, 'p'),
+          makeSignedBtn('↩️ Back', 'b'),
+        ]);
+      } else {
+        rows.push([makeSignedBtn('⚠️ Approve PROD Merge (Step 1/2)', 'm')]);
+      }
+    } else {
+      rows.push([makeSignedBtn('✅ Approve & Merge', 'a')]);
+    }
+
+    rows.push([
+      makeSignedBtn('❌ Cancel (Add Reason)', 'r'),
+      makeSignedBtn(forceReplyActive ? '🚫 Cancel Without Reason' : '🚫 Cancel Immediately', 'x'),
+    ]);
+
+    const urlRow = buildPublicUrlRow(gate);
+    if (urlRow.length > 0) {
+      rows.push(urlRow);
+    }
+    replyMarkup = { inline_keyboard: rows };
+  }
+
+  return {
+    text: lines.join('\n'),
+    replyMarkup,
+  };
+}
+
+export function formatBuildVerdictMessage(payload) {
+  let header;
+  if (payload.result === 'SUCCESS' && payload.merged) {
+    header = `✅ <b>BUILD SUCCESS &amp; MERGED · Jenkins #${payload.buildNumber}</b>`;
+  } else if (payload.result === 'SUCCESS') {
+    header = `✅ <b>BUILD SUCCESS · Jenkins #${payload.buildNumber}</b>`;
+  } else if (payload.result === 'ABORTED') {
+    header = `🚫 <b>MERGE CANCELLED (ABORTED) · Jenkins #${payload.buildNumber}</b>`;
+  } else if (payload.result === 'UNSTABLE') {
+    header = `⚠️ <b>BUILD UNSTABLE · Jenkins #${payload.buildNumber}</b>`;
+  } else {
+    header = `❌ <b>BUILD FAILED · Jenkins #${payload.buildNumber}</b>`;
+  }
+
+  const lines = [
+    header,
+    '',
+    ...formatTargetSummaryLines(payload),
+    `<b>Result:</b> <code>${escapeTelegramHtmlBounded(payload.result, 32)}</code>`,
+  ];
+  if (payload.flowMode) {
+    lines.push(`<b>Flow Mode:</b> <code>${escapeTelegramHtmlBounded(payload.flowMode, 32)}</code>`);
+  }
+  if (payload.merged) {
+    const mergeShaSuffix = payload.mergeCommitSha
+      ? ` (<code>${escapeTelegramHtmlBounded(payload.mergeCommitSha.slice(0, 12), 16)}</code>)`
+      : '';
+    lines.push(`<b>Merged:</b> Yes${mergeShaSuffix}`);
+  }
+  if (payload.decidedBy) {
+    lines.push(`<b>Decided By:</b> ${escapeTelegramHtmlBounded(payload.decidedBy, 120)}`);
+  }
+  if (payload.failedStage) {
+    lines.push(`<b>Failed Stage:</b> <code>${escapeTelegramHtmlBounded(payload.failedStage, 180)}</code>`);
+  }
+  if (payload.localPreviewStatus) {
+    lines.push(`<b>Localhost Preview:</b> <code>${escapeTelegramHtmlBounded(payload.localPreviewStatus, 160)}</code>`);
+  }
+  if (payload.localPreviewUrl) {
+    lines.push(`<b>Localhost URL:</b> <code>${escapeTelegramHtmlBounded(payload.localPreviewUrl, 300)}</code>`);
+  }
+  const buildUrlLine = `<b>Jenkins Build:</b> <code>${escapeTelegramHtmlBounded(formatBuildUrl(payload.buildUrl, payload.job, payload.buildNumber), 300)}</code>`;
+
+  if (payload.cancelReason) {
+    const fixedLen = lines.join('\n').length + 1 + buildUrlLine.length + '\n<b>Cancel Reason:</b> '.length;
+    const reasonBudget = Math.max(0, Math.min(1800, MAX_TELEGRAM_MESSAGE_CHARS - fixedLen));
+    if (reasonBudget > 0) {
+      lines.push(`<b>Cancel Reason:</b> ${escapeTelegramHtmlBounded(payload.cancelReason, reasonBudget)}`);
+    }
+  }
+  lines.push(buildUrlLine);
+
+  const urlRow = buildPublicUrlRow(payload);
+  return {
+    text: lines.join('\n'),
+    replyMarkup: urlRow.length > 0 ? { inline_keyboard: [urlRow] } : undefined,
+  };
+}
+
+function extractQuestionsList(json) {
+  if (Array.isArray(json)) return json;
+  if (json && typeof json === 'object') {
+    if (Array.isArray(json.questions)) return json.questions;
+    if (Array.isArray(json.items)) return json.items;
+    if (Array.isArray(json.data)) return json.data;
+  }
+  return [];
+}
+
+function questionMatchesTarget(question, job, buildNumber) {
+  if (!question || typeof question !== 'object') return false;
+  const rawJob = String(question.jobFullName ?? question.jobName ?? question.job ?? '').replace(/^\/+/, '');
+  const runNum = Number(question.runNumber ?? question.buildNumber);
+  return rawJob === job && Number.isInteger(runNum) && runNum === Number(buildNumber);
+}
+
+function isPendingQuestionStatus(status) {
+  return String(status || '').trim().toUpperCase() === 'PENDING';
+}
+
+export function createJenkinsInteractiveClient({
+  jenkinsBaseUrl,
+  jenkinsUser,
+  jenkinsApiToken,
+  fetchImpl = fetch,
+  requestTimeoutMs = DEFAULT_JENKINS_REQUEST_TIMEOUT_MS,
+  secretsToRedact = [],
+}) {
+  const baseUrl = validateJenkinsBaseUrl(jenkinsBaseUrl);
+  const user = validateJenkinsApprovalUser(jenkinsUser);
+  const basicAuthValue = Buffer.from(`${user}:${jenkinsApiToken}`, 'utf8').toString('base64');
+  const basicHeader = `Basic ${basicAuthValue}`;
+  const allSecrets = [...secretsToRedact, jenkinsApiToken, basicAuthValue];
+
+  async function requestJson(method, endpoint, { body, extraHeaders = {}, timeoutMs = requestTimeoutMs } = {}) {
+    const url = `${baseUrl}${endpoint}`;
+    const headers = {
+      Authorization: basicHeader,
+      Accept: 'application/json',
+      ...extraHeaders,
+    };
+    const init = {
+      method,
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+    };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+
+    let response;
+    try {
+      response = await fetchImpl(url, init);
+    } catch (error) {
+      const safe = redactBridgeSecrets(error?.message || String(error), allSecrets);
+      throw new Error(`Jenkins REST request failed (${method} ${endpoint}): ${safe}`);
+    }
+
+    const rawText = await response.text();
+    let json = null;
+    if (rawText) {
+      try {
+        json = JSON.parse(rawText);
+      } catch {
+        json = null;
+      }
+    }
+    const setCookie = typeof response.headers?.get === 'function' ? response.headers.get('set-cookie') : null;
+    return {
+      status: response.status,
+      ok: response.ok,
+      json,
+      text: redactBridgeSecrets(rawText, allSecrets),
+      setCookie,
+    };
+  }
+
+  async function fetchCrumb() {
+    const res = await requestJson('GET', '/crumbIssuer/api/json');
+    if (res.status === 404) {
+      return { headers: {} };
+    }
+    if (!res.ok) {
+      throw new Error(`Jenkins crumbIssuer failed with HTTP ${res.status}`);
+    }
+    const field = res.json?.crumbRequestField;
+    const crumb = res.json?.crumb;
+    const headers = {};
+    if (typeof field === 'string' && field && typeof crumb === 'string' && crumb) {
+      headers[field] = crumb;
+    }
+    if (res.setCookie) {
+      const cookiePairs = res.setCookie
+        .split(/,(?=\s*[A-Za-z0-9_-]+=)/)
+        .map((part) => part.split(';')[0].trim())
+        .filter(Boolean);
+      if (cookiePairs.length > 0) {
+        headers.Cookie = cookiePairs.join('; ');
+      }
+    }
+    return { headers };
+  }
+
+  async function checkHealth() {
+    try {
+      const res = await requestJson('GET', '/interactive-input/api/v1/health', { timeoutMs: Math.min(3000, requestTimeoutMs) });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function findPendingQuestion(job, buildNumber) {
+    const res = await requestJson('GET', '/interactive-input/api/v1/questions');
+    if (!res.ok) {
+      throw new Error(`Fetching Jenkins interactive questions failed with HTTP ${res.status}`);
+    }
+    const questions = extractQuestionsList(res.json);
+    const matching = questions.find(
+      (q) => questionMatchesTarget(q, job, buildNumber) && isPendingQuestionStatus(q.status) && typeof q.id === 'string' && q.id.length > 0
+    );
+    return matching || null;
+  }
+
+  async function getQuestion(questionId) {
+    const res = await requestJson('GET', `/interactive-input/api/v1/questions/${encodeURIComponent(questionId)}`);
+    if (res.status === 404) {
+      return { found: false, status: 404, question: null };
+    }
+    if (!res.ok) {
+      throw new Error(`Fetching Jenkins question '${questionId}' failed with HTTP ${res.status}`);
+    }
+    return { found: true, status: res.status, question: res.json };
+  }
+
+  async function answerQuestion({ questionId, job, buildNumber, decision, cancelReason = '' }) {
+    // 1. Verify live question status is still PENDING and belongs to sample#<buildNumber>
+    const lookup = await getQuestion(questionId);
+    if (!lookup.found) {
+      return { ok: false, conflict: true, reason: 'Question no longer exists' };
+    }
+    const q = lookup.question;
+    if (q && (q.jobFullName !== undefined || q.jobName !== undefined || q.runNumber !== undefined || q.buildNumber !== undefined)) {
+      if (!questionMatchesTarget(q, job, buildNumber)) {
+        throw new Error(`Question '${questionId}' does not match ${job}#${buildNumber}.`);
+      }
+    }
+    if (q && q.status !== undefined && !isPendingQuestionStatus(q.status)) {
+      return { ok: false, conflict: true, reason: `Question status is '${q.status}'` };
+    }
+
+    // 2. Fetch CSRF crumb (gracefully handling 404 when crumb issuer is disabled)
+    const { headers: crumbHeaders } = await fetchCrumb();
+
+    // 3. Submit answer
+    const answerRes = await requestJson(
+      'POST',
+      `/interactive-input/api/v1/questions/${encodeURIComponent(questionId)}/answer`,
+      {
+        extraHeaders: crumbHeaders,
+        body: {
+          parameters: {
+            DECISION: decision,
+            CANCEL_REASON: cancelReason,
+          },
+        },
+      }
+    );
+
+    if (answerRes.status === 409) {
+      return { ok: false, conflict: true, reason: 'Already answered in Jenkins Web UI (HTTP 409)' };
+    }
+    if (!answerRes.ok) {
+      throw new Error(`Jenkins answer API failed with HTTP ${answerRes.status}: ${answerRes.text.slice(0, 200)}`);
+    }
+    return { ok: true, conflict: false, data: answerRes.json };
+  }
+
+  return {
+    checkHealth,
+    findPendingQuestion,
+    getQuestion,
+    answerQuestion,
+  };
+}
+
+export function createTelegramApiClient({
+  botToken,
+  telegramApiBase = DEFAULT_TELEGRAM_API_BASE,
+  fetchImpl = fetch,
+  secretsToRedact = [],
+}) {
+  const apiBase = validateTelegramApiBase(telegramApiBase);
+  const allSecrets = [...secretsToRedact, botToken];
+
+  async function callMethod(method, payload, { timeoutMs = DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS, signal } = {}) {
+    const url = `${apiBase}/bot${botToken}/${method}`;
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+      : AbortSignal.timeout(timeoutMs);
+
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+        redirect: 'error',
+        signal: combinedSignal,
+      });
+    } catch (error) {
+      const safe = redactBridgeSecrets(error?.message || String(error), allSecrets);
+      const wrapped = new Error(`Telegram ${method} network error: ${safe}`);
+      wrapped.cause = error;
+      wrapped.isAbort = error?.name === 'AbortError';
+      throw wrapped;
+    }
+
+    const rawText = await response.text();
+    let json = null;
+    if (rawText) {
+      try {
+        json = JSON.parse(rawText);
+      } catch {
+        json = null;
+      }
+    }
+
+    if (!response.ok || !json?.ok) {
+      const desc = redactBridgeSecrets(json?.description || rawText || `HTTP ${response.status}`, allSecrets);
+      const err = new Error(`Telegram ${method} failed (HTTP ${response.status}): ${desc}`);
+      err.statusCode = response.status;
+      err.telegramDescription = desc;
+      err.retryAfterSeconds = Number.isFinite(Number(json?.parameters?.retry_after))
+        ? Number(json.parameters.retry_after)
+        : null;
+      throw err;
+    }
+
+    return json.result;
+  }
+
+  async function sendMessage({ chatId, text, replyMarkup }) {
+    const body = {
+      chat_id: chatId,
+      text,
+      parse_mode: 'HTML',
+      link_preview_options: { is_disabled: true },
+    };
+    if (replyMarkup) {
+      body.reply_markup = replyMarkup;
+    }
+    return callMethod('sendMessage', body);
+  }
+
+  async function editMessageText({ chatId, messageId, text, replyMarkup }) {
+    const body = {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      parse_mode: 'HTML',
+      link_preview_options: { is_disabled: true },
+    };
+    if (replyMarkup !== undefined) {
+      body.reply_markup = replyMarkup;
+    }
+    try {
+      return await callMethod('editMessageText', body);
+    } catch (error) {
+      if (typeof error?.telegramDescription === 'string' && error.telegramDescription.includes('message is not modified')) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async function answerCallbackQuery({ callbackQueryId, text, showAlert = false }) {
+    const body = {
+      callback_query_id: callbackQueryId,
+    };
+    if (text) {
+      body.text = String(text).slice(0, 200);
+    }
+    if (showAlert) {
+      body.show_alert = true;
+    }
+    return callMethod('answerCallbackQuery', body);
+  }
+
+  async function getUpdates({ offset, timeoutSeconds = 25, httpTimeoutMs = 35_000, signal }) {
+    const body = {
+      timeout: timeoutSeconds,
+      allowed_updates: ['callback_query', 'message'],
+    };
+    if (Number.isInteger(offset) && offset > 0) {
+      body.offset = offset;
+    }
+    return callMethod('getUpdates', body, { timeoutMs: httpTimeoutMs, signal });
+  }
+
+  return {
+    callMethod,
+    sendMessage,
+    editMessageText,
+    answerCallbackQuery,
+    getUpdates,
+  };
+}
+
+function computeLatencyStats(samples) {
+  if (!samples || samples.length === 0) {
+    return { last: null, p95: null };
+  }
+  const last = samples[samples.length - 1];
+  const sorted = [...samples].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1));
+  return { last, p95: sorted[idx] };
+}
+
+export function createTelegramJenkinsBridge(options = {}) {
+  const host = validateListenHost(options.host ?? DEFAULT_LISTEN_HOST);
+  const port = validateListenPort(options.port ?? DEFAULT_LISTEN_PORT, { allowZero: Boolean(options.allowZeroPort) });
+  const { telegramChatId, telegramAllowedUserId } = validatePrivateDmIds(
+    options.telegramChatId,
+    options.telegramAllowedUserId
+  );
+  const secrets = validateBridgeSecrets({
+    botToken: options.botToken,
+    callbackSigningSecret: options.callbackSigningSecret,
+    hookToken: options.hookToken,
+    jenkinsApiToken: options.jenkinsApiToken,
+  });
+  const jenkinsBaseUrl = validateJenkinsBaseUrl(options.jenkinsBaseUrl ?? DEFAULT_JENKINS_BASE_URL);
+  const jenkinsUser = validateJenkinsApprovalUser(options.jenkinsUser ?? DEFAULT_JENKINS_APPROVAL_USER);
+  const telegramApiBase = validateTelegramApiBase(options.telegramApiBase ?? DEFAULT_TELEGRAM_API_BASE);
+
+  const stateDir = path.resolve(options.stateDir || DEFAULT_BRIDGE_ROOT_DIR);
+  const stateFilePath = path.join(stateDir, 'state.json');
+  const fsModule = options.fsModule || fs;
+  const fetchImpl = options.fetchImpl || fetch;
+  const sleep = options.sleep || ((ms, signal) => new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  }));
+  const now = options.now || (() => Date.now());
+  const random = options.random || (() => Math.random());
+  const logger = options.logger || {
+    info: (msg) => console.log(msg),
+    warn: (msg) => console.warn(msg),
+    error: (msg) => console.error(msg),
+  };
+
+  const pollEnabled = options.pollEnabled !== false;
+  const pollTimeoutSeconds = options.pollTimeoutSeconds ?? 25;
+  const pollHttpTimeoutMs = options.pollHttpTimeoutMs ?? 35_000;
+  const pollBaseBackoffMs = options.pollBaseBackoffMs ?? 1000;
+  const pollMaxBackoffMs = options.pollMaxBackoffMs ?? 30_000;
+  const pollJitterMaxMs = options.pollJitterMaxMs ?? 500;
+  const pollStallThresholdMs = options.pollStallThresholdMs ?? POLL_STALL_THRESHOLD_MS;
+  const questionPollTimeoutMs = options.questionPollTimeoutMs ?? 15_000;
+  const questionPollIntervalsMs = options.questionPollIntervalsMs || [250, 500, 500, 1000];
+  const jenkinsHealthCacheMs = options.jenkinsHealthCacheMs ?? 5000;
+
+  const allSecrets = [
+    secrets.botToken,
+    secrets.callbackSigningSecret,
+    secrets.hookToken,
+    secrets.jenkinsApiToken,
+    Buffer.from(`${jenkinsUser}:${secrets.jenkinsApiToken}`, 'utf8').toString('base64'),
+  ];
+
+  const telegramClient = options.telegramClient || createTelegramApiClient({
+    botToken: secrets.botToken,
+    telegramApiBase,
+    fetchImpl,
+    secretsToRedact: allSecrets,
+  });
+
+  const jenkinsClient = options.jenkinsClient || createJenkinsInteractiveClient({
+    jenkinsBaseUrl,
+    jenkinsUser,
+    jenkinsApiToken: secrets.jenkinsApiToken,
+    fetchImpl,
+    secretsToRedact: allSecrets,
+  });
+
+  function logSafe(level, msg) {
+    const safe = redactBridgeSecrets(msg, allSecrets);
+    if (typeof logger[level] === 'function') {
+      logger[level](safe);
+    }
+  }
+
+  // Persistent state
+  const state = {
+    version: 1,
+    lastUpdateOffset: 0,
+    gates: {},
+    consumedNonces: [],
+  };
+
+  function pruneState() {
+    const cutoff = now() - GATE_RETENTION_MS;
+    for (const [key, gate] of Object.entries(state.gates)) {
+      if (!gate || typeof gate !== 'object' || (Number.isFinite(gate.expiresAtMs) && gate.expiresAtMs < cutoff)) {
+        delete state.gates[key];
+      }
+    }
+    if (state.consumedNonces.length > MAX_CONSUMED_NONCES) {
+      state.consumedNonces = state.consumedNonces.slice(state.consumedNonces.length - MAX_CONSUMED_NONCES);
+    }
+  }
+
+  function loadState() {
+    ensurePrivateDir(stateDir, fsModule);
+    if (!fsModule.existsSync(stateFilePath)) {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(fsModule.readFileSync(stateFilePath, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        if (Number.isInteger(parsed.lastUpdateOffset) && parsed.lastUpdateOffset >= 0) {
+          state.lastUpdateOffset = parsed.lastUpdateOffset;
+        }
+        if (parsed.gates && typeof parsed.gates === 'object' && !Array.isArray(parsed.gates)) {
+          state.gates = parsed.gates;
+        }
+        if (Array.isArray(parsed.consumedNonces)) {
+          state.consumedNonces = parsed.consumedNonces.filter((n) => typeof n === 'string');
+        }
+      }
+      pruneState();
+    } catch (error) {
+      logSafe('warn', `Failed to load state.json, starting fresh: ${error?.message || error}`);
+    }
+  }
+
+  function persistState() {
+    pruneState();
+    writeJsonAtomic0600(stateFilePath, state, fsModule);
+  }
+
+  loadState();
+
+  // Runtime metrics & liveness
+  const startedAtMs = now();
+  let pollRunning = false;
+  let consecutivePollFailures = 0;
+  let lastPollSuccessMs = null;
+  let pollAbortController = null;
+  let pollLoopPromise = null;
+  const activeQuestionWatchers = new Map();
+  const latencySamples = [];
+
+  let cachedJenkinsHealth = { checkedAtMs: -Infinity, reachable: true };
+
+  function recordLatency(ms) {
+    const value = Math.max(0, Math.round(ms));
+    latencySamples.push(value);
+    if (latencySamples.length > MAX_LATENCY_SAMPLES) {
+      latencySamples.shift();
+    }
+  }
+
+  async function isJenkinsReachableCached() {
+    const currentMs = now();
+    if (currentMs - cachedJenkinsHealth.checkedAtMs < jenkinsHealthCacheMs) {
+      return cachedJenkinsHealth.reachable;
+    }
+    const reachable = await jenkinsClient.checkHealth();
+    cachedJenkinsHealth = { checkedAtMs: now(), reachable };
+    return reachable;
+  }
+
+  function countPendingGates() {
+    const currentMs = now();
+    let count = 0;
+    for (const gate of Object.values(state.gates)) {
+      if (gate && !gate.consumed && currentMs < gate.expiresAtMs) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  async function getHealthSnapshot() {
+    const jenkinsReachable = await isJenkinsReachableCached();
+    const currentMs = now();
+    const referenceMs = lastPollSuccessMs ?? startedAtMs;
+    const pollStalled = pollEnabled && (currentMs - referenceMs > pollStallThresholdMs);
+    const healthy =
+      jenkinsReachable &&
+      consecutivePollFailures <= MAX_CONSECUTIVE_POLL_FAILURES &&
+      !pollStalled &&
+      (!pollEnabled || pollRunning || lastPollSuccessMs !== null);
+
+    return {
+      statusCode: healthy ? 200 : 503,
+      body: {
+        ok: healthy,
+        status: healthy ? 'nominal' : 'degraded',
+        pollLiveness: {
+          running: pollRunning,
+          consecutiveFailures: consecutivePollFailures,
+          lastPollSuccessAt: lastPollSuccessMs !== null ? new Date(lastPollSuccessMs).toISOString() : null,
+          lastUpdateOffset: state.lastUpdateOffset,
+        },
+        jenkinsReachable,
+        pendingGatesCount: countPendingGates(),
+        dispatchLatencyMs: computeLatencyStats(latencySamples),
+      },
+    };
+  }
+
+  function markGateConsumed(gate, resolvedVia) {
+    gate.consumed = true;
+    gate.mainConfirmArmed = false;
+    gate.pendingForceReplyMessageId = null;
+    gate.forceReplyExpiresAtMs = null;
+    gate.resolvedVia = gate.resolvedVia || resolvedVia;
+    gate.resolvedAtMs = now();
+    if (gate.nonce && !state.consumedNonces.includes(gate.nonce)) {
+      state.consumedNonces.push(gate.nonce);
+    }
+    cancelQuestionWatcher(gate.buildNumber);
+    persistState();
+  }
+
+  function cancelQuestionWatcher(buildNumber) {
+    const key = String(buildNumber);
+    const existing = activeQuestionWatchers.get(key);
+    if (existing) {
+      existing.abort();
+      activeQuestionWatchers.delete(key);
+    }
+  }
+
+  async function sendApprovalCardForGate(gate, statusNote = '') {
+    if (gate.consumed) return null;
+    const card = formatApprovalCardMessage(gate, {
+      secret: secrets.callbackSigningSecret,
+      statusNote,
+      includeActionButtons: Boolean(gate.questionId) || statusNote === '',
+    });
+    const sent = await telegramClient.sendMessage({
+      chatId: telegramChatId,
+      text: card.text,
+      replyMarkup: card.replyMarkup,
+    });
+    gate.messageId = sent?.message_id ?? null;
+    persistState();
+    return gate.messageId;
+  }
+
+  function startQuestionWatcher(gate) {
+    const key = String(gate.buildNumber);
+    cancelQuestionWatcher(gate.buildNumber);
+    const controller = new AbortController();
+    activeQuestionWatchers.set(key, controller);
+
+    const runWatcher = async () => {
+      const deadline = now() + questionPollTimeoutMs;
+      let attempt = 0;
+      try {
+        while (!controller.signal.aborted && !gate.consumed && now() < deadline) {
+          const waitMs = questionPollIntervalsMs[Math.min(attempt, questionPollIntervalsMs.length - 1)];
+          attempt += 1;
+          await sleep(waitMs, controller.signal);
+          if (controller.signal.aborted || gate.consumed) return;
+          try {
+            const found = await jenkinsClient.findPendingQuestion(gate.job, gate.buildNumber);
+            if (found?.id) {
+              gate.questionId = found.id;
+              persistState();
+              await sendApprovalCardForGate(gate);
+              return;
+            }
+          } catch (error) {
+            logSafe('warn', `Question poll attempt ${attempt} for ${gate.job}#${gate.buildNumber} failed: ${error?.message || error}`);
+          }
+        }
+        if (!controller.signal.aborted && !gate.consumed && !gate.messageId) {
+          await sendApprovalCardForGate(
+            gate,
+            '<i>Waiting for Jenkins interactive question — if buttons are unavailable, approve directly in Jenkins Web UI.</i>'
+          );
+        }
+      } catch (error) {
+        logSafe('error', `Approval card dispatch failed for ${gate.job}#${gate.buildNumber}: ${error?.message || error}`);
+      } finally {
+        if (activeQuestionWatchers.get(key) === controller) {
+          activeQuestionWatchers.delete(key);
+        }
+      }
+    };
+
+    void runWatcher();
+  }
+
+  async function lockApprovalCard(gate, statusNote) {
+    if (!gate.messageId || gate.buttonsLocked) {
+      return null;
+    }
+    const locked = formatApprovalCardMessage(gate, {
+      secret: secrets.callbackSigningSecret,
+      statusNote,
+      includeActionButtons: false,
+    });
+    try {
+      await telegramClient.editMessageText({
+        chatId: telegramChatId,
+        messageId: gate.messageId,
+        text: locked.text,
+        replyMarkup: { inline_keyboard: [] },
+      });
+      gate.buttonsLocked = true;
+      persistState();
+      return gate.messageId;
+    } catch (error) {
+      logSafe('warn', `Failed to lock approval card message ${gate.messageId}: ${error?.message || error}`);
+      return null;
+    }
+  }
+
+  async function handleEvent(payload) {
+    if (payload.event === 'build_started') {
+      const msg = formatBuildStartedMessage(payload);
+      const sent = await telegramClient.sendMessage({
+        chatId: telegramChatId,
+        text: msg.text,
+        replyMarkup: msg.replyMarkup,
+      });
+      return { ok: true, event: 'build_started', messageId: sent?.message_id ?? null };
+    }
+
+    if (payload.event === 'approval_requested') {
+      const key = String(payload.buildNumber);
+      cancelQuestionWatcher(payload.buildNumber);
+      const nonce = crypto.randomBytes(8).toString('hex');
+      const createdAtMs = now();
+      const expiresAtMs = createdAtMs + Math.min(payload.slaMinutes || MAX_APPROVAL_SLA_MINUTES, MAX_APPROVAL_SLA_MINUTES) * 60_000;
+      const gate = {
+        job: payload.job,
+        buildNumber: payload.buildNumber,
+        buildUrl: payload.buildUrl,
+        flowMode: payload.flowMode || 'pr',
+        prNumber: payload.prNumber,
+        prTitle: payload.prTitle,
+        githubPrUrl: payload.githubPrUrl,
+        headBranch: payload.headBranch,
+        baseBranch: payload.baseBranch,
+        headSha: payload.headSha,
+        vercelPreviewUrl: payload.vercelPreviewUrl,
+        localPreviewUrl: payload.localPreviewUrl,
+        checksSummary: payload.checksSummary,
+        enableSsmDeploy: payload.enableSsmDeploy,
+        nonce,
+        createdAtMs,
+        expiresAtMs,
+        questionId: payload.questionId || '',
+        messageId: null,
+        consumed: false,
+        buttonsLocked: false,
+        mainConfirmArmed: false,
+        pendingForceReplyMessageId: null,
+        forceReplyExpiresAtMs: null,
+        resolvedVia: null,
+        resolvedAtMs: null,
+      };
+      state.gates[key] = gate;
+      persistState();
+
+      if (gate.questionId) {
+        const messageId = await sendApprovalCardForGate(gate);
+        return { ok: true, event: 'approval_requested', queued: false, questionId: gate.questionId, messageId };
+      }
+
+      // Fast-path: check if question is already registered in Jenkins QuestionStore
+      try {
+        const immediate = await jenkinsClient.findPendingQuestion(gate.job, gate.buildNumber);
+        if (immediate?.id) {
+          gate.questionId = immediate.id;
+          persistState();
+          const messageId = await sendApprovalCardForGate(gate);
+          return { ok: true, event: 'approval_requested', queued: false, questionId: gate.questionId, messageId };
+        }
+      } catch (error) {
+        logSafe('warn', `Immediate question lookup failed for ${gate.job}#${gate.buildNumber}: ${error?.message || error}`);
+      }
+
+      // Async background poller so Jenkinsfile immediately enters askInteractive() without blocking
+      startQuestionWatcher(gate);
+      return { ok: true, event: 'approval_requested', queued: true };
+    }
+
+    if (payload.event === 'build_verdict') {
+      const key = String(payload.buildNumber);
+      const gate = state.gates[key];
+      let lockedApprovalMessageId = null;
+      if (gate) {
+        const note = gate.resolvedVia
+          ? `<i>Resolved (${escapeTelegramHtml(gate.resolvedVia)}) — Build Verdict: ${escapeTelegramHtml(payload.result)}</i>`
+          : `<i>Resolved in Jenkins Web UI — Build Verdict: ${escapeTelegramHtml(payload.result)}</i>`;
+        markGateConsumed(gate, 'jenkins_verdict');
+        lockedApprovalMessageId = await lockApprovalCard(gate, note);
+      }
+
+      const verdict = formatBuildVerdictMessage(payload);
+      const sent = await telegramClient.sendMessage({
+        chatId: telegramChatId,
+        text: verdict.text,
+        replyMarkup: verdict.replyMarkup,
+      });
+      return {
+        ok: true,
+        event: 'build_verdict',
+        messageId: sent?.message_id ?? null,
+        lockedApprovalMessageId,
+      };
+    }
+
+    throw Object.assign(new Error(`Unsupported event '${payload.event}'.`), { statusCode: 400 });
+  }
+
+  async function resolveLiveQuestionIdForGate(gate) {
+    if (gate.questionId) return gate.questionId;
+    const found = await jenkinsClient.findPendingQuestion(gate.job, gate.buildNumber);
+    if (found?.id) {
+      gate.questionId = found.id;
+      persistState();
+      return found.id;
+    }
+    return '';
+  }
+
+  async function submitDecisionToJenkins({ gate, decision, cancelReason, callbackQueryId, resolvedNote }) {
+    const startMs = now();
+    let questionId;
+    let answerResult;
+    try {
+      questionId = await resolveLiveQuestionIdForGate(gate);
+      if (!questionId) {
+        if (callbackQueryId) {
+          await telegramClient.answerCallbackQuery({
+            callbackQueryId,
+            text: 'Approval gate not active in Jenkins',
+            showAlert: true,
+          });
+        }
+        return { submitted: false, conflict: false };
+      }
+
+      answerResult = await jenkinsClient.answerQuestion({
+        questionId,
+        job: gate.job,
+        buildNumber: gate.buildNumber,
+        decision,
+        cancelReason,
+      });
+    } catch (error) {
+      logSafe(
+        'warn',
+        `Transient Jenkins error dispatching '${decision}' for ${gate.job}#${gate.buildNumber}: ${error?.message || error}`
+      );
+      if (callbackQueryId) {
+        try {
+          await telegramClient.answerCallbackQuery({
+            callbackQueryId,
+            text: 'Jenkins temporarily unreachable — tap again to retry',
+            showAlert: true,
+          });
+        } catch (cbErr) {
+          logSafe('warn', `Failed to answer callback query after transient Jenkins error: ${cbErr?.message || cbErr}`);
+        }
+      } else {
+        try {
+          await telegramClient.sendMessage({
+            chatId: telegramChatId,
+            text: `⚠️ Jenkins temporarily unreachable for #${gate.buildNumber} — reply again or tap Cancel Without Reason to retry.`,
+          });
+        } catch (msgErr) {
+          logSafe('warn', `Failed to notify owner after transient ForceReply Jenkins error: ${msgErr?.message || msgErr}`);
+        }
+      }
+      return { submitted: false, conflict: false, transientError: true };
+    }
+    recordLatency(now() - startMs);
+
+    if (answerResult.conflict) {
+      markGateConsumed(gate, 'jenkins_web_ui');
+      if (callbackQueryId) {
+        await telegramClient.answerCallbackQuery({
+          callbackQueryId,
+          text: 'Already resolved in Jenkins Web UI',
+          showAlert: false,
+        });
+      }
+      await lockApprovalCard(gate, '<i>ℹ️ Already resolved in Jenkins Web UI.</i>');
+      return { submitted: false, conflict: true };
+    }
+
+    markGateConsumed(gate, 'telegram');
+    await lockApprovalCard(gate, resolvedNote);
+    return { submitted: true, conflict: false };
+  }
+
+  async function handleCallbackQuery(callbackQuery) {
+    const callbackQueryId = String(callbackQuery?.id || '');
+    const fromId = String(callbackQuery?.from?.id ?? '');
+    const isBot = callbackQuery?.from?.is_bot === true;
+    const chatType = String(callbackQuery?.message?.chat?.type ?? '');
+    const chatId = String(callbackQuery?.message?.chat?.id ?? '');
+
+    if (isBot || fromId !== telegramAllowedUserId || chatType !== 'private' || chatId !== telegramChatId) {
+      if (callbackQueryId) {
+        try {
+          await telegramClient.answerCallbackQuery({
+            callbackQueryId,
+            text: 'Unauthorized',
+            showAlert: true,
+          });
+        } catch (error) {
+          logSafe('warn', `Failed to answer unauthorized callback query: ${error?.message || error}`);
+        }
+      }
+      return;
+    }
+
+    const parsed = parseCallbackData(callbackQuery?.data);
+    if (!parsed) {
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: 'Invalid or malformed action',
+        showAlert: true,
+      });
+      return;
+    }
+
+    const gate = state.gates[String(parsed.buildNumber)];
+    if (!gate || !ALLOWED_JENKINS_JOBS.has(gate.job)) {
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: 'Approval gate not found',
+        showAlert: true,
+      });
+      return;
+    }
+
+    if (gate.messageId !== null && gate.messageId !== undefined && callbackQuery?.message?.message_id !== gate.messageId) {
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: 'Invalid or stale approval card',
+        showAlert: true,
+      });
+      return;
+    }
+
+    if (gate.consumed || state.consumedNonces.includes(gate.nonce)) {
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: 'This approval gate was already resolved',
+        showAlert: false,
+      });
+      await lockApprovalCard(gate, '<i>ℹ️ Approval gate already resolved.</i>');
+      return;
+    }
+
+    if (now() >= gate.expiresAtMs) {
+      markGateConsumed(gate, 'expired');
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: 'Approval gate expired (SLA elapsed)',
+        showAlert: true,
+      });
+      await lockApprovalCard(gate, '<i>⌛ Approval gate expired.</i>');
+      return;
+    }
+
+    const sigValid = verifyCallbackSignature({
+      secret: secrets.callbackSigningSecret,
+      gate,
+      actionCode: parsed.actionCode,
+      nonce8: parsed.nonce8,
+      mac20: parsed.mac20,
+    });
+    if (!sigValid) {
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: 'Invalid or tampered signature',
+        showAlert: true,
+      });
+      return;
+    }
+
+    const prod = isProdGate(gate);
+
+    if (parsed.actionCode === 'a') {
+      if (prod) {
+        await telegramClient.answerCallbackQuery({
+          callbackQueryId,
+          text: 'Production deploy requires 2-step confirmation',
+          showAlert: true,
+        });
+        return;
+      }
+      const res = await submitDecisionToJenkins({
+        gate,
+        decision: 'Approve & Merge',
+        cancelReason: '',
+        callbackQueryId,
+        resolvedNote: '⏳ <b>Approved via Telegram</b> — executing SHA-locked merge...',
+      });
+      if (res.submitted) {
+        await telegramClient.answerCallbackQuery({
+          callbackQueryId,
+          text: 'Approved! Merging PR...',
+          showAlert: false,
+        });
+      }
+      return;
+    }
+
+    if (parsed.actionCode === 'm') {
+      if (!prod) {
+        await telegramClient.answerCallbackQuery({
+          callbackQueryId,
+          text: 'Invalid action for non-production gate',
+          showAlert: true,
+        });
+        return;
+      }
+      gate.mainConfirmArmed = true;
+      persistState();
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: 'Confirm production deploy (Step 2/2)',
+        showAlert: false,
+      });
+      if (gate.messageId) {
+        const sha8 = String(gate.headSha || '').slice(0, 8);
+        const confirmLabel = gate.baseBranch === 'main'
+          ? `✅ Confirm main @ ${sha8}`
+          : `✅ Confirm PROD @ ${sha8}`;
+        const armedCard = formatApprovalCardMessage(gate, {
+          secret: secrets.callbackSigningSecret,
+          statusNote: `⚠️ <b>Step 1/2 complete:</b> Tap <b>${escapeTelegramHtml(confirmLabel)}</b> to proceed or <b>Back</b> to disarm.`,
+          includeActionButtons: true,
+        });
+        await telegramClient.editMessageText({
+          chatId: telegramChatId,
+          messageId: gate.messageId,
+          text: armedCard.text,
+          replyMarkup: armedCard.replyMarkup,
+        });
+      }
+      return;
+    }
+
+    if (parsed.actionCode === 'b') {
+      gate.mainConfirmArmed = false;
+      persistState();
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: 'Disarmed production confirmation',
+        showAlert: false,
+      });
+      if (gate.messageId) {
+        const disarmedCard = formatApprovalCardMessage(gate, {
+          secret: secrets.callbackSigningSecret,
+          includeActionButtons: true,
+        });
+        await telegramClient.editMessageText({
+          chatId: telegramChatId,
+          messageId: gate.messageId,
+          text: disarmedCard.text,
+          replyMarkup: disarmedCard.replyMarkup,
+        });
+      }
+      return;
+    }
+
+    if (parsed.actionCode === 'p') {
+      if (!prod || gate.mainConfirmArmed !== true) {
+        await telegramClient.answerCallbackQuery({
+          callbackQueryId,
+          text: 'Step 1/2 confirmation required first',
+          showAlert: true,
+        });
+        return;
+      }
+      const res = await submitDecisionToJenkins({
+        gate,
+        decision: 'Approve & Merge',
+        cancelReason: '',
+        callbackQueryId,
+        resolvedNote: '⏳ <b>PROD Approved via Telegram (2-step)</b> — executing SHA-locked merge &amp; deploy...',
+      });
+      if (res.submitted) {
+        await telegramClient.answerCallbackQuery({
+          callbackQueryId,
+          text: 'PROD Approved! Merging & deploying...',
+          showAlert: false,
+        });
+      }
+      return;
+    }
+
+    if (parsed.actionCode === 'r') {
+      const prLabel = gate.prNumber ? `PR #${gate.prNumber}` : `Build #${gate.buildNumber}`;
+      const promptText = [
+        `✏️ <b>Cancel ${escapeTelegramHtml(prLabel)} · Jenkins #${gate.buildNumber}</b>`,
+        'Reply to this message with your cancel reason (≤ 500 chars), or tap <b>Cancel Without Reason</b> on the card above.',
+      ].join('\n');
+      const sent = await telegramClient.sendMessage({
+        chatId: telegramChatId,
+        text: promptText,
+        replyMarkup: {
+          force_reply: true,
+          selective: true,
+          input_field_placeholder: 'Reason for cancelling (<= 500 chars)...',
+        },
+      });
+      gate.pendingForceReplyMessageId = sent?.message_id ?? null;
+      gate.forceReplyExpiresAtMs = Math.min(gate.expiresAtMs, now() + FORCE_REPLY_WINDOW_MS);
+      persistState();
+
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: 'Reply with your cancel reason (5 min window)',
+        showAlert: false,
+      });
+
+      if (gate.messageId) {
+        const updatedCard = formatApprovalCardMessage(gate, {
+          secret: secrets.callbackSigningSecret,
+          statusNote: '✏️ <i>Waiting for cancel reason reply (or tap Cancel Without Reason below)...</i>',
+          includeActionButtons: true,
+          forceReplyActive: true,
+        });
+        await telegramClient.editMessageText({
+          chatId: telegramChatId,
+          messageId: gate.messageId,
+          text: updatedCard.text,
+          replyMarkup: updatedCard.replyMarkup,
+        });
+      }
+      return;
+    }
+
+    if (parsed.actionCode === 'x') {
+      const res = await submitDecisionToJenkins({
+        gate,
+        decision: 'Cancel Merge',
+        cancelReason: 'Cancelled via Telegram inline button',
+        callbackQueryId,
+        resolvedNote: '🚫 <b>Cancelled via Telegram</b> — rolling back localhost...',
+      });
+      if (res.submitted) {
+        await telegramClient.answerCallbackQuery({
+          callbackQueryId,
+          text: 'Merge cancelled — rolling back localhost',
+          showAlert: false,
+        });
+      }
+    }
+  }
+
+  async function handleMessage(message) {
+    const fromId = String(message?.from?.id ?? '');
+    const isBot = message?.from?.is_bot === true;
+    const chatType = String(message?.chat?.type ?? '');
+    const chatId = String(message?.chat?.id ?? '');
+
+    if (isBot || fromId !== telegramAllowedUserId || chatType !== 'private' || chatId !== telegramChatId) {
+      return;
+    }
+
+    const replyToId = message?.reply_to_message?.message_id;
+    if (!replyToId) return;
+
+    const gate = Object.values(state.gates).find(
+      (g) => g && g.pendingForceReplyMessageId === replyToId
+    );
+    if (!gate) return;
+
+    if (gate.consumed || now() >= gate.expiresAtMs) {
+      gate.pendingForceReplyMessageId = null;
+      gate.forceReplyExpiresAtMs = null;
+      persistState();
+      await telegramClient.sendMessage({
+        chatId: telegramChatId,
+        text: `ℹ️ Approval gate for Jenkins #${gate.buildNumber} is already resolved or expired.`,
+      });
+      return;
+    }
+
+    if (gate.forceReplyExpiresAtMs && now() >= gate.forceReplyExpiresAtMs) {
+      gate.pendingForceReplyMessageId = null;
+      gate.forceReplyExpiresAtMs = null;
+      persistState();
+      await telegramClient.sendMessage({
+        chatId: telegramChatId,
+        text: `⏱️ Cancel-reason prompt timed out (5m window), but Jenkins #${gate.buildNumber} is still awaiting approval. Tap <b>Cancel</b> on the approval card above to try again.`,
+      });
+      return;
+    }
+
+    const sanitizedReason = sanitizeCancelReason(message.text ?? message.caption ?? '', MAX_CANCEL_REASON_LENGTH);
+    const reasonDisplay = sanitizedReason ? escapeTelegramHtmlBounded(sanitizedReason, 1200) : '(no reason provided)';
+    await submitDecisionToJenkins({
+      gate,
+      decision: 'Cancel Merge',
+      cancelReason: sanitizedReason,
+      callbackQueryId: null,
+      resolvedNote: `🚫 <b>Cancelled via Telegram</b>\n<b>Reason:</b> ${reasonDisplay}`,
+    });
+  }
+
+  async function processUpdate(update) {
+    if (!update || typeof update !== 'object') return;
+    try {
+      if (update.callback_query) {
+        await handleCallbackQuery(update.callback_query);
+      } else if (update.message) {
+        await handleMessage(update.message);
+      }
+    } catch (error) {
+      logSafe('error', `Failed processing Telegram update ${update.update_id}: ${error?.message || error}`);
+    } finally {
+      if (Number.isInteger(update.update_id) && update.update_id >= 0) {
+        const nextOffset = update.update_id + 1;
+        if (nextOffset > state.lastUpdateOffset) {
+          state.lastUpdateOffset = nextOffset;
+          persistState();
+        }
+      }
+    }
+  }
+
+  function startPollLoop() {
+    if (!pollEnabled || pollRunning) return;
+    pollRunning = true;
+    pollAbortController = new AbortController();
+    const signal = pollAbortController.signal;
+
+    const loop = async () => {
+      try {
+        while (!signal.aborted) {
+          try {
+            const updates = await telegramClient.getUpdates({
+              offset: state.lastUpdateOffset,
+              timeoutSeconds: pollTimeoutSeconds,
+              httpTimeoutMs: pollHttpTimeoutMs,
+              signal,
+            });
+            consecutivePollFailures = 0;
+            lastPollSuccessMs = now();
+            if (Array.isArray(updates)) {
+              for (const update of updates) {
+                if (signal.aborted) break;
+                await processUpdate(update);
+              }
+            }
+          } catch (error) {
+            if (signal.aborted) break;
+            consecutivePollFailures += 1;
+            const expDelay = Math.min(
+              pollMaxBackoffMs,
+              pollBaseBackoffMs * Math.pow(2, Math.min(consecutivePollFailures - 1, 5))
+            );
+            const retryAfterMs = error?.statusCode === 429 && Number.isFinite(error?.retryAfterSeconds) && error.retryAfterSeconds > 0
+              ? error.retryAfterSeconds * 1000
+              : 0;
+            const jitterMs = Math.floor(random() * (pollJitterMaxMs + 1));
+            const waitMs = Math.max(expDelay, retryAfterMs) + jitterMs;
+            logSafe(
+              'warn',
+              `Telegram getUpdates error (failure #${consecutivePollFailures}, retry in ${waitMs}ms): ${error?.message || error}`
+            );
+            await sleep(waitMs, signal);
+          }
+        }
+      } finally {
+        pollRunning = false;
+      }
+    };
+
+    pollLoopPromise = loop();
+  }
+
+  async function handleHttpRequest(req, res) {
+    let pathname;
+    try {
+      pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'INVALID_REQUEST' });
+      return;
+    }
+    const method = (req.method || 'GET').toUpperCase();
+
+    if (pathname === '/healthz') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED' }, { Allow: 'GET' });
+        return;
+      }
+      const health = await getHealthSnapshot();
+      sendJson(res, health.statusCode, health.body);
+      return;
+    }
+
+    if (pathname === '/v1/telegram-event') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED' }, { Allow: 'POST' });
+        return;
+      }
+      if (!verifyBearerToken(req.headers.authorization, secrets.hookToken)) {
+        sendJson(res, 401, { ok: false, error: 'UNAUTHORIZED' });
+        return;
+      }
+      const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (contentType !== 'application/json') {
+        sendJson(res, 415, { ok: false, error: 'UNSUPPORTED_MEDIA_TYPE' });
+        return;
+      }
+
+      let rawBody;
+      try {
+        rawBody = await readBoundedBody(req, MAX_BODY_BYTES);
+      } catch (error) {
+        if (error?.statusCode === 413) {
+          sendJson(res, 413, { ok: false, error: 'PAYLOAD_TOO_LARGE' });
+          return;
+        }
+        sendJson(res, 400, { ok: false, error: 'INVALID_REQUEST' });
+        return;
+      }
+
+      let parsedBody;
+      try {
+        parsedBody = JSON.parse(rawBody);
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'INVALID_REQUEST', message: 'Malformed JSON body.' });
+        return;
+      }
+
+      let validatedPayload;
+      try {
+        validatedPayload = validateEventPayload(parsedBody);
+      } catch (error) {
+        const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 400;
+        const errorCode = error?.errorCode || 'INVALID_REQUEST';
+        sendJson(res, statusCode, { ok: false, error: errorCode, message: error.message });
+        return;
+      }
+
+      try {
+        const result = await handleEvent(validatedPayload);
+        sendJson(res, 200, result);
+      } catch (error) {
+        const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 502;
+        const safeMessage = redactBridgeSecrets(error?.message || 'Event dispatch failed.', allSecrets);
+        logSafe('error', `Event '${validatedPayload.event}' failed: ${safeMessage}`);
+        sendJson(res, statusCode, { ok: false, error: 'EVENT_DISPATCH_FAILED', message: safeMessage });
+      }
+      return;
+    }
+
+    sendJson(res, 404, { ok: false, error: 'NOT_FOUND' });
+  }
+
+  const server = http.createServer((req, res) => {
+    handleHttpRequest(req, res).catch((error) => {
+      const safeMessage = redactBridgeSecrets(error?.message || 'Internal server error.', allSecrets);
+      logSafe('error', `Unhandled HTTP error: ${safeMessage}`);
+      if (!res.headersSent) {
+        sendJson(res, 500, { ok: false, error: 'INTERNAL_ERROR', message: safeMessage });
+      }
+    });
+  });
+
+  return {
+    server,
+    host,
+    port,
+    stateFilePath,
+    getState: () => structuredClone(state),
+    getHealthSnapshot,
+    processUpdate,
+    handleEvent,
+    start: async () => {
+      const address = await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => {
+          server.off('error', reject);
+          resolve(server.address());
+        });
+      });
+      startPollLoop();
+      return address;
+    },
+    stop: async () => {
+      for (const controller of activeQuestionWatchers.values()) {
+        controller.abort();
+      }
+      activeQuestionWatchers.clear();
+      if (pollAbortController) {
+        pollAbortController.abort();
+      }
+      if (pollLoopPromise) {
+        await pollLoopPromise;
+        pollLoopPromise = null;
+      }
+      if (server.listening) {
+        await new Promise((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+        });
+      }
+    },
+  };
+}
+
+function parseEnvFile(filePath, fsModule = fs) {
+  const result = {};
+  if (!fsModule.existsSync(filePath)) return result;
+  const content = fsModule.readFileSync(filePath, 'utf8');
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim();
+    let val = line.slice(eqIdx + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    result[key] = val;
+  }
+  return result;
+}
+
+function readSecretFromEnvOrFile({ env, envKey, fileEnvKey, defaultFilePath, fsModule = fs }) {
+  if (typeof env[envKey] === 'string' && env[envKey].trim().length > 0) {
+    return env[envKey].trim();
+  }
+  const explicitFile = typeof env[fileEnvKey] === 'string' ? env[fileEnvKey].trim() : '';
+  const targetFile = explicitFile || defaultFilePath;
+  if (targetFile && fsModule.existsSync(targetFile)) {
+    if (process.platform !== 'win32') {
+      const mode = fsModule.statSync(targetFile).mode & 0o777;
+      if ((mode & 0o077) !== 0) {
+        throw new Error(
+          `Refusing secret file '${targetFile}' with insecure permissions 0${mode.toString(8)}: expected owner-only 0600 (no group/world permissions).`
+        );
+      }
+    }
+    return fsModule.readFileSync(targetFile, 'utf8').trim();
+  }
+  return '';
+}
+
+export function loadBridgeConfigFromEnv(env = process.env, { fsModule = fs } = {}) {
+  const stateDir = path.resolve(env.TELEGRAM_BRIDGE_HOME || env.BRIDGE_ROOT_DIR || DEFAULT_BRIDGE_ROOT_DIR);
+  const fileConfig = parseEnvFile(path.join(stateDir, 'config.env'), fsModule);
+  const merged = { ...fileConfig, ...env };
+
+  return {
+    host: merged.TELEGRAM_BRIDGE_HOST ?? merged.HOST ?? DEFAULT_LISTEN_HOST,
+    port: merged.TELEGRAM_BRIDGE_PORT ?? merged.PORT ?? DEFAULT_LISTEN_PORT,
+    stateDir,
+    telegramChatId: merged.TELEGRAM_CHAT_ID,
+    telegramAllowedUserId: merged.TELEGRAM_ALLOWED_USER_ID,
+    botToken: readSecretFromEnvOrFile({
+      env: merged,
+      envKey: 'TELEGRAM_BOT_TOKEN',
+      fileEnvKey: 'TELEGRAM_BOT_TOKEN_FILE',
+      defaultFilePath: path.join(stateDir, 'bot.token'),
+      fsModule,
+    }),
+    callbackSigningSecret: readSecretFromEnvOrFile({
+      env: merged,
+      envKey: 'TELEGRAM_CALLBACK_SIGNING_SECRET',
+      fileEnvKey: 'TELEGRAM_CALLBACK_SIGNING_SECRET_FILE',
+      defaultFilePath: path.join(stateDir, 'callback.secret'),
+      fsModule,
+    }),
+    hookToken: readSecretFromEnvOrFile({
+      env: merged,
+      envKey: 'TELEGRAM_BRIDGE_HOOK_TOKEN',
+      fileEnvKey: 'TELEGRAM_BRIDGE_HOOK_TOKEN_FILE',
+      defaultFilePath: path.join(stateDir, 'hook.token'),
+      fsModule,
+    }),
+    jenkinsApiToken: readSecretFromEnvOrFile({
+      env: merged,
+      envKey: 'JENKINS_APPROVAL_API_TOKEN',
+      fileEnvKey: 'JENKINS_APPROVAL_API_TOKEN_FILE',
+      defaultFilePath: path.join(stateDir, 'jenkins.token'),
+      fsModule,
+    }),
+    jenkinsBaseUrl: merged.JENKINS_BASE_URL ?? DEFAULT_JENKINS_BASE_URL,
+    jenkinsUser: merged.JENKINS_APPROVAL_USER ?? DEFAULT_JENKINS_APPROVAL_USER,
+    telegramApiBase: merged.TELEGRAM_API_BASE ?? DEFAULT_TELEGRAM_API_BASE,
+  };
+}
+
+export async function startFromEnv(env = process.env) {
+  const config = loadBridgeConfigFromEnv(env);
+  const bridge = createTelegramJenkinsBridge(config);
+  const address = await bridge.start();
+  const boundHost = typeof address === 'object' && address ? address.address : bridge.host;
+  const boundPort = typeof address === 'object' && address ? address.port : bridge.port;
+  console.log(`Telegram-Jenkins bridge listening on http://${boundHost}:${boundPort} (job scope: sample)`);
+
+  const shutdown = () => {
+    bridge.stop().finally(() => process.exit(0));
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+  return bridge;
+}
+
+const isDirectExecution = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isDirectExecution) {
+  startFromEnv(process.env).catch((error) => {
+    const safeMessage = redactBridgeSecrets(error?.message || String(error), [
+      process.env.TELEGRAM_BOT_TOKEN,
+      process.env.TELEGRAM_CALLBACK_SIGNING_SECRET,
+      process.env.TELEGRAM_BRIDGE_HOOK_TOKEN,
+      process.env.JENKINS_APPROVAL_API_TOKEN,
+    ]);
+    console.error(`Telegram-Jenkins bridge startup failed: ${safeMessage}`);
+    process.exit(1);
+  });
+}

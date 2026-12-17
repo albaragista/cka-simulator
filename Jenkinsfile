@@ -35,6 +35,7 @@ pipeline {
       steps {
         checkout scm
         script {
+          env.LAST_STAGE = env.STAGE_NAME
           def githubCredId = env.GITHUB_CREDENTIAL_ID ?: 'github-pat-cka'
           withEnv([
             "PARAM_PR=${params.PR ?: ''}",
@@ -64,16 +65,25 @@ pipeline {
           env.HEAD_SHA = resolved.get('HEAD_SHA') ?: ''
           env.GIT_COMMIT = env.HEAD_SHA
           env.MERGE_APPROVED = 'false'
+          env.MERGE_COMPLETED = 'false'
           env.SSM_DEPLOYED = 'false'
           env.LOCAL_PREVIEW_ACTIVE = 'false'
           env.LOCAL_PREVIEW_SYNCED = 'false'
+          env.LOCAL_PREVIEW_STATUS = 'not_enabled'
           env.LOCAL_PREVIEW_WEB_URL = ''
+          env.DECIDED_BY = ''
+          env.CANCEL_REASON_LAST = ''
+
+          notifyTelegram('build_started')
         }
       }
     }
 
     stage('Jenkins-First Preflight & Preview Smoke') {
       steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+        }
         sh '''
           set -eu
           node --version
@@ -87,6 +97,7 @@ pipeline {
     stage('Verify GitHub CI & Vercel Preview Checks') {
       steps {
         script {
+          env.LAST_STAGE = env.STAGE_NAME
           def githubCredId = env.GITHUB_CREDENTIAL_ID ?: 'github-pat-cka'
           withCredentials([string(credentialsId: githubCredId, variable: 'GITHUB_TOKEN')]) {
             sh '''
@@ -121,6 +132,7 @@ pipeline {
       }
       steps {
         script {
+          env.LAST_STAGE = env.STAGE_NAME
           def previewCredId = env.LOCAL_PREVIEW_CREDENTIAL_ID ?: 'local-preview-hook-token'
           try {
             withCredentials([string(credentialsId: previewCredId, variable: 'LOCAL_PREVIEW_HOOK_TOKEN')]) {
@@ -129,6 +141,7 @@ pipeline {
                 set -eu
                 LOCAL_PREVIEW_MODE=pr-preview node ./ci/jenkins-github-flow.mjs local-preview
               '''
+              env.LOCAL_PREVIEW_STATUS = 'pr_preview_healthy'
               env.LOCAL_PREVIEW_WEB_URL = 'http://localhost:5173'
               if (fileExists('.ci/local-preview.env')) {
                 for (def rawLine : readFile('.ci/local-preview.env').split('\n')) {
@@ -158,6 +171,7 @@ pipeline {
       }
       steps {
         script {
+          env.LAST_STAGE = env.STAGE_NAME
           def summaryText = "PR #${env.PR_NUMBER} (${env.HEAD_BRANCH} -> ${env.BASE_BRANCH}) @ ${env.HEAD_SHA}"
           if (fileExists('.ci/github-checks-summary.txt')) {
             summaryText = readFile('.ci/github-checks-summary.txt').trim()
@@ -197,6 +211,8 @@ pipeline {
           def cancelReason = ''
           def decidedBy = ''
           def abortedByException = false
+
+          notifyTelegram('approval_requested')
 
           try {
             def response = null
@@ -271,9 +287,12 @@ pipeline {
           if (decision == 'Approve & Merge' && !abortedByException) {
             env.MERGE_APPROVED = 'true'
             env.APPROVED_BY = decidedBy
+            env.DECIDED_BY = decidedBy
             echo "Owner preview gate approved by '${decidedBy ?: 'owner'}' for PR #${env.PR_NUMBER} @ ${env.HEAD_SHA}."
           } else {
             env.MERGE_APPROVED = 'false'
+            env.DECIDED_BY = decidedBy
+            env.CANCEL_REASON_LAST = cancelReason
             if (env.LOCAL_PREVIEW_ACTIVE == 'true' && env.LOCAL_PREVIEW_SYNCED != 'true') {
               def previewCredId = env.LOCAL_PREVIEW_CREDENTIAL_ID ?: 'local-preview-hook-token'
               try {
@@ -283,6 +302,7 @@ pipeline {
                     LOCAL_PREVIEW_MODE=rollback-development node ./ci/jenkins-github-flow.mjs local-preview
                   '''
                   env.LOCAL_PREVIEW_SYNCED = 'true'
+                  env.LOCAL_PREVIEW_STATUS = 'rolled_back'
                 }
               } catch (Throwable err) {
                 echo "Localhost rollback warning: ${err.message ?: err}"
@@ -325,6 +345,7 @@ pipeline {
       }
       steps {
         script {
+          env.LAST_STAGE = env.STAGE_NAME
           def githubCredId = env.GITHUB_CREDENTIAL_ID ?: 'github-pat-cka'
           def webhookCredId = env.ORCA_WEBHOOK_CREDENTIAL_ID ?: 'orca-webhook-url'
           withCredentials([string(credentialsId: githubCredId, variable: 'GITHUB_TOKEN')]) {
@@ -342,6 +363,7 @@ pipeline {
               '''
             }
           }
+          env.MERGE_COMPLETED = 'true'
 
           if (env.LOCAL_PREVIEW_ACTIVE == 'true') {
             def previewCredId = env.LOCAL_PREVIEW_CREDENTIAL_ID ?: 'local-preview-hook-token'
@@ -351,6 +373,7 @@ pipeline {
                 LOCAL_PREVIEW_MODE=post-merge node ./ci/jenkins-github-flow.mjs local-preview
               '''
               env.LOCAL_PREVIEW_SYNCED = 'true'
+              env.LOCAL_PREVIEW_STATUS = 'synced_post_merge'
             }
           }
         }
@@ -368,6 +391,9 @@ pipeline {
         }
       }
       steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+        }
         sh './ci/deploy-ssm.sh'
         script {
           env.SSM_DEPLOYED = 'true'
@@ -385,6 +411,9 @@ pipeline {
         }
       }
       steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+        }
         // Stored in Jenkins; never put the token in the repository or a command argument.
         withCredentials([
           string(credentialsId: 'release-identity-token', variable: 'RELEASE_IDENTITY_TOKEN'),
@@ -407,13 +436,60 @@ pipeline {
                 LOCAL_PREVIEW_MODE=rollback-development node ./ci/jenkins-github-flow.mjs local-preview
               '''
               env.LOCAL_PREVIEW_SYNCED = 'true'
+              env.LOCAL_PREVIEW_STATUS = 'rolled_back'
             }
           } catch (Throwable err) {
             echo "Localhost rollback warning: ${err.message ?: err}"
           }
         }
+
+        def verdictResult = currentBuild.currentResult ?: 'SUCCESS'
+        notifyTelegram('build_verdict', [
+          BUILD_RESULT: verdictResult,
+          MERGE_COMPLETED: env.MERGE_COMPLETED ?: 'false',
+          DECIDED_BY: env.DECIDED_BY ?: env.APPROVED_BY ?: '',
+          CANCEL_REASON: env.CANCEL_REASON_LAST ?: '',
+          FAILED_STAGE: (verdictResult == 'FAILURE' || verdictResult == 'UNSTABLE') ? (env.LAST_STAGE ?: '') : '',
+          LOCAL_PREVIEW_STATUS: env.LOCAL_PREVIEW_STATUS ?: 'not_enabled'
+        ])
       }
       deleteDir()
     }
+  }
+}
+
+def notifyTelegram(String eventName, Map extraEnv = [:]) {
+  if (env.JOB_NAME != 'sample') {
+    return
+  }
+  if ((env.ENABLE_TELEGRAM_NOTIFY ?: 'true') == 'false') {
+    return
+  }
+  def telegramCredId = env.TELEGRAM_BRIDGE_CREDENTIAL_ID ?: 'telegram-bridge-hook-token'
+  def requireBridge = (env.REQUIRE_TELEGRAM_BRIDGE ?: 'false') == 'true'
+  def envList = ["TELEGRAM_EVENT=${eventName}"]
+  extraEnv.each { k, v ->
+    def safeVal = String.valueOf(v == null ? '' : v).replaceAll('[\\r\\n]+', ' ')
+    envList.add("${k}=${safeVal}")
+  }
+  try {
+    withEnv(envList) {
+      withCredentials([string(credentialsId: telegramCredId, variable: 'TELEGRAM_BRIDGE_HOOK_TOKEN')]) {
+        sh '''
+          set -eu
+          node ./ci/jenkins-github-flow.mjs telegram-notify
+        '''
+      }
+    }
+  } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException e) {
+    if (requireBridge) {
+      throw e
+    }
+    echo "Skipping Telegram notification (${eventName}): credential '${telegramCredId}' not found and REQUIRE_TELEGRAM_BRIDGE!=true."
+  } catch (Throwable err) {
+    if (requireBridge) {
+      throw err
+    }
+    echo "Telegram notification warning (${eventName}): ${err.message ?: err}"
   }
 }
