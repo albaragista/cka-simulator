@@ -120,10 +120,28 @@ function runRedactionTestSuite(relPath, stages, { includeNginx = false, nginxSta
       expected: 'postgresql://[REDACTED]',
     },
     {
-      name: 'scrypt lockscreen passphrase hash',
+      name: 'scrypt lockscreen passphrase hash ($-delimited)',
       input: 'config hash=scrypt$16384$8$1$0123456789abcdef$fedcba9876543210 loaded',
       forbidden: ['0123456789abcdef', 'fedcba9876543210'],
       expected: 'scrypt$[REDACTED]',
+    },
+    {
+      name: 'scrypt lockscreen passphrase hash with comma-separated N,r,p params (P1-4A)',
+      input: 'hash=scrypt$N=16384,r=8,p=1$mysalt123$myhash456, user=alice',
+      forbidden: ['N=16384', 'r=8', 'p=1', 'mysalt123', 'myhash456'],
+      expected: 'hash=scrypt$[REDACTED], user=alice',
+    },
+    {
+      name: 'ENV_KEY=scrypt comma-param dump leaves zero fragments or stray brackets (P1-4A)',
+      input: 'CKA_LOCKSCREEN_PASSPHRASE_HASH=scrypt$N=16384,r=8,p=1$mysalt123$myhash456 ok',
+      forbidden: ['N=16384', 'r=8', 'p=1', 'mysalt123', 'myhash456', '[REDACTED]]'],
+      expected: 'CKA_LOCKSCREEN_PASSPHRASE_HASH=[REDACTED] ok',
+    },
+    {
+      name: 'JSON passphraseHash with comma-separated scrypt hash (P1-4A)',
+      input: '{"passphraseHash":"scrypt$N=16384,r=8,p=1$mysalt123$myhash456"}',
+      forbidden: ['N=16384', 'r=8', 'p=1', 'mysalt123', 'myhash456'],
+      expected: '{"passphraseHash":"[REDACTED]"}',
     },
     {
       name: 'Bearer header and JSON-logged authorization',
@@ -172,6 +190,11 @@ function runRedactionTestSuite(relPath, stages, { includeNginx = false, nginxSta
         connectionString: 'conn-secret-18',
         passphrase: 'my"quoted"passphrase-19',
         apiKey: 'ak-secret-20',
+        signing_secret_v2: 'ssv2-secret-21',
+        api_key_v2: 'akv2-secret-22',
+        access_token_next: 'atn-secret-23',
+        passphrase_hash_v1: 'phv1-secret-24',
+        oauth_code: 'oc-secret-25',
       }),
       forbidden: [
         'at-secret-1',
@@ -194,8 +217,14 @@ function runRedactionTestSuite(relPath, stages, { includeNginx = false, nginxSta
         'conn-secret-18',
         'passphrase-19',
         'ak-secret-20',
+        'ssv2-secret-21',
+        'akv2-secret-22',
+        'atn-secret-23',
+        'phv1-secret-24',
+        'oc-secret-25',
       ],
       expected: '[REDACTED]',
+      assertValidJson: true,
     },
     {
       name: 'Grafana glc_/glsa_ and Google GOCSPX- tokens',
@@ -224,11 +253,15 @@ function runRedactionTestSuite(relPath, stages, { includeNginx = false, nginxSta
       out.includes(tc.expected),
       `${relPath} output missing "${tc.expected}" in test case "${tc.name}": got ${out}`,
     );
+    if (tc.assertValidJson) {
+      JSON.parse(out);
+    }
   }
 
   const negativeCases = [
     'GET /api/health 200 OK duration_ms=4',
     '{"level":"info","service":"cka-backend","environment":"production","route_group":"labs","status":200}',
+    '{"code":"INVALID_DATE","status":400,"message":"Invalid exam date"}',
     'NODE_ENV=production CKA_STORAGE_ADAPTER=neon CKA_METRICS_ENABLED=true',
   ];
 
@@ -262,6 +295,27 @@ function runRedactionTestSuite(relPath, stages, { includeNginx = false, nginxSta
     const outIpv6 = applyAlloyReplaceStages(nginxIpv6, combinedPipeline);
     assert.ok(!outIpv6.includes('2001:db8::42'), `Nginx IPv6 not anonymized: ${outIpv6}`);
     assert.ok(outIpv6.includes('[REDACTED_IP]'), `Nginx IPv6 missing [REDACTED_IP]: ${outIpv6}`);
+
+    // P1-4C: Dual-stack IPv4-mapped IPv6 (::ffff:203.0.113.42) in both access and error logs.
+    const nginxMappedAccess =
+      '::ffff:203.0.113.42 - - [18/Dec/2026:03:00:00 +0000] "GET /api/health HTTP/1.1" 200 15';
+    const outMappedAccess = applyAlloyReplaceStages(nginxMappedAccess, combinedPipeline);
+    assert.ok(!outMappedAccess.includes('203.0.113.42'), `Nginx ::ffff: IPv4 leaked: ${outMappedAccess}`);
+    assert.ok(!outMappedAccess.includes('.0.113.42'), `Nginx ::ffff: tail leaked: ${outMappedAccess}`);
+    assert.ok(
+      outMappedAccess.startsWith('[REDACTED_IP] - - '),
+      `Nginx ::ffff: access log unexpected output: ${outMappedAccess}`,
+    );
+
+    const nginxMappedError =
+      '2026/12/18 03:00:00 [error] 123#0: *45 upstream timed out, client: ::ffff:203.0.113.42, server: cka.example.com';
+    const outMappedError = applyAlloyReplaceStages(nginxMappedError, combinedPipeline);
+    assert.ok(!outMappedError.includes('203.0.113.42'), `Nginx error ::ffff: IPv4 leaked: ${outMappedError}`);
+    assert.ok(!outMappedError.includes('.0.113.42'), `Nginx error ::ffff: tail leaked: ${outMappedError}`);
+    assert.ok(
+      outMappedError.includes('client: [REDACTED_IP], server: cka.example.com'),
+      `Nginx error ::ffff: unexpected output: ${outMappedError}`,
+    );
   }
 }
 
