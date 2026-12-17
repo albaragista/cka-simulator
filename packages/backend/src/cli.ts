@@ -8,8 +8,10 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
+import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
+import { hashPassphrase } from './lockscreen.ts';
 import { createMainServer, type MainServerOptions } from './main.ts';
 import { createProcessRunner, type CommandRunner } from './shell.ts';
 
@@ -111,10 +113,124 @@ export async function createCliServer(options: CliServeOptions = {}) {
   });
 }
 
+export interface HashPassphraseIo {
+  stdin?: Readable & { isTTY?: boolean; setRawMode?: (mode: boolean) => void };
+  stdout?: Writable;
+  stderr?: Writable;
+}
+
+/**
+ * Read a passphrase from stdin without ever echoing characters on TTY.
+ * Piped stdin strips a single trailing `\r?\n`.
+ */
+export async function readPassphraseFromStdin(
+  stdin: Readable & { isTTY?: boolean; setRawMode?: (mode: boolean) => void } = process.stdin,
+  stderr: Writable = process.stderr,
+): Promise<string> {
+  if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
+    stderr.write('Enter admin passphrase: ');
+    const wasRaw = (stdin as { isRaw?: boolean }).isRaw ?? false;
+    stdin.setRawMode(true);
+    stdin.resume();
+
+    return new Promise<string>((resolvePromise, rejectPromise) => {
+      const chars: string[] = [];
+      const cleanup = () => {
+        stdin.off('data', onData);
+        stdin.off('error', onError);
+        try {
+          stdin.setRawMode?.(wasRaw);
+        } catch {
+          // Ignore raw-mode restore errors on closed TTY.
+        }
+        stdin.pause();
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        rejectPromise(err);
+      };
+      const onData = (chunk: Buffer | string) => {
+        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        for (const ch of text) {
+          if (ch === '\u0003') {
+            cleanup();
+            stderr.write('\n');
+            rejectPromise(new Error('Passphrase entry cancelled'));
+            return;
+          }
+          if (ch === '\r' || ch === '\n' || ch === '\u0004') {
+            cleanup();
+            stderr.write('\n');
+            resolvePromise(chars.join(''));
+            return;
+          }
+          if (ch === '\u007f' || ch === '\b') {
+            chars.pop();
+            continue;
+          }
+          if (ch >= ' ') {
+            chars.push(ch);
+          }
+        }
+      };
+      stdin.on('data', onData);
+      stdin.on('error', onError);
+    });
+  }
+
+  const chunks: Buffer[] = [];
+  for await (const chunk of stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8'));
+  }
+  return Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
+}
+
+/**
+ * Execute `cli.ts hash-passphrase` in a secret-safe manner:
+ * - Refuses any extra CLI argv so passphrases never appear in `ps`/shell history.
+ * - Reads from stdin (raw no-echo TTY or piped stdin), validates strength, and
+ *   prints `scrypt$N=16384,r=8,p=1$<salt>$<hash>\n` to stdout.
+ */
+export async function runHashPassphraseCommand(
+  extraArgs: readonly string[],
+  io: HashPassphraseIo = {},
+): Promise<number> {
+  const stdin = io.stdin ?? process.stdin;
+  const stdout = io.stdout ?? process.stdout;
+  const stderr = io.stderr ?? process.stderr;
+
+  if (extraArgs.length > 0) {
+    stderr.write(
+      'Error: refusing to accept passphrase via CLI arguments. Pipe passphrase on stdin or enter it interactively.\n',
+    );
+    return 1;
+  }
+
+  try {
+    const passphrase = await readPassphraseFromStdin(stdin, stderr);
+    const encoded = await hashPassphrase(passphrase);
+    stdout.write(`${encoded}\n`);
+    return 0;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to hash passphrase';
+    stderr.write(`Error: ${message}\n`);
+    return 1;
+  }
+}
+
 async function main() {
   const command = process.argv[2] ?? 'serve';
+  if (command === 'hash-passphrase') {
+    const exitCode = await runHashPassphraseCommand(process.argv.slice(3));
+    if (exitCode !== 0) {
+      process.exit(exitCode);
+    }
+    return;
+  }
   if (command !== 'serve') {
-    console.error(`Unknown command: ${command}. Usage: node --experimental-strip-types cli.ts serve`);
+    console.error(
+      `Unknown command: ${command}. Usage: node --experimental-strip-types cli.ts <serve|hash-passphrase>`,
+    );
     process.exit(1);
   }
 

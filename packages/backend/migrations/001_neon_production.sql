@@ -153,3 +153,10 @@ CREATE TABLE IF NOT EXISTS "cka_production"."learner_state" (
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS "cka_production"."lockscreen_attempts" (
+  ip_hash TEXT PRIMARY KEY,
+  failed_count INTEGER NOT NULL,
+  first_failed_at TIMESTAMPTZ NOT NULL,
+  locked_until TIMESTAMPTZ
+);

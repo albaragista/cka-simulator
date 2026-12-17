@@ -302,6 +302,12 @@ export function buildNeonSchemaStatements(rawSchema: NeonSchema): string[] {
       value TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS ${s}."lockscreen_attempts" (
+      ip_hash TEXT PRIMARY KEY,
+      failed_count INTEGER NOT NULL,
+      first_failed_at TIMESTAMPTZ NOT NULL,
+      locked_until TIMESTAMPTZ
+    )`,
   ];
 }
 
