@@ -681,18 +681,35 @@ function assertCommonAlloyHardening(relPath, raw) {
   for (const directive of [
     'User=alloy',
     'SupplementaryGroups=systemd-journal adm',
+    'Requires=cka-alloy-ssm-secrets.service cka-imds-isolation.service',
+    'PartOf=cka-alloy-ssm-secrets.service',
     'MemoryHigh=96M',
     'MemoryMax=128M',
     'CPUQuota=15%',
     'NoNewPrivileges=true',
     'ProtectSystem=strict',
     'ProtectHome=true',
-    'EnvironmentFile=/etc/cka-alloy/alloy.env',
+    'EnvironmentFile=/run/cka-alloy/alloy.env',
     '--server.http.listen-addr=127.0.0.1:12345',
     'ReadOnlyPaths=/etc/cka-alloy -/var/log/journal -/run/log/journal -/var/log/nginx',
   ]) {
     assert.ok(unitRaw.includes(directive), `cka-alloy.service missing required directive: ${directive}`);
   }
+  assert.match(
+    unitRaw,
+    /^After=.*cka-alloy-ssm-secrets\.service/m,
+    'cka-alloy.service must order After=cka-alloy-ssm-secrets.service to prevent ENOENT before tmpfs render',
+  );
+  assert.match(
+    unitRaw,
+    /^After=.*cka-imds-isolation\.service/m,
+    'cka-alloy.service must order After=cka-imds-isolation.service so IMDS block is active before startup',
+  );
+  assert.doesNotMatch(
+    unitRaw,
+    /EnvironmentFile=\/etc\/cka-alloy\/alloy\.env/,
+    'cka-alloy.service must NEVER load persistent plaintext secrets from /etc/cka-alloy/alloy.env',
+  );
 
   const installerPath = 'infra/grafana/ec2/install-alloy-systemd.sh';
   const installerRaw = readText(installerPath);
@@ -709,7 +726,26 @@ function assertCommonAlloyHardening(relPath, raw) {
     /gpg --show-keys --with-colons/,
     'Installer must verify GPG fingerprint via gpg --show-keys --with-colons',
   );
-  assert.match(installerRaw, /chmod 0600 "\$ENV_FILE"/, 'Installer must enforce 0600 permissions on alloy.env');
+  assert.match(
+    installerRaw,
+    /ENV_FILE="\/run\/cka-alloy\/alloy\.env"/,
+    'Installer must target tmpfs /run/cka-alloy/alloy.env',
+  );
+  assert.match(
+    installerRaw,
+    /cka-alloy-ssm-secrets\.service/,
+    'Installer must install and enable cka-alloy-ssm-secrets.service',
+  );
+  assert.match(
+    installerRaw,
+    /"400:0:0"/,
+    'Installer must verify 0400 root:root on rendered /run/cka-alloy/alloy.env',
+  );
+  assert.doesNotMatch(
+    installerRaw,
+    /cat\s*>"\$ENV_FILE"|cat\s*>"\/etc\/cka-alloy\/alloy\.env"/,
+    'Installer must never write plaintext secret templates to EBS',
+  );
   assert.doesNotMatch(installerRaw, /\bufw\s+allow\b/, 'Installer must never run ufw allow');
   assert.doesNotMatch(
     installerRaw,
