@@ -815,6 +815,8 @@ export function TerminalPane({
             type="button"
             data-testid="terminal-keyboard-toggle"
             aria-pressed={keyboardOpen}
+            onPointerDown={(e) => e.preventDefault()}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
               if (keyboardOpen) {
                 hideKeyboard();

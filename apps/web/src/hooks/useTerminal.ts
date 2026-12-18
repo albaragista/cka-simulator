@@ -4,6 +4,7 @@ import { FitAddon } from '@xterm/addon-fit';
 
 import {
   applyTerminalKeyboardMode,
+  canMeasureTerminalHost,
   computeVisualViewportMetrics,
   configureTerminalTextareaForMobile,
   INITIAL_TERMINAL_KEYBOARD_STATE,
@@ -125,14 +126,14 @@ export function useTerminalSession(
   const refitTerminal = useCallback(() => {
     const term = termRef.current;
     const fit = fitRef.current;
-    if (!term || !fit) return;
+    if (!term || !fit || !canMeasureTerminalHost(host.current)) return;
     try {
       fit.fit();
     } catch {
       /* pane is mid-layout; the next resize will settle it */
     }
     connectionRef.current?.sendResize(term.cols, term.rows);
-  }, []);
+  }, [host]);
 
   const focusTerminal = useCallback(() => {
     if (
@@ -150,9 +151,12 @@ export function useTerminalSession(
 
   const showKeyboard = useCallback(() => {
     const term = termRef.current;
-    const next = applyTerminalKeyboardMode(term?.textarea, true);
-    term?.focus();
+    // Clear keyboardSuppressed before calling textarea.focus() so the synchronous
+    // focus listener never sees stale suppression and re-latches inputMode='none'.
+    const next = reduceTerminalKeyboardState(keyboardStateRef.current, 'show_button');
     updateKeyboardState(next);
+    applyTerminalKeyboardMode(term?.textarea, true);
+    term?.focus();
     try {
       term?.scrollToBottom();
     } catch {
@@ -162,8 +166,9 @@ export function useTerminalSession(
 
   const hideKeyboard = useCallback(() => {
     const term = termRef.current;
-    const next = applyTerminalKeyboardMode(term?.textarea, false);
+    const next = reduceTerminalKeyboardState(keyboardStateRef.current, 'hide_button');
     updateKeyboardState(next);
+    applyTerminalKeyboardMode(term?.textarea, false);
     refitTerminal();
     if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
       window.requestAnimationFrame(() => refitTerminal());
@@ -207,6 +212,7 @@ export function useTerminalSession(
     fitRef.current = fit;
 
     const refit = () => {
+      if (!canMeasureTerminalHost(container)) return;
       try {
         fit.fit();
       } catch {
@@ -229,6 +235,7 @@ export function useTerminalSession(
     const inputDisposable = term.onData((data) => connection.sendInput(data));
 
     const observer = new ResizeObserver(() => {
+      if (!canMeasureTerminalHost(container)) return;
       refit();
       connection.sendResize(term.cols, term.rows);
     });
@@ -261,6 +268,15 @@ export function useTerminalSession(
           viewportHeight: vv?.height,
           viewportOffsetTop: vv?.offsetTop,
         });
+
+        if (wasViewportKeyboardOpen && !metrics.keyboardLikelyOpen) {
+          updateKeyboardState(
+            reduceTerminalKeyboardState(keyboardStateRef.current, 'viewport_keyboard_closed'),
+          );
+        }
+        wasViewportKeyboardOpen = metrics.keyboardLikelyOpen;
+
+        if (!canMeasureTerminalHost(container)) return;
         const buf = term.buffer?.active;
         const nearBottom = !buf || buf.baseY - buf.viewportY <= 2;
 
@@ -274,13 +290,6 @@ export function useTerminalSession(
             /* ignore if buffer not initialized */
           }
         }
-
-        if (wasViewportKeyboardOpen && !metrics.keyboardLikelyOpen) {
-          updateKeyboardState(
-            reduceTerminalKeyboardState(keyboardStateRef.current, 'viewport_keyboard_closed'),
-          );
-        }
-        wasViewportKeyboardOpen = metrics.keyboardLikelyOpen;
       });
     };
 

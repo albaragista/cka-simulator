@@ -233,6 +233,16 @@ export function computeVisualViewportMetrics(
 }
 
 /**
+ * Guard xterm FitAddon / PTY resize emissions against CSS-hidden (`display: none`)
+ * or zero-height containers, which otherwise emit degenerate resize frames (e.g. `rows: 1`).
+ */
+export function canMeasureTerminalHost(
+  container: { clientWidth: number; clientHeight: number } | null | undefined,
+): boolean {
+  return Boolean(container && container.clientWidth > 0 && container.clientHeight > 0);
+}
+
+/**
  * Configure xterm's hidden helper textarea so mobile keyboards never auto-capitalize
  * `kubectl`, corrupt `--` flags, or trigger spellcheck, while honoring keyboard suppression.
  */

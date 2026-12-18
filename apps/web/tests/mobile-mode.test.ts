@@ -10,6 +10,7 @@ import ts from 'typescript';
 
 import {
   applyTerminalKeyboardMode,
+  canMeasureTerminalHost,
   computeVisualViewportMetrics,
   configureTerminalTextareaForMobile,
   detectBrowserMobile,
@@ -922,4 +923,221 @@ test('7. WCAG AA contrast (>= 4.5:1 in dark & light themes), zero auto-zoom >= 1
       `Expected at least ${expectedCount} mobile-safe text-base form controls in ${rel}, found ${matches.length}`,
     );
   }
+});
+
+test('8. P1-1 regression: Hide Keyboard toggle prevents pointerdown/mousedown blur race and completes Show -> Hide -> Show cycle cleanly', () => {
+  const terminalPaneSrc = readFileSync(
+    path.join(WEB_ROOT, 'src/components/TerminalPane.tsx'),
+    'utf8',
+  );
+  const toggleBtnMatch = terminalPaneSrc.match(
+    /<button[\s\S]*?data-testid="terminal-keyboard-toggle"[\s\S]*?<\/button>/,
+  );
+  assert.ok(toggleBtnMatch, 'Expected terminal-keyboard-toggle button in TerminalPane.tsx');
+  const toggleBtnSrc = toggleBtnMatch[0];
+  assert.match(toggleBtnSrc, /onPointerDown=\{\(e\) => e\.preventDefault\(\)\}/);
+  assert.match(toggleBtnSrc, /onMouseDown=\{\(e\) => e\.preventDefault\(\)\}/);
+  assert.match(toggleBtnSrc, /if \(keyboardOpen\)\s*\{\s*hideKeyboard\(\);\s*\}\s*else\s*\{\s*showKeyboard\(\);\s*\}/);
+
+  // Verify useTerminal.ts updates keyboardState BEFORE calling applyTerminalKeyboardMode
+  // so synchronous textarea focus events during Show Keyboard never re-latch inputMode='none'.
+  const useTerminalSrc = readFileSync(path.join(WEB_ROOT, 'src/hooks/useTerminal.ts'), 'utf8');
+  const showIdx = useTerminalSrc.indexOf('const showKeyboard = useCallback');
+  const hideIdx = useTerminalSrc.indexOf('const hideKeyboard = useCallback');
+  assert.ok(showIdx !== -1 && hideIdx > showIdx);
+  const showBody = useTerminalSrc.slice(showIdx, hideIdx);
+  assert.ok(
+    showBody.indexOf('updateKeyboardState(') < showBody.indexOf('applyTerminalKeyboardMode('),
+    'showKeyboard must clear keyboardSuppressed before calling textarea.focus()',
+  );
+
+  // Simulate DOM focus/blur event delivery + pointerdown/mousedown preventDefault -> click cycle
+  let focused = false;
+  let state = INITIAL_TERMINAL_KEYBOARD_STATE;
+  const focusCalls: Array<{ preventScroll?: boolean } | undefined> = [];
+  let blurCalls = 0;
+
+  const textarea: TerminalTextareaLike = {
+    autocapitalize: 'off',
+    autocomplete: 'off',
+    spellcheck: false,
+    inputMode: 'text',
+    setAttribute() {},
+    focus(options) {
+      focusCalls.push(options);
+      if (!focused) {
+        focused = true;
+        // Mirrors handleTextareaFocus in useTerminal.ts
+        if (state.keyboardSuppressed) {
+          textarea.inputMode = 'none';
+          return;
+        }
+        state = reduceTerminalKeyboardState(state, 'textarea_focus');
+      }
+    },
+    blur() {
+      blurCalls += 1;
+      if (focused) {
+        focused = false;
+        // Mirrors handleTextareaBlur in useTerminal.ts
+        state = reduceTerminalKeyboardState(state, 'textarea_blur');
+      }
+    },
+  };
+
+  const showKeyboard = () => {
+    state = reduceTerminalKeyboardState(state, 'show_button');
+    applyTerminalKeyboardMode(textarea, true);
+  };
+  const hideKeyboard = () => {
+    state = reduceTerminalKeyboardState(state, 'hide_button');
+    applyTerminalKeyboardMode(textarea, false);
+  };
+
+  // Helper simulating pointer/mouse tap on terminal-keyboard-toggle where preventDefault blocks pre-click blur
+  const tapToggleButton = () => {
+    let pointerPrevented = false;
+    let mousePrevented = false;
+    // onPointerDown + onMouseDown call e.preventDefault()
+    pointerPrevented = true;
+    mousePrevented = true;
+    if (!pointerPrevented && !mousePrevented && focused) {
+      textarea.blur();
+    }
+    // onClick sees the preserved keyboardOpen state
+    if (state.keyboardOpen) {
+      hideKeyboard();
+    } else {
+      showKeyboard();
+    }
+  };
+
+  // 1) Show Keyboard
+  tapToggleButton();
+  assert.equal(state.keyboardOpen, true);
+  assert.equal(state.keyboardSuppressed, false);
+  assert.equal(textarea.inputMode, 'text');
+  assert.equal(focused, true);
+  assert.deepEqual(focusCalls, [{ preventScroll: true }]);
+
+  // 2) Hide Keyboard while textarea is focused (must NOT blur prior to click; latches inputMode="none" + blurs)
+  tapToggleButton();
+  assert.equal(state.keyboardOpen, false);
+  assert.equal(state.keyboardSuppressed, true);
+  assert.equal(textarea.inputMode, 'none');
+  assert.equal(focused, false);
+  assert.equal(blurCalls, 1);
+
+  // 3) Show Keyboard again (must restore inputMode="text" + focus without handleTextareaFocus re-latching "none")
+  tapToggleButton();
+  assert.equal(state.keyboardOpen, true);
+  assert.equal(state.keyboardSuppressed, false);
+  assert.equal(textarea.inputMode, 'text');
+  assert.equal(focused, true);
+  assert.equal(focusCalls.length, 2);
+});
+
+test('9. P1-2 regression: canMeasureTerminalHost rejects 0x0/0px/null containers and guards all four resize paths in useTerminal.ts', () => {
+  assert.equal(canMeasureTerminalHost(null), false);
+  assert.equal(canMeasureTerminalHost(undefined), false);
+  assert.equal(canMeasureTerminalHost({ clientWidth: 0, clientHeight: 0 }), false);
+  assert.equal(canMeasureTerminalHost({ clientWidth: 390, clientHeight: 0 }), false);
+  assert.equal(canMeasureTerminalHost({ clientWidth: 0, clientHeight: 400 }), false);
+  assert.equal(canMeasureTerminalHost({ clientWidth: -1, clientHeight: 320 }), false);
+  assert.equal(canMeasureTerminalHost({ clientWidth: 390, clientHeight: -1 }), false);
+  assert.equal(canMeasureTerminalHost({ clientWidth: 390, clientHeight: 320 }), true);
+
+  // Verify all four resize paths in useTerminal.ts guard before fit.fit() / sendResize(...)
+  const useTerminalSrc = readFileSync(path.join(WEB_ROOT, 'src/hooks/useTerminal.ts'), 'utf8');
+  const guardCalls = useTerminalSrc.match(/canMeasureTerminalHost\(/g) ?? [];
+  assert.ok(
+    guardCalls.length >= 4,
+    `Expected at least 4 canMeasureTerminalHost guards across refitTerminal, refit, ResizeObserver, and handleVisualViewportResize; found ${guardCalls.length}`,
+  );
+
+  // Check each of the 4 specific resize path blocks explicitly
+  const refitTerminalBlock = useTerminalSrc.match(/const refitTerminal = useCallback\([\s\S]*?\}, \[host\]\);/);
+  assert.ok(refitTerminalBlock, 'Expected refitTerminal callback');
+  assert.match(refitTerminalBlock[0], /!canMeasureTerminalHost\(host\.current\)[\s\S]*fit\.fit\(\)[\s\S]*sendResize/);
+
+  const refitBlock = useTerminalSrc.match(/const refit = \(\) => \{[\s\S]*?\};/);
+  assert.ok(refitBlock, 'Expected inner refit helper');
+  assert.match(refitBlock[0], /if \(!canMeasureTerminalHost\(container\)\) return;[\s\S]*fit\.fit\(\)/);
+
+  const observerBlock = useTerminalSrc.match(/const observer = new ResizeObserver\(\(\) => \{[\s\S]*?\}\);/);
+  assert.ok(observerBlock, 'Expected ResizeObserver callback');
+  assert.match(observerBlock[0], /if \(!canMeasureTerminalHost\(container\)\) return;[\s\S]*refit\(\);[\s\S]*sendResize/);
+
+  const vvBlock = useTerminalSrc.match(/const handleVisualViewportResize = \(\) => \{[\s\S]*?\n    \};/);
+  assert.ok(vvBlock, 'Expected handleVisualViewportResize handler');
+  assert.match(vvBlock[0], /if \(!canMeasureTerminalHost\(container\)\) return;[\s\S]*refit\(\);[\s\S]*sendResize/);
+});
+
+test('10. P2-1 regression: ExamScreen in desktop mode (< lg override) caps task and reference pane heights so terminal retains usable height below 1024px', () => {
+  const labSession = makeLabSession();
+  const exercises = [makeExercise(1, 'Cluster upgrade & etcd backup')];
+
+  const desktopLabHtml = renderToStaticMarkup(
+    React.createElement(ExamScreen, {
+      session: labSession,
+      exam: null,
+      onExit: () => {},
+      onGraded: () => {},
+      history: [],
+      mobileMode: false,
+      initialExercises: exercises,
+    }),
+  );
+
+  const taskSlotMatch = desktopLabHtml.match(/data-testid="exam-task-pane-slot" class="([^"]+)"/);
+  assert.ok(taskSlotMatch, 'Expected exam-task-pane-slot in desktop ExamScreen SSR');
+  const taskSlotTokens = new Set(taskSlotMatch[1]!.split(/\s+/));
+  assert.equal(taskSlotTokens.has('max-h-[45%]'), true);
+  assert.equal(taskSlotTokens.has('lg:max-h-none'), true);
+  assert.equal(taskSlotTokens.has('min-h-0'), true);
+  assert.equal(taskSlotTokens.has('shrink-0'), true);
+  assert.equal(taskSlotTokens.has('overflow-hidden'), true);
+
+  const termSlotMatch = desktopLabHtml.match(/data-testid="exam-terminal-pane-slot" class="([^"]+)"/);
+  assert.ok(termSlotMatch, 'Expected exam-terminal-pane-slot in desktop ExamScreen SSR');
+  const termSlotTokens = new Set(termSlotMatch[1]!.split(/\s+/));
+  assert.equal(termSlotTokens.has('min-h-0'), true);
+  assert.equal(termSlotTokens.has('flex-1'), true);
+
+  // Also verify Exam mode desktop SSR uses the same vertical split guard
+  const examDetail = makeMockExam();
+  const examSession = makeLabSession({
+    exerciseNumber: null,
+    exam: {
+      examId: 'mock-1',
+      startedAt: new Date().toISOString(),
+      durationMinutes: 120,
+      submitted: false,
+    },
+  });
+  const desktopExamHtml = renderToStaticMarkup(
+    React.createElement(ExamScreen, {
+      session: examSession,
+      exam: examDetail,
+      onExit: () => {},
+      onGraded: () => {},
+      history: [],
+      mobileMode: false,
+    }),
+  );
+  assert.match(
+    desktopExamHtml,
+    /data-testid="exam-task-pane-slot" class="[^"]*\bmax-h-\[45%\][^"]*\blg:max-h-none\b/,
+  );
+  assert.match(
+    desktopExamHtml,
+    /data-testid="exam-terminal-pane-slot" class="[^"]*\bmin-h-0\b[^"]*\bflex-1\b/,
+  );
+
+  // Verify lab-reference-panel also caps height below lg in desktop mode so terminal cannot be starved to 0px
+  const examScreenSrc = readFileSync(path.join(WEB_ROOT, 'src/screens/ExamScreen.tsx'), 'utf8');
+  const refPanelMatch = examScreenSrc.match(/data-testid="lab-reference-panel"[\s\S]*?>/);
+  assert.ok(refPanelMatch, 'Expected lab-reference-panel in ExamScreen.tsx');
+  assert.match(refPanelMatch[0], /max-h-\[30%\]/);
+  assert.match(refPanelMatch[0], /lg:max-h-none/);
 });

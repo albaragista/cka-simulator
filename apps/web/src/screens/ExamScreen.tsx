@@ -802,7 +802,7 @@ export function ExamScreen({
                   ? mobileTab === 'task'
                     ? 'flex min-h-0 w-full flex-1 flex-col'
                     : 'hidden'
-                  : 'flex min-h-0 w-full flex-col lg:w-auto lg:shrink-0'
+                  : 'flex max-h-[45%] min-h-0 w-full shrink-0 flex-col overflow-hidden border-b border-ink-line lg:max-h-none lg:w-auto lg:border-b-0'
               }
             >
               {mode === 'exercise' ? (
@@ -965,7 +965,7 @@ export function ExamScreen({
                 className={
                   isMobileMode
                     ? 'flex min-h-0 w-full max-w-none flex-1 flex-col bg-ink text-inv'
-                    : 'flex w-full max-w-[460px] shrink-0 flex-col border-l border-ink-line bg-ink text-inv'
+                    : 'flex max-h-[30%] min-h-0 w-full shrink-0 flex-col overflow-hidden border-t border-ink-line bg-ink text-inv lg:max-h-none lg:max-w-[460px] lg:border-t-0 lg:border-l'
                 }
               >
                 <div className="flex items-center justify-between gap-2 border-b border-ink-line px-4 py-2.5">
