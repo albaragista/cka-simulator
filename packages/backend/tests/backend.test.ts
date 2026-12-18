@@ -235,7 +235,7 @@ test('attachTerminal bridges PTY output, input, resize and close', () => {
   attachTerminal(socket, pty);
 
   dataHandlers[0]!('hello\r\n');
-  assert.deepEqual(sent, ['hello\r\n']);
+  assert.deepEqual(sent, [JSON.stringify({ type: 'output', data: 'hello\r\n' })]);
 
   messageHandlers[0]!(JSON.stringify({ type: 'input', data: 'ls -la\n' }));
   messageHandlers[0]!(JSON.stringify({ type: 'resize', cols: 120, rows: 40 }));

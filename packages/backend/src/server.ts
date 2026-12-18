@@ -25,7 +25,37 @@ import type { TaskCheck, TaskVerifyResult } from './grader/types.ts';
 import type { SessionFilter, SessionStatus, Store } from './store.ts';
 import { summariseInsight, summariseMapping, summariseUsage } from './summary.ts';
 import { setupExercise } from './tasks/setup.ts';
-import { attachTerminal, prepareTerminalShell, type PtyProcessLike, type TerminalShell, type TerminalSocket } from './terminal.ts';
+import {
+  attachTerminal,
+  prepareTerminalShell,
+  type PtyProcessLike,
+  type TerminalShell,
+  type TerminalSocket,
+} from './terminal.ts';
+import {
+  TERMINAL_POLICY_MAX_STRIKES,
+  evaluateDirectSshLine,
+  makeTerminalAdminOverrideFrame,
+  makeTerminalOutputFrame,
+  makeTerminalPolicyNoticeFrame,
+  sanitizeCommandPreview,
+  type TerminalPolicyContext,
+  type TerminalPolicyDecision,
+} from './terminalPolicy.ts';
+import {
+  SandboxCapacityError,
+  SandboxUnavailableError,
+  TerminalSandboxManager,
+  buildInteractiveNodeExecArgs,
+  buildSanitizedNodeExecEnv,
+  parseAndPinSshArgs,
+} from './terminalSandbox.ts';
+import {
+  TerminalAdminController,
+  resolveTerminalAdminConfigSafe,
+  type TerminalAdminConfig,
+} from './terminalAdmin.ts';
+import type { CommandRunner } from './shell.ts';
 import { registerAuthAndSyncRoutes, resolveAuthenticatedAccount } from './auth/routes.ts';
 import {
   isAllowedCsrfOrigin,
@@ -115,6 +145,7 @@ import {
   evaluateMetricsAccess,
   isSkippedLogPath,
   normalizeHttpMethod,
+  redactForLoki,
   resolveLokiShipperConfigSafe,
   resolveMetricsConfigSafe,
   type MetricsConfig,
@@ -182,6 +213,24 @@ export interface ServerDeps {
   lokiFetchFn?: FetchLike;
   /** Optional Loki push timeout override (ms) for tests (clamped <= 2500ms). */
   lokiTimeoutMs?: number;
+  /** Optional runtime env override for terminal sandbox & break-glass admin override. */
+  terminalEnv?: NodeJS.ProcessEnv;
+  /** Optional pre-resolved break-glass terminal admin config (typically from `createMainServer`). */
+  terminalAdminConfig?: TerminalAdminConfig;
+  /** Optional admin override TTL override (ms) for tests (defaults to 5m / 300000ms). */
+  terminalAdminOverrideTtlMs?: number;
+  /** Optional clock override for terminal admin override timestamps/lockouts in tests. */
+  terminalAdminNow?: () => Date;
+  /** Optional async scrypt derivation override for terminal admin override tests. */
+  terminalAdminScrypt?: ScryptDeriveFn;
+  /** Optional terminal sandbox manager override for tests. */
+  terminalSandboxManager?: TerminalSandboxManager;
+  /** Optional CommandRunner for Docker sandbox & SSH broker commands in tests. */
+  terminalSandboxRunner?: CommandRunner;
+  /** Optional structured redacted terminal policy audit log callback for tests. */
+  terminalPolicyAuditLog?: (entry: Record<string, unknown>) => void;
+  /** Optional stdout line writer when `lokiShipper === null` in Production/journald mode (`SRE P1-2`). */
+  terminalAuditStdout?: (line: string) => void;
 }
 
 export const TERMINAL_MAX_CONNECTIONS_PER_SESSION = 4;
@@ -692,6 +741,48 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   const lockscreenBurstLimiter = new LockscreenBurstLimiter();
   const lockscreenNowMs = (): number =>
     (deps.lockscreenNow ?? deps.authNow ?? (() => new Date()))().getTime();
+  const terminalRuntimeEnv: NodeJS.ProcessEnv =
+    deps.terminalEnv ??
+    deps.lockscreenEnv ??
+    (deps.authEnv as NodeJS.ProcessEnv | undefined) ??
+    process.env;
+  const terminalAdminConfig: TerminalAdminConfig =
+    deps.terminalAdminConfig ?? resolveTerminalAdminConfigSafe(terminalRuntimeEnv);
+  const terminalAdminNowMs = (): number =>
+    (deps.terminalAdminNow ?? deps.lockscreenNow ?? deps.authNow ?? (() => new Date()))().getTime();
+  const terminalAdminController = new TerminalAdminController({
+    config: terminalAdminConfig,
+    overrideTtlMs: deps.terminalAdminOverrideTtlMs,
+    nowMs: terminalAdminNowMs,
+    deriveFn: deps.terminalAdminScrypt ?? deps.lockscreenScrypt,
+  });
+  const ownsSandboxManager = !deps.terminalSandboxManager;
+  const terminalSandboxManager =
+    deps.terminalSandboxManager ??
+    new TerminalSandboxManager({
+      runner: deps.terminalSandboxRunner,
+      env: terminalRuntimeEnv,
+      publicMode: publicBind,
+      productionBoundary: Boolean(deps.productionBoundary),
+      previewMockRunner: Boolean(deps.previewMockRunner),
+    });
+  const extraRedactionSecrets: string[] = [];
+  for (const secretKey of [
+    'CKA_TERMINAL_ADMIN_PASSPHRASE_HASH',
+    'CKA_LOCKSCREEN_PASSPHRASE_HASH',
+    'CKA_LOCKSCREEN_SIGNING_SECRET',
+    'CKA_METRICS_BEARER_TOKEN',
+    'CKA_RUNNER_SIGNING_SECRET',
+    'CKA_CALLBACK_SIGNING_SECRET',
+    'CKA_TOKEN_ENCRYPTION_KEY',
+    'GOOGLE_CLIENT_SECRET',
+    'GRAFANA_API_KEY',
+  ] as const) {
+    const val = terminalRuntimeEnv[secretKey] ?? process.env[secretKey];
+    if (typeof val === 'string' && val.length >= 8) {
+      extraRedactionSecrets.push(val);
+    }
+  }
   const metricsRuntimeEnv: NodeJS.ProcessEnv =
     deps.metricsEnv ?? deps.lockscreenEnv ?? (deps.authEnv as NodeJS.ProcessEnv | undefined) ?? process.env;
   const metricsModeFlags = {
@@ -1864,6 +1955,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         ]);
         for (const id of ids) {
           try {
+            terminalAdminController.clearSession(id);
+            sessionStrikes.delete(id);
+            await terminalSandboxManager.teardownSessionSandbox(id);
             await deps.sessions.destroy(id);
           } catch (err) {
             warnings.push(`failed to destroy session ${id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -1893,6 +1987,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/stop', async (request) => {
+    for (const s of deps.sessions.list()) {
+      if (s.cluster?.name === request.params.name) {
+        await terminalSandboxManager.reapSessionContainer(s.id);
+      }
+    }
     await deps.sessions.stopClusterByName(request.params.name);
     return { ok: true };
   });
@@ -1903,6 +2002,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/delete', async (request) => {
+    for (const s of deps.sessions.list()) {
+      if (s.cluster?.name === request.params.name) {
+        terminalAdminController.clearSession(s.id);
+        sessionStrikes.delete(s.id);
+        await terminalSandboxManager.teardownSessionSandbox(s.id);
+      }
+    }
     return deps.sessions.cleanupOrphanedClusters('', [request.params.name]);
   });
 
@@ -1913,11 +2019,25 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const names = Array.isArray(request.body?.names)
       ? request.body.names.filter((n): n is string => typeof n === 'string' && n.length > 0)
       : undefined;
+    if (names) {
+      for (const s of deps.sessions.list()) {
+        if (s.cluster?.name && names.includes(s.cluster.name)) {
+          terminalAdminController.clearSession(s.id);
+          sessionStrikes.delete(s.id);
+          await terminalSandboxManager.teardownSessionSandbox(s.id);
+        }
+      }
+    }
     return deps.sessions.cleanupOrphanedClusters(prefix, names);
   });
 
   /** Pause all active/preparing sessions and stop their Docker containers. */
   app.post('/api/admin/pause-all', async () => {
+    for (const s of deps.sessions.list()) {
+      if (s.status === 'running' || s.status === 'preparing') {
+        await terminalSandboxManager.reapSessionContainer(s.id);
+      }
+    }
     return deps.sessions.pauseAll();
   });
 
@@ -2623,6 +2743,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   );
 
   const handlePause = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
+    await terminalSandboxManager.reapSessionContainer(request.params.id);
     const paused = await deps.sessions.pause(request.params.id);
     if (!paused) return reply.code(404).send({ error: 'session not found' });
     return sessionView(paused, deps.sessions.now().getTime());
@@ -2683,12 +2804,162 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   const handleDelete = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
+    terminalAdminController.clearSession(request.params.id);
+    sessionStrikes.delete(request.params.id);
+    await terminalSandboxManager.teardownSessionSandbox(request.params.id);
     const removed = await deps.sessions.destroy(request.params.id);
     if (!removed) return reply.code(404).send({ error: 'session not found' });
     return { deleted: true };
   };
   app.delete<{ Params: { id: string } }>('/api/sessions/:id', handleDelete);
   app.delete<{ Params: { id: string } }>('/api/session/:id', handleDelete);
+
+  // ---- Break-Glass Terminal Admin Override (Layer 3, CWE-798 / TSB-EDGE-05) -
+
+  const checkSessionOwnershipForAdminRoute = (
+    sessionId: string,
+    callerAccountId: string | null,
+  ): boolean => {
+    const live = deps.sessions.get(sessionId);
+    const durable = deps.store?.getSession(sessionId);
+    if (!live && !durable) return false;
+    const ownerAccountId = durable?.accountId ?? null;
+    if (publicBind || Boolean(boundary)) {
+      if (!callerAccountId || !isOwnedSession({ accountId: ownerAccountId }, callerAccountId)) {
+        return false;
+      }
+      return true;
+    }
+    if (ownerAccountId && callerAccountId && ownerAccountId !== callerAccountId) {
+      return false;
+    }
+    if (ownerAccountId && !callerAccountId) {
+      return false;
+    }
+    return true;
+  };
+
+  app.post<{ Params: { id: string }; Body: { passphrase?: unknown } }>(
+    '/api/sessions/:id/terminal-admin-unlock',
+    async (request, reply) => {
+      reply.header('cache-control', 'no-store');
+      if (!enforceLocalCsrf(request, reply)) return reply;
+
+      const sessionId = request.params.id;
+      const authAccount = resolveOptionalStudyAccount(request);
+
+      if (!checkSessionOwnershipForAdminRoute(sessionId, authAccount?.id ?? null)) {
+        return reply.code(404).send({ error: 'session not found' });
+      }
+      if (!terminalAdminController.isConfigured()) {
+        return reply.code(403).send({ error: 'ADMIN_OVERRIDE_DISABLED' });
+      }
+      if (!authAccount || !terminalAdminController.isAdminEmail(authAccount.email)) {
+        return reply.code(403).send({ error: 'FORBIDDEN' });
+      }
+
+      const ipHash = hashClientIp(resolveClientIp(request, terminalRuntimeEnv));
+      const body = request.body as unknown;
+      const passphrase =
+        body !== null && typeof body === 'object' && !Array.isArray(body)
+          ? (body as { passphrase?: unknown }).passphrase
+          : undefined;
+
+      const result = await terminalAdminController.attemptUnlock({
+        sessionId,
+        accountId: authAccount.id,
+        ipHash,
+        passphrase,
+        onExpire: () => broadcastAdminOverride(sessionId),
+      });
+
+      if (result.status === 'kdf_busy') {
+        reply.header('retry-after', String(result.retryAfterSeconds));
+        return reply.code(429).send({
+          error: 'ADMIN_UNLOCK_RATE_LIMITED',
+          retryAfterSeconds: result.retryAfterSeconds,
+        });
+      }
+
+      if (result.status === 'locked_out') {
+        if (result.triggeredLockout) {
+          metrics.recordWsRejection('admin_lockout');
+          await closeTerminalSocketsForLockout(sessionId, authAccount.id);
+        }
+        emitTerminalAudit({
+          event: 'terminal_admin_unlock_rate_limited',
+          sessionId,
+          ipHashPrefix: ipHash.slice(0, 12),
+          retryAfterSeconds: result.retryAfterSeconds,
+          triggeredLockout: result.triggeredLockout,
+        });
+        reply.header('retry-after', String(result.retryAfterSeconds));
+        return reply.code(429).send({
+          error: 'ADMIN_UNLOCK_RATE_LIMITED',
+          retryAfterSeconds: result.retryAfterSeconds,
+        });
+      }
+
+      if (result.status === 'invalid') {
+        emitTerminalAudit({
+          event: 'terminal_admin_unlock_failed',
+          sessionId,
+          ipHashPrefix: ipHash.slice(0, 12),
+          remainingAttempts: result.remainingAttempts,
+        });
+        return reply.code(401).send({
+          error: 'INVALID_ADMIN_PASSPHRASE',
+          remainingAttempts: result.remainingAttempts,
+        });
+      }
+
+      emitTerminalAudit({
+        event: 'terminal_admin_override_unlocked',
+        sessionId,
+        ipHashPrefix: ipHash.slice(0, 12),
+        expiresAt: result.expiresAt,
+      });
+      broadcastAdminOverride(sessionId);
+      return reply.code(200).send({
+        active: true,
+        available: true,
+        expiresAt: result.expiresAt,
+      });
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/sessions/:id/terminal-admin-lock',
+    async (request, reply) => {
+      reply.header('cache-control', 'no-store');
+      if (!enforceLocalCsrf(request, reply)) return reply;
+
+      const sessionId = request.params.id;
+      const authAccount = resolveOptionalStudyAccount(request);
+
+      if (!checkSessionOwnershipForAdminRoute(sessionId, authAccount?.id ?? null)) {
+        return reply.code(404).send({ error: 'session not found' });
+      }
+      if (!terminalAdminController.isConfigured()) {
+        return reply.code(403).send({ error: 'ADMIN_OVERRIDE_DISABLED' });
+      }
+      if (!authAccount || !terminalAdminController.isAdminEmail(authAccount.email)) {
+        return reply.code(403).send({ error: 'FORBIDDEN' });
+      }
+
+      terminalAdminController.lockSession(sessionId);
+      emitTerminalAudit({
+        event: 'terminal_admin_override_locked',
+        sessionId,
+      });
+      broadcastAdminOverride(sessionId);
+      return reply.code(200).send({
+        active: false,
+        available: true,
+        expiresAt: null,
+      });
+    },
+  );
 
   /**
    * End an exam attempt. The server owns the deadline: a `manual` submit that
@@ -2913,14 +3184,143 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   const wss = new WebSocketServer({ noServer: true, maxPayload: TERMINAL_MAX_PAYLOAD_BYTES });
   const activePtys = new Map<string, Set<PtyProcessLike>>();
   const activeTerminalConnections = new Map<string, number>();
+  const sessionStrikes = new Map<string, number>();
 
-  const openTerminal = async (socket: WebSocket, session: Session, initialMessages = 0): Promise<void> => {
+  interface TrackedTerminalSocket {
+    ws: WebSocket;
+    accountId: string | null;
+    available: boolean;
+  }
+  const activeTerminalSockets = new Map<string, Set<TrackedTerminalSocket>>();
+
+  const emitTerminalAudit = (record: Record<string, unknown>): void => {
+    const rawPayload: Record<string, unknown> = {
+      env: metricsConfig.environment,
+      level: 'warn',
+      ...record,
+    };
+    const redacted = redactForLoki(rawPayload, extraRedactionSecrets) as Record<string, unknown>;
+    deps.terminalPolicyAuditLog?.(redacted);
+    if (lokiShipper) {
+      lokiShipper.enqueue(redacted);
+      lokiShipper.triggerAsyncFlush();
+      return;
+    }
+    // SRE P1-2: On EC2 Production (`lokiShipper === null`, where Grafana Alloy
+    // tails systemd `journald` stdout/stderr), emit the redacted JSON audit
+    // record so Production terminal policy & admin override events are never dropped.
+    if (deps.logger) {
+      app.log.info(redacted, String(redacted.event ?? 'terminal_audit'));
+      return;
+    }
+    if (
+      deps.terminalAuditStdout ||
+      publicBind ||
+      Boolean(boundary) ||
+      metricsConfig.environment === 'production'
+    ) {
+      const writeLine = deps.terminalAuditStdout ?? ((line: string) => process.stdout.write(line));
+      try {
+        writeLine(`${JSON.stringify(redacted)}\n`);
+      } catch {
+        // Never fail terminal handling on audit sink write error.
+      }
+    }
+  };
+
+  const broadcastAdminOverride = (sessionId: string): void => {
+    const entries = activeTerminalSockets.get(sessionId);
+    if (!entries) return;
+    for (const entry of entries) {
+      if (entry.ws.readyState !== entry.ws.OPEN) continue;
+      const state = terminalAdminController.getOverrideState(sessionId, entry.available);
+      try {
+        entry.ws.send(makeTerminalAdminOverrideFrame(state));
+      } catch {
+        // Ignore send errors on closing sockets.
+      }
+    }
+  };
+
+  const closeTerminalSocketsForLockout = async (
+    sessionId: string,
+    accountId: string,
+  ): Promise<void> => {
+    const affectedSessions = new Set<string>([sessionId]);
+    for (const [sid, entries] of activeTerminalSockets.entries()) {
+      for (const entry of [...entries]) {
+        if (sid === sessionId || (accountId && entry.accountId === accountId)) {
+          affectedSessions.add(sid);
+          try {
+            if (entry.ws.readyState === entry.ws.OPEN || entry.ws.readyState === entry.ws.CONNECTING) {
+              entry.ws.close(1008, 'ADMIN_UNLOCK_LOCKOUT');
+            }
+          } catch {
+            // Ignore close errors.
+          }
+        }
+      }
+    }
+    for (const sid of affectedSessions) {
+      await terminalSandboxManager.reapSessionContainer(sid);
+    }
+  };
+
+  const openTerminal = async (
+    socket: WebSocket,
+    session: Session,
+    initialMessages = 0,
+    authInfo: ReturnType<typeof resolveAuthenticatedAccount> = null,
+    resolvedOwnerAccountId: string | null = null,
+  ): Promise<void> => {
     const untrack = deps.sessions.attachSocket(session.id, socket);
     socket.on('close', untrack);
 
+    // QA P1-1: Use `resolvedOwnerAccountId` captured inside `neonStoreSync.runWithRequest(...)`
+    // during upgrade auth so Production/Preview Neon mode does NOT lose ownership outside
+    // the AsyncLocalStorage request context.
+    const ownerAccountId =
+      resolvedOwnerAccountId ??
+      (deps.neonStoreSync ? null : deps.store?.getSession(session.id)?.accountId ?? null);
+    const callerAccountId = authInfo?.account.id ?? null;
+    const callerEmail = authInfo?.account.email ?? null;
+    const ownsSessionForOverride =
+      publicBind || Boolean(boundary)
+        ? Boolean(callerAccountId && ownerAccountId && ownerAccountId === callerAccountId)
+        : Boolean(callerAccountId && (!ownerAccountId || ownerAccountId === callerAccountId));
+    const adminAvailable =
+      terminalAdminController.isConfigured() &&
+      terminalAdminController.isAdminEmail(callerEmail) &&
+      ownsSessionForOverride;
+
+    const trackedEntry: TrackedTerminalSocket = {
+      ws: socket,
+      accountId: callerAccountId,
+      available: adminAvailable,
+    };
+    let trackedSet = activeTerminalSockets.get(session.id);
+    if (!trackedSet) {
+      trackedSet = new Set();
+      activeTerminalSockets.set(session.id, trackedSet);
+    }
+    trackedSet.add(trackedEntry);
+    socket.once('close', () => {
+      trackedSet?.delete(trackedEntry);
+      if (trackedSet?.size === 0) activeTerminalSockets.delete(session.id);
+    });
+
     const terminalSocket: TerminalSocket = {
-      send: (data) => socket.send(data),
-      close: () => socket.close(),
+      send: (data) => {
+        if (socket.readyState === socket.OPEN) {
+          socket.send(data);
+        }
+      },
+      close: (code?: number, reason?: string) => {
+        if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
+          if (code !== undefined) socket.close(code, reason);
+          else socket.close();
+        }
+      },
       onMessage: (handler) => {
         let messages = initialMessages;
         socket.on('message', (data) => {
@@ -2943,39 +3343,366 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       onClose: (handler) => socket.on('close', handler),
     };
 
+    let lastPrefilterBlock: { command: string; at: number } | null = null;
+
+    const handlePolicyEvent = (
+      rawCommand: string,
+      decision: Extract<TerminalPolicyDecision, { action: 'warning' | 'blocked' }>,
+      source: 'prefilter' | 'debug_trap' | 'shim' | 'ssh',
+    ): void => {
+      const normalizedCmd = rawCommand.trim();
+      const now = Date.now();
+      if (source === 'prefilter' && decision.severity === 'blocked') {
+        lastPrefilterBlock = { command: normalizedCmd, at: now };
+      } else if (
+        (source === 'debug_trap' || source === 'shim') &&
+        lastPrefilterBlock &&
+        now - lastPrefilterBlock.at < 1_500 &&
+        (lastPrefilterBlock.command === normalizedCmd ||
+          lastPrefilterBlock.command.includes(normalizedCmd))
+      ) {
+        // Avoid double-counting a line already intercepted by the WS input pre-filter.
+        return;
+      }
+
+      const commandPreview = sanitizeCommandPreview(rawCommand, extraRedactionSecrets);
+      metrics.recordTerminalPolicyEvent(decision.severity, decision.code);
+
+      let strikes = sessionStrikes.get(session.id) ?? 0;
+      if (decision.severity === 'blocked') {
+        strikes = Math.min(TERMINAL_POLICY_MAX_STRIKES, strikes + 1);
+        sessionStrikes.set(session.id, strikes);
+      }
+
+      const timestamp = (deps.authNow ?? (() => new Date()))().toISOString();
+      if (socket.readyState === socket.OPEN) {
+        socket.send(
+          makeTerminalPolicyNoticeFrame({
+            severity: decision.severity,
+            code: decision.code,
+            commandPreview,
+            message: decision.message,
+            strikes,
+            maxStrikes: TERMINAL_POLICY_MAX_STRIKES,
+            timestamp,
+          }),
+        );
+      }
+
+      emitTerminalAudit({
+        event: 'terminal_policy_event',
+        sessionId: session.id,
+        severity: decision.severity,
+        policyCode: decision.code,
+        commandPreview,
+        strikes,
+        maxStrikes: TERMINAL_POLICY_MAX_STRIKES,
+        source,
+      });
+
+      if (decision.severity === 'blocked' && strikes >= TERMINAL_POLICY_MAX_STRIKES) {
+        // Reset strikes after disconnect so clicking Reconnect grants a fresh
+        // connection while keeping the lab session/cluster alive.
+        sessionStrikes.delete(session.id);
+        metrics.recordWsRejection('policy_violation');
+        if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
+          socket.close(1008, 'POLICY_VIOLATION');
+        }
+        void terminalSandboxManager.reapSessionContainer(session.id, activeLaunchGeneration);
+      }
+    };
+
+    const useManagedSandbox =
+      !deps.previewMockRunner &&
+      (!deps.createPty ||
+        Boolean(deps.terminalSandboxManager) ||
+        Boolean(deps.terminalSandboxRunner) ||
+        Boolean(deps.terminalEnv) ||
+        ((publicBind || Boolean(deps.productionBoundary)) && existsSync(session.cluster.kubeconfig)));
+
+    let activeLaunchGeneration: number | undefined;
     try {
-      const shell: TerminalShell = deps.previewMockRunner
-        ? {
-            shell: 'preview-mock',
-            args: [],
-            env: {
-              KUBECONFIG: session.cluster.kubeconfig,
-              CKA_CLUSTER: session.cluster.name,
-            },
-            cwd: session.workspaceDir,
+      let currentContext: TerminalPolicyContext = 'workstation';
+      let activeChildNodePty: PtyProcessLike | null = null;
+      let workstationPty: PtyProcessLike | null = null;
+      let currentCols = 80;
+      let currentRows = 24;
+      let launchedSandboxCleanup: (() => Promise<void>) | null = null;
+      let activeBroker: import('./terminalSandbox.ts').TerminalSessionBroker | null = null;
+
+      let ptyDataSink: ((data: string) => void) | null = null;
+      let ptyExitSink: ((event: { exitCode: number }) => void) | null = null;
+
+      const attachInteractiveNodePty = async (containerName: string): Promise<void> => {
+        if (activeChildNodePty) return;
+        // SEC-40-01 (b): Provision immutable root-owned `/etc/cka-node-policy/{bashrc,bin}`
+        // before spawning interactive `docker exec -it <node> /bin/bash --rcfile /etc/cka-node-policy/bashrc -i`.
+        await terminalSandboxManager.provisionNodePolicy(containerName);
+        const nodeEnv = buildSanitizedNodeExecEnv();
+        const dockerExecArgs = buildInteractiveNodeExecArgs(containerName);
+        const childPty = await createPty({
+          shell: 'docker',
+          args: dockerExecArgs,
+          env: {
+            PATH: nodeEnv.PATH!,
+            HOME: '/tmp',
+            TERM: 'xterm-256color',
+            LANG: 'C.UTF-8',
+            ...(terminalRuntimeEnv.DOCKER_HOST ? { DOCKER_HOST: terminalRuntimeEnv.DOCKER_HOST } : {}),
+          },
+        });
+        activeChildNodePty = childPty;
+        currentContext = 'node';
+        childPty.resize(currentCols, currentRows);
+        childPty.onData((chunk) => ptyDataSink?.(chunk));
+        childPty.onExit(() => {
+          if (activeChildNodePty === childPty) {
+            activeChildNodePty = null;
+            currentContext = 'workstation';
+            ptyDataSink?.('\r\nConnection to node closed.\r\n');
+            workstationPty?.write('\r');
           }
-        : prepareTerminalShell({
-            clusterName: session.cluster.name,
-            kubeconfig: session.cluster.kubeconfig,
-            kubectlBinary: deps.kubectlBinary,
-            cwd: session.workspaceDir,
+        });
+      };
+
+      if (deps.previewMockRunner) {
+        const shell: TerminalShell = {
+          shell: 'preview-mock',
+          args: [],
+          env: {
+            PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            HOME: '/workspace',
+            TERM: 'xterm-256color',
+            LANG: 'C.UTF-8',
+            KUBECONFIG: session.cluster.kubeconfig,
+            CKA_CLUSTER: session.cluster.name,
+            ETCDCTL_API: '3',
+          },
+          cwd: session.workspaceDir,
+        };
+        workstationPty = await createPty(shell);
+      } else if (useManagedSandbox) {
+        // 1-container-per-session replacement: close any prior PTY for this session before launching.
+        const priorPtys = activePtys.get(session.id);
+        if (priorPtys) {
+          for (const prior of [...priorPtys]) {
+            try {
+              prior.kill();
+            } catch {
+              // Ignore kill errors on prior PTY
+            }
+          }
+        }
+
+        const launch = await terminalSandboxManager.prepareLaunch({
+          sessionId: session.id,
+          clusterName: session.cluster.name,
+          kubeconfig: session.cluster.kubeconfig,
+          kubectlBinary: deps.kubectlBinary,
+          hostWorkspaceDir: session.workspaceDir,
+          isAdminOverrideActive: () => terminalAdminController.isOverrideActive(session.id),
+          onPolicyEvent: (ev) => handlePolicyEvent(ev.command, ev.decision, ev.source),
+          onInteractiveSsh: async (containerName) => {
+            await attachInteractiveNodePty(containerName);
+          },
+          onForceClose: () => {
+            if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
+              socket.close(1000, 'SANDBOX_IDLE_TIMEOUT');
+            }
+          },
+        });
+        launchedSandboxCleanup = launch.cleanupContainerOnly;
+        activeLaunchGeneration = launch.launchGeneration;
+        activeBroker = launch.broker;
+        try {
+          workstationPty = await createPty({
+            shell: launch.shell,
+            args: launch.args,
+            env: launch.env,
+            cwd: launch.cwd,
           });
-      const pty = await createPty(shell);
+        } catch (ptyErr) {
+          terminalSandboxManager.invalidateSessionCache(session.id);
+          await launch.cleanupContainerOnly().catch(() => {});
+          throw ptyErr;
+        }
+      } else {
+        const shell = prepareTerminalShell({
+          clusterName: session.cluster.name,
+          kubeconfig: session.cluster.kubeconfig,
+          kubectlBinary: deps.kubectlBinary,
+          cwd: session.workspaceDir,
+        });
+        workstationPty = await createPty(shell);
+      }
+
+      const rawWorkstationPty = workstationPty;
+      const muxPty: PtyProcessLike = {
+        onData(handler) {
+          ptyDataSink = handler;
+          rawWorkstationPty.onData((chunk) => {
+            if (!activeChildNodePty) {
+              handler(chunk);
+            }
+          });
+        },
+        onExit(handler) {
+          ptyExitSink = handler;
+          rawWorkstationPty.onExit((ev) => {
+            if (activeChildNodePty) {
+              try {
+                activeChildNodePty.kill();
+              } catch {
+                // Ignore
+              }
+              activeChildNodePty = null;
+            }
+            handler(ev);
+          });
+        },
+        write(data) {
+          if (activeChildNodePty) {
+            activeChildNodePty.write(data);
+          } else {
+            rawWorkstationPty.write(data);
+          }
+        },
+        resize(cols, rows) {
+          currentCols = cols;
+          currentRows = rows;
+          rawWorkstationPty.resize(cols, rows);
+          activeChildNodePty?.resize(cols, rows);
+        },
+        kill() {
+          if (activeChildNodePty) {
+            try {
+              activeChildNodePty.kill();
+            } catch {
+              // Ignore
+            }
+            activeChildNodePty = null;
+          }
+          rawWorkstationPty.kill();
+        },
+      };
+
       let set = activePtys.get(session.id);
       if (!set) {
         set = new Set();
         activePtys.set(session.id, set);
       }
-      set.add(pty);
+      set.add(muxPty);
+      let cleanedUp = false;
       const cleanupPty = () => {
-        set?.delete(pty);
+        if (cleanedUp) return;
+        cleanedUp = true;
+        set?.delete(muxPty);
         if (set?.size === 0) activePtys.delete(session.id);
+        if (launchedSandboxCleanup) {
+          void launchedSandboxCleanup();
+        }
       };
-      pty.onExit(cleanupPty);
+      muxPty.onExit(cleanupPty);
       socket.on('close', cleanupPty);
-      attachTerminal(terminalSocket, pty);
+
+      // macOS Docker Desktop compatibility: VirtioFS does not forward host
+      // AF_UNIX sockets into Linux containers, so intercept top-level
+      // `ssh <node> [cmd...]` directly on the host broker when needed.
+      // QA P2-1a / P2-1b & SEC-40-03: Use quote-aware strict tokenization
+      // (`evaluateDirectSshLine`) so quoted remote commands containing `&&`/`|`
+      // execute via the host broker, outer unquoted pipelines pass through with
+      // 0 docker exec calls, and unbalanced quotes / trailing `\` fail closed.
+      const onDirectSshLine =
+        activeBroker &&
+        (process.platform === 'darwin' || terminalRuntimeEnv.CKA_TERMINAL_DIRECT_SSH === 'true')
+          ? (line: string): boolean => {
+              if (currentContext !== 'workstation') return false;
+              const parsed = evaluateDirectSshLine(line);
+              if (parsed.kind === 'passthrough') return false;
+              if (parsed.kind === 'reject') {
+                ptyDataSink?.(`\r\n${parsed.error}\r\n`);
+                rawWorkstationPty.write('\r');
+                return true;
+              }
+              const parts = parsed.args;
+              const pinned = parseAndPinSshArgs(parts, session.cluster.name);
+              if (!pinned.ok) {
+                ptyDataSink?.(`\r\n${pinned.error}\r\n`);
+                rawWorkstationPty.write('\r');
+                return true;
+              }
+              if (pinned.remoteCommand === null) {
+                void attachInteractiveNodePty(pinned.containerName).catch((err) => {
+                  ptyDataSink?.(`\r\nssh: ${(err as Error).message}\r\n`);
+                  rawWorkstationPty.write('\r');
+                });
+                return true;
+              }
+              void activeBroker!
+                .executeSshArgs(parts)
+                .then((res) => {
+                  const combined = `${res.stdout}${res.stderr}`.replace(/\r?\n/g, '\r\n');
+                  if (combined) ptyDataSink?.(`\r\n${combined}`);
+                  rawWorkstationPty.write('\r');
+                })
+                .catch((err) => {
+                  ptyDataSink?.(`\r\nssh: ${(err as Error).message}\r\n`);
+                  rawWorkstationPty.write('\r');
+                });
+              return true;
+            }
+          : undefined;
+
+      attachTerminal(terminalSocket, muxPty, {
+        getContext: () => currentContext,
+        isAdminOverrideActive: () => terminalAdminController.isOverrideActive(session.id),
+        onPolicyDecision: (line, decision) => handlePolicyEvent(line, decision, 'prefilter'),
+        onActivity: () => terminalSandboxManager.touchActivity(session.id),
+        onDirectSshLine,
+      });
+
+      // Emit initial `admin_override` status frame immediately after handshake
+      // (queued as a microtask so any synchronous/microtask initial PTY prompt
+      // frame flushes cleanly in the same event-loop tick).
+      queueMicrotask(() => {
+        if (socket.readyState === socket.OPEN) {
+          socket.send(
+            makeTerminalAdminOverrideFrame(
+              terminalAdminController.getOverrideState(session.id, adminAvailable),
+            ),
+          );
+        }
+      });
     } catch (error) {
-      socket.send(`\r\n[terminal error] ${(error as Error).message}\r\n`);
+      if (error instanceof SandboxCapacityError) {
+        metrics.recordWsRejection('sandbox_capacity_exceeded');
+        emitTerminalAudit({
+          event: 'terminal_sandbox_capacity_exceeded',
+          sessionId: session.id,
+          maxSandboxes: terminalSandboxManager.maxSandboxes,
+        });
+        if (socket.readyState === socket.OPEN) {
+          socket.send(makeTerminalOutputFrame(`\r\n[terminal error] ${error.message}\r\n`));
+        }
+        socket.close(1013, 'SANDBOX_CAPACITY_EXCEEDED');
+        return;
+      }
+      if (error instanceof SandboxUnavailableError) {
+        metrics.recordWsRejection('sandbox_unavailable');
+        emitTerminalAudit({
+          event: 'terminal_sandbox_unavailable',
+          sessionId: session.id,
+          reason: error.message,
+        });
+        if (socket.readyState === socket.OPEN) {
+          socket.send(makeTerminalOutputFrame(`\r\n[terminal error] ${error.message}\r\n`));
+        }
+        socket.close(1011, 'SANDBOX_UNAVAILABLE');
+        return;
+      }
+      if (socket.readyState === socket.OPEN) {
+        socket.send(makeTerminalOutputFrame(`\r\n[terminal error] ${(error as Error).message}\r\n`));
+      }
       socket.close();
     }
   };
@@ -3056,6 +3783,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const verifyUpgradeAuth = async (): Promise<{
         auth: ReturnType<typeof resolveAuthenticatedAccount>;
         authOk: boolean;
+        ownerAccountId: string | null;
       }> => {
         if (deps.neonStoreSync) {
           try {
@@ -3064,12 +3792,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             recordStorageError('neon', 'hydrate');
             throw err;
           }
-          if (socket.destroyed) return { auth: null, authOk: false };
+          if (socket.destroyed) return { auth: null, authOk: false, ownerAccountId: null };
         }
         const resolvedAuth = deps.store && rawToken
           ? resolveAuthenticatedAccount({ headers: request.headers } as import('fastify').FastifyRequest, deps.store, nowMs)
           : null;
-        const owner = deps.store ? deps.store.getSession(session.id)?.accountId : null;
+        const owner = deps.store ? (deps.store.getSession(session.id)?.accountId ?? null) : null;
         const ok =
           !requireAuth ||
           (Boolean(resolvedAuth) &&
@@ -3083,10 +3811,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             throw err;
           }
         }
-        return { auth: resolvedAuth, authOk: ok };
+        return { auth: resolvedAuth, authOk: ok, ownerAccountId: owner };
       };
 
-      let upgradeAuth: { auth: ReturnType<typeof resolveAuthenticatedAccount>; authOk: boolean };
+      let upgradeAuth: {
+        auth: ReturnType<typeof resolveAuthenticatedAccount>;
+        authOk: boolean;
+        ownerAccountId: string | null;
+      };
       try {
         upgradeAuth = deps.neonStoreSync
           ? await deps.neonStoreSync.runWithRequest(verifyUpgradeAuth)
@@ -3105,6 +3837,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         return;
       }
       const auth = upgradeAuth.auth;
+      const upgradeOwnerAccountId = upgradeAuth.ownerAccountId;
 
       // Re-check connection cap synchronously right before claiming the slot.
       const currentCount = activeTerminalConnections.get(session.id) ?? 0;
@@ -3212,7 +3945,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               clearHandshakeTimer();
               ws.off('message', onMessage);
               // Count the ticket frame toward the per-connection message cap.
-              void openTerminal(ws, session, 1);
+              void openTerminal(ws, session, 1, auth, upgradeOwnerAccountId);
             })();
           };
           ws.on('message', onMessage);
@@ -3222,7 +3955,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       wss.handleUpgrade(request, socket, head, (ws) => {
         ws.once('close', releaseConnectionSlot);
-        void openTerminal(ws, session, 0);
+        void openTerminal(ws, session, 0, auth, upgradeOwnerAccountId);
       });
     })();
   });
@@ -3340,8 +4073,33 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     app.get('/*', serveStaticOrSpa);
   }
 
-  app.addHook('onClose', async () => {
+  // Terminate active WebSocket connections BEFORE `app.server.close()` runs so
+  // `app.close()` never deadlocks waiting on lingering upgraded WS sockets.
+  app.addHook('preClose', async () => {
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // Ignore errors on already-closing sockets.
+      }
+    }
     wss.close();
+    app.server.closeIdleConnections?.();
+  });
+
+  app.addHook('onClose', async () => {
+    terminalAdminController.close();
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // Ignore errors on already-closing sockets.
+      }
+    }
+    wss.close();
+    if (ownsSandboxManager) {
+      await terminalSandboxManager.close();
+    }
     if (ownsMetricsRegistry) {
       metrics.close();
     }

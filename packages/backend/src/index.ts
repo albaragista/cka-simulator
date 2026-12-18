@@ -21,16 +21,99 @@ export { buildServer, type ServerDeps } from './server.ts';
 export {
   attachTerminal,
   prepareTerminalShell,
+  type AttachTerminalOptions,
   type PtyProcessLike,
   type TerminalShell,
   type TerminalSocket,
 } from './terminal.ts';
+export {
+  TERMINAL_POLICY_CODES,
+  TERMINAL_POLICY_MAX_STRIKES,
+  TERMINAL_COMMAND_PREVIEW_MAX_LEN,
+  TERMINAL_RESOURCE_MAX_BYTES,
+  TERMINAL_INPUT_MAX_LINE_LENGTH,
+  TERMINAL_POLICY_DENY_BINARIES,
+  TerminalInputLineTracker,
+  classifyTerminalCommand,
+  sanitizeCommandPreview,
+  tokenizeShellLine,
+  tokenizeShellLineStrict,
+  evaluateDirectSshLine,
+  parseByteSize,
+  serializeServerTerminalFrame,
+  makeTerminalOutputFrame,
+  makeTerminalAdminOverrideFrame,
+  makeTerminalPolicyNoticeFrame,
+  type StrictShellTokenizeResult,
+  type DirectSshLineParseResult,
+  type TerminalPolicySeverity,
+  type TerminalPolicyCode,
+  type TerminalPolicyContext,
+  type TerminalPolicyDecision,
+  type TerminalOutputFrame,
+  type TerminalAdminOverrideFrame,
+  type TerminalPolicyNoticeFrame,
+  type ServerTerminalFrame,
+} from './terminalPolicy.ts';
+export {
+  SANDBOX_LABEL_KEY,
+  SANDBOX_LABEL_VALUE,
+  SANDBOX_SESSION_LABEL_KEY,
+  DEFAULT_PUBLIC_MAX_SANDBOXES,
+  DEFAULT_LOCAL_MAX_SANDBOXES,
+  DEFAULT_SANDBOX_IDLE_TTL_MS,
+  SandboxCapacityError,
+  SandboxUnavailableError,
+  TerminalSessionBroker,
+  TerminalSandboxManager,
+  computeSandboxUidGid,
+  buildSanitizedTerminalEnv,
+  buildSanitizedNodeExecEnv,
+  confineHostWorkspacePath,
+  createSandboxKubeconfig,
+  parseAndPinSshArgs,
+  buildSandboxDockerRunArgs,
+  provisionNodePolicyInContainer,
+  buildInteractiveNodeExecArgs,
+  writeDenyShims,
+  parseMaxSandboxes,
+  parseSandboxIdleTtlMs,
+  resolveSandboxMode,
+  sweepOrphanedTerminalSandboxes,
+  sandboxContainerNameFor,
+  sandboxNetworkNameFor,
+  type SshTargetPinResult,
+  type BrokerPolicyEvent,
+  type TerminalSandboxManagerOptions,
+  type PreparedSandboxLaunch,
+} from './terminalSandbox.ts';
+export {
+  TERMINAL_ADMIN_OVERRIDE_TTL_MS,
+  TERMINAL_ADMIN_MAX_FAILED_ATTEMPTS,
+  TERMINAL_ADMIN_LOCKOUT_MS,
+  TERMINAL_ADMIN_LOCKOUT_SECONDS,
+  resolveTerminalAdminConfig,
+  resolveTerminalAdminConfigSafe,
+  TerminalAdminController,
+  type TerminalAdminConfig,
+  type TerminalAdminOverrideState,
+  type TerminalAdminUnlockResult,
+} from './terminalAdmin.ts';
 
 export { gradeCheckSet, evaluateExpectation, describeExpectation, commandOf } from './grader/engine.ts';
 export { checkSetFor, deriveChecks, authoredCheckSet } from './grader/registry.ts';
 export type { Check, CheckSet, CheckResult, ClusterClient, Expectation, GradeReport } from './grader/types.ts';
 
-export { examShellBootstrap, EXAM_ALIASES, EXAM_VARS } from './examEnv.ts';
+export {
+  examShellBootstrap,
+  EXAM_ALIASES,
+  EXAM_VARS,
+  NODE_POLICY_DIR,
+  NODE_POLICY_BIN_DIR,
+  NODE_POLICY_BASHRC,
+  buildNodeDenyShimScript,
+  buildNodePolicyBashrc,
+} from './examEnv.ts';
 export { createProcessRunner, createRecordedRunner, CommandFailed, type CommandRunner, type CommandResult } from './shell.ts';
 
 export { parseEncryptionKey, encryptToken, decryptToken, randomToken, sha256Hex, sha256Base64Url } from './crypto.ts';

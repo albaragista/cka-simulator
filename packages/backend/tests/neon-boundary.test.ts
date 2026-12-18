@@ -1476,7 +1476,12 @@ test('full Neon + PR #13 + PR #21 integration: allowlist, job idempotency/callba
         ws1.send(JSON.stringify({ type: 'ticket', ticket: ticket1 }));
         setTimeout(() => ws1.send('kubectl get nodes\n'), 30);
       });
-      ws1.once('message', (raw) => resolveMsg(raw.toString()));
+      ws1.on('message', (raw) => {
+        const frame = JSON.parse(raw.toString()) as { type: string; data?: string };
+        if (frame.type === 'output' && typeof frame.data === 'string') {
+          resolveMsg(frame.data);
+        }
+      });
       ws1.once('error', rejectMsg);
     });
     assert.equal(echo, 'echo:kubectl get nodes\n');
@@ -2517,7 +2522,12 @@ test('SEC-21-05: /ws/terminal ticket handshake times out idle sockets with 1008 
         wsValid.send(JSON.stringify({ type: 'ticket', ticket }));
         setTimeout(() => wsValid.send('id\n'), 20);
       });
-      wsValid.once('message', (raw) => resolveMsg(raw.toString()));
+      wsValid.on('message', (raw) => {
+        const frame = JSON.parse(raw.toString()) as { type: string; data?: string };
+        if (frame.type === 'output' && typeof frame.data === 'string') {
+          resolveMsg(frame.data);
+        }
+      });
       wsValid.once('error', rejectMsg);
     });
     assert.equal(echo, 'echo:id\n');
