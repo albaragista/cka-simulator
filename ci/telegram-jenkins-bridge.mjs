@@ -45,6 +45,31 @@ const TELEGRAM_TOKEN_LOG_REGEX = /(?:\bbot|\b)([0-9]{6,15}:[A-Za-z0-9_-]{30,60})
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const CALLBACK_DATA_PATTERN = /^cka:([a-z]):([1-9][0-9]{0,9}):([0-9a-f]{8}):([0-9a-f]{20})$/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+const ANSI_ESCAPE_PATTERN = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const CHECKS_SUMMARY_CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+
+export function formatFetchErrorDetail(error, extraSecrets = []) {
+  const baseMsg = error?.message || String(error);
+  const cause = error?.cause;
+  let causeDetail = '';
+  if (cause && typeof cause === 'object') {
+    causeDetail = cause.message || cause.code || '';
+  } else if (typeof cause === 'string') {
+    causeDetail = cause;
+  }
+  const combined = causeDetail && !baseMsg.includes(causeDetail)
+    ? `${baseMsg} (cause: ${causeDetail})`
+    : baseMsg;
+  return redactBridgeSecrets(combined, extraSecrets);
+}
+
+export function sanitizeChecksSummary(raw) {
+  return String(raw ?? '')
+    .replace(ANSI_ESCAPE_PATTERN, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(CHECKS_SUMMARY_CONTROL_PATTERN, '')
+    .trim();
+}
 
 export function redactBridgeSecrets(text, extraSecrets = []) {
   let result = String(text ?? '');
@@ -691,13 +716,14 @@ export function formatApprovalCardMessage(gate, { secret, statusNote = '', inclu
   const footerLines = statusNote ? ['', statusNote] : [];
   const fixedLength = lines.join('\n').length + (footerLines.length > 0 ? 1 + footerLines.join('\n').length : 0);
 
-  if (gate.checksSummary) {
+  const cleanChecksSummary = sanitizeChecksSummary(gate.checksSummary);
+  if (cleanChecksSummary) {
     // Compute exact remaining HTML budget before escaping so <pre>...</pre> and entities are never split.
     const wrapperOverhead = '\n\n<pre></pre>'.length;
     const summaryBudget = Math.min(1200, MAX_TELEGRAM_MESSAGE_CHARS - fixedLength - wrapperOverhead);
     if (summaryBudget > 20) {
       lines.push('');
-      lines.push(`<pre>${escapeTelegramHtmlBounded(gate.checksSummary, summaryBudget)}</pre>`);
+      lines.push(`<pre>${escapeTelegramHtmlBounded(cleanChecksSummary, summaryBudget)}</pre>`);
     }
   }
   if (footerLines.length > 0) {
@@ -873,7 +899,7 @@ export function createJenkinsInteractiveClient({
     try {
       response = await fetchImpl(url, init);
     } catch (error) {
-      const safe = redactBridgeSecrets(error?.message || String(error), allSecrets);
+      const safe = formatFetchErrorDetail(error, allSecrets);
       throw new Error(`Jenkins REST request failed (${method} ${endpoint}): ${safe}`);
     }
 
@@ -932,7 +958,8 @@ export function createJenkinsInteractiveClient({
   }
 
   async function findPendingQuestion(job, buildNumber) {
-    const res = await requestJson('GET', '/interactive-input/api/v1/questions');
+    // Canonical Stapler doIndex collection route requires trailing slash (bare /questions returns HTTP 302).
+    const res = await requestJson('GET', '/interactive-input/api/v1/questions/');
     if (!res.ok) {
       throw new Error(`Fetching Jenkins interactive questions failed with HTTP ${res.status}`);
     }
@@ -944,7 +971,8 @@ export function createJenkinsInteractiveClient({
   }
 
   async function getQuestion(questionId) {
-    const res = await requestJson('GET', `/interactive-input/api/v1/questions/${encodeURIComponent(questionId)}`);
+    // Canonical Stapler QuestionEndpoint.doIndex route requires trailing slash (bare /questions/<id> returns HTTP 302).
+    const res = await requestJson('GET', `/interactive-input/api/v1/questions/${encodeURIComponent(questionId)}/`);
     if (res.status === 404) {
       return { found: false, status: 404, question: null };
     }
@@ -1033,7 +1061,7 @@ export function createTelegramApiClient({
         signal: combinedSignal,
       });
     } catch (error) {
-      const safe = redactBridgeSecrets(error?.message || String(error), allSecrets);
+      const safe = formatFetchErrorDetail(error, allSecrets);
       const wrapped = new Error(`Telegram ${method} network error: ${safe}`);
       wrapped.cause = error;
       wrapped.isAbort = error?.name === 'AbortError';
@@ -1375,8 +1403,20 @@ export function createTelegramJenkinsBridge(options = {}) {
     const card = formatApprovalCardMessage(gate, {
       secret: secrets.callbackSigningSecret,
       statusNote,
-      includeActionButtons: Boolean(gate.questionId) || statusNote === '',
+      // Always render signed action buttons for unconsumed gates: callback handlers
+      // resolve questionId on-demand if Jenkins askInteractive registered late.
+      includeActionButtons: true,
     });
+    if (gate.messageId) {
+      await telegramClient.editMessageText({
+        chatId: telegramChatId,
+        messageId: gate.messageId,
+        text: card.text,
+        replyMarkup: card.replyMarkup,
+      });
+      persistState();
+      return gate.messageId;
+    }
     const sent = await telegramClient.sendMessage({
       chatId: telegramChatId,
       text: card.text,
@@ -1417,7 +1457,7 @@ export function createTelegramJenkinsBridge(options = {}) {
         if (!controller.signal.aborted && !gate.consumed && !gate.messageId) {
           await sendApprovalCardForGate(
             gate,
-            '<i>Waiting for Jenkins interactive question — if buttons are unavailable, approve directly in Jenkins Web UI.</i>'
+            '<i>Jenkins interactive question still initializing — tap a button once ready (or approve in Jenkins Web UI).</i>'
           );
         }
       } catch (error) {

@@ -8,16 +8,19 @@ import { test } from 'node:test';
 import {
   DEFAULT_JENKINS_REQUEST_TIMEOUT_MS,
   DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS,
+  createJenkinsInteractiveClient,
   createTelegramJenkinsBridge,
   escapeTelegramHtml,
   escapeTelegramHtmlBounded,
   formatApprovalCardMessage,
   formatBuildStartedMessage,
   formatBuildVerdictMessage,
+  formatFetchErrorDetail,
   isPublicHttpsButtonUrl,
   loadBridgeConfigFromEnv,
   redactBridgeSecrets,
   sanitizeCancelReason,
+  sanitizeChecksSummary,
   signCallbackData,
   validateBridgeSecrets,
   validateListenHost,
@@ -125,6 +128,7 @@ async function startMockJenkinsServer() {
   let answerOverrideStatus = null;
   const questions = new Map();
   let questionsListSequence = null;
+  let forceQuestionsRedirectLocation = null;
 
   const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
@@ -137,7 +141,7 @@ async function startMockJenkinsServer() {
     });
 
     if (req.method === 'GET' && parsedUrl.pathname === '/interactive-input/api/v1/health') {
-      sendJson(res, healthStatus, healthStatus === 200 ? { status: 'UP' } : { status: 'DOWN' });
+      sendJson(res, healthStatus, healthStatus === 200 ? { status: 'ok', pending: questions.size } : { status: 'DOWN' });
       return;
     }
 
@@ -155,17 +159,38 @@ async function startMockJenkinsServer() {
       return;
     }
 
+    // Mirror real Jenkins Stapler: bare collection /questions returns HTTP 302 -> /questions/
     if (req.method === 'GET' && parsedUrl.pathname === '/interactive-input/api/v1/questions') {
-      if (Array.isArray(questionsListSequence) && questionsListSequence.length > 0) {
-        const nextList = questionsListSequence.shift();
-        sendJson(res, 200, { questions: nextList });
-        return;
-      }
-      sendJson(res, 200, { questions: [...questions.values()] });
+      res.writeHead(302, { Location: '/interactive-input/api/v1/questions/' });
+      res.end();
       return;
     }
 
-    const getQ = /^\/interactive-input\/api\/v1\/questions\/([^/]+)$/.exec(parsedUrl.pathname);
+    if (req.method === 'GET' && parsedUrl.pathname === '/interactive-input/api/v1/questions/') {
+      if (forceQuestionsRedirectLocation) {
+        res.writeHead(302, { Location: forceQuestionsRedirectLocation });
+        res.end();
+        return;
+      }
+      if (Array.isArray(questionsListSequence) && questionsListSequence.length > 0) {
+        const nextList = questionsListSequence.shift();
+        sendJson(res, 200, { count: nextList.length, questions: nextList });
+        return;
+      }
+      const list = [...questions.values()];
+      sendJson(res, 200, { count: list.length, questions: list });
+      return;
+    }
+
+    // Mirror real Jenkins Stapler: bare /questions/<id> returns HTTP 302 -> /questions/<id>/
+    const bareGetQ = /^\/interactive-input\/api\/v1\/questions\/([^/]+)$/.exec(parsedUrl.pathname);
+    if (req.method === 'GET' && bareGetQ) {
+      res.writeHead(302, { Location: `/interactive-input/api/v1/questions/${bareGetQ[1]}/` });
+      res.end();
+      return;
+    }
+
+    const getQ = /^\/interactive-input\/api\/v1\/questions\/([^/]+)\/$/.exec(parsedUrl.pathname);
     if (req.method === 'GET' && getQ) {
       const id = decodeURIComponent(getQ[1]);
       const q = questions.get(id);
@@ -216,6 +241,7 @@ async function startMockJenkinsServer() {
     setAnswerOverrideStatus: (s) => { answerOverrideStatus = s; },
     setQuestion: (q) => questions.set(q.id, q),
     setQuestionsListSequence: (seq) => { questionsListSequence = [...seq]; },
+    setForceQuestionsRedirectLocation: (loc) => { forceQuestionsRedirectLocation = loc; },
     close: () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
   };
 }
@@ -1564,6 +1590,200 @@ test('10. QA P2-2 & QA P3: Pre-escape HTML truncation (balanced tags, zero broke
     assert.equal(bridge.getState().gates['105'].consumed, false);
     assert.equal(bridge.getState().gates['105'].pendingForceReplyMessageId, null);
     assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('11. Stapler canonical trailing-slash paths, strict redirect: error SSRF guard, late-question button fallback, clean <pre> checks summary & redacted error causes', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  jk.setQuestion({ id: 'q-111', jobFullName: 'sample', runNumber: 111, status: 'PENDING' });
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    pollEnabled: false,
+    questionPollIntervalsMs: [15, 15],
+    questionPollTimeoutMs: 60,
+  });
+
+  try {
+    // 11a. Verify mock Jenkins mirrors real Stapler 302 on bare /questions and /questions/<id>
+    const bareListRes = await fetch(`${jk.baseUrl}/interactive-input/api/v1/questions`, { redirect: 'manual' });
+    assert.equal(bareListRes.status, 302);
+    assert.equal(bareListRes.headers.get('location'), '/interactive-input/api/v1/questions/');
+    const bareItemRes = await fetch(`${jk.baseUrl}/interactive-input/api/v1/questions/q-111`, { redirect: 'manual' });
+    assert.equal(bareItemRes.status, 302);
+    assert.equal(bareItemRes.headers.get('location'), '/interactive-input/api/v1/questions/q-111/');
+
+    // Direct client rejects unexpected/cross-origin 302 fail-closed under redirect: 'error' and surfaces cause
+    const directClient = createJenkinsInteractiveClient({
+      jenkinsBaseUrl: jk.baseUrl,
+      jenkinsUser: 'admin',
+      jenkinsApiToken: secrets.jenkinsApiToken,
+      secretsToRedact: [secrets.botToken, secrets.jenkinsApiToken],
+    });
+    jk.setForceQuestionsRedirectLocation('http://169.254.169.254/latest/meta-data/');
+    await assert.rejects(
+      () => directClient.findPendingQuestion('sample', 111),
+      (err) => {
+        assert.match(err.message, /unexpected redirect/i);
+        assert.equal(err.message.includes(secrets.jenkinsApiToken), false);
+        return true;
+      }
+    );
+    jk.setForceQuestionsRedirectLocation(null);
+
+    // Redacted fetch error cause helper preserves cause detail while scrubbing secrets
+    const causeErr = new TypeError('fetch failed', {
+      cause: new Error(`unexpected redirect to https://api.telegram.org/bot${secrets.botToken}/getUpdates`),
+    });
+    const safeDetail = formatFetchErrorDetail(causeErr, [secrets.botToken, secrets.jenkinsApiToken]);
+    assert.match(safeDetail, /fetch failed \(cause: unexpected redirect/i);
+    assert.equal(safeDetail.includes(secrets.botToken), false);
+    assert.ok(safeDetail.includes('[REDACTED_TELEGRAM_TOKEN]'));
+
+    // 11b. Queued approval_requested -> background watcher hits canonical /questions/ -> sends inline buttons -> tap approves via /questions/<id>/ + /answer
+    const addr = await bridge.start();
+    jk.setQuestionsListSequence([
+      [],
+      [{ id: 'q-112', jobFullName: 'sample', runNumber: 112, status: 'PENDING' }],
+    ]);
+    jk.setQuestion({ id: 'q-112', jobFullName: 'sample', runNumber: 112, status: 'PENDING' });
+
+    const realChecksSummary = [
+      '=== GitHub CI & Vercel Checks Report (\u001b[32mPASSED\u001b[0m) ===',
+      'Target: PR #37 (development -> main) @ ' + SHA_A,
+      'PR URL: https://github.com/albaragista/cka-simulator/pull/37',
+      'Preview URL: https://cka-sigma.vercel.app',
+      'Jenkins Preflight: PASSED',
+      'Checks:',
+      '  - [PASS] Typecheck, Test & Build - https://github.com/albaragista/cka-simulator/actions/runs/1/job/2',
+    ].join('\n');
+
+    const ev112 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 112,
+      prNumber: 112,
+      headBranch: 'feat/stapler-fix',
+      baseBranch: 'development',
+      headSha: SHA_A,
+      checksSummary: realChecksSummary,
+      githubPrUrl: 'https://github.com/albaragista/cka-simulator/pull/112',
+      vercelPreviewUrl: 'https://cka-pr112.vercel.app',
+    });
+    assert.equal(ev112.status, 200);
+    assert.equal(ev112.json.queued, true);
+
+    for (let i = 0; i < 40; i += 1) {
+      if (bridge.getState().gates['112']?.messageId) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const gate112 = bridge.getState().gates['112'];
+    assert.equal(gate112.questionId, 'q-112');
+    assert.ok(Number.isInteger(gate112.messageId));
+
+    const send112 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const rows112 = send112.body.reply_markup.inline_keyboard;
+    assert.equal(rows112[0][0].text, '✅ Approve & Merge');
+    assert.equal(rows112[1][0].text, '❌ Cancel (Add Reason)');
+    assert.equal(rows112[1][1].text, '🚫 Cancel Immediately');
+
+    // 11d. Clean <pre> checks summary: ANSI stripped, HTML escaped, zero stray </>
+    assert.equal(
+      sanitizeChecksSummary('=== GitHub CI & Vercel Checks Report (\u001b[32mPASSED\u001b[0m) ==='),
+      '=== GitHub CI & Vercel Checks Report (PASSED) ==='
+    );
+    assert.ok(send112.body.text.includes('<pre>=== GitHub CI &amp; Vercel Checks Report (PASSED) ===\n'));
+    assert.equal(send112.body.text.includes('</>'), false, 'Rendered Telegram card must not contain stray </>');
+    assert.equal(send112.body.text.includes('\u001b['), false, 'Rendered Telegram card must not contain ANSI escapes');
+
+    // Tap Approve -> verifies canonical GET /questions/q-112/ and POST /questions/q-112/answer
+    await bridge.processUpdate({
+      update_id: 1120,
+      callback_query: {
+        id: 'cb-112-approve',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: gate112.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: rows112[0][0].callback_data,
+      },
+    });
+    assert.ok(jk.calls.some((c) => c.method === 'GET' && c.pathname === '/interactive-input/api/v1/questions/'));
+    assert.ok(jk.calls.some((c) => c.method === 'GET' && c.pathname === '/interactive-input/api/v1/questions/q-112/'));
+    assert.ok(jk.calls.some((c) => c.method === 'POST' && c.pathname === '/interactive-input/api/v1/questions/q-112/answer'));
+    assert.equal(bridge.getState().gates['112'].consumed, true);
+    assert.equal(bridge.getState().gates['112'].buttonsLocked, true);
+
+    // 11c. Defense-in-depth fallback: if questionPollTimeoutMs expires before Jenkins registers question,
+    // card STILL renders inline buttons and tapping resolves questionId on-demand once Jenkins is ready!
+    const ev113 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 113,
+      prNumber: 113,
+      headBranch: 'development',
+      baseBranch: 'main',
+      headSha: SHA_B,
+      githubPrUrl: 'https://github.com/albaragista/cka-simulator/pull/113',
+    });
+    assert.equal(ev113.status, 200);
+    assert.equal(ev113.json.queued, true);
+
+    for (let i = 0; i < 40; i += 1) {
+      if (bridge.getState().gates['113']?.messageId) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const gate113 = bridge.getState().gates['113'];
+    assert.equal(gate113.questionId, '');
+    assert.ok(Number.isInteger(gate113.messageId));
+
+    const send113 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    assert.ok(send113.body.reply_markup.inline_keyboard.length >= 2, 'Fallback card must still include signed action buttons');
+    const step1Cb113 = send113.body.reply_markup.inline_keyboard[0][0].callback_data;
+    assert.ok(step1Cb113.startsWith('cka:m:113:'));
+
+    // Now Jenkins registers q-113 late -> 2-step prod tap resolves q-113 on-demand and answers cleanly!
+    jk.setQuestion({ id: 'q-113', jobFullName: 'sample', runNumber: 113, status: 'PENDING' });
+    await bridge.processUpdate({
+      update_id: 1130,
+      callback_query: {
+        id: 'cb-113-m',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: gate113.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: step1Cb113,
+      },
+    });
+    const armedEdit113 = tg.calls.filter((c) => c.method === 'editMessageText' && c.body.message_id === gate113.messageId).at(-1);
+    const confirmCb113 = armedEdit113.body.reply_markup.inline_keyboard[0][0].callback_data;
+    assert.ok(confirmCb113.startsWith('cka:p:113:'));
+
+    await bridge.processUpdate({
+      update_id: 1131,
+      callback_query: {
+        id: 'cb-113-p',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: gate113.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: confirmCb113,
+      },
+    });
+    assert.equal(bridge.getState().gates['113'].questionId, 'q-113');
+    assert.equal(bridge.getState().gates['113'].consumed, true);
+    assert.equal(bridge.getState().gates['113'].buttonsLocked, true);
+    assert.ok(jk.calls.some((c) => c.method === 'POST' && c.pathname === '/interactive-input/api/v1/questions/q-113/answer'));
   } finally {
     await bridge.stop();
     await tg.close();
