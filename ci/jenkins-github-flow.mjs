@@ -4,6 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { validateTryCloudflareUrl } from './preview-tunnel-proxy.mjs';
+
+export { validateTryCloudflareUrl };
 
 export const DEFAULT_GITHUB_REPO = 'albaragista/cka-simulator';
 export const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
@@ -943,6 +946,7 @@ export function formatChecksReport({
   vercelInspectUrl,
   localPreviewUrl,
   localApiHealthUrl,
+  cloudflareTunnelUrl = '',
 }) {
   const lines = [];
   const header = target.mode === 'pr'
@@ -955,6 +959,10 @@ export function formatChecksReport({
       ? ` (Backend Health 200 OK: ${localApiHealthUrl})`
       : '';
     lines.push(`Localhost Preview (./run.sh): ${localPreviewUrl}${healthNote}`);
+  }
+  const safeTunnelUrl = validateTryCloudflareUrl(cloudflareTunnelUrl);
+  if (safeTunnelUrl) {
+    lines.push(`Cloudflare HTTPS Preview: ${safeTunnelUrl}`);
   }
   if (target.prUrl) lines.push(`PR URL: ${target.prUrl}`);
   if (previewUrl) lines.push(`Preview URL: ${previewUrl}`);
@@ -980,6 +988,7 @@ export function formatInteractiveContextMarkdown({
   vercelInspectUrl = '',
   localPreviewUrl = '',
   localApiHealthUrl = '',
+  cloudflareTunnelUrl = '',
 }) {
   const lines = ['### Owner Preview Approval Summary', ''];
   if (localPreviewUrl) {
@@ -987,6 +996,10 @@ export function formatInteractiveContextMarkdown({
     lines.push(
       `- **Localhost Preview (\`./run.sh\`):** [${localPreviewUrl}](${localPreviewUrl}) *(Backend Health \`200 OK\`: \`${healthUrl}\`)*`
     );
+  }
+  const safeTunnelUrl = validateTryCloudflareUrl(cloudflareTunnelUrl);
+  if (safeTunnelUrl) {
+    lines.push(`- **Cloudflare HTTPS Preview:** [${safeTunnelUrl}](${safeTunnelUrl})`);
   }
   if (previewUrl) {
     lines.push(`- **Vercel Cloud Preview:** [${previewUrl}](${previewUrl})`);
@@ -1031,6 +1044,7 @@ function writeChecksArtifacts(stateDir, report) {
     vercelInspectUrl: report.vercelInspectUrl,
     localPreviewUrl: report.localPreviewUrl || '',
     localApiHealthUrl: report.localApiHealthUrl || '',
+    cloudflareTunnelUrl: report.cloudflareTunnelUrl || '',
   });
   fs.writeFileSync(path.join(stateDir, 'github-checks-report.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
   fs.writeFileSync(path.join(stateDir, 'github-checks-summary.txt'), `${report.summary}\n`, 'utf8');
@@ -1332,15 +1346,18 @@ export async function triggerLocalPreview(env = process.env, { fetchImpl = fetch
   const localWebUrl = String(json.localWebUrl || DEFAULT_LOCAL_PREVIEW_WEB_URL);
   const localApiHealthUrl = String(json.localApiHealthUrl || DEFAULT_LOCAL_PREVIEW_API_HEALTH_URL);
   const resolvedSha = String(json.sha || requestedSha || '');
+  const tunnelUrl = validateTryCloudflareUrl(json.tunnelUrl);
+  const tunnelStatus = typeof json.tunnelStatus === 'string' ? json.tunnelStatus : '';
 
   fs.mkdirSync(stateDir, { recursive: true });
   writeEnvFile(path.join(stateDir, 'local-preview.env'), {
     LOCAL_PREVIEW_WEB_URL: localWebUrl,
     LOCAL_PREVIEW_API_HEALTH_URL: localApiHealthUrl,
     LOCAL_PREVIEW_SHA: resolvedSha,
+    CLOUDFLARE_PREVIEW_URL: tunnelUrl || '',
   });
 
-  // Refresh approval gate summary/context with verified localhost preview link when in pr-preview mode.
+  // Refresh approval gate summary/context with verified localhost & Cloudflare preview links when in pr-preview mode.
   const checksReportPath = path.join(stateDir, 'github-checks-report.json');
   if (mode === 'pr-preview' && fs.existsSync(checksReportPath)) {
     const checksReport = JSON.parse(fs.readFileSync(checksReportPath, 'utf8'));
@@ -1360,11 +1377,13 @@ export async function triggerLocalPreview(env = process.env, { fetchImpl = fetch
       vercelInspectUrl: checksReport.vercelInspectUrl || '',
       localPreviewUrl: localWebUrl,
       localApiHealthUrl,
+      cloudflareTunnelUrl: tunnelUrl || '',
     });
     const updatedReport = {
       ...checksReport,
       localPreviewUrl: localWebUrl,
       localApiHealthUrl,
+      cloudflareTunnelUrl: tunnelUrl || '',
       summary: updatedSummary,
     };
     writeChecksArtifacts(stateDir, updatedReport);
@@ -1376,6 +1395,8 @@ export async function triggerLocalPreview(env = process.env, { fetchImpl = fetch
     sha: resolvedSha,
     localWebUrl,
     localApiHealthUrl,
+    tunnelUrl,
+    tunnelStatus,
   };
 }
 
@@ -1800,6 +1821,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         `Local preview (${preview.mode}) healthy @ ${preview.sha || 'origin/development'}: ` +
         `${preview.localWebUrl} (API: ${preview.localApiHealthUrl})`
       );
+      if (preview.tunnelUrl) {
+        console.log(`Cloudflare HTTPS Preview: ${preview.tunnelUrl}`);
+      }
       return preview;
     }
     case 'merge': {

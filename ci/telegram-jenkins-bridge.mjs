@@ -5,12 +5,17 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { validateTryCloudflareUrl } from './preview-tunnel-proxy.mjs';
+
+export { validateTryCloudflareUrl };
 
 export const DEFAULT_LISTEN_HOST = '127.0.0.1';
 export const DEFAULT_LISTEN_PORT = 15176;
 export const DEFAULT_JENKINS_BASE_URL = 'http://127.0.0.1:8080';
 export const DEFAULT_JENKINS_APPROVAL_USER = 'admin';
 export const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
+export const DEFAULT_LOCAL_PREVIEW_HEALTHZ_URL = 'http://127.0.0.1:15175/healthz';
+export const DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS = 2000;
 export const DEFAULT_BRIDGE_ROOT_DIR = path.join(os.homedir(), '.orca', 'cka-telegram-bridge');
 
 export const ALLOWED_LISTEN_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
@@ -298,6 +303,63 @@ export function validateTelegramApiBase(raw) {
     );
   }
   return value;
+}
+
+export function validateLocalPreviewHealthzUrl(raw) {
+  const value = (raw == null || String(raw).trim() === '')
+    ? DEFAULT_LOCAL_PREVIEW_HEALTHZ_URL
+    : String(raw).trim();
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error('Invalid LOCAL_PREVIEW_HEALTHZ_URL: must be a valid URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Invalid LOCAL_PREVIEW_HEALTHZ_URL: protocol must be http: or https:.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Invalid LOCAL_PREVIEW_HEALTHZ_URL: embedded credentials are not allowed.');
+  }
+  if (parsed.search || parsed.hash || value.includes('?') || value.includes('#')) {
+    throw new Error('Invalid LOCAL_PREVIEW_HEALTHZ_URL: query strings and fragments are not allowed.');
+  }
+  if (!ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error(
+      `Refusing non-loopback LOCAL_PREVIEW_HEALTHZ_URL host '${parsed.hostname}'. Allowed hosts: 127.0.0.1, localhost, ::1, [::1].`
+    );
+  }
+  return parsed.toString();
+}
+
+export async function fetchActivePreviewTunnelUrl({
+  healthzUrl = DEFAULT_LOCAL_PREVIEW_HEALTHZ_URL,
+  expectedHeadSha,
+  fetchImpl = fetch,
+  timeoutMs = DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS,
+} = {}) {
+  if (!healthzUrl || !SHA_PATTERN.test(String(expectedHeadSha || ''))) {
+    return null;
+  }
+  const boundedTimeoutMs = Math.max(1, Math.min(DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS, Number(timeoutMs) || DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS));
+  try {
+    const res = await fetchImpl(healthzUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(boundedTimeoutMs),
+    });
+    if (!res.ok) return null;
+    const rawText = await res.text();
+    if (!rawText) return null;
+    const json = JSON.parse(rawText);
+    if (!json || typeof json !== 'object') return null;
+    if (json.activeMode !== 'pr-preview') return null;
+    if (typeof json.activeSha !== 'string' || json.activeSha !== expectedHeadSha) return null;
+    return validateTryCloudflareUrl(json.tunnelUrl);
+  } catch {
+    return null;
+  }
 }
 
 export function validateJenkinsApprovalUser(raw) {
@@ -708,6 +770,11 @@ export function formatApprovalCardMessage(gate, { secret, statusNote = '', inclu
   if (prod) {
     lines.push('<b>Environment:</b> <code>PRODUCTION (2-step confirmation required)</code>');
   }
+  const safeTunnelUrl = validateTryCloudflareUrl(gate.cloudflareTunnelUrl);
+  if (safeTunnelUrl) {
+    const escapedTunnelUrl = escapeTelegramHtml(safeTunnelUrl);
+    lines.push(`<b>HTTPS Preview:</b> <a href="${escapedTunnelUrl}">${escapedTunnelUrl}</a>`);
+  }
   if (gate.localPreviewUrl) {
     lines.push(`<b>Localhost Preview:</b> <code>${escapeTelegramHtmlBounded(gate.localPreviewUrl, 300)}</code>`);
   }
@@ -748,6 +815,9 @@ export function formatApprovalCardMessage(gate, { secret, statusNote = '', inclu
       );
 
     const rows = [];
+    if (safeTunnelUrl) {
+      rows.push([{ text: '🌐 Open HTTPS Preview', url: safeTunnelUrl }]);
+    }
     if (prod) {
       if (gate.mainConfirmArmed) {
         const sha8 = String(gate.headSha || '').slice(0, 8);
@@ -1185,6 +1255,17 @@ export function createTelegramJenkinsBridge(options = {}) {
   const jenkinsBaseUrl = validateJenkinsBaseUrl(options.jenkinsBaseUrl ?? DEFAULT_JENKINS_BASE_URL);
   const jenkinsUser = validateJenkinsApprovalUser(options.jenkinsUser ?? DEFAULT_JENKINS_APPROVAL_USER);
   const telegramApiBase = validateTelegramApiBase(options.telegramApiBase ?? DEFAULT_TELEGRAM_API_BASE);
+  const localPreviewHealthzUrl =
+    options.localPreviewHealthzUrl === null
+      ? null
+      : validateLocalPreviewHealthzUrl(options.localPreviewHealthzUrl ?? DEFAULT_LOCAL_PREVIEW_HEALTHZ_URL);
+  const localPreviewHealthzTimeoutMs = Math.max(
+    1,
+    Math.min(
+      DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS,
+      Number(options.localPreviewHealthzTimeoutMs) || DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS
+    )
+  );
 
   const stateDir = path.resolve(options.stateDir || DEFAULT_BRIDGE_ROOT_DIR);
   const stateFilePath = path.join(stateDir, 'state.json');
@@ -1400,6 +1481,17 @@ export function createTelegramJenkinsBridge(options = {}) {
 
   async function sendApprovalCardForGate(gate, statusNote = '') {
     if (gate.consumed) return null;
+    if (!gate.cloudflareTunnelUrl && !gate.messageId && localPreviewHealthzUrl) {
+      const discoveredTunnelUrl = await fetchActivePreviewTunnelUrl({
+        healthzUrl: localPreviewHealthzUrl,
+        expectedHeadSha: gate.headSha,
+        fetchImpl,
+        timeoutMs: localPreviewHealthzTimeoutMs,
+      });
+      if (discoveredTunnelUrl) {
+        gate.cloudflareTunnelUrl = discoveredTunnelUrl;
+      }
+    }
     const card = formatApprovalCardMessage(gate, {
       secret: secrets.callbackSigningSecret,
       statusNote,
@@ -1514,6 +1606,14 @@ export function createTelegramJenkinsBridge(options = {}) {
       const nonce = crypto.randomBytes(8).toString('hex');
       const createdAtMs = now();
       const expiresAtMs = createdAtMs + Math.min(payload.slaMinutes || MAX_APPROVAL_SLA_MINUTES, MAX_APPROVAL_SLA_MINUTES) * 60_000;
+      const discoveredTunnelUrl = localPreviewHealthzUrl
+        ? await fetchActivePreviewTunnelUrl({
+            healthzUrl: localPreviewHealthzUrl,
+            expectedHeadSha: payload.headSha,
+            fetchImpl,
+            timeoutMs: localPreviewHealthzTimeoutMs,
+          })
+        : null;
       const gate = {
         job: payload.job,
         buildNumber: payload.buildNumber,
@@ -1527,6 +1627,7 @@ export function createTelegramJenkinsBridge(options = {}) {
         headSha: payload.headSha,
         vercelPreviewUrl: payload.vercelPreviewUrl,
         localPreviewUrl: payload.localPreviewUrl,
+        cloudflareTunnelUrl: discoveredTunnelUrl || '',
         checksSummary: payload.checksSummary,
         enableSsmDeploy: payload.enableSsmDeploy,
         nonce,
@@ -1959,9 +2060,14 @@ export function createTelegramJenkinsBridge(options = {}) {
     if (!gate) return;
 
     if (gate.consumed || now() >= gate.expiresAtMs) {
-      gate.pendingForceReplyMessageId = null;
-      gate.forceReplyExpiresAtMs = null;
-      persistState();
+      if (!gate.consumed && now() >= gate.expiresAtMs) {
+        markGateConsumed(gate, 'expired');
+        await lockApprovalCard(gate, '<i>⌛ Approval gate expired.</i>');
+      } else {
+        gate.pendingForceReplyMessageId = null;
+        gate.forceReplyExpiresAtMs = null;
+        persistState();
+      }
       await telegramClient.sendMessage({
         chatId: telegramChatId,
         text: `ℹ️ Approval gate for Jenkins #${gate.buildNumber} is already resolved or expired.`,
@@ -2275,6 +2381,7 @@ export function loadBridgeConfigFromEnv(env = process.env, { fsModule = fs } = {
     jenkinsBaseUrl: merged.JENKINS_BASE_URL ?? DEFAULT_JENKINS_BASE_URL,
     jenkinsUser: merged.JENKINS_APPROVAL_USER ?? DEFAULT_JENKINS_APPROVAL_USER,
     telegramApiBase: merged.TELEGRAM_API_BASE ?? DEFAULT_TELEGRAM_API_BASE,
+    localPreviewHealthzUrl: merged.LOCAL_PREVIEW_HEALTHZ_URL ?? DEFAULT_LOCAL_PREVIEW_HEALTHZ_URL,
   };
 }
 
