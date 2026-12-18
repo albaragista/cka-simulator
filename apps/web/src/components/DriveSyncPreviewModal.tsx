@@ -189,32 +189,68 @@ export function DriveSyncPreviewModal({
               </p>
             </div>
           ) : previewError ? (
-            <div
-              role="alert"
-              data-testid="drive-preview-error"
-              className="rounded-lg border border-critical/40 bg-critical/12 px-4 py-3 text-[12.5px] text-critical"
-            >
-              <p className="font-medium">{previewError.message}</p>
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                {previewError.canRetry ? (
-                  <button
-                    type="button"
-                    onClick={onRetryPreview}
-                    className="h-8 rounded-md bg-critical px-3 text-[12px] font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green"
-                  >
-                    Retry preview
-                  </button>
-                ) : null}
-                {previewError.needsReconnect ? (
-                  <button
-                    type="button"
-                    onClick={onReconnectDrive}
-                    className="h-8 rounded-md bg-green px-3 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green"
-                  >
-                    Reconnect Google Drive
-                  </button>
-                ) : null}
+            <div className="space-y-3">
+              <div
+                role="alert"
+                data-testid="drive-preview-error"
+                className="rounded-lg border border-critical/40 bg-critical/12 px-4 py-3 text-[12.5px] text-critical"
+              >
+                <p className="font-medium">{previewError.message}</p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {previewError.canRetry ? (
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={onRetryPreview}
+                      className="h-8 rounded-md bg-red-700 px-3 text-[12px] font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      Retry preview
+                    </button>
+                  ) : null}
+                  {previewError.canOverwriteRemote ? (
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      aria-busy={submitting}
+                      data-testid="drive-preview-upload-local-fallback"
+                      onClick={() => onConfirm('upload_local')}
+                      className="h-8 rounded-md bg-green px-3 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {submitting
+                        ? 'Uploading local progress…'
+                        : 'Upload local progress (overwrite corrupt backup)'}
+                    </button>
+                  ) : null}
+                  {previewError.needsReconnect ? (
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={onReconnectDrive}
+                      className="h-8 rounded-md bg-green px-3 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      Reconnect Google Drive
+                    </button>
+                  ) : null}
+                </div>
               </div>
+              {submitError ? (
+                <div
+                  role="alert"
+                  data-testid="drive-init-error"
+                  className="rounded-lg border border-critical/40 bg-critical/12 px-3.5 py-2.5 text-[12.5px] text-critical"
+                >
+                  <p className="font-medium">{submitError.message}</p>
+                  {submitError.needsReconnect ? (
+                    <button
+                      type="button"
+                      onClick={onReconnectDrive}
+                      className="mt-2 h-8 rounded-md bg-green px-3 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90"
+                    >
+                      Reconnect Google Drive
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : preview ? (
             <>
