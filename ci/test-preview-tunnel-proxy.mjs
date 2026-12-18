@@ -31,6 +31,7 @@ import {
   stripTunnelGateCookie,
   validateTryCloudflareUrl,
 } from './local-preview-daemon.mjs';
+import { mergeProxyResponseHeaders } from './preview-tunnel-proxy.mjs';
 import {
   formatChecksReport,
   formatInteractiveContextMarkdown,
@@ -1664,5 +1665,146 @@ test('7. QA P0-1 & SEC-44-01(b): /@fs allowlists strictly realpathSync(worktreeD
     await proxy.close();
     await upstreams.close();
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('8. QA P1-1 & QA P2-1: Malformed/NUL query strings fail closed (400) and RFC 9110 + Connection-nominated hop-by-hop response headers are stripped', async () => {
+  // 8a. Unit check: mergeProxyResponseHeaders strips RFC 9110 + dynamic Connection-nominated headers while preserving mandatory security headers
+  const merged = mergeProxyResponseHeaders({
+    Connection: 'close, x-custom-hop, cache-control',
+    'Keep-Alive': 'timeout=5',
+    'Transfer-Encoding': 'chunked',
+    Upgrade: 'h2c',
+    'Proxy-Authenticate': 'Basic realm="x"',
+    'Proxy-Authorization': 'Basic abc',
+    TE: 'trailers',
+    Trailer: 'Expires',
+    'X-Custom-Hop': 'secret-hop-val',
+    'Content-Type': 'text/plain; charset=utf-8',
+    'X-App-Safe': 'preserved',
+  });
+  for (const strippedKey of [
+    'connection',
+    'keep-alive',
+    'transfer-encoding',
+    'upgrade',
+    'proxy-authenticate',
+    'proxy-authorization',
+    'te',
+    'trailer',
+    'x-custom-hop',
+  ]) {
+    assert.equal(strippedKey in merged, false, `Expected hop-by-hop header '${strippedKey}' to be stripped`);
+  }
+  assert.equal(merged['content-type'], 'text/plain; charset=utf-8');
+  assert.equal(merged['x-app-safe'], 'preserved');
+  assertMandatorySecurityHeaders(merged);
+
+  // 8b. Live integration check: QA P1-1 query validation + QA P2-1 keep-alive connection reuse against hop-by-hop upstream
+  const validHash = await generateTestScryptHash(TEST_PASSPHRASE);
+  const parsedHash = parseScryptPassphraseHash(validHash);
+  const upstreamHits = [];
+  const hopUpstream = http.createServer((req, res) => {
+    upstreamHits.push(req.url);
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Connection', 'close, x-custom-hop');
+    res.setHeader('Keep-Alive', 'timeout=5');
+    res.setHeader('Upgrade', 'h2c');
+    res.setHeader('X-Custom-Hop', 'secret');
+    res.setHeader('X-App-Safe', 'ok');
+    res.writeHead(200);
+    res.write('export const ok = ');
+    res.end('true;\n');
+  });
+  const hopUpstreamAddr = await new Promise((resolve, reject) => {
+    hopUpstream.once('error', reject);
+    hopUpstream.listen(0, '127.0.0.1', () => resolve(hopUpstream.address()));
+  });
+
+  const proxy = createPreviewTunnelProxy({
+    parsedHash,
+    proxyPort: 0,
+    allowZeroPort: true,
+    webUpstreamPort: hopUpstreamAddr.port,
+    apiUpstreamPort: hopUpstreamAddr.port,
+    hasTerminalSandboxOnDisk: true,
+    initialTunnelOrigin: TEST_TUNNEL_ORIGIN,
+  });
+  const { port } = await proxy.listen();
+  const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+
+  const sendPooled = (reqPath, headers) =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: reqPath,
+          method: 'GET',
+          agent: keepAliveAgent,
+          headers,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            resolve({
+              status: res.statusCode,
+              headers: res.headers,
+              text: Buffer.concat(chunks).toString('utf8'),
+              reusedSocket: req.reusedSocket,
+            });
+          });
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+  try {
+    const { cookiePair } = await unlockProxy(port);
+
+    // QA P1-1: Malformed UTF-8 / invalid % / %00 query strings MUST return 400 with zero upstream hits
+    for (const badQueryPath of [
+      '/?q=%E0%A4%A',
+      '/?q=%ZZ',
+      '/?q=%00',
+      '/src/main.tsx?q=%E0%A4%A',
+    ]) {
+      assert.equal(canonicalizeTunnelRequestTarget(badQueryPath), null, `Expected canonicalizer rejection for ${badQueryPath}`);
+      const res = await sendHttp({ port, path: badQueryPath, headers: { Cookie: cookiePair } });
+      assert.equal(res.status, 400, `Expected 400 for malformed query ${badQueryPath}`);
+      assertMandatorySecurityHeaders(res.headers);
+    }
+    assert.equal(upstreamHits.length, 0, 'Malformed query strings must never reach upstream Vite');
+
+    // QA P1-1 + QA P2-1: Valid query strings succeed back-to-back over a single keep-alive HTTP/1.1 connection
+    const first = await sendPooled('/src/main.tsx?v=12345&t=abc%20def', { Cookie: cookiePair });
+    assert.equal(first.status, 200);
+    assert.equal(first.text, 'export const ok = true;\n');
+    assert.equal(first.headers['x-custom-hop'], undefined);
+    assert.equal(first.headers.upgrade, undefined);
+    assert.equal(first.headers['x-app-safe'], 'ok');
+    assert.notEqual(String(first.headers.connection || '').toLowerCase(), 'close');
+    assertMandatorySecurityHeaders(first.headers);
+
+    const second = await sendPooled('/src/main.tsx?v=67890&t=xyz%20123', { Cookie: cookiePair });
+    assert.equal(second.status, 200);
+    assert.equal(second.reusedSocket, true, 'Keep-alive pooled client should reuse socket cleanly without HPE_CLOSED_CONNECTION');
+    assert.equal(second.text, 'export const ok = true;\n');
+    assert.equal(second.headers['x-custom-hop'], undefined);
+    assert.equal(second.headers.upgrade, undefined);
+    assert.equal(second.headers['x-app-safe'], 'ok');
+    assertMandatorySecurityHeaders(second.headers);
+
+    assert.deepEqual(upstreamHits, [
+      '/src/main.tsx?v=12345&t=abc%20def',
+      '/src/main.tsx?v=67890&t=xyz%20123',
+    ]);
+  } finally {
+    keepAliveAgent.destroy();
+    await proxy.close();
+    hopUpstream.closeAllConnections?.();
+    await new Promise((r) => hopUpstream.close(r));
   }
 });

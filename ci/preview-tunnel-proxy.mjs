@@ -473,12 +473,25 @@ export function canonicalizeTunnelRequestTarget(rawUrl) {
   const rawPath = queryIdx === -1 ? rawUrl : rawUrl.slice(0, queryIdx);
   const rawSearch = queryIdx === -1 ? '' : rawUrl.slice(queryIdx);
 
-  if (
-    rawSearch.includes('#') ||
-    CONTROL_CHAR_RE.test(rawSearch) ||
-    /\s/.test(rawSearch)
-  ) {
-    return null;
+  if (rawSearch.length > 0) {
+    if (
+      rawSearch.includes('#') ||
+      CONTROL_CHAR_RE.test(rawSearch) ||
+      /\s/.test(rawSearch) ||
+      MALFORMED_PERCENT_RE.test(rawSearch) ||
+      /%00/i.test(rawSearch)
+    ) {
+      return null;
+    }
+    let decodedSearch;
+    try {
+      decodedSearch = decodeURIComponent(rawSearch.slice(1));
+    } catch {
+      return null;
+    }
+    if (decodedSearch.includes('\0')) {
+      return null;
+    }
   }
 
   if (
@@ -710,11 +723,25 @@ function hasViteHmrProtocol(headers) {
     .some((p) => p === 'vite-hmr');
 }
 
-function mergeProxyResponseHeaders(upstreamHeaders = {}) {
+export function mergeProxyResponseHeaders(upstreamHeaders = {}) {
+  const hopByHop = new Set(HOP_BY_HOP_REQUEST_HEADERS);
+  for (const [rawKey, rawVal] of Object.entries(upstreamHeaders)) {
+    if (rawVal === undefined) continue;
+    if (rawKey.toLowerCase() !== 'connection') continue;
+    const values = Array.isArray(rawVal) ? rawVal : [rawVal];
+    for (const val of values) {
+      for (const token of String(val).split(',')) {
+        const normalized = token.trim().toLowerCase();
+        if (normalized) hopByHop.add(normalized);
+      }
+    }
+  }
+
   const out = {};
   for (const [rawKey, rawVal] of Object.entries(upstreamHeaders)) {
     if (rawVal === undefined) continue;
     const key = rawKey.toLowerCase();
+    if (hopByHop.has(key)) continue;
     out[key] = rawVal;
   }
 
