@@ -1,13 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
-ARG NODE_IMAGE=node:22.15.0-bookworm-slim
-ARG NGINX_IMAGE=nginxinc/nginx-unprivileged:1.27.5-alpine
-
 # -----------------------------------------------------------------------------
 # Stage 1: Base Node runtime (Node >= 22.13 required for node:sqlite,
 # --experimental-strip-types, and Vite 8 / Rolldown).
 # -----------------------------------------------------------------------------
-FROM ${NODE_IMAGE} AS base
+FROM node:22.15.0-bookworm-slim AS base
 WORKDIR /app
 
 # -----------------------------------------------------------------------------
@@ -60,7 +57,7 @@ RUN npm prune --omit=dev
 # -----------------------------------------------------------------------------
 # Stage 5: Non-root static web frontend + reverse proxy (@cka/web)
 # -----------------------------------------------------------------------------
-FROM ${NGINX_IMAGE} AS web
+FROM nginxinc/nginx-unprivileged:1.27.5-alpine AS web
 COPY --chown=101:101 docker/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=web-build --chown=101:101 /app/apps/web/dist /usr/share/nginx/html
 
