@@ -68,6 +68,54 @@ const FAIL_CHECK_CONCLUSIONS = new Set([
 
 const FAIL_STATUS_STATES = new Set(['failure', 'error']);
 
+export const VERCEL_QUOTA_PAUSED_REASON = 'VERCEL_QUOTA_PAUSED';
+export const VERCEL_IGNORED_BUILD_REASON = 'VERCEL_IGNORED_BUILD';
+
+const VERCEL_QUOTA_BLOCKED_HOSTNAME = 'vercel.com';
+const VERCEL_QUOTA_BLOCKED_PATH = '/knowledge/why-is-my-account-deployment-blocked';
+const VERCEL_QUOTA_DESCRIPTION_REGEX = /\b(?:account is blocked|fair[_ -]?use(?: limits? exceeded)?|deployment[_ -]?blocked)\b/i;
+const VERCEL_IGNORED_BUILD_DESCRIPTION_REGEX = /ignored build step|deployment (?:has been )?(?:canceled|cancelled|skipped)|build skipped/i;
+
+export function isVercelQuotaBlockedUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+    return false;
+  }
+  if (parsed.hostname.toLowerCase() !== VERCEL_QUOTA_BLOCKED_HOSTNAME) {
+    return false;
+  }
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+  return (
+    normalizedPath === VERCEL_QUOTA_BLOCKED_PATH ||
+    normalizedPath.startsWith(`${VERCEL_QUOTA_BLOCKED_PATH}/`)
+  );
+}
+
+export function isVercelQuotaPausedStatus(status) {
+  if (!status || typeof status !== 'object') return false;
+  const state = String(status.state || '');
+  if (!FAIL_STATUS_STATES.has(state)) return false;
+  if (isVercelQuotaBlockedUrl(status.target_url)) return true;
+  const description = String(status.description || '');
+  return VERCEL_QUOTA_DESCRIPTION_REGEX.test(description);
+}
+
+export function isVercelIgnoredBuildStatus(status) {
+  if (!status || typeof status !== 'object') return false;
+  const state = String(status.state || '');
+  if (state !== 'success' && state !== 'neutral') return false;
+  const description = String(status.description || '');
+  return VERCEL_IGNORED_BUILD_DESCRIPTION_REGEX.test(description);
+}
+
 const PR_PATTERN = /^[0-9]{0,6}$/;
 const BRANCH_PATTERN = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[A-Za-z0-9._/-]{1,120}$/;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -553,6 +601,21 @@ function evaluateSingleCheck({ name, preferredSource, required, checkRunsByName,
   if (preferredSource === 'status') {
     if (status) {
       const state = String(status.state || 'pending');
+      const url = String(status.target_url || '');
+      const description = String(status.description || '');
+      if (name === 'Vercel' && isVercelIgnoredBuildStatus(status)) {
+        return {
+          name,
+          source: 'status',
+          required,
+          outcome: 'passed',
+          reason: VERCEL_IGNORED_BUILD_REASON,
+          status: 'completed',
+          conclusion: state,
+          url,
+          description,
+        };
+      }
       if (state === 'success') {
         return {
           name,
@@ -561,8 +624,21 @@ function evaluateSingleCheck({ name, preferredSource, required, checkRunsByName,
           outcome: 'passed',
           status: 'completed',
           conclusion: 'success',
-          url: String(status.target_url || ''),
-          description: String(status.description || ''),
+          url,
+          description,
+        };
+      }
+      if (name === 'Vercel' && isVercelQuotaPausedStatus(status)) {
+        return {
+          name,
+          source: 'status',
+          required,
+          outcome: 'warning',
+          reason: VERCEL_QUOTA_PAUSED_REASON,
+          status: 'completed',
+          conclusion: state,
+          url,
+          description,
         };
       }
       if (FAIL_STATUS_STATES.has(state)) {
@@ -573,8 +649,8 @@ function evaluateSingleCheck({ name, preferredSource, required, checkRunsByName,
           outcome: 'failed',
           status: 'completed',
           conclusion: state,
-          url: String(status.target_url || ''),
-          description: String(status.description || ''),
+          url,
+          description,
         };
       }
       return {
@@ -584,8 +660,8 @@ function evaluateSingleCheck({ name, preferredSource, required, checkRunsByName,
         outcome: 'pending',
         status: state,
         conclusion: '',
-        url: String(status.target_url || ''),
-        description: String(status.description || ''),
+        url,
+        description,
       };
     }
     if (run) {
@@ -670,6 +746,39 @@ function evaluateCheckRun(name, required, run) {
   };
 }
 
+function resolveSkippedVercelCi(entry, vercelEntry) {
+  if (entry.name !== 'Vercel CI' || entry.status !== 'missing' || !vercelEntry) {
+    return entry;
+  }
+  if (vercelEntry.outcome === 'warning' && vercelEntry.reason === VERCEL_QUOTA_PAUSED_REASON) {
+    return {
+      name: 'Vercel CI',
+      source: 'status',
+      required: entry.required,
+      outcome: 'skipped',
+      reason: VERCEL_QUOTA_PAUSED_REASON,
+      status: 'skipped',
+      conclusion: 'skipped',
+      url: '',
+      description: 'Skipped because Vercel account deployment is quota-paused.',
+    };
+  }
+  if (vercelEntry.outcome === 'passed' && vercelEntry.reason === VERCEL_IGNORED_BUILD_REASON) {
+    return {
+      name: 'Vercel CI',
+      source: 'status',
+      required: entry.required,
+      outcome: 'skipped',
+      reason: VERCEL_IGNORED_BUILD_REASON,
+      status: 'skipped',
+      conclusion: 'skipped',
+      url: '',
+      description: 'Skipped because Vercel ignored build step skipped deployment.',
+    };
+  }
+  return entry;
+}
+
 export function evaluateCommitChecks({ mode, checkRuns = [], statuses = [] }) {
   const checkRunsByName = indexLatestCheckRuns(checkRuns);
   const statusesByContext = indexCommitStatuses(statuses);
@@ -679,16 +788,29 @@ export function evaluateCommitChecks({ mode, checkRuns = [], statuses = [] }) {
     for (const name of PR_REQUIRED_CHECK_RUNS) {
       evaluated.push(evaluateSingleCheck({ name, preferredSource: 'check_run', required: true, checkRunsByName, statusesByContext }));
     }
+    let vercelEntry = null;
     for (const name of PR_REQUIRED_STATUS_CONTEXTS) {
-      evaluated.push(evaluateSingleCheck({ name, preferredSource: 'status', required: true, checkRunsByName, statusesByContext }));
+      let entry = evaluateSingleCheck({ name, preferredSource: 'status', required: true, checkRunsByName, statusesByContext });
+      if (name === 'Vercel') {
+        vercelEntry = entry;
+      } else if (name === 'Vercel CI') {
+        entry = resolveSkippedVercelCi(entry, vercelEntry);
+      }
+      evaluated.push(entry);
     }
   } else {
     for (const name of BRANCH_REQUIRED_CHECK_RUNS) {
       evaluated.push(evaluateSingleCheck({ name, preferredSource: 'check_run', required: true, checkRunsByName, statusesByContext }));
     }
+    let vercelEntry = null;
     for (const name of BRANCH_OPTIONAL_CHECKS) {
       const preferredSource = name.startsWith('Vercel') ? 'status' : 'check_run';
-      const entry = evaluateSingleCheck({ name, preferredSource, required: false, checkRunsByName, statusesByContext });
+      let entry = evaluateSingleCheck({ name, preferredSource, required: false, checkRunsByName, statusesByContext });
+      if (name === 'Vercel') {
+        vercelEntry = entry;
+      } else if (name === 'Vercel CI') {
+        entry = resolveSkippedVercelCi(entry, vercelEntry);
+      }
       if (entry.outcome !== 'absent') {
         evaluated.push(entry);
       }
@@ -697,9 +819,11 @@ export function evaluateCommitChecks({ mode, checkRuns = [], statuses = [] }) {
 
   const failed = evaluated.filter((c) => c.outcome === 'failed');
   const pending = evaluated.filter((c) => c.outcome === 'pending');
+  const warnings = evaluated.filter((c) => c.outcome === 'warning');
+  const skipped = evaluated.filter((c) => c.outcome === 'skipped');
   const overallStatus = failed.length > 0 ? 'failed' : pending.length > 0 ? 'pending' : 'passed';
 
-  return { overallStatus, checks: evaluated, failed, pending };
+  return { overallStatus, checks: evaluated, failed, pending, warnings, skipped };
 }
 
 function extractVercelAppUrl(text) {
@@ -710,7 +834,17 @@ function extractVercelAppUrl(text) {
 
 async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetchImpl }) {
   const vercelCheck = checks.find((c) => c.name === 'Vercel');
-  const vercelInspectUrl = vercelCheck?.url || '';
+  if (
+    vercelCheck?.reason === VERCEL_QUOTA_PAUSED_REASON ||
+    vercelCheck?.reason === VERCEL_IGNORED_BUILD_REASON
+  ) {
+    return {
+      previewUrl: '',
+      vercelInspectUrl: '',
+    };
+  }
+  const rawVercelUrl = vercelCheck?.url || '';
+  const vercelInspectUrl = isVercelQuotaBlockedUrl(rawVercelUrl) ? '' : rawVercelUrl;
   let previewUrl = extractVercelAppUrl(vercelCheck?.description) || extractVercelAppUrl(vercelInspectUrl);
   let fallbackDeploymentUrl = '';
 
@@ -738,7 +872,12 @@ async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetch
                 previewUrl = vercelUrl;
                 break;
               }
-              if (!fallbackDeploymentUrl && envUrl.startsWith('https://') && String(dep?.environment || '').toLowerCase() !== 'dockerhub') {
+              if (
+                !fallbackDeploymentUrl &&
+                envUrl.startsWith('https://') &&
+                !isVercelQuotaBlockedUrl(envUrl) &&
+                String(dep?.environment || '').toLowerCase() !== 'dockerhub'
+              ) {
                 fallbackDeploymentUrl = envUrl;
               }
             }
@@ -782,6 +921,20 @@ async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetch
   };
 }
 
+function formatCheckLabel(check) {
+  if (check.outcome === 'passed') return 'PASS';
+  if (check.outcome === 'warning') {
+    return check.reason ? `WARN: ${check.reason}` : `WARN (${check.conclusion || check.status || 'warning'})`;
+  }
+  if (check.outcome === 'skipped') {
+    return check.reason ? `SKIPPED: ${check.reason}` : 'SKIPPED';
+  }
+  if (check.outcome === 'failed') {
+    return `FAIL (${check.conclusion || check.status})`;
+  }
+  return `PENDING (${check.status})`;
+}
+
 export function formatChecksReport({
   target,
   checks,
@@ -809,13 +962,12 @@ export function formatChecksReport({
   lines.push('Jenkins Preflight: PASSED');
   lines.push('Checks:');
   for (const check of checks) {
-    const label = check.outcome === 'passed'
-      ? 'PASS'
-      : check.outcome === 'failed'
-        ? `FAIL (${check.conclusion || check.status})`
-        : `PENDING (${check.status})`;
-    const suffix = check.url ? ` - ${check.url}` : '';
-    lines.push(`  - [${label}] ${check.name}${suffix}`);
+    const label = formatCheckLabel(check);
+    const descriptionSuffix = check.outcome === 'warning' && check.description
+      ? ` — ${check.description}`
+      : '';
+    const urlSuffix = check.url ? ` - ${check.url}` : '';
+    lines.push(`  - [${label}] ${check.name}${descriptionSuffix}${urlSuffix}`);
   }
   return lines.join('\n');
 }
@@ -854,13 +1006,10 @@ export function formatInteractiveContextMarkdown({
   lines.push('');
   lines.push(`#### Required Checks (${String(overallStatus || 'passed').toUpperCase()})`);
   for (const check of checks) {
-    const label = check.outcome === 'passed'
-      ? 'PASS'
-      : check.outcome === 'failed'
-        ? `FAIL (${check.conclusion || check.status})`
-        : `PENDING (${check.status})`;
+    const label = formatCheckLabel(check);
     const title = check.url ? `[${check.name}](${check.url})` : check.name;
-    lines.push(`- **[${label}]** ${title}`);
+    const detail = check.outcome === 'warning' && check.description ? ` — ${check.description}` : '';
+    lines.push(`- **[${label}]** ${title}${detail}`);
   }
   return lines.join('\n');
 }
@@ -1057,6 +1206,7 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
         ...target,
         overallStatus: 'failed',
         checks: evaluation.checks,
+        warnings: evaluation.warnings,
         ...urls,
         localPreviewUrl,
         localApiHealthUrl,
@@ -1081,6 +1231,7 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
         ...target,
         overallStatus: 'passed',
         checks: evaluation.checks,
+        warnings: evaluation.warnings,
         ...urls,
         localPreviewUrl,
         localApiHealthUrl,
@@ -1104,6 +1255,7 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
         ...target,
         overallStatus: 'timed_out',
         checks: evaluation.checks,
+        warnings: evaluation.warnings,
         ...urls,
         localPreviewUrl,
         localApiHealthUrl,

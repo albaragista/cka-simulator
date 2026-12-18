@@ -4,6 +4,8 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 while IFS= read -r -d '' file; do bash -n "$file"; done < <(find . -path './node_modules' -prune -o -path './.git' -prune -o -type f -name '*.sh' -print0)
 bash -n ci/setup-telegram-jenkins.sh
+bash -n ci/vercel-ignore-build.sh
+test -x ci/vercel-ignore-build.sh
 ./ci/test-deploy-policy.sh
 node ./ci/test-local-preview-daemon.mjs
 node ./ci/test-telegram-jenkins-bridge.mjs
