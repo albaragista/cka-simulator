@@ -20,7 +20,9 @@ export const ALLOWED_INSTALL_SCRIPT_PACKAGES = Object.freeze([
   'ssh2', // optional native crypto addon via dockerode -> docker-modem
 ]);
 
-const SHA512_TOKEN_REGEX = /^sha512-[A-Za-z0-9+/]{64,}={0,2}$/;
+const SHA512_TOKEN_REGEX = /^sha512-[A-Za-z0-9+/]{86}==$/;
+const DISALLOWED_ENCODED_PATH_REGEX = /%2e|%2f|%5c/i;
+const CONTROL_OR_WHITESPACE_REGEX = /[\u0000-\u001f\u007f\s]/;
 const STRONG_COPYLEFT_ID_REGEX = /^(?:A?GPL)(?:-\d+(?:\.\d+)*)?(?:-(?:only|or-later))?\+?$/i;
 const PERMISSIVE_ID_REGEX = /^(?:MIT(?:-0)?|Apache-2\.0|ISC|0BSD|BSD-[23]-Clause(?:-Clear|-Patent)?|Unlicense|CC0-1\.0|BlueOak-1\.0\.0|Zlib|WTFPL)$/i;
 const PACKAGE_NAME_REGEX = /^(?:@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9._-]+)$/i;
@@ -60,20 +62,53 @@ export function validateResolvedUrl(resolved) {
       reason: `resolved URL "${resolved}" does not start with "${ALLOWED_REGISTRY_PREFIX}"`,
     };
   }
+
+  // Inspect raw, un-normalized path suffix BEFORE new URL() collapses dot-segments.
+  const rawSuffix = resolved.slice(ALLOWED_REGISTRY_PREFIX.length);
+  if (rawSuffix.length === 0) {
+    return { ok: false, reason: `resolved URL "${resolved}" is missing a tarball path` };
+  }
+  if (rawSuffix.includes('?') || rawSuffix.includes('#')) {
+    return { ok: false, reason: `resolved URL "${resolved}" must not contain query strings or fragments` };
+  }
+  if (rawSuffix.includes('\\') || CONTROL_OR_WHITESPACE_REGEX.test(rawSuffix)) {
+    return { ok: false, reason: `resolved URL "${resolved}" contains disallowed characters` };
+  }
+  if (DISALLOWED_ENCODED_PATH_REGEX.test(rawSuffix)) {
+    return {
+      ok: false,
+      reason: `resolved URL "${resolved}" contains disallowed percent-encoded path characters`,
+    };
+  }
+  const rawSegments = rawSuffix.split('/');
+  if (rawSegments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    return {
+      ok: false,
+      reason: `resolved URL "${resolved}" contains empty or dot path segments`,
+    };
+  }
+
   let parsed;
   try {
     parsed = new URL(resolved);
   } catch {
     return { ok: false, reason: `resolved URL "${resolved}" is not a valid URL` };
   }
-  if (parsed.protocol !== 'https:' || parsed.hostname !== 'registry.npmjs.org') {
+  if (
+    parsed.origin !== 'https://registry.npmjs.org' ||
+    parsed.protocol !== 'https:' ||
+    parsed.hostname !== 'registry.npmjs.org'
+  ) {
     return { ok: false, reason: `resolved URL "${resolved}" must use https://registry.npmjs.org` };
   }
   if (parsed.username || parsed.password || parsed.port) {
     return { ok: false, reason: `resolved URL "${resolved}" must not include credentials or a custom port` };
   }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    return { ok: false, reason: `resolved URL "${resolved}" must not include query strings or fragments` };
+  }
   const pathSegments = parsed.pathname.split('/');
-  if (pathSegments.includes('..') || !parsed.pathname.endsWith('.tgz')) {
+  if (pathSegments.includes('..') || pathSegments.includes('.') || !parsed.pathname.endsWith('.tgz')) {
     return { ok: false, reason: `resolved URL "${resolved}" must point to a registry .tgz tarball without traversal` };
   }
   return { ok: true, reason: null };
@@ -376,6 +411,26 @@ export function discoverWorkspaceDescriptors(rootDir, rootPkg) {
   return descriptors;
 }
 
+function hasConcreteResolvedDependency(packages, wsKey, depName) {
+  const candidates = [];
+  if (typeof wsKey === 'string' && wsKey.length > 0) {
+    const parts = wsKey.split('/').filter(Boolean);
+    for (let i = parts.length; i >= 1; i -= 1) {
+      candidates.push(`${parts.slice(0, i).join('/')}/node_modules/${depName}`);
+    }
+  }
+  candidates.push(`node_modules/${depName}`);
+
+  for (const candidateKey of candidates) {
+    if (!Object.prototype.hasOwnProperty.call(packages, candidateKey)) continue;
+    const entry = packages[candidateKey];
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function checkLockfileHygiene({
   rootManifest,
   workspaceManifests = [],
@@ -414,6 +469,12 @@ export function checkLockfileHygiene({
     ...workspaceManifests,
   ];
   const workspaceKeys = new Set(allDescriptors.map((d) => d.key));
+  const childWorkspacesByKey = new Map();
+  for (const { key, manifest } of workspaceManifests) {
+    if (typeof key === 'string' && key.length > 0) {
+      childWorkspacesByKey.set(key, manifest);
+    }
+  }
 
   // 1. Lockfile Schema & Workspace Sync
   for (const { key, manifest } of allDescriptors) {
@@ -436,6 +497,12 @@ export function checkLockfileHygiene({
         } else if (lockDeps[depName] !== expectedSpec) {
           errors.push(
             `Workspace sync drift in ${label} (${section}): "${depName}" has spec "${expectedSpec}" in package.json but "${lockDeps[depName]}" in package-lock.json.`
+          );
+        }
+
+        if (!hasConcreteResolvedDependency(packages, key, depName)) {
+          errors.push(
+            `Workspace sync drift in ${label} (${section}): declared dependency "${depName}" has no concrete resolved package entry in lockfile.packages.`
           );
         }
       }
@@ -464,10 +531,30 @@ export function checkLockfileHygiene({
 
     // Workspace symlinks (e.g. node_modules/@cka/web -> apps/web)
     if (entry.link === true) {
-      if (typeof entry.resolved !== 'string' || !workspaceKeys.has(entry.resolved)) {
+      if (entry.hasInstallScript) {
         errors.push(
-          `Disallowed symlink package "${key}": resolved target "${String(entry.resolved)}" is not a declared workspace.`
+          `Disallowed install script on symlink package "${key}": link: true entries must not set hasInstallScript.`
         );
+      }
+      if (
+        typeof entry.resolved !== 'string' ||
+        entry.resolved.length === 0 ||
+        !childWorkspacesByKey.has(entry.resolved)
+      ) {
+        errors.push(
+          `Disallowed symlink package "${key}": resolved target "${String(entry.resolved)}" is not a declared non-root child workspace.`
+        );
+      } else {
+        const targetManifest = childWorkspacesByKey.get(entry.resolved);
+        const expectedKey =
+          typeof targetManifest?.name === 'string' && targetManifest.name.length > 0
+            ? `node_modules/${targetManifest.name}`
+            : null;
+        if (!expectedKey || key !== expectedKey) {
+          errors.push(
+            `Disallowed symlink package "${key}": expected key "${String(expectedKey)}" matching child workspace "${entry.resolved}".`
+          );
+        }
       }
       continue;
     }

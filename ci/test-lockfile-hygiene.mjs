@@ -364,6 +364,132 @@ test('helper utilities extract scoped/unscoped names and validate URLs/hashes/SP
   assert.equal(evaluateLicensePolicy('GPL-3.0-only').allowed, false);
 });
 
+test('QA P1-1: rejects declared root and workspace dependencies missing concrete node_modules entries', () => {
+  // Root dependency still listed in packages[""].dependencies, but concrete node_modules entry deleted
+  const missingRootResolved = createValidFixture();
+  delete missingRootResolved.lockfile.packages['node_modules/dual-lib'];
+  const resRoot = checkLockfileHygiene(missingRootResolved);
+  assert.equal(resRoot.ok, false);
+  assert.ok(
+    resRoot.errors.some((e) => /declared dependency "dual-lib" has no concrete resolved package entry/.test(e)),
+    `Unexpected errors: ${resRoot.errors.join('; ')}`
+  );
+
+  // Workspace dependency still listed in packages["packages/api"].dependencies, but concrete node_modules entry deleted
+  const missingWsResolved = createValidFixture();
+  delete missingWsResolved.lockfile.packages['node_modules/fastify'];
+  const resWs = checkLockfileHygiene(missingWsResolved);
+  assert.equal(resWs.ok, false);
+  assert.ok(
+    resWs.errors.some((e) => /packages\/api\/package\.json \(dependencies\): declared dependency "fastify" has no concrete resolved package entry/.test(e)),
+    `Unexpected errors: ${resWs.errors.join('; ')}`
+  );
+
+  // Non-hoisted workspace-local node_modules/<dep> satisfies concrete resolution
+  const localWsResolved = createValidFixture();
+  localWsResolved.lockfile.packages['packages/api/node_modules/fastify'] =
+    localWsResolved.lockfile.packages['node_modules/fastify'];
+  delete localWsResolved.lockfile.packages['node_modules/fastify'];
+  const resLocal = checkLockfileHygiene(localWsResolved);
+  assert.equal(resLocal.ok, true, `Expected workspace-local dep to pass, got: ${resLocal.errors.join('; ')}`);
+});
+
+test('QA P2-1: rejects root self-links, mismatched child-workspace link keys, and link: true install scripts', () => {
+  // Root self-link (resolved: "")
+  const rootSelfLink = createValidFixture();
+  rootSelfLink.lockfile.packages['node_modules/fixture-root'] = {
+    resolved: '',
+    link: true,
+  };
+  const resRootSelf = checkLockfileHygiene(rootSelfLink);
+  assert.equal(resRootSelf.ok, false);
+  assert.ok(
+    resRootSelf.errors.some((e) => /Disallowed symlink package "node_modules\/fixture-root".*non-root child workspace/.test(e)),
+    `Unexpected errors: ${resRootSelf.errors.join('; ')}`
+  );
+
+  // Mismatched link key pointing to a valid child workspace
+  const mismatchedKeyLink = createValidFixture();
+  mismatchedKeyLink.lockfile.packages['node_modules/wrong-name'] = {
+    resolved: 'packages/api',
+    link: true,
+  };
+  const resMismatch = checkLockfileHygiene(mismatchedKeyLink);
+  assert.equal(resMismatch.ok, false);
+  assert.ok(
+    resMismatch.errors.some((e) => /Disallowed symlink package "node_modules\/wrong-name": expected key "node_modules\/@fixture\/api"/.test(e)),
+    `Unexpected errors: ${resMismatch.errors.join('; ')}`
+  );
+
+  // Smuggled hasInstallScript: true on an otherwise valid child workspace link
+  const smuggledScriptLink = createValidFixture();
+  smuggledScriptLink.lockfile.packages['node_modules/@fixture/api'].hasInstallScript = true;
+  const resSmuggled = checkLockfileHygiene(smuggledScriptLink);
+  assert.equal(resSmuggled.ok, false);
+  assert.ok(
+    resSmuggled.errors.some((e) => /Disallowed install script on symlink package "node_modules\/@fixture\/api"/.test(e)),
+    `Unexpected errors: ${resSmuggled.errors.join('; ')}`
+  );
+});
+
+test('QA P2-2: rejects raw pre-URL path traversal, encoded dot/slash/backslash, empty segments, query, and fragment', () => {
+  const traversalAndQueryUrls = [
+    'https://registry.npmjs.org/good/-/../../evil/evil-1.0.0.tgz',
+    'https://registry.npmjs.org/good/-/./good-1.0.0.tgz',
+    'https://registry.npmjs.org/good/-/%2e%2e/evil-1.0.0.tgz',
+    'https://registry.npmjs.org/good/-/%2E%2E/evil-1.0.0.tgz',
+    'https://registry.npmjs.org/good%2f..%2fevil/-/evil-1.0.0.tgz',
+    'https://registry.npmjs.org/good%5cevil/-/evil-1.0.0.tgz',
+    'https://registry.npmjs.org/good\\evil/-/evil-1.0.0.tgz',
+    'https://registry.npmjs.org//good/-/good-1.0.0.tgz',
+    'https://registry.npmjs.org/good/-/good-1.0.0.tgz?foo=1',
+    'https://registry.npmjs.org/good/-/good-1.0.0.tgz#frag',
+    'https://registry.npmjs.org/good/-/good-1.0.0.tgz ',
+  ];
+
+  for (const resolved of traversalAndQueryUrls) {
+    assert.equal(
+      validateResolvedUrl(resolved).ok,
+      false,
+      `Expected validateResolvedUrl to reject "${resolved}"`
+    );
+    const fixture = createValidFixture();
+    fixture.lockfile.packages['node_modules/fastify'].resolved = resolved;
+    const res = checkLockfileHygiene(fixture);
+    assert.equal(res.ok, false, `Expected checkLockfileHygiene to reject "${resolved}"`);
+    assert.ok(res.errors.some((e) => /Provenance check failed/.test(e)));
+  }
+});
+
+test('QA P3-1: enforces exact 512-bit base64 sha512 integrity format (86 base64 chars + ==)', () => {
+  const exactValid = `sha512-${'B'.repeat(86)}==`;
+  assert.equal(validateIntegrity(exactValid).ok, true);
+
+  const malformedSha512s = [
+    `sha512-${'A'.repeat(64)}`,
+    `sha512-${'A'.repeat(64)}==`,
+    `sha512-${'A'.repeat(85)}==`,
+    `sha512-${'A'.repeat(86)}`,
+    `sha512-${'A'.repeat(86)}=`,
+    `sha512-${'A'.repeat(87)}=`,
+    `sha512-${'A'.repeat(88)}`,
+    `sha512-${'A'.repeat(86)}===`,
+  ];
+
+  for (const integrity of malformedSha512s) {
+    assert.equal(
+      validateIntegrity(integrity).ok,
+      false,
+      `Expected validateIntegrity to reject "${integrity}"`
+    );
+    const fixture = createValidFixture();
+    fixture.lockfile.packages['node_modules/fastify'].integrity = integrity;
+    const res = checkLockfileHygiene(fixture);
+    assert.equal(res.ok, false, `Expected checkLockfileHygiene to reject "${integrity}"`);
+    assert.ok(res.errors.some((e) => /Integrity check failed/.test(e)));
+  }
+});
+
 test('CLI exits 0 on valid repo and exits 1 on failing lockfile fixture', () => {
   const stdout = execFileSync(process.execPath, [CLI_PATH], { encoding: 'utf8' });
   assert.match(stdout, /Lockfile hygiene check PASSED/);
