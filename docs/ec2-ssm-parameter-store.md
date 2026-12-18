@@ -185,7 +185,10 @@ sudo /opt/cka-simulator/infra/ec2-ssm/install-ec2-ssm-tmpfs.sh \
   --ssm-path /cka-simulator/production
 ```
 
-This preserves `/etc/systemd/system/cka-simulator.service.d/kind.conf` untouched, adds `/etc/systemd/system/cka-simulator.service.d/ssm-tmpfs.conf`, enables `cka-imds-isolation.service` and `cka-ssm-secrets.service`, restarts `cka-simulator.service` on `/run/cka-simulator/cka.env`, and verifies `http://127.0.0.1:5174/api/health` returns `200 OK`.
+Safe cutover guarantees:
+- Starts `cka-ssm-secrets.service` and verifies `/run/cka-simulator/cka.env` (`tmpfs`, `0400 root:root`) **before** writing `/etc/systemd/system/cka-simulator.service.d/ssm-tmpfs.conf`.
+- Preserves `/etc/systemd/system/cka-simulator.service.d/kind.conf` untouched.
+- If restarting `cka-simulator.service` or `http://127.0.0.1:5174/api/health` (`200 OK`) fails while `/etc/cka-simulator/cka.env` still exists, the installer **automatically removes `ssm-tmpfs.conf`, reloads systemd, and reverts `cka-simulator.service` back onto `/etc/cka-simulator/cka.env`**.
 
 ### Step 4 — Verify Security & Isolation Controls Before EBS Cleanup
 Run on EC2 as `root`:
@@ -258,21 +261,20 @@ sudo /opt/cka-simulator/infra/grafana/ec2/install-alloy-systemd.sh
 
 ## Secret Rotation Procedure
 1. Update the `SecureString` parameter in AWS SSM Parameter Store (`ap-southeast-2`) via `--cli-input-json file:///dev/stdin`.
-2. Refresh `tmpfs` and restart dependent services (thanks to `PartOf=`):
+2. Refresh `tmpfs` and restart dependent services (bidirectional `PartOf=` ensures restarting **either** the consumer service or the oneshot secrets unit re-fetches SSM and reloads fresh values):
    ```bash
-   sudo systemctl restart cka-ssm-secrets.service
+   sudo systemctl restart cka-simulator.service
+   # Equivalent: sudo systemctl restart cka-ssm-secrets.service
+
    # If rotating Grafana/metrics secrets and cka-alloy.service is active:
-   sudo systemctl restart cka-alloy-ssm-secrets.service
+   sudo systemctl restart cka-alloy.service
    ```
 3. Confirm `curl -fsS http://127.0.0.1:5174/api/health` returns `200 OK`.
 
 ---
 
 ## Emergency Rollback (Before Step 5 EBS Purge)
-If cutover fails before `--purge-ebs-secrets`:
+If cutover fails or must be reverted before `--purge-ebs-secrets`, run the explicit rollback mode (removes `ssm-tmpfs.conf`, runs `systemctl daemon-reload`, restarts `cka-simulator.service` back onto `/etc/cka-simulator/cka.env`, and verifies HTTP `200` on `/api/health`):
 ```bash
-sudo rm -f /etc/systemd/system/cka-simulator.service.d/ssm-tmpfs.conf
-sudo systemctl daemon-reload
-sudo systemctl restart cka-simulator.service
-curl -fsS http://127.0.0.1:5174/api/health
+sudo /opt/cka-simulator/infra/ec2-ssm/install-ec2-ssm-tmpfs.sh --mode rollback
 ```

@@ -3,16 +3,21 @@ set -euo pipefail
 umask 077
 
 # Idempotent EC2 SSM Parameter Store + tmpfs + IAM + IMDSv2/kind isolation installer & cutover script.
-# Supports two explicit modes:
+# Supports three explicit modes:
 #   --mode aws-control-plane : Runs from operator workstation with AWS IAM/EC2 privileges.
-#                              Provisions least-privilege IAM role + AmazonSSMManagedInstanceCore
-#                              (required when overriding DHMC), attaches instance profile, and
-#                              enforces IMDSv2 (HttpTokens=required, HttpPutResponseHopLimit=1).
+#                              Validates policies with IAM Access Analyzer, provisions least-privilege
+#                              IAM role + AmazonSSMManagedInstanceCore (required when overriding DHMC),
+#                              attaches instance profile, and enforces IMDSv2 (HttpTokens=required,
+#                              HttpPutResponseHopLimit=1, HttpProtocolIpv6=disabled).
 #   --mode host-install      : Runs as root on Ubuntu 24.04 EC2 (via SSM).
-#                              Installs render-ssm-env.sh, systemd units & cka-simulator drop-in,
-#                              persists DOCKER-USER IMDS isolation, restarts cka-simulator on
-#                              /run/cka-simulator/cka.env (tmpfs), gates on 200 OK /api/health,
-#                              and optionally shreds persistent EBS env files with --purge-ebs-secrets.
+#                              Installs render-ssm-env.sh, systemd units & persistent DOCKER-USER/OUTPUT
+#                              IMDS isolation, renders & verifies /run/cka-simulator/cka.env (tmpfs 0400)
+#                              BEFORE installing ssm-tmpfs.conf, restarts cka-simulator with auto-revert
+#                              on health failure (if legacy /etc/cka-simulator/cka.env exists), and
+#                              optionally shreds EBS env files with --purge-ebs-secrets.
+#   --mode rollback          : Runs as root on Ubuntu 24.04 EC2 (via SSM) prior to EBS purge.
+#                              Removes ssm-tmpfs.conf, reloads systemd, restores cka-simulator.service
+#                              onto /etc/cka-simulator/cka.env, and verifies HTTP 200 /api/health.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -27,11 +32,31 @@ HEALTH_URL="${CKA_HEALTH_URL:-http://127.0.0.1:5174/api/health}"
 HEALTH_TIMEOUT="${CKA_HEALTH_TIMEOUT:-30}"
 PURGE_EBS_SECRETS="false"
 
+# Path variables (overridable strictly for deterministic offline tests).
+SBIN_DIR="${CKA_SSM_SBIN_DIR:-/usr/local/sbin}"
+SYSTEMD_DIR="${CKA_SSM_SYSTEMD_DIR:-/etc/systemd/system}"
+RUN_ROOT="${CKA_SSM_RUN_ROOT:-/run}"
+ETC_CKA_DIR="${CKA_SSM_ETC_CKA_DIR:-/etc/cka-simulator}"
+ETC_ALLOY_DIR="${CKA_SSM_ETC_ALLOY_DIR:-/etc/cka-alloy}"
+BACKUPS_DIR="${CKA_SSM_BACKUPS_DIR:-/var/backups/cka-simulator}"
+IAM_PROPAGATION_SLEEP="${CKA_SSM_IAM_PROPAGATION_SLEEP:-10}"
+
+# Script-global temp file tracker so EXIT/INT/TERM traps always clean up after function return.
+TMP_POLICY_FILE=""
+cleanup_tmp_files() {
+  if [[ -n "${TMP_POLICY_FILE:-}" ]]; then
+    rm -f -- "$TMP_POLICY_FILE"
+    TMP_POLICY_FILE=""
+  fi
+}
+trap cleanup_tmp_files EXIT INT TERM
+
 usage() {
   cat <<'EOF'
 Usage:
   install-ec2-ssm-tmpfs.sh --mode aws-control-plane --instance-id <i-...> [--region ap-southeast-2] [--role-name <name>] [--profile-name <name>] [--policy-name <name>]
   install-ec2-ssm-tmpfs.sh --mode host-install [--region ap-southeast-2] [--ssm-path /cka-simulator/production] [--health-url http://127.0.0.1:5174/api/health] [--health-timeout 30] [--purge-ebs-secrets]
+  install-ec2-ssm-tmpfs.sh --mode rollback [--health-url http://127.0.0.1:5174/api/health] [--health-timeout 30]
 EOF
 }
 
@@ -98,8 +123,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$MODE" != "aws-control-plane" && "$MODE" != "host-install" ]]; then
-  echo "ERROR: --mode must be 'aws-control-plane' or 'host-install'" >&2
+if [[ "$MODE" != "aws-control-plane" && "$MODE" != "host-install" && "$MODE" != "rollback" ]]; then
+  echo "ERROR: --mode must be 'aws-control-plane', 'host-install', or 'rollback'" >&2
   usage >&2
   exit 2
 fi
@@ -119,6 +144,34 @@ if [[ ! "$HEALTH_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
+require_root_or_test() {
+  if [[ "$(id -u)" -ne 0 && "${CKA_SSM_ALLOW_NON_ROOT_TEST:-0}" != "1" ]]; then
+    echo "ERROR: --mode ${MODE} must run as root on EC2." >&2
+    exit 1
+  fi
+}
+
+install_owned_dir() {
+  local mode="$1"
+  local target="$2"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    install -d -m "$mode" -o root -g root "$target"
+  else
+    install -d -m "$mode" "$target"
+  fi
+}
+
+install_owned_file() {
+  local mode="$1"
+  local src="$2"
+  local dst="$3"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    install -m "$mode" -o root -g root "$src" "$dst"
+  else
+    install -m "$mode" "$src" "$dst"
+  fi
+}
+
 detect_fstype() {
   local dir="$1"
   local fstype=""
@@ -129,6 +182,21 @@ detect_fstype() {
     fstype="$(stat -f -c '%T' "$dir" 2>/dev/null | head -n1 | tr -d '[:space:]')" || true
   fi
   printf '%s' "$fstype"
+}
+
+verify_tmpfs_env_file() {
+  local env_file="$1"
+  local env_dir
+  env_dir="$(dirname "$env_file")"
+  [[ "$(detect_fstype "$env_dir")" == "tmpfs" ]] || return 1
+  [[ -f "$env_file" && ! -L "$env_file" ]] || return 1
+  local mode_uid_gid
+  mode_uid_gid="$(python3 -c 'import os, stat, sys; st = os.lstat(sys.argv[1]); print(f"{stat.S_IMODE(st.st_mode):o}:{st.st_uid}:{st.st_gid}")' "$env_file")"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    [[ "$mode_uid_gid" == "400:0:0" ]]
+  else
+    [[ "$mode_uid_gid" == 400:* ]]
+  fi
 }
 
 secure_purge_file() {
@@ -164,6 +232,35 @@ wait_for_health_200() {
   done
 }
 
+verify_cka_simulator_tmpfs_live() {
+  systemctl restart cka-simulator.service || return 1
+  systemctl is-active --quiet cka-simulator.service || return 1
+
+  local env_files_prop
+  env_files_prop="$(systemctl show -p EnvironmentFiles --value cka-simulator.service)" || return 1
+  if [[ "$env_files_prop" != *"${RUN_ROOT%/}/cka-simulator/cka.env"* || "$env_files_prop" == *"${ETC_CKA_DIR%/}/"* ]]; then
+    echo "ERROR: cka-simulator.service EnvironmentFiles mismatch: ${env_files_prop}" >&2
+    return 1
+  fi
+
+  echo "Waiting for health check ${HEALTH_URL} (200 OK)..."
+  wait_for_health_200 "$HEALTH_URL" "$HEALTH_TIMEOUT"
+}
+
+revert_to_legacy_ebs_env() {
+  local dropin_file="${SYSTEMD_DIR%/}/cka-simulator.service.d/ssm-tmpfs.conf"
+  local legacy_env="${ETC_CKA_DIR%/}/cka.env"
+  if [[ ! -e "$legacy_env" ]]; then
+    echo "ERROR: cannot revert automatically because legacy ${legacy_env} does not exist." >&2
+    return 1
+  fi
+  echo "Reverting cka-simulator.service drop-in (${dropin_file}) back to ${legacy_env}..." >&2
+  rm -f -- "$dropin_file"
+  systemctl daemon-reload
+  systemctl restart cka-simulator.service
+  systemctl is-active --quiet cka-simulator.service
+}
+
 run_aws_control_plane() {
   [[ "$INSTANCE_ID" =~ ^i-[0-9a-f]{8,17}$ ]] || {
     echo "ERROR: --instance-id must be a valid EC2 instance ID (e.g. i-0123456789abcdef0)." >&2
@@ -186,11 +283,8 @@ run_aws_control_plane() {
     exit 1
   }
 
-  local tmp_policy
-  tmp_policy="$(mktemp)"
-  trap 'rm -f "${tmp_policy:-}"' EXIT
-
-  python3 - "$policy_tpl" "$tmp_policy" "$account_id" "$AWS_REGION" <<'PY'
+  TMP_POLICY_FILE="$(mktemp)"
+  python3 - "$policy_tpl" "$TMP_POLICY_FILE" "$account_id" "$AWS_REGION" <<'PY'
 import json, sys
 src, dst, account_id, region = sys.argv[1:5]
 with open(src, "r", encoding="utf-8") as fh:
@@ -203,14 +297,14 @@ with open(dst, "w", encoding="utf-8") as out:
     json.dump(doc, out, indent=2)
     out.write("\n")
 PY
-  chmod 0600 "$tmp_policy"
+  chmod 0600 "$TMP_POLICY_FILE"
 
   echo "Validating rendered IAM identity and trust policies with IAM Access Analyzer..."
   local id_validate_json trust_validate_json
   id_validate_json="$(aws accessanalyzer validate-policy \
     --region "$AWS_REGION" \
     --policy-type IDENTITY_POLICY \
-    --policy-document "file://${tmp_policy}" \
+    --policy-document "file://${TMP_POLICY_FILE}" \
     --output json)"
   trust_validate_json="$(aws accessanalyzer validate-policy \
     --region "$AWS_REGION" \
@@ -275,14 +369,17 @@ PY
     fi
     aws iam create-policy-version \
       --policy-arn "$policy_arn" \
-      --policy-document "file://${tmp_policy}" \
+      --policy-document "file://${TMP_POLICY_FILE}" \
       --set-as-default >/dev/null
   else
     aws iam create-policy \
       --policy-name "$POLICY_NAME" \
-      --policy-document "file://${tmp_policy}" \
+      --policy-document "file://${TMP_POLICY_FILE}" \
       --description "Least-privilege read/decrypt for /cka-simulator/production/* SSM parameters" >/dev/null
   fi
+
+  # Delete rendered policy temp file immediately after IAM policy upload (also guarded by EXIT trap).
+  cleanup_tmp_files
 
   aws iam attach-role-policy \
     --role-name "$ROLE_NAME" \
@@ -303,7 +400,9 @@ PY
 
   aws iam wait instance-profile-exists --instance-profile-name "$PROFILE_NAME"
   # Allow IAM instance profile propagation before EC2 association.
-  sleep 10
+  if [[ "$IAM_PROPAGATION_SLEEP" =~ ^[1-9][0-9]*$ ]]; then
+    sleep "$IAM_PROPAGATION_SLEEP"
+  fi
 
   echo "Associating instance profile '${PROFILE_NAME}' with EC2 instance '${INSTANCE_ID}' (${AWS_REGION})..."
   local assoc_json
@@ -359,17 +458,14 @@ PY
 }
 
 run_host_install() {
-  if [[ "$(id -u)" -ne 0 ]]; then
-    echo "ERROR: --mode host-install must run as root on EC2." >&2
-    exit 1
-  fi
+  require_root_or_test
 
   for bin in python3 aws iptables systemctl curl; do
     command -v "$bin" >/dev/null 2>&1 || { echo "ERROR: required binary missing: $bin" >&2; exit 1; }
   done
 
-  if [[ "$(detect_fstype /run)" != "tmpfs" ]]; then
-    echo "ERROR: /run is not mounted on tmpfs; refusing host installation." >&2
+  if [[ "$(detect_fstype "$RUN_ROOT")" != "tmpfs" ]]; then
+    echo "ERROR: ${RUN_ROOT} is not mounted on tmpfs; refusing host installation." >&2
     exit 1
   fi
 
@@ -384,73 +480,83 @@ run_host_install() {
   done
 
   echo "Installing SSM renderer and IMDS isolation scripts..."
-  install -d -m 0755 -o root -g root /usr/local/sbin
-  install -m 0750 -o root -g root "$SCRIPT_DIR/render-ssm-env.sh" /usr/local/sbin/render-ssm-env.sh
-  install -m 0750 -o root -g root "$SCRIPT_DIR/cka-imds-isolation.sh" /usr/local/sbin/cka-imds-isolation.sh
+  install_owned_dir 0755 "$SBIN_DIR"
+  install_owned_file 0750 "$SCRIPT_DIR/render-ssm-env.sh" "${SBIN_DIR%/}/render-ssm-env.sh"
+  install_owned_file 0750 "$SCRIPT_DIR/cka-imds-isolation.sh" "${SBIN_DIR%/}/cka-imds-isolation.sh"
 
-  echo "Installing systemd units and cka-simulator tmpfs drop-in (preserving kind.conf)..."
-  install -m 0644 -o root -g root "$SCRIPT_DIR/cka-ssm-secrets.service" /etc/systemd/system/cka-ssm-secrets.service
-  install -m 0644 -o root -g root "$SCRIPT_DIR/cka-alloy-ssm-secrets.service" /etc/systemd/system/cka-alloy-ssm-secrets.service
-  install -m 0644 -o root -g root "$SCRIPT_DIR/cka-imds-isolation.service" /etc/systemd/system/cka-imds-isolation.service
+  echo "Installing systemd helper units (cka-ssm-secrets, cka-alloy-ssm-secrets, cka-imds-isolation)..."
+  install_owned_dir 0755 "$SYSTEMD_DIR"
+  install_owned_file 0644 "$SCRIPT_DIR/cka-ssm-secrets.service" "${SYSTEMD_DIR%/}/cka-ssm-secrets.service"
+  install_owned_file 0644 "$SCRIPT_DIR/cka-alloy-ssm-secrets.service" "${SYSTEMD_DIR%/}/cka-alloy-ssm-secrets.service"
+  install_owned_file 0644 "$SCRIPT_DIR/cka-imds-isolation.service" "${SYSTEMD_DIR%/}/cka-imds-isolation.service"
 
+  local unit_name
   if [[ "$AWS_REGION" != "ap-southeast-2" || "$SSM_PATH" != "/cka-simulator/production" ]]; then
     for unit_name in cka-ssm-secrets.service cka-alloy-ssm-secrets.service; do
-      install -d -m 0755 -o root -g root "/etc/systemd/system/${unit_name}.d"
-      cat >"/etc/systemd/system/${unit_name}.d/override-ssm.conf" <<EOF
+      install_owned_dir 0755 "${SYSTEMD_DIR%/}/${unit_name}.d"
+      cat >"${SYSTEMD_DIR%/}/${unit_name}.d/override-ssm.conf" <<EOF
 [Service]
 Environment=AWS_REGION=${AWS_REGION}
 Environment=SSM_PATH=${SSM_PATH}
 EOF
-      chmod 0644 "/etc/systemd/system/${unit_name}.d/override-ssm.conf"
+      chmod 0644 "${SYSTEMD_DIR%/}/${unit_name}.d/override-ssm.conf"
+    done
+  else
+    # Clean up any stale override-ssm.conf drop-ins when running with default region/path.
+    for unit_name in cka-ssm-secrets.service cka-alloy-ssm-secrets.service; do
+      rm -f -- "${SYSTEMD_DIR%/}/${unit_name}.d/override-ssm.conf"
+      rmdir "${SYSTEMD_DIR%/}/${unit_name}.d" 2>/dev/null || true
     done
   fi
 
-  install -d -m 0755 -o root -g root /etc/systemd/system/cka-simulator.service.d
-  install -m 0644 -o root -g root "$SCRIPT_DIR/cka-simulator-ssm-tmpfs.conf" /etc/systemd/system/cka-simulator.service.d/ssm-tmpfs.conf
-
   systemctl daemon-reload
 
-  echo "Enabling and applying persistent DOCKER-USER IMDS isolation..."
+  echo "Enabling and applying persistent DOCKER-USER + non-root OUTPUT IMDS isolation..."
   systemctl enable --now cka-imds-isolation.service
-  /usr/local/sbin/cka-imds-isolation.sh --verify
+  "${SBIN_DIR%/}/cka-imds-isolation.sh" --verify
 
+  # SAFE CUTOVER ORDERING (QA-35-03): Render and verify /run/cka-simulator/cka.env on tmpfs
+  # BEFORE installing ssm-tmpfs.conf onto cka-simulator.service. If SSM fetch/validation fails,
+  # cka-simulator.service remains untouched on its existing configuration.
   echo "Rendering Production cka-simulator secrets from SSM Parameter Store to tmpfs..."
   systemctl enable cka-ssm-secrets.service
   systemctl restart cka-ssm-secrets.service
 
-  local cka_env="/run/cka-simulator/cka.env"
-  [[ "$(detect_fstype /run/cka-simulator)" == "tmpfs" ]] || { echo "ERROR: /run/cka-simulator is not tmpfs." >&2; exit 1; }
-  [[ -f "$cka_env" && ! -L "$cka_env" && "$(stat -c '%a:%u:%g' "$cka_env")" == "400:0:0" ]] || {
-    echo "ERROR: ${cka_env} failed 0400 root:root verification." >&2
-    exit 1
-  }
-
-  echo "Restarting cka-simulator.service on tmpfs EnvironmentFile=${cka_env}..."
-  systemctl restart cka-simulator.service
-  systemctl is-active --quiet cka-simulator.service
-
-  local env_files_prop
-  env_files_prop="$(systemctl show -p EnvironmentFiles --value cka-simulator.service)"
-  if [[ "$env_files_prop" != *"/run/cka-simulator/cka.env"* || "$env_files_prop" == *"/etc/cka-simulator/"* ]]; then
-    echo "ERROR: cka-simulator.service EnvironmentFiles mismatch: ${env_files_prop}" >&2
+  local cka_env="${RUN_ROOT%/}/cka-simulator/cka.env"
+  if ! verify_tmpfs_env_file "$cka_env"; then
+    echo "ERROR: ${cka_env} failed tmpfs / 0400 root:root verification before cutover; aborting without modifying cka-simulator.service." >&2
     exit 1
   fi
 
-  echo "Waiting for health check ${HEALTH_URL} (200 OK)..."
-  wait_for_health_200 "$HEALTH_URL" "$HEALTH_TIMEOUT"
+  echo "Installing cka-simulator.service tmpfs drop-in (preserving kind.conf) and restarting..."
+  install_owned_dir 0755 "${SYSTEMD_DIR%/}/cka-simulator.service.d"
+  install_owned_file 0644 "$SCRIPT_DIR/cka-simulator-ssm-tmpfs.conf" "${SYSTEMD_DIR%/}/cka-simulator.service.d/ssm-tmpfs.conf"
+  systemctl daemon-reload
+
+  if ! verify_cka_simulator_tmpfs_live; then
+    echo "ERROR: cka-simulator.service cutover verification failed." >&2
+    if [[ -e "${ETC_CKA_DIR%/}/cka.env" ]]; then
+      if revert_to_legacy_ebs_env; then
+        echo "Auto-reverted cka-simulator.service to legacy ${ETC_CKA_DIR%/}/cka.env after cutover failure." >&2
+      else
+        echo "ERROR: auto-revert to legacy ${ETC_CKA_DIR%/}/cka.env also failed; manual recovery required." >&2
+      fi
+    fi
+    exit 1
+  fi
   echo "cka-simulator.service passed HTTP 200 health check using tmpfs secrets."
 
   local alloy_ready="false"
-  if [[ -f /etc/systemd/system/cka-alloy.service ]]; then
+  if [[ -f "${SYSTEMD_DIR%/}/cka-alloy.service" ]]; then
     systemctl enable cka-alloy-ssm-secrets.service
     if systemctl is-enabled --quiet cka-alloy.service 2>/dev/null || systemctl is-active --quiet cka-alloy.service 2>/dev/null; then
       echo "Refreshing cka-alloy-ssm-secrets.service and cka-alloy.service on tmpfs..."
       systemctl restart cka-alloy-ssm-secrets.service
-      local alloy_env="/run/cka-alloy/alloy.env"
-      [[ -f "$alloy_env" && ! -L "$alloy_env" && "$(stat -c '%a:%u:%g' "$alloy_env")" == "400:0:0" ]] || {
-        echo "ERROR: ${alloy_env} failed 0400 root:root verification." >&2
+      local alloy_env="${RUN_ROOT%/}/cka-alloy/alloy.env"
+      if ! verify_tmpfs_env_file "$alloy_env"; then
+        echo "ERROR: ${alloy_env} failed tmpfs / 0400 root:root verification." >&2
         exit 1
-      }
+      fi
       systemctl restart cka-alloy.service
       systemctl is-active --quiet cka-alloy.service
       alloy_ready="true"
@@ -461,21 +567,21 @@ EOF
     echo "Re-verifying live health & tmpfs gates before shredding persistent EBS env files..."
     systemctl is-active --quiet cka-ssm-secrets.service
     systemctl is-active --quiet cka-simulator.service
-    [[ "$(detect_fstype /run/cka-simulator)" == "tmpfs" ]]
-    [[ -f "$cka_env" && ! -L "$cka_env" && "$(stat -c '%a:%u:%g' "$cka_env")" == "400:0:0" ]]
+    verify_tmpfs_env_file "$cka_env"
     wait_for_health_200 "$HEALTH_URL" 10
 
-    secure_purge_file /etc/cka-simulator/cka.env
-    secure_purge_file /etc/cka-simulator/api.env
+    secure_purge_file "${ETC_CKA_DIR%/}/cka.env"
+    secure_purge_file "${ETC_CKA_DIR%/}/api.env"
 
-    if [[ "$alloy_ready" == "true" || ! -f /etc/systemd/system/cka-alloy.service ]]; then
-      secure_purge_file /etc/cka-alloy/alloy.env
+    if [[ "$alloy_ready" == "true" || ! -f "${SYSTEMD_DIR%/}/cka-alloy.service" ]]; then
+      secure_purge_file "${ETC_ALLOY_DIR%/}/alloy.env"
     else
-      echo "Skipping /etc/cka-alloy/alloy.env cleanup because cka-alloy.service is installed but not yet active on /run/cka-alloy/alloy.env."
+      echo "Skipping ${ETC_ALLOY_DIR%/}/alloy.env cleanup because cka-alloy.service is installed but not yet active on ${RUN_ROOT%/}/cka-alloy/alloy.env."
     fi
 
     shopt -s nullglob
-    for bak in /var/backups/cka-simulator/*.env.bak.*; do
+    local bak
+    for bak in "${BACKUPS_DIR%/}"/*.env.bak.*; do
       secure_purge_file "$bak"
     done
     shopt -u nullglob
@@ -487,8 +593,35 @@ EOF
   fi
 }
 
-if [[ "$MODE" == "aws-control-plane" ]]; then
-  run_aws_control_plane
-else
-  run_host_install
-fi
+run_rollback() {
+  require_root_or_test
+
+  for bin in systemctl curl; do
+    command -v "$bin" >/dev/null 2>&1 || { echo "ERROR: required binary missing: $bin" >&2; exit 1; }
+  done
+
+  local legacy_env="${ETC_CKA_DIR%/}/cka.env"
+  if [[ ! -e "$legacy_env" ]]; then
+    echo "ERROR: cannot roll back because legacy ${legacy_env} is missing (already purged or never existed)." >&2
+    exit 1
+  fi
+
+  revert_to_legacy_ebs_env
+
+  local env_files_prop
+  env_files_prop="$(systemctl show -p EnvironmentFiles --value cka-simulator.service)"
+  if [[ "$env_files_prop" != *"${legacy_env}"* || "$env_files_prop" == *"${RUN_ROOT%/}/cka-simulator/cka.env"* ]]; then
+    echo "ERROR: rollback EnvironmentFiles check failed: ${env_files_prop}" >&2
+    exit 1
+  fi
+
+  echo "Waiting for health check ${HEALTH_URL} (200 OK) after rollback..."
+  wait_for_health_200 "$HEALTH_URL" "$HEALTH_TIMEOUT"
+  echo "Rollback complete: cka-simulator.service is active on ${legacy_env} and passed HTTP 200 health check."
+}
+
+case "$MODE" in
+  aws-control-plane) run_aws_control_plane ;;
+  host-install) run_host_install ;;
+  rollback) run_rollback ;;
+esac

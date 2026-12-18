@@ -118,6 +118,10 @@ install -m 0750 -o root -g root "$IMDS_SCRIPT_SRC" "$IMDS_SCRIPT_DEST"
 install -m 0644 -o root -g root "$SSM_ALLOY_UNIT_SRC" "$SSM_ALLOY_UNIT_DEST"
 install -m 0644 -o root -g root "$IMDS_UNIT_SRC" "$IMDS_UNIT_DEST"
 
+# Remove any stale override-ssm.conf drop-in when installing on the default /run/cka-alloy/alloy.env path.
+rm -f -- /etc/systemd/system/cka-alloy-ssm-secrets.service.d/override-ssm.conf
+rmdir /etc/systemd/system/cka-alloy-ssm-secrets.service.d 2>/dev/null || true
+
 # Validate Alloy config syntax before enabling systemd unit
 /usr/bin/alloy fmt --test "$CONFIG_DEST" >/dev/null 2>&1 || /usr/bin/alloy fmt "$CONFIG_DEST" >/dev/null
 

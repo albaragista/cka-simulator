@@ -11,6 +11,7 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../..');
 const RENDER_SCRIPT = path.join(ROOT_DIR, 'infra/ec2-ssm/render-ssm-env.sh');
 const IMDS_SCRIPT = path.join(ROOT_DIR, 'infra/ec2-ssm/cka-imds-isolation.sh');
+const INSTALLER_SCRIPT = path.join(ROOT_DIR, 'infra/ec2-ssm/install-ec2-ssm-tmpfs.sh');
 
 const REQUIRED_CKA_KEYS = [
   'CKA_ALLOWED_ORIGINS',
@@ -743,12 +744,13 @@ function readText(relPath) {
   assert.equal(trustPolicy.Statement[0].Principal?.Service, 'ec2.amazonaws.com');
   assert.equal(trustPolicy.Statement[0].Action, 'sts:AssumeRole');
 
-  // Systemd units & drop-in ordering (including SEC-35-01c cka-imds-isolation.service ordering)
+  // Systemd units & drop-in ordering (SEC-35-01c + QA-35-01 bidirectional PartOf & cycle-free DAG)
   const simSecretsUnit = readText('infra/ec2-ssm/cka-ssm-secrets.service');
   for (const line of [
     'After=network-online.target',
     'Wants=network-online.target',
     'Before=cka-simulator.service cka-alloy.service',
+    'PartOf=cka-simulator.service',
     'Type=oneshot',
     'RemainAfterExit=yes',
     'UMask=0077',
@@ -757,12 +759,18 @@ function readText(relPath) {
   ]) {
     assert.ok(simSecretsUnit.includes(line), `cka-ssm-secrets.service missing: ${line}`);
   }
+  assert.doesNotMatch(
+    simSecretsUnit,
+    /^After=.*cka-simulator\.service/m,
+    'cka-ssm-secrets.service must not order After=cka-simulator.service (would create ordering cycle)',
+  );
 
   const alloySecretsUnit = readText('infra/ec2-ssm/cka-alloy-ssm-secrets.service');
   for (const line of [
     'After=network-online.target',
     'Wants=network-online.target',
     'Before=cka-alloy.service',
+    'PartOf=cka-alloy.service',
     'Type=oneshot',
     'RemainAfterExit=yes',
     'ExecStart=/usr/local/sbin/render-ssm-env.sh --target cka-alloy',
@@ -770,6 +778,11 @@ function readText(relPath) {
   ]) {
     assert.ok(alloySecretsUnit.includes(line), `cka-alloy-ssm-secrets.service missing: ${line}`);
   }
+  assert.doesNotMatch(
+    alloySecretsUnit,
+    /^After=.*cka-alloy\.service/m,
+    'cka-alloy-ssm-secrets.service must not order After=cka-alloy.service (would create ordering cycle)',
+  );
 
   const simDropIn = readText('infra/ec2-ssm/cka-simulator-ssm-tmpfs.conf');
   for (const line of [
@@ -781,8 +794,18 @@ function readText(relPath) {
     assert.ok(simDropIn.includes(line), `cka-simulator-ssm-tmpfs.conf missing: ${line}`);
   }
   assert.match(simDropIn, /^EnvironmentFile=$/m, 'Drop-in must clear inherited EnvironmentFile=');
+  assert.doesNotMatch(simDropIn, /^Before=.*cka-ssm-secrets\.service/m, 'Drop-in must not create ordering cycle');
   assert.doesNotMatch(simDropIn, /^ProtectHome=/m, 'Drop-in must preserve kind.conf ProtectHome setting');
   assert.doesNotMatch(simDropIn, /^ReadWritePaths=/m, 'Drop-in must preserve kind.conf ReadWritePaths');
+
+  const alloyUnit = readText('infra/grafana/ec2/cka-alloy.service');
+  assert.doesNotMatch(alloyUnit, /^Before=.*cka-alloy-ssm-secrets\.service/m, 'cka-alloy.service must not create ordering cycle');
+
+  const alloyInstaller = readText('infra/grafana/ec2/install-alloy-systemd.sh');
+  assert.ok(
+    alloyInstaller.includes('rm -f -- /etc/systemd/system/cka-alloy-ssm-secrets.service.d/override-ssm.conf'),
+    'install-alloy-systemd.sh must remove stale override-ssm.conf drop-in (QA-35-04)',
+  );
 
   const imdsUnit = readText('infra/ec2-ssm/cka-imds-isolation.service');
   for (const line of [
@@ -810,10 +833,14 @@ function readText(relPath) {
     'http://127.0.0.1:5174/api/health',
     '--purge-ebs-secrets',
     'shred -u -z',
-    '/etc/cka-simulator/cka.env',
-    '/etc/cka-simulator/api.env',
-    '/etc/cka-alloy/alloy.env',
-    '/var/backups/cka-simulator/*.env.bak.*',
+    'ETC_CKA_DIR="${CKA_SSM_ETC_CKA_DIR:-/etc/cka-simulator}"',
+    'ETC_ALLOY_DIR="${CKA_SSM_ETC_ALLOY_DIR:-/etc/cka-alloy}"',
+    'BACKUPS_DIR="${CKA_SSM_BACKUPS_DIR:-/var/backups/cka-simulator}"',
+    'secure_purge_file "${ETC_CKA_DIR%/}/cka.env"',
+    'secure_purge_file "${ETC_CKA_DIR%/}/api.env"',
+    'secure_purge_file "${ETC_ALLOY_DIR%/}/alloy.env"',
+    '"${BACKUPS_DIR%/}"/*.env.bak.*',
+    '--mode rollback',
   ]) {
     assert.ok(installerRaw.includes(needle), `install-ec2-ssm-tmpfs.sh missing required control: ${needle}`);
   }
@@ -851,8 +878,232 @@ function readText(relPath) {
     /"--value",\s*val/,
     'docs/ec2-ssm-parameter-store.md must not pass secrets via --value argv',
   );
+  assert.ok(docRaw.includes('--mode rollback'), 'docs/ec2-ssm-parameter-store.md must document --mode rollback');
+}
+
+// ---------------------------------------------------------------------------
+// 7. QA-35-03 & QA-35-04: Executable installer tests (cutover ordering, auto-revert, rollback, zero /tmp leak)
+// ---------------------------------------------------------------------------
+{
+  // 7a. QA-35-04: --mode aws-control-plane leaves ZERO leaked temp policy files in TMPDIR (success & error paths)
+  for (const analyzerFail of [false, true]) {
+    const { dir, binDir } = makeTempWorkspace('cka-installer-cp-');
+    try {
+      const isolatedTmp = path.join(dir, 'tmp');
+      fs.mkdirSync(isolatedTmp, { recursive: true });
+      writeExecutable(
+        path.join(binDir, 'aws'),
+        `#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+svc = args[0]
+op = args[1] if len(args) > 1 else ""
+if svc == "sts" and op == "get-caller-identity":
+    print("999988887777")
+elif svc == "accessanalyzer" and op == "validate-policy":
+    findings = [{"findingType": "SECURITY_WARNING", "issueCode": "TEST_WARN"}] if ${analyzerFail ? 'True' : 'False'} else []
+    print(json.dumps({"findings": findings}))
+elif svc == "iam" and op in ("get-role", "get-policy", "get-instance-profile"):
+    if op == "get-instance-profile" and "--query" in args:
+        print("cka-simulator-ec2-ssm-role")
+    sys.exit(0)
+elif svc == "iam" and op == "list-policy-versions":
+    print(json.dumps({"Versions": [{"VersionId": "v1", "IsDefaultVersion": True}]}))
+elif svc == "iam":
+    sys.exit(0)
+elif svc == "ec2" and op == "describe-iam-instance-profile-associations":
+    print(json.dumps({"IamInstanceProfileAssociations": []}))
+elif svc == "ec2" and op == "describe-instances":
+    q = args[args.index("--query") + 1]
+    if "HttpTokens" in q:
+        print("required")
+    elif "HttpPutResponseHopLimit" in q:
+        print("1")
+    elif "HttpProtocolIpv6" in q:
+        print("disabled")
+elif svc == "ec2":
+    sys.exit(0)
+`,
+      );
+
+      const res = spawnSync(
+        'bash',
+        [INSTALLER_SCRIPT, '--mode', 'aws-control-plane', '--instance-id', 'i-0123456789abcdef0'],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PATH: `${binDir}:${process.env.PATH}`,
+            TMPDIR: isolatedTmp,
+            CKA_SSM_IAM_PROPAGATION_SLEEP: '0',
+          },
+        },
+      );
+      if (analyzerFail) {
+        assert.notEqual(res.status, 0, 'Access Analyzer SECURITY_WARNING must fail closed');
+        assert.match(res.stderr, /IAM Access Analyzer blocked/);
+      } else {
+        assert.equal(res.status, 0, `aws-control-plane failed: ${res.stderr}`);
+      }
+      assert.deepEqual(
+        fs.readdirSync(isolatedTmp),
+        [],
+        `Leaked temp IAM policy file(s) in TMPDIR (analyzerFail=${analyzerFail})!`,
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 7b. QA-35-03: --mode host-install safe cutover ordering, auto-revert on health fail, and --mode rollback
+  const runHostHarness = ({ ssmRestartFail = false, healthCode = '200', mode = 'host-install', hasLegacyEnv = true, preinstallDropin = false }) => {
+    const { dir, binDir, runRoot } = makeTempWorkspace('cka-installer-host-');
+    const sbinDir = path.join(dir, 'sbin');
+    const systemdDir = path.join(dir, 'systemd');
+    const etcCkaDir = path.join(dir, 'etc-cka');
+    const etcAlloyDir = path.join(dir, 'etc-alloy');
+    const backupsDir = path.join(dir, 'backups');
+    const sysLog = path.join(dir, 'systemctl.log');
+    fs.mkdirSync(sbinDir, { recursive: true });
+    fs.mkdirSync(path.join(systemdDir, 'cka-simulator.service.d'), { recursive: true });
+    fs.mkdirSync(etcCkaDir, { recursive: true });
+    fs.mkdirSync(etcAlloyDir, { recursive: true });
+    fs.mkdirSync(backupsDir, { recursive: true });
+    if (hasLegacyEnv) {
+      fs.writeFileSync(path.join(etcCkaDir, 'cka.env'), 'HOST=127.0.0.1\n', { mode: 0o600 });
+    }
+    if (preinstallDropin) {
+      fs.writeFileSync(path.join(systemdDir, 'cka-simulator.service.d/ssm-tmpfs.conf'), '[Service]\nEnvironmentFile=/run/cka-simulator/cka.env\n');
+    }
+
+    installMockFindmnt(binDir, 'tmpfs');
+    const v4State = path.join(dir, 'v4.json');
+    const v6State = path.join(dir, 'v6.json');
+    fs.writeFileSync(v4State, JSON.stringify({ chains: { FORWARD: [], 'DOCKER-USER': ['-j RETURN'], OUTPUT: ['-j ACCEPT'] } }));
+    fs.writeFileSync(v6State, JSON.stringify({ chains: { FORWARD: [], 'DOCKER-USER': ['-j RETURN'], OUTPUT: ['-j ACCEPT'] } }));
+    installMockIptables(binDir, 'iptables', v4State);
+    installMockIptables(binDir, 'ip6tables', v6State);
+    writeExecutable(path.join(binDir, 'aws'), '#!/usr/bin/env bash\nexit 0\n');
+    writeExecutable(
+      path.join(binDir, 'curl'),
+      `#!/usr/bin/env bash\nprintf '%s' "${healthCode}"\n`,
+    );
+    writeExecutable(
+      path.join(binDir, 'systemctl'),
+      `#!/usr/bin/env python3
+import os, subprocess, sys
+
+log_path = ${JSON.stringify(sysLog)}
+systemd_dir = ${JSON.stringify(systemdDir)}
+run_root = ${JSON.stringify(runRoot)}
+etc_cka_dir = ${JSON.stringify(etcCkaDir)}
+sbin_dir = ${JSON.stringify(sbinDir)}
+ssm_fail = ${ssmRestartFail ? 'True' : 'False'}
+
+args = sys.argv[1:]
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(" ".join(args) + "\\n")
+
+if args[:2] == ["enable", "--now"] and "cka-imds-isolation.service" in args:
+    r = subprocess.run(["bash", os.path.join(sbin_dir, "cka-imds-isolation.sh"), "--apply"], check=False)
+    sys.exit(r.returncode)
+elif args == ["restart", "cka-ssm-secrets.service"]:
+    if ssm_fail:
+        sys.exit(1)
+    cka_dir = os.path.join(run_root, "cka-simulator")
+    os.makedirs(cka_dir, mode=0o700, exist_ok=True)
+    env_file = os.path.join(cka_dir, "cka.env")
+    with open(env_file, "w", encoding="utf-8") as ef:
+        ef.write("HOST=127.0.0.1\\n")
+    os.chmod(env_file, 0o400)
+    sys.exit(0)
+elif args[:3] == ["show", "-p", "EnvironmentFiles"]:
+    dropin = os.path.join(systemd_dir, "cka-simulator.service.d", "ssm-tmpfs.conf")
+    if os.path.exists(dropin):
+        print(os.path.join(run_root, "cka-simulator", "cka.env"))
+    else:
+        print(os.path.join(etc_cka_dir, "cka.env"))
+    sys.exit(0)
+sys.exit(0)
+`,
+    );
+
+    const res = spawnSync(
+      'bash',
+      [INSTALLER_SCRIPT, '--mode', mode, '--health-timeout', '1'],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          CKA_SSM_ALLOW_NON_ROOT_TEST: '1',
+          CKA_SSM_SKIP_NETFILTER_SAVE: '1',
+          CKA_SSM_SBIN_DIR: sbinDir,
+          CKA_SSM_SYSTEMD_DIR: systemdDir,
+          CKA_SSM_RUN_ROOT: runRoot,
+          CKA_SSM_ETC_CKA_DIR: etcCkaDir,
+          CKA_SSM_ETC_ALLOY_DIR: etcAlloyDir,
+          CKA_SSM_BACKUPS_DIR: backupsDir,
+        },
+      },
+    );
+    return {
+      dir,
+      res,
+      dropinExists: fs.existsSync(path.join(systemdDir, 'cka-simulator.service.d/ssm-tmpfs.conf')),
+      sysCalls: fs.existsSync(sysLog) ? fs.readFileSync(sysLog, 'utf8').trim().split('\n') : [],
+    };
+  };
+
+  // Case A: SSM render fails -> ssm-tmpfs.conf MUST NOT be written
+  {
+    const out = runHostHarness({ ssmRestartFail: true });
+    try {
+      assert.notEqual(out.res.status, 0, 'host-install must fail when cka-ssm-secrets.service fails');
+      assert.equal(out.dropinExists, false, 'ssm-tmpfs.conf must NOT be written before SSM render succeeds');
+    } finally {
+      fs.rmSync(out.dir, { recursive: true, force: true });
+    }
+  }
+
+  // Case B: Cutover health check fails (HTTP 503) -> auto-reverts ssm-tmpfs.conf and restarts cka-simulator
+  {
+    const out = runHostHarness({ healthCode: '503' });
+    try {
+      assert.notEqual(out.res.status, 0, 'host-install must exit non-zero when health check fails');
+      assert.equal(out.dropinExists, false, 'Auto-revert must remove ssm-tmpfs.conf after failed cutover health check');
+      assert.match(out.res.stderr, /Auto-reverted cka-simulator\.service/);
+      assert.ok(
+        out.sysCalls.filter((c) => c === 'restart cka-simulator.service').length >= 2,
+        'Auto-revert must restart cka-simulator.service back onto legacy env file',
+      );
+    } finally {
+      fs.rmSync(out.dir, { recursive: true, force: true });
+    }
+  }
+
+  // Case C: Explicit --mode rollback succeeds when legacy cka.env exists, fails closed when purged
+  {
+    const ok = runHostHarness({ mode: 'rollback', preinstallDropin: true, healthCode: '200' });
+    try {
+      assert.equal(ok.res.status, 0, `--mode rollback failed: ${ok.res.stderr}`);
+      assert.equal(ok.dropinExists, false, '--mode rollback must remove ssm-tmpfs.conf');
+      assert.match(ok.res.stdout, /Rollback complete/);
+    } finally {
+      fs.rmSync(ok.dir, { recursive: true, force: true });
+    }
+
+    const purged = runHostHarness({ mode: 'rollback', preinstallDropin: true, hasLegacyEnv: false });
+    try {
+      assert.notEqual(purged.res.status, 0, '--mode rollback must fail closed if legacy cka.env is missing');
+      assert.equal(purged.dropinExists, true, '--mode rollback must not remove ssm-tmpfs.conf when legacy cka.env is missing');
+    } finally {
+      fs.rmSync(purged.dir, { recursive: true, force: true });
+    }
+  }
 }
 
 console.log(
-  'All EC2 SSM Parameter Store -> tmpfs, lockscreen/invariant, pagination, fail-closed, IAM, systemd, and IPv4/IPv6 IMDS isolation tests passed.',
+  'All EC2 SSM Parameter Store -> tmpfs, lockscreen/invariant, pagination, fail-closed, IAM, systemd, rollback, and IPv4/IPv6 IMDS isolation tests passed.',
 );
