@@ -23,9 +23,10 @@ export const DEFAULT_LOCAL_PREVIEW_HEALTHZ_URL = 'http://127.0.0.1:15175/healthz
 export const DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS = 1500;
 export const DEFAULT_BRIDGE_ROOT_DIR = path.join(os.homedir(), '.orca', 'cka-telegram-bridge');
 
+export const PROD_SSM_REFRESH_JOB = 'prod-ssm-refresh';
 export const ALLOWED_LISTEN_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 export const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
-export const ALLOWED_JENKINS_JOBS = new Set(['sample']);
+export const ALLOWED_JENKINS_JOBS = new Set(['sample', PROD_SSM_REFRESH_JOB]);
 export const ALLOWED_BASE_BRANCHES = new Set(['development', 'main']);
 export const VALID_EVENTS = new Set(['build_started', 'approval_requested', 'build_verdict']);
 export const VALID_VERDICT_RESULTS = new Set(['SUCCESS', 'FAILURE', 'ABORTED', 'UNSTABLE']);
@@ -48,6 +49,11 @@ export const DEFAULT_CALLBACK_QUESTION_WAIT_MS = 4000;
 export const DEFAULT_CALLBACK_QUESTION_POLL_INTERVAL_MS = 450;
 export const DEFAULT_PENDING_GATE_SYNC_INTERVAL_MS = 5000;
 export const APPROVAL_GATE_STAGE_NAME = 'Owner Preview Approval Gate';
+export const PROD_SSM_APPROVAL_STAGE_NAME = 'Owner Production Refresh Confirmation';
+export const APPROVAL_GATE_STAGE_NAMES = new Set([
+  APPROVAL_GATE_STAGE_NAME,
+  PROD_SSM_APPROVAL_STAGE_NAME,
+]);
 export const ACTIVE_QUESTION_STATUSES = new Set(['WAITING', 'PENDING']);
 export const TERMINAL_QUESTION_STATUSES = new Set(['ANSWERED', 'ABORTED', 'EXPIRED']);
 const IN_PROGRESS_STAGE_STATUSES = new Set(['IN_PROGRESS', 'PAUSED_PENDING_INPUT']);
@@ -60,10 +66,50 @@ const POSITIVE_NUMERIC_ID_PATTERN = /^[1-9][0-9]{0,19}$/;
 const TELEGRAM_BOT_TOKEN_PATTERN = /^[0-9]{6,15}:[A-Za-z0-9_-]{30,60}$/;
 const TELEGRAM_TOKEN_LOG_REGEX = /(?:\bbot|\b)([0-9]{6,15}:[A-Za-z0-9_-]{30,60})(?![A-Za-z0-9_-])/g;
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
+const JENKINS_JOB_NAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+const REFRESH_TARGET_PATTERN = /^(?:all|cka-simulator|cka-alloy)$/;
+const LEGACY_BARE_GATE_KEY_PATTERN = /^[1-9][0-9]*$/;
 const CALLBACK_DATA_PATTERN = /^cka:([a-z]):([1-9][0-9]{0,9}):([0-9a-f]{8}):([0-9a-f]{20})$/;
+const CALLBACK_DATA_V2_PATTERN = /^cka2:([a-z0-9_-]{1,8}):([a-z]):([1-9][0-9]{0,9}):([0-9a-f]{8}):([0-9a-f]{20})$/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const ANSI_ESCAPE_PATTERN = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const CHECKS_SUMMARY_CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+
+export function makeGateKey(job, buildNumber) {
+  const cleanJob = String(job || 'sample').trim() || 'sample';
+  return `${cleanJob}:${Number(buildNumber)}`;
+}
+
+export function isSsmRefreshJob(job) {
+  return String(job || '').trim() === PROD_SSM_REFRESH_JOB;
+}
+
+export function parseAllowedJenkinsJobs(raw) {
+  if (raw == null || raw === '') {
+    return new Set(ALLOWED_JENKINS_JOBS);
+  }
+  const items = raw instanceof Set || Array.isArray(raw)
+    ? [...raw]
+    : String(raw).split(',');
+  const result = new Set();
+  for (const entry of items) {
+    const trimmed = String(entry ?? '').trim();
+    if (!trimmed) continue;
+    if (!JENKINS_JOB_NAME_PATTERN.test(trimmed)) {
+      throw new Error(`Invalid TELEGRAM_JENKINS_JOBS entry '${trimmed}'.`);
+    }
+    result.add(trimmed);
+  }
+  if (result.size === 0) {
+    throw new Error('Invalid TELEGRAM_JENKINS_JOBS: must specify at least one allowed job name.');
+  }
+  return result;
+}
+
+function getJobCallbackTag(job) {
+  if (job === PROD_SSM_REFRESH_JOB) return 'ssm';
+  return crypto.createHash('sha256').update(String(job || ''), 'utf8').digest('hex').slice(0, 6);
+}
 
 export function formatFetchErrorDetail(error, extraSecrets = []) {
   const baseMsg = error?.message || String(error);
@@ -409,12 +455,14 @@ export function signCallbackData({
   job,
   buildNumber,
   actionCode,
-  headSha,
-  baseBranch,
+  headSha = '',
+  baseBranch = '',
+  refreshTarget = '',
   expiresAtMs,
   nonce,
+  allowedJobs = ALLOWED_JENKINS_JOBS,
 }) {
-  if (!ALLOWED_JENKINS_JOBS.has(job)) {
+  if (!allowedJobs.has(job)) {
     throw new Error(`Refusing to sign callback for disallowed job '${job}'.`);
   }
   if (!VALID_CALLBACK_ACTIONS.has(actionCode)) {
@@ -423,11 +471,24 @@ export function signCallbackData({
   if (!Number.isInteger(buildNumber) || buildNumber < 1) {
     throw new Error('Invalid buildNumber for callback signing.');
   }
-  if (!SHA_PATTERN.test(String(headSha || ''))) {
-    throw new Error('Invalid 40-hex headSha for callback signing.');
-  }
-  if (!ALLOWED_BASE_BRANCHES.has(baseBranch)) {
-    throw new Error(`Invalid baseBranch '${baseBranch}' for callback signing.`);
+  const cleanHeadSha = headSha == null ? '' : String(headSha).trim();
+  const cleanBaseBranch = baseBranch == null ? '' : String(baseBranch).trim();
+  const cleanRefreshTarget = refreshTarget == null ? '' : String(refreshTarget).trim();
+
+  if (job === 'sample') {
+    if (!SHA_PATTERN.test(cleanHeadSha)) {
+      throw new Error('Invalid 40-hex headSha for callback signing.');
+    }
+    if (!ALLOWED_BASE_BRANCHES.has(cleanBaseBranch)) {
+      throw new Error(`Invalid baseBranch '${cleanBaseBranch}' for callback signing.`);
+    }
+  } else {
+    if (cleanHeadSha !== '' && !SHA_PATTERN.test(cleanHeadSha)) {
+      throw new Error('Invalid 40-hex headSha for callback signing.');
+    }
+    if (cleanBaseBranch !== '' && !ALLOWED_BASE_BRANCHES.has(cleanBaseBranch)) {
+      throw new Error(`Invalid baseBranch '${cleanBaseBranch}' for callback signing.`);
+    }
   }
   if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0) {
     throw new Error('Invalid expiresAtMs for callback signing.');
@@ -436,14 +497,26 @@ export function signCallbackData({
     throw new Error('Invalid 16-hex nonce for callback signing.');
   }
 
-  const signingInput = `v1|${job}|${buildNumber}|${actionCode}|${headSha}|${baseBranch}|${expiresAtMs}|${nonce}`;
-  const mac20 = crypto
-    .createHmac('sha256', secret)
-    .update(signingInput, 'utf8')
-    .digest('hex')
-    .slice(0, 20);
   const nonce8 = nonce.slice(0, 8);
-  const callbackData = `cka:${actionCode}:${buildNumber}:${nonce8}:${mac20}`;
+  let callbackData;
+  if (job === 'sample') {
+    const signingInput = `v1|${job}|${buildNumber}|${actionCode}|${cleanHeadSha}|${cleanBaseBranch}|${expiresAtMs}|${nonce}`;
+    const mac20 = crypto
+      .createHmac('sha256', secret)
+      .update(signingInput, 'utf8')
+      .digest('hex')
+      .slice(0, 20);
+    callbackData = `cka:${actionCode}:${buildNumber}:${nonce8}:${mac20}`;
+  } else {
+    const jobTag = getJobCallbackTag(job);
+    const signingInput = `v2|${job}|${buildNumber}|${actionCode}|${cleanHeadSha}|${cleanBaseBranch}|${cleanRefreshTarget}|${expiresAtMs}|${nonce}`;
+    const mac20 = crypto
+      .createHmac('sha256', secret)
+      .update(signingInput, 'utf8')
+      .digest('hex')
+      .slice(0, 20);
+    callbackData = `cka2:${jobTag}:${actionCode}:${buildNumber}:${nonce8}:${mac20}`;
+  }
   const byteLength = Buffer.byteLength(callbackData, 'utf8');
   if (byteLength > MAX_CALLBACK_DATA_BYTES) {
     throw new Error(`Generated callback_data exceeds Telegram 64-byte limit (${byteLength} bytes).`);
@@ -454,21 +527,46 @@ export function signCallbackData({
 export function parseCallbackData(raw) {
   if (typeof raw !== 'string') return null;
   if (Buffer.byteLength(raw, 'utf8') > MAX_CALLBACK_DATA_BYTES) return null;
-  const match = CALLBACK_DATA_PATTERN.exec(raw);
-  if (!match) return null;
-  const actionCode = match[1];
-  const buildNumber = Number(match[2]);
-  const nonce8 = match[3];
-  const mac20 = match[4];
-  if (!VALID_CALLBACK_ACTIONS.has(actionCode) || !Number.isInteger(buildNumber) || buildNumber < 1) {
-    return null;
+
+  const v1Match = CALLBACK_DATA_PATTERN.exec(raw);
+  if (v1Match) {
+    const actionCode = v1Match[1];
+    const buildNumber = Number(v1Match[2]);
+    const nonce8 = v1Match[3];
+    const mac20 = v1Match[4];
+    if (!VALID_CALLBACK_ACTIONS.has(actionCode) || !Number.isInteger(buildNumber) || buildNumber < 1) {
+      return null;
+    }
+    return { version: 1, jobHint: 'sample', jobTag: '', actionCode, buildNumber, nonce8, mac20 };
   }
-  return { actionCode, buildNumber, nonce8, mac20 };
+
+  const v2Match = CALLBACK_DATA_V2_PATTERN.exec(raw);
+  if (v2Match) {
+    const jobTag = v2Match[1];
+    const actionCode = v2Match[2];
+    const buildNumber = Number(v2Match[3]);
+    const nonce8 = v2Match[4];
+    const mac20 = v2Match[5];
+    if (!VALID_CALLBACK_ACTIONS.has(actionCode) || !Number.isInteger(buildNumber) || buildNumber < 1) {
+      return null;
+    }
+    const jobHint = jobTag === 'ssm' ? PROD_SSM_REFRESH_JOB : '';
+    return { version: 2, jobHint, jobTag, actionCode, buildNumber, nonce8, mac20 };
+  }
+
+  return null;
 }
 
-export function verifyCallbackSignature({ secret, gate, actionCode, nonce8, mac20 }) {
+export function verifyCallbackSignature({
+  secret,
+  gate,
+  actionCode,
+  nonce8,
+  mac20,
+  allowedJobs = ALLOWED_JENKINS_JOBS,
+}) {
   if (!gate || typeof gate !== 'object') return false;
-  if (!ALLOWED_JENKINS_JOBS.has(gate.job)) return false;
+  if (!allowedJobs.has(gate.job)) return false;
   if (typeof gate.nonce !== 'string' || !gate.nonce.startsWith(nonce8)) return false;
   let expectedCallbackData;
   try {
@@ -479,8 +577,10 @@ export function verifyCallbackSignature({ secret, gate, actionCode, nonce8, mac2
       actionCode,
       headSha: gate.headSha,
       baseBranch: gate.baseBranch,
+      refreshTarget: gate.refreshTarget || '',
       expiresAtMs: gate.expiresAtMs,
       nonce: gate.nonce,
+      allowedJobs,
     });
   } catch {
     return false;
@@ -514,7 +614,7 @@ function parsePositiveIntStrict(val, label) {
   throw new Error(`Invalid '${label}': must be a positive integer.`);
 }
 
-export function validateEventPayload(body) {
+export function validateEventPayload(body, { allowedJobs = ALLOWED_JENKINS_JOBS } = {}) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     throw Object.assign(new Error('Request body must be a JSON object.'), { statusCode: 400 });
   }
@@ -526,17 +626,18 @@ export function validateEventPayload(body) {
     );
   }
   const job = typeof body.job === 'string' ? body.job.trim() : '';
-  if (!job || CONTROL_CHAR_PATTERN.test(job)) {
-    throw Object.assign(new Error("Invalid 'job': non-empty job name is required."), { statusCode: 400 });
+  if (!job || CONTROL_CHAR_PATTERN.test(job) || !JENKINS_JOB_NAME_PATTERN.test(job)) {
+    throw Object.assign(new Error("Invalid 'job': non-empty valid job name is required."), { statusCode: 400 });
   }
-  if (!ALLOWED_JENKINS_JOBS.has(job)) {
+  if (!allowedJobs.has(job)) {
     throw Object.assign(
-      new Error(`Refusing event for disallowed Jenkins job '${job}'. Allowed jobs: sample.`),
+      new Error(`Refusing event for disallowed Jenkins job '${job}'. Allowed jobs: ${[...allowedJobs].join(', ')}.`),
       { statusCode: 403, errorCode: 'FORBIDDEN_JOB' }
     );
   }
 
   const buildNumber = parsePositiveIntStrict(body.buildNumber, 'buildNumber');
+  const isSsmRefresh = isSsmRefreshJob(job);
 
   const rawHeadSha = body.headSha == null ? '' : String(body.headSha).trim();
   if (rawHeadSha !== '' && !SHA_PATTERN.test(rawHeadSha)) {
@@ -545,7 +646,7 @@ export function validateEventPayload(body) {
       { statusCode: 400 }
     );
   }
-  if (event === 'approval_requested' && !rawHeadSha) {
+  if (event === 'approval_requested' && !isSsmRefresh && !rawHeadSha) {
     throw Object.assign(
       new Error("Missing 'headSha': required 40-character hexadecimal SHA for 'approval_requested'."),
       { statusCode: 400 }
@@ -559,9 +660,17 @@ export function validateEventPayload(body) {
       { statusCode: 400 }
     );
   }
-  if (event === 'approval_requested' && !rawBaseBranch) {
+  if (event === 'approval_requested' && !isSsmRefresh && !rawBaseBranch) {
     throw Object.assign(
       new Error("Missing 'baseBranch': required ('development' or 'main') for 'approval_requested'."),
+      { statusCode: 400 }
+    );
+  }
+
+  const refreshTarget = parseOptionalString(body.refreshTarget, 64);
+  if (refreshTarget !== '' && !REFRESH_TARGET_PATTERN.test(refreshTarget)) {
+    throw Object.assign(
+      new Error("Invalid 'refreshTarget': must be 'all', 'cka-simulator', or 'cka-alloy'."),
       { statusCode: 400 }
     );
   }
@@ -599,18 +708,24 @@ export function validateEventPayload(body) {
     );
   }
 
+  const rawFlowMode = parseOptionalString(body.flowMode, 32);
+
   return {
     event,
     job,
     buildNumber,
     buildUrl: parseOptionalString(body.buildUrl, 500),
-    flowMode: parseOptionalString(body.flowMode, 32),
+    flowMode: rawFlowMode || (isSsmRefresh ? 'ssm-refresh' : ''),
     prNumber,
     prTitle: parseOptionalString(body.prTitle, 300),
     githubPrUrl: parseOptionalString(body.githubPrUrl ?? body.prUrl, 500),
     headBranch: parseOptionalString(body.headBranch, 160),
     baseBranch: rawBaseBranch,
     headSha: rawHeadSha,
+    refreshTarget,
+    refreshReason: parseOptionalString(body.refreshReason, 200),
+    awsRegion: parseOptionalString(body.awsRegion, 64),
+    ssmPath: parseOptionalString(body.ssmPath, 160),
     vercelPreviewUrl: parseOptionalString(body.vercelPreviewUrl ?? body.previewUrl, 500),
     localPreviewUrl: parseOptionalString(body.localPreviewUrl, 500),
     cloudflareTunnelUrl: validateTryCloudflareUrl(parseOptionalString(body.cloudflareTunnelUrl, 500)) || '',
@@ -737,7 +852,53 @@ function buildPublicUrlRow({ githubPrUrl, prNumber, vercelPreviewUrl }) {
 }
 
 function isProdGate(gate) {
-  return gate.baseBranch === 'main' || gate.enableSsmDeploy === true;
+  return (
+    isSsmRefreshJob(gate?.job) ||
+    gate?.requiresTwoStepConfirmation === true ||
+    gate?.baseBranch === 'main' ||
+    gate?.enableSsmDeploy === true
+  );
+}
+
+export function resolveGateDecisions(gate, liveQuestion = null) {
+  const ssm = isSsmRefreshJob(gate?.job);
+  const defaults = ssm
+    ? { approve: 'Confirm Production Refresh', cancel: 'Cancel Refresh' }
+    : { approve: 'Approve & Merge', cancel: 'Cancel Merge' };
+
+  const params = Array.isArray(liveQuestion?.parameters) ? liveQuestion.parameters : [];
+  const decisionParam = params.find((p) => p && String(p.name || '').trim() === 'DECISION');
+  const choices = Array.isArray(decisionParam?.choices)
+    ? decisionParam.choices.map((c) => String(c ?? '').trim()).filter(Boolean)
+    : [];
+
+  if (choices.length === 0) {
+    return defaults;
+  }
+
+  let approve = defaults.approve;
+  if (!choices.includes(approve)) {
+    const matchedApprove = choices.find((c) => /(?:approve|confirm)/i.test(c) && !/(?:cancel|abort|reject)/i.test(c));
+    if (matchedApprove) approve = matchedApprove;
+  }
+
+  let cancel = defaults.cancel;
+  if (!choices.includes(cancel)) {
+    const matchedCancel = choices.find((c) => /(?:cancel|abort|reject)/i.test(c));
+    if (matchedCancel) cancel = matchedCancel;
+  }
+
+  return { approve, cancel };
+}
+
+function formatProdConfirmLabel(gate) {
+  if (isSsmRefreshJob(gate?.job)) {
+    return `✅ Confirm Refresh (${gate.refreshTarget || 'all'})`;
+  }
+  const sha8 = String(gate?.headSha || '').slice(0, 8);
+  return gate?.baseBranch === 'main'
+    ? `✅ Confirm main @ ${sha8}`
+    : `✅ Confirm PROD @ ${sha8}`;
 }
 
 function formatBuildUrl(buildUrl, job, buildNumber) {
@@ -749,6 +910,18 @@ function formatTargetSummaryLines(payload) {
   if (payload.prNumber) {
     const titleSuffix = payload.prTitle ? ` — ${escapeTelegramHtmlBounded(payload.prTitle, 240)}` : '';
     lines.push(`<b>PR:</b> #${payload.prNumber}${titleSuffix}`);
+  }
+  if (payload.refreshTarget) {
+    lines.push(`<b>Refresh Target:</b> <code>${escapeTelegramHtmlBounded(payload.refreshTarget, 64)}</code>`);
+  }
+  if (payload.awsRegion) {
+    lines.push(`<b>AWS Region:</b> <code>${escapeTelegramHtmlBounded(payload.awsRegion, 64)}</code>`);
+  }
+  if (payload.ssmPath) {
+    lines.push(`<b>SSM Path:</b> <code>${escapeTelegramHtmlBounded(payload.ssmPath, 160)}</code>`);
+  }
+  if (payload.refreshReason) {
+    lines.push(`<b>Reason:</b> ${escapeTelegramHtmlBounded(payload.refreshReason, 200)}`);
   }
   if (payload.headBranch && payload.baseBranch) {
     lines.push(
@@ -778,16 +951,31 @@ export function formatBuildStartedMessage(payload) {
   };
 }
 
-export function formatApprovalCardMessage(gate, { secret, statusNote = '', includeActionButtons = true, forceReplyActive = false } = {}) {
+export function formatApprovalCardMessage(
+  gate,
+  {
+    secret,
+    statusNote = '',
+    includeActionButtons = true,
+    forceReplyActive = false,
+    allowedJobs = ALLOWED_JENKINS_JOBS,
+  } = {}
+) {
   const prod = isProdGate(gate);
-  const header = prod
-    ? `🟠 <b>PROD APPROVAL REQUIRED · Jenkins #${gate.buildNumber}</b>`
-    : `🟡 <b>APPROVAL REQUIRED · Jenkins #${gate.buildNumber}</b>`;
+  const ssm = isSsmRefreshJob(gate.job);
+  const header = ssm
+    ? `🟠 <b>PROD SSM REFRESH APPROVAL · Jenkins #${gate.buildNumber}</b>`
+    : prod
+      ? `🟠 <b>PROD APPROVAL REQUIRED · Jenkins #${gate.buildNumber}</b>`
+      : `🟡 <b>APPROVAL REQUIRED · Jenkins #${gate.buildNumber}</b>`;
   const lines = [
     header,
     '',
     ...formatTargetSummaryLines(gate),
   ];
+  if (ssm) {
+    lines.push(`<b>Job:</b> <code>${escapeTelegramHtmlBounded(gate.job, 64)}</code>`);
+  }
   if (prod) {
     lines.push('<b>Environment:</b> <code>PRODUCTION (2-step confirmation required)</code>');
   }
@@ -830,8 +1018,10 @@ export function formatApprovalCardMessage(gate, { secret, statusNote = '', inclu
           actionCode,
           headSha: gate.headSha,
           baseBranch: gate.baseBranch,
+          refreshTarget: gate.refreshTarget || '',
           expiresAtMs: gate.expiresAtMs,
           nonce: gate.nonce,
+          allowedJobs,
         })
       );
 
@@ -841,16 +1031,16 @@ export function formatApprovalCardMessage(gate, { secret, statusNote = '', inclu
     }
     if (prod) {
       if (gate.mainConfirmArmed) {
-        const sha8 = String(gate.headSha || '').slice(0, 8);
-        const confirmLabel = gate.baseBranch === 'main'
-          ? `✅ Confirm main @ ${sha8}`
-          : `✅ Confirm PROD @ ${sha8}`;
+        const confirmLabel = formatProdConfirmLabel(gate);
         rows.push([
           makeSignedBtn(confirmLabel, 'p'),
           makeSignedBtn('↩️ Back', 'b'),
         ]);
       } else {
-        rows.push([makeSignedBtn('⚠️ Approve PROD Merge (Step 1/2)', 'm')]);
+        const step1Label = ssm
+          ? '⚠️ Confirm PROD Refresh (Step 1/2)'
+          : '⚠️ Approve PROD Merge (Step 1/2)';
+        rows.push([makeSignedBtn(step1Label, 'm')]);
       }
     } else {
       rows.push([makeSignedBtn('✅ Approve & Merge', 'a')]);
@@ -887,7 +1077,9 @@ export function formatBuildVerdictMessage(payload) {
   } else if (payload.result === 'SUCCESS') {
     header = `✅ <b>BUILD SUCCESS · Jenkins #${payload.buildNumber}</b>`;
   } else if (payload.result === 'ABORTED') {
-    header = `🚫 <b>MERGE CANCELLED (ABORTED) · Jenkins #${payload.buildNumber}</b>`;
+    header = isSsmRefreshJob(payload.job)
+      ? `🚫 <b>PROD REFRESH CANCELLED (ABORTED) · Jenkins #${payload.buildNumber}</b>`
+      : `🚫 <b>MERGE CANCELLED (ABORTED) · Jenkins #${payload.buildNumber}</b>`;
   } else if (payload.result === 'UNSTABLE') {
     header = `⚠️ <b>BUILD UNSTABLE · Jenkins #${payload.buildNumber}</b>`;
   } else {
@@ -1075,11 +1267,12 @@ export function classifyInactiveGateState({ gate, latestQuestion = null, buildSt
           showAlert: false,
         };
       }
+      const actionInProgress = isSsmRefreshJob(gate?.job) ? 'refresh in progress' : 'merge in progress';
       return {
         state: 'already_approved',
         resolvedVia: 'jenkins_web_ui',
-        callbackText: `${label} is already approved — merge in progress`,
-        cardNote: `<i>ℹ️ ${escapeTelegramHtml(label)} is already approved in Jenkins — merge in progress.</i>`,
+        callbackText: `${label} is already approved — ${actionInProgress}`,
+        cardNote: `<i>ℹ️ ${escapeTelegramHtml(label)} is already approved in Jenkins — ${actionInProgress}.</i>`,
         showAlert: false,
       };
     }
@@ -1098,11 +1291,12 @@ export function classifyInactiveGateState({ gate, latestQuestion = null, buildSt
 
   if (buildStatus?.building === true) {
     if (stageStatus === 'SUCCESS') {
+      const actionInProgress = isSsmRefreshJob(gate?.job) ? 'refresh in progress' : 'merge in progress';
       return {
         state: 'already_approved',
         resolvedVia: 'jenkins_web_ui',
-        callbackText: `${label} is already approved — merge in progress`,
-        cardNote: `<i>ℹ️ ${escapeTelegramHtml(label)} is already approved in Jenkins — merge in progress.</i>`,
+        callbackText: `${label} is already approved — ${actionInProgress}`,
+        cardNote: `<i>ℹ️ ${escapeTelegramHtml(label)} is already approved in Jenkins — ${actionInProgress}.</i>`,
         showAlert: false,
       };
     }
@@ -1305,9 +1499,10 @@ export function createJenkinsInteractiveClient({
     }
 
     const stages = Array.isArray(wfJson?.stages) ? wfJson.stages : [];
-    const matchedStage = stages.find(
-      (s) => s && typeof s.name === 'string' && s.name.trim() === APPROVAL_GATE_STAGE_NAME
-    );
+    const expectedStageName = isSsmRefreshJob(job) ? PROD_SSM_APPROVAL_STAGE_NAME : APPROVAL_GATE_STAGE_NAME;
+    const matchedStage =
+      stages.find((s) => s && typeof s.name === 'string' && s.name.trim() === expectedStageName) ||
+      stages.find((s) => s && typeof s.name === 'string' && APPROVAL_GATE_STAGE_NAMES.has(s.name.trim()));
     const workflowStatus = typeof wfJson?.status === 'string' && wfJson.status.trim()
       ? wfJson.status.trim().toUpperCase()
       : null;
@@ -1792,6 +1987,7 @@ export function createTelegramJenkinsBridge(options = {}) {
   const jenkinsBaseUrl = validateJenkinsBaseUrl(options.jenkinsBaseUrl ?? DEFAULT_JENKINS_BASE_URL);
   const jenkinsUser = validateJenkinsApprovalUser(options.jenkinsUser ?? DEFAULT_JENKINS_APPROVAL_USER);
   const telegramApiBase = validateTelegramApiBase(options.telegramApiBase ?? DEFAULT_TELEGRAM_API_BASE);
+  const allowedJobs = parseAllowedJenkinsJobs(options.allowedJobs);
   const localPreviewHealthzUrl =
     options.localPreviewHealthzUrl === null
       ? null
@@ -1911,7 +2107,21 @@ export function createTelegramJenkinsBridge(options = {}) {
           state.lastUpdateOffset = parsed.lastUpdateOffset;
         }
         if (parsed.gates && typeof parsed.gates === 'object' && !Array.isArray(parsed.gates)) {
-          state.gates = parsed.gates;
+          const migratedGates = {};
+          for (const [rawKey, rawGate] of Object.entries(parsed.gates)) {
+            if (!rawGate || typeof rawGate !== 'object') continue;
+            if (LEGACY_BARE_GATE_KEY_PATTERN.test(rawKey)) {
+              const job = typeof rawGate.job === 'string' && rawGate.job.trim() ? rawGate.job.trim() : 'sample';
+              const buildNumber = Number(rawGate.buildNumber || rawKey);
+              const namespacedKey = makeGateKey(job, buildNumber);
+              if (!Object.prototype.hasOwnProperty.call(parsed.gates, namespacedKey)) {
+                migratedGates[namespacedKey] = { ...rawGate, job, buildNumber };
+              }
+            } else {
+              migratedGates[rawKey] = rawGate;
+            }
+          }
+          state.gates = migratedGates;
         }
         if (Array.isArray(parsed.consumedNonces)) {
           state.consumedNonces = parsed.consumedNonces.filter((n) => typeof n === 'string');
@@ -2015,12 +2225,12 @@ export function createTelegramJenkinsBridge(options = {}) {
     if (gate.nonce && !state.consumedNonces.includes(gate.nonce)) {
       state.consumedNonces.push(gate.nonce);
     }
-    cancelQuestionWatcher(gate.buildNumber);
+    cancelQuestionWatcher(gate.job, gate.buildNumber);
     persistState();
   }
 
-  function cancelQuestionWatcher(buildNumber) {
-    const key = String(buildNumber);
+  function cancelQuestionWatcher(job, buildNumber) {
+    const key = makeGateKey(job, buildNumber);
     const existing = activeQuestionWatchers.get(key);
     if (existing) {
       existing.abort();
@@ -2047,7 +2257,7 @@ export function createTelegramJenkinsBridge(options = {}) {
   }
 
   function enqueueGateCardUpdate(gate, fn) {
-    const key = String(gate.buildNumber);
+    const key = makeGateKey(gate.job, gate.buildNumber);
     const prev = gateCardUpdateQueues.get(key) || Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
     const tracked = next.catch(() => {}).finally(() => {
@@ -2094,7 +2304,7 @@ export function createTelegramJenkinsBridge(options = {}) {
   }
 
   async function sendApprovalCardForGate(gate, statusNote = '', { isInitializingNote = false } = {}) {
-    const key = String(gate.buildNumber);
+    const key = makeGateKey(gate.job, gate.buildNumber);
 
     // Single-flight initial card send lock across handleEvent and pollForInteractiveQuestion:
     // concurrent callers never fire parallel sendMessage calls for the same gate.
@@ -2121,7 +2331,7 @@ export function createTelegramJenkinsBridge(options = {}) {
       initialSendPromise = enqueueGateCardUpdate(gate, async () => {
         try {
           if (gate.consumed || gate.buttonsLocked || gate.cardSendIndeterminate) return null;
-          if (!gate.cloudflareTunnelUrl && !gate.tunnelFallbackAttempted && !gate.messageId && localPreviewHealthzUrl) {
+          if (!isSsmRefreshJob(gate.job) && !gate.cloudflareTunnelUrl && !gate.tunnelFallbackAttempted && !gate.messageId && localPreviewHealthzUrl) {
             gate.tunnelFallbackAttempted = true;
             const discoveredTunnelUrl = await fetchActivePreviewTunnelUrl({
               healthzUrl: localPreviewHealthzUrl,
@@ -2144,6 +2354,7 @@ export function createTelegramJenkinsBridge(options = {}) {
             // Always render signed action buttons for unconsumed gates: callback handlers
             // resolve questionId on-demand if Jenkins askInteractive registered late.
             includeActionButtons: true,
+            allowedJobs,
           });
           if (gate.messageId) {
             await telegramClient.editMessageText({
@@ -2192,6 +2403,7 @@ export function createTelegramJenkinsBridge(options = {}) {
               secret: secrets.callbackSigningSecret,
               statusNote: '',
               includeActionButtons: true,
+              allowedJobs,
             });
             await telegramClient.editMessageText({
               chatId: telegramChatId,
@@ -2221,6 +2433,7 @@ export function createTelegramJenkinsBridge(options = {}) {
         secret: secrets.callbackSigningSecret,
         statusNote: effectiveStatusNote,
         includeActionButtons: true,
+        allowedJobs,
       });
       await telegramClient.editMessageText({
         chatId: telegramChatId,
@@ -2313,8 +2526,8 @@ export function createTelegramJenkinsBridge(options = {}) {
   }
 
   function startQuestionWatcher(gate) {
-    const key = String(gate.buildNumber);
-    cancelQuestionWatcher(gate.buildNumber);
+    const key = makeGateKey(gate.job, gate.buildNumber);
+    cancelQuestionWatcher(gate.job, gate.buildNumber);
     const controller = new AbortController();
     activeQuestionWatchers.set(key, controller);
 
@@ -2342,6 +2555,7 @@ export function createTelegramJenkinsBridge(options = {}) {
         secret: secrets.callbackSigningSecret,
         statusNote,
         includeActionButtons: false,
+        allowedJobs,
       });
       try {
         await telegramClient.editMessageText({
@@ -2441,8 +2655,9 @@ export function createTelegramJenkinsBridge(options = {}) {
     }
 
     if (payload.event === 'approval_requested') {
-      const key = String(payload.buildNumber);
+      const key = makeGateKey(payload.job, payload.buildNumber);
       const existingGate = state.gates[key];
+      const ssmJob = isSsmRefreshJob(payload.job);
       const payloadTunnelUrl = validateTryCloudflareUrl(payload.cloudflareTunnelUrl) || '';
 
       if (existingGate && existingGate.job === payload.job && existingGate.buildNumber === payload.buildNumber) {
@@ -2509,7 +2724,7 @@ export function createTelegramJenkinsBridge(options = {}) {
         }
         if (activeQuestionWatchers.has(key)) {
           if (existingGate.questionId) {
-            cancelQuestionWatcher(payload.buildNumber);
+            cancelQuestionWatcher(payload.job, payload.buildNumber);
             const messageId = await sendApprovalCardForGate(existingGate);
             return {
               ok: true,
@@ -2529,7 +2744,7 @@ export function createTelegramJenkinsBridge(options = {}) {
         }
       }
 
-      cancelQuestionWatcher(payload.buildNumber);
+      cancelQuestionWatcher(payload.job, payload.buildNumber);
       const reuseGate = Boolean(
         existingGate &&
           existingGate.job === payload.job &&
@@ -2546,17 +2761,22 @@ export function createTelegramJenkinsBridge(options = {}) {
             job: payload.job,
             buildNumber: payload.buildNumber,
             buildUrl: payload.buildUrl,
-            flowMode: payload.flowMode || 'pr',
+            flowMode: payload.flowMode || (ssmJob ? 'ssm-refresh' : 'pr'),
             prNumber: payload.prNumber,
             prTitle: payload.prTitle,
             githubPrUrl: payload.githubPrUrl,
             headBranch: payload.headBranch,
             baseBranch: payload.baseBranch,
             headSha: payload.headSha,
+            refreshTarget: payload.refreshTarget || '',
+            refreshReason: payload.refreshReason || '',
+            awsRegion: payload.awsRegion || '',
+            ssmPath: payload.ssmPath || '',
+            requiresTwoStepConfirmation: ssmJob || payload.baseBranch === 'main' || payload.enableSsmDeploy === true,
             vercelPreviewUrl: payload.vercelPreviewUrl,
             localPreviewUrl: payload.localPreviewUrl,
             cloudflareTunnelUrl: payloadTunnelUrl,
-            tunnelFallbackAttempted: false,
+            tunnelFallbackAttempted: ssmJob,
             checksSummary: payload.checksSummary,
             enableSsmDeploy: payload.enableSsmDeploy,
             nonce: crypto.randomBytes(8).toString('hex'),
@@ -2580,7 +2800,7 @@ export function createTelegramJenkinsBridge(options = {}) {
       let eventPromise;
       eventPromise = (async () => {
         try {
-          if (!gate.cloudflareTunnelUrl && !gate.tunnelFallbackAttempted && localPreviewHealthzUrl) {
+          if (!isSsmRefreshJob(gate.job) && !gate.cloudflareTunnelUrl && !gate.tunnelFallbackAttempted && localPreviewHealthzUrl) {
             gate.tunnelFallbackAttempted = true;
             const discoveredTunnelUrl = await fetchActivePreviewTunnelUrl({
               healthzUrl: localPreviewHealthzUrl,
@@ -2694,7 +2914,7 @@ export function createTelegramJenkinsBridge(options = {}) {
     }
 
     if (payload.event === 'build_verdict') {
-      const key = String(payload.buildNumber);
+      const key = makeGateKey(payload.job, payload.buildNumber);
       const gate = state.gates[key];
       let lockedApprovalMessageId = null;
       if (gate) {
@@ -2724,7 +2944,7 @@ export function createTelegramJenkinsBridge(options = {}) {
 
   async function resolveLiveQuestionOrInactiveForGate(gate) {
     if (gate.questionId) {
-      return { questionId: gate.questionId, inactive: null };
+      return { questionId: gate.questionId, question: null, inactive: null };
     }
 
     const firstLookup = await lookupQuestionsForGate(gate);
@@ -2732,12 +2952,13 @@ export function createTelegramJenkinsBridge(options = {}) {
       gate.questionId = firstLookup.active.id;
       gate.initializingNoteShown = false;
       persistState();
-      return { questionId: firstLookup.active.id, inactive: null };
+      return { questionId: firstLookup.active.id, question: firstLookup.active, inactive: null };
     }
     if (firstLookup.latest && !isActiveQuestionStatus(firstLookup.latest.status)) {
       const buildStatus = await safeGetBuildStatusForGate(gate);
       return {
         questionId: '',
+        question: null,
         inactive: classifyInactiveGateState({ gate, latestQuestion: firstLookup.latest, buildStatus }),
       };
     }
@@ -2746,7 +2967,7 @@ export function createTelegramJenkinsBridge(options = {}) {
     let buildStatus = await safeGetBuildStatusForGate(gate);
     let inactive = classifyInactiveGateState({ gate, latestQuestion: null, buildStatus });
     if (inactive.state !== 'initializing') {
-      return { questionId: '', inactive };
+      return { questionId: '', question: null, inactive };
     }
 
     // Build is actively running and Stage 5 has not completed yet (Stage 4 -> Stage 5 transition):
@@ -2757,7 +2978,7 @@ export function createTelegramJenkinsBridge(options = {}) {
       if (remainingMs <= 0) break;
       await sleep(Math.min(callbackQuestionPollIntervalMs, remainingMs));
       if (gate.consumed) {
-        return { questionId: '', inactive: null };
+        return { questionId: '', question: null, inactive: null };
       }
 
       const pollTimeoutMs = Math.max(500, Math.min(DEFAULT_JENKINS_REQUEST_TIMEOUT_MS, Math.max(0, waitDeadline - now()) + 500));
@@ -2766,12 +2987,13 @@ export function createTelegramJenkinsBridge(options = {}) {
         gate.questionId = lookup.active.id;
         gate.initializingNoteShown = false;
         persistState();
-        return { questionId: lookup.active.id, inactive: null };
+        return { questionId: lookup.active.id, question: lookup.active, inactive: null };
       }
       if (lookup.latest && !isActiveQuestionStatus(lookup.latest.status)) {
         buildStatus = await safeGetBuildStatusForGate(gate, { timeoutMs: pollTimeoutMs });
         return {
           questionId: '',
+          question: null,
           inactive: classifyInactiveGateState({ gate, latestQuestion: lookup.latest, buildStatus }),
         };
       }
@@ -2779,21 +3001,24 @@ export function createTelegramJenkinsBridge(options = {}) {
       buildStatus = await safeGetBuildStatusForGate(gate, { timeoutMs: pollTimeoutMs });
       inactive = classifyInactiveGateState({ gate, latestQuestion: null, buildStatus });
       if (inactive.state !== 'initializing') {
-        return { questionId: '', inactive };
+        return { questionId: '', question: null, inactive };
       }
     }
 
-    return { questionId: '', inactive };
+    return { questionId: '', question: null, inactive };
   }
 
-  async function submitDecisionToJenkins({ gate, decision, cancelReason, callbackQueryId, resolvedNote }) {
+  async function submitDecisionToJenkins({ gate, decision, decisionType, cancelReason, callbackQueryId, resolvedNote }) {
     const startMs = now();
     let questionId;
+    let resolvedQuestion = null;
     let inactiveState = null;
     let answerResult;
+    let effectiveDecision = decision;
     try {
       const resolved = await resolveLiveQuestionOrInactiveForGate(gate);
       questionId = resolved.questionId;
+      resolvedQuestion = resolved.question || null;
       inactiveState = resolved.inactive;
 
       if (!questionId) {
@@ -2830,17 +3055,22 @@ export function createTelegramJenkinsBridge(options = {}) {
         return { submitted: false, conflict: false };
       }
 
+      if (decisionType === 'approve' || decisionType === 'cancel') {
+        const decisions = resolveGateDecisions(gate, resolvedQuestion);
+        effectiveDecision = decisionType === 'approve' ? decisions.approve : decisions.cancel;
+      }
+
       answerResult = await jenkinsClient.answerQuestion({
         questionId,
         job: gate.job,
         buildNumber: gate.buildNumber,
-        decision,
+        decision: effectiveDecision,
         cancelReason,
       });
     } catch (error) {
       logSafe(
         'warn',
-        `Transient Jenkins error dispatching '${decision}' for ${gate.job}#${gate.buildNumber}: ${error?.message || error}`
+        `Transient Jenkins error dispatching '${effectiveDecision || decisionType}' for ${gate.job}#${gate.buildNumber}: ${error?.message || error}`
       );
       if (callbackQueryId) {
         try {
@@ -2937,8 +3167,21 @@ export function createTelegramJenkinsBridge(options = {}) {
       return;
     }
 
-    const gate = state.gates[String(parsed.buildNumber)];
-    if (!gate || !ALLOWED_JENKINS_JOBS.has(gate.job)) {
+    let gate = null;
+    if (parsed.jobHint) {
+      gate = state.gates[makeGateKey(parsed.jobHint, parsed.buildNumber)] || null;
+    } else if (parsed.jobTag) {
+      gate =
+        Object.values(state.gates).find(
+          (g) =>
+            g &&
+            g.buildNumber === parsed.buildNumber &&
+            getJobCallbackTag(g.job) === parsed.jobTag &&
+            typeof g.nonce === 'string' &&
+            g.nonce.startsWith(parsed.nonce8)
+        ) || null;
+    }
+    if (!gate || !allowedJobs.has(gate.job)) {
       await telegramClient.answerCallbackQuery({
         callbackQueryId,
         text: 'Approval gate not found',
@@ -2983,6 +3226,7 @@ export function createTelegramJenkinsBridge(options = {}) {
       actionCode: parsed.actionCode,
       nonce8: parsed.nonce8,
       mac20: parsed.mac20,
+      allowedJobs,
     });
     if (!sigValid) {
       await telegramClient.answerCallbackQuery({
@@ -2994,19 +3238,22 @@ export function createTelegramJenkinsBridge(options = {}) {
     }
 
     const prod = isProdGate(gate);
+    const ssm = isSsmRefreshJob(gate.job);
 
     if (parsed.actionCode === 'a') {
       if (prod) {
         await telegramClient.answerCallbackQuery({
           callbackQueryId,
-          text: 'Production deploy requires 2-step confirmation',
+          text: ssm
+            ? 'Production SSM refresh requires 2-step confirmation'
+            : 'Production deploy requires 2-step confirmation',
           showAlert: true,
         });
         return;
       }
       const res = await submitDecisionToJenkins({
         gate,
-        decision: 'Approve & Merge',
+        decisionType: 'approve',
         cancelReason: '',
         callbackQueryId,
         resolvedNote: '⏳ <b>Approved via Telegram</b> — executing SHA-locked merge...',
@@ -3036,14 +3283,12 @@ export function createTelegramJenkinsBridge(options = {}) {
         }
         gate.mainConfirmArmed = true;
         persistState();
-        const sha8 = String(gate.headSha || '').slice(0, 8);
-        const confirmLabel = gate.baseBranch === 'main'
-          ? `✅ Confirm main @ ${sha8}`
-          : `✅ Confirm PROD @ ${sha8}`;
+        const confirmLabel = formatProdConfirmLabel(gate);
         const armedCard = formatApprovalCardMessage(gate, {
           secret: secrets.callbackSigningSecret,
           statusNote: `⚠️ <b>Step 1/2 complete:</b> Tap <b>${escapeTelegramHtml(confirmLabel)}</b> to proceed or <b>Back</b> to disarm.`,
           includeActionButtons: true,
+          allowedJobs,
         });
         await telegramClient.editMessageText({
           chatId: telegramChatId,
@@ -3055,7 +3300,9 @@ export function createTelegramJenkinsBridge(options = {}) {
       });
       await telegramClient.answerCallbackQuery({
         callbackQueryId,
-        text: armed ? 'Confirm production deploy (Step 2/2)' : 'This approval gate was already resolved',
+        text: armed
+          ? (ssm ? 'Confirm production SSM refresh (Step 2/2)' : 'Confirm production deploy (Step 2/2)')
+          : 'This approval gate was already resolved',
         showAlert: false,
       });
       return;
@@ -3071,6 +3318,7 @@ export function createTelegramJenkinsBridge(options = {}) {
         const disarmedCard = formatApprovalCardMessage(gate, {
           secret: secrets.callbackSigningSecret,
           includeActionButtons: true,
+          allowedJobs,
         });
         await telegramClient.editMessageText({
           chatId: telegramChatId,
@@ -3099,15 +3347,19 @@ export function createTelegramJenkinsBridge(options = {}) {
       }
       const res = await submitDecisionToJenkins({
         gate,
-        decision: 'Approve & Merge',
+        decisionType: 'approve',
         cancelReason: '',
         callbackQueryId,
-        resolvedNote: '⏳ <b>PROD Approved via Telegram (2-step)</b> — executing SHA-locked merge &amp; deploy...',
+        resolvedNote: ssm
+          ? '⏳ <b>PROD SSM Refresh Confirmed via Telegram (2-step)</b> — executing SSM refresh...'
+          : '⏳ <b>PROD Approved via Telegram (2-step)</b> — executing SHA-locked merge &amp; deploy...',
       });
       if (res.submitted) {
         await telegramClient.answerCallbackQuery({
           callbackQueryId,
-          text: 'PROD Approved! Merging & deploying...',
+          text: ssm
+            ? 'PROD Refresh Confirmed! Executing SSM refresh...'
+            : 'PROD Approved! Merging & deploying...',
           showAlert: false,
         });
       }
@@ -3119,7 +3371,11 @@ export function createTelegramJenkinsBridge(options = {}) {
         if (gate.consumed || gate.buttonsLocked || !gate.messageId) {
           return false;
         }
-        const prLabel = gate.prNumber ? `PR #${gate.prNumber}` : `Build #${gate.buildNumber}`;
+        const prLabel = gate.prNumber
+          ? `PR #${gate.prNumber}`
+          : ssm
+            ? `PROD SSM Refresh (${gate.refreshTarget || 'all'})`
+            : `Build #${gate.buildNumber}`;
         const promptText = [
           `✏️ <b>Cancel ${escapeTelegramHtml(prLabel)} · Jenkins #${gate.buildNumber}</b>`,
           'Reply to this message with your cancel reason (≤ 500 chars), or tap <b>Cancel Without Reason</b> on the card above.',
@@ -3152,6 +3408,7 @@ export function createTelegramJenkinsBridge(options = {}) {
               '⚠️ <i>Could not open cancel-reason reply prompt (Telegram network timeout). Tap <b>Cancel (Add Reason)</b> to retry or <b>Cancel Immediately (Default Reason)</b> below.</i>',
             includeActionButtons: true,
             forceReplyActive: 'fallback',
+            allowedJobs,
           });
           try {
             await telegramClient.editMessageText({
@@ -3180,6 +3437,7 @@ export function createTelegramJenkinsBridge(options = {}) {
           statusNote: '✏️ <i>Waiting for cancel reason reply (or tap Cancel Without Reason below)...</i>',
           includeActionButtons: true,
           forceReplyActive: true,
+          allowedJobs,
         });
         try {
           await telegramClient.editMessageText({
@@ -3219,15 +3477,19 @@ export function createTelegramJenkinsBridge(options = {}) {
     if (parsed.actionCode === 'x') {
       const res = await submitDecisionToJenkins({
         gate,
-        decision: 'Cancel Merge',
+        decisionType: 'cancel',
         cancelReason: 'Cancelled via Telegram inline button',
         callbackQueryId,
-        resolvedNote: '🚫 <b>Cancelled via Telegram</b> — rolling back localhost...',
+        resolvedNote: ssm
+          ? '🚫 <b>Production Refresh Cancelled via Telegram</b> — live EC2 untouched.'
+          : '🚫 <b>Cancelled via Telegram</b> — rolling back localhost...',
       });
       if (res.submitted) {
         await telegramClient.answerCallbackQuery({
           callbackQueryId,
-          text: 'Merge cancelled — rolling back localhost',
+          text: ssm
+            ? 'Production refresh cancelled — live EC2 untouched'
+            : 'Merge cancelled — rolling back localhost',
           showAlert: false,
         });
       }
@@ -3275,8 +3537,8 @@ export function createTelegramJenkinsBridge(options = {}) {
       }
       if (armedGates.length > 1) {
         const buildsList = [...armedGates]
-          .sort((a, b) => Number(a.buildNumber) - Number(b.buildNumber))
-          .map((g) => `#${g.buildNumber}`)
+          .sort((a, b) => Number(a.buildNumber) - Number(b.buildNumber) || String(a.job).localeCompare(String(b.job)))
+          .map((g) => (g.job === 'sample' ? `#${g.buildNumber}` : `${g.job}#${g.buildNumber}`))
           .join(', ');
         try {
           await telegramClient.sendMessage({
@@ -3324,7 +3586,7 @@ export function createTelegramJenkinsBridge(options = {}) {
     const reasonDisplay = sanitizedReason ? escapeTelegramHtmlBounded(sanitizedReason, 1200) : '(no reason provided)';
     await submitDecisionToJenkins({
       gate,
-      decision: 'Cancel Merge',
+      decisionType: 'cancel',
       cancelReason: sanitizedReason,
       callbackQueryId: null,
       resolvedNote: `🚫 <b>Cancelled via Telegram</b>\n<b>Reason:</b> ${reasonDisplay}`,
@@ -3475,7 +3737,7 @@ export function createTelegramJenkinsBridge(options = {}) {
 
       let validatedPayload;
       try {
-        validatedPayload = validateEventPayload(parsedBody);
+        validatedPayload = validateEventPayload(parsedBody, { allowedJobs });
       } catch (error) {
         const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 400;
         const errorCode = error?.errorCode || 'INVALID_REQUEST';
@@ -3512,6 +3774,7 @@ export function createTelegramJenkinsBridge(options = {}) {
     server,
     host,
     port,
+    allowedJobs: new Set(allowedJobs),
     stateFilePath,
     getState: () => structuredClone(state),
     getHealthSnapshot,
@@ -3636,6 +3899,7 @@ export function loadBridgeConfigFromEnv(env = process.env, { fsModule = fs } = {
     jenkinsUser: merged.JENKINS_APPROVAL_USER ?? DEFAULT_JENKINS_APPROVAL_USER,
     telegramApiBase: merged.TELEGRAM_API_BASE ?? DEFAULT_TELEGRAM_API_BASE,
     localPreviewHealthzUrl: merged.LOCAL_PREVIEW_HEALTHZ_URL ?? DEFAULT_LOCAL_PREVIEW_HEALTHZ_URL,
+    allowedJobs: parseAllowedJenkinsJobs(merged.TELEGRAM_JENKINS_JOBS),
   };
 }
 
@@ -3648,7 +3912,9 @@ export async function startFromEnv(env = process.env) {
   const address = await bridge.start();
   const boundHost = typeof address === 'object' && address ? address.address : bridge.host;
   const boundPort = typeof address === 'object' && address ? address.port : bridge.port;
-  console.log(`Telegram-Jenkins bridge listening on http://${boundHost}:${boundPort} (job scope: sample)`);
+  console.log(
+    `Telegram-Jenkins bridge listening on http://${boundHost}:${boundPort} (job scope: ${[...bridge.allowedJobs].join(', ')})`
+  );
 
   const shutdown = () => {
     bridge.stop().finally(() => process.exit(0));

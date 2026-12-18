@@ -10,6 +10,7 @@ import {
   DEFAULT_JENKINS_REQUEST_TIMEOUT_MS,
   DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS,
   DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS,
+  MAX_CALLBACK_DATA_BYTES,
   classifyInactiveGateState,
   createJenkinsInteractiveClient,
   createTelegramApiClient,
@@ -27,6 +28,8 @@ import {
   isProvablyPreWriteConnectError,
   isPublicHttpsButtonUrl,
   loadBridgeConfigFromEnv,
+  makeGateKey,
+  parseCallbackData,
   questionMatchesTarget,
   redactBridgeSecrets,
   sanitizeCancelReason,
@@ -464,7 +467,7 @@ test('2. Unauthorized Telegram user / non-private chat rejected with zero Jenkin
     assert.equal(answers[0].body.text, 'Unauthorized');
     assert.equal(answers[1].body.text, 'Unauthorized');
     assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
-    assert.equal(bridge.getState().gates['10'].consumed, false);
+    assert.equal(bridge.getState().gates['sample:10'].consumed, false);
   } finally {
     await bridge.stop();
     await tg.close();
@@ -543,7 +546,7 @@ test('3. callback_data <= 64 bytes, valid HMAC approval, tampered/expired/replay
     assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
 
     // 3b. Callback signed against wrong SHA rejected
-    const gate11 = bridge.getState().gates['11'];
+    const gate11 = bridge.getState().gates['sample:11'];
     const wrongShaCb = signCallbackData({
       secret: secrets.callbackSigningSecret,
       job: 'sample',
@@ -579,8 +582,8 @@ test('3. callback_data <= 64 bytes, valid HMAC approval, tampered/expired/replay
     assert.ok(staleAnswer);
     assert.equal(staleAnswer.body.text, 'Invalid or stale approval card');
     assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
-    assert.equal(bridge.getState().gates['11'].consumed, false);
-    assert.equal(bridge.getState().gates['11'].mainConfirmArmed, false);
+    assert.equal(bridge.getState().gates['sample:11'].consumed, false);
+    assert.equal(bridge.getState().gates['sample:11'].mainConfirmArmed, false);
 
     // 3c. Valid approval submits to Jenkins /answer + CSRF crumb + locks Telegram card + records latency
     await bridge.processUpdate({
@@ -671,7 +674,7 @@ test('3. callback_data <= 64 bytes, valid HMAC approval, tampered/expired/replay
     assert.equal(cb409Answer.body.text, 'Already resolved in Jenkins Web UI');
     const edit13 = tg.calls.find((c) => c.method === 'editMessageText' && c.body.message_id === ev13.json.messageId);
     assert.deepEqual(edit13.body.reply_markup, { inline_keyboard: [] });
-    assert.equal(bridge.getState().gates['13'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:13'].consumed, true);
   } finally {
     await bridge.stop();
     await tg.close();
@@ -720,7 +723,7 @@ test('4. 2-tap confirmation guard on main and ENABLE_SSM_DEPLOY=true (p before m
     assert.ok(step1Cb.startsWith('cka:m:20:'));
 
     // Forged/premature 'p' BEFORE tapping 'm' must fail closed!
-    const gate20 = bridge.getState().gates['20'];
+    const gate20 = bridge.getState().gates['sample:20'];
     const directPCb = signCallbackData({
       secret: secrets.callbackSigningSecret,
       job: 'sample',
@@ -773,7 +776,7 @@ test('4. 2-tap confirmation guard on main and ENABLE_SSM_DEPLOY=true (p before m
       },
     });
     assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
-    assert.equal(bridge.getState().gates['20'].mainConfirmArmed, true);
+    assert.equal(bridge.getState().gates['sample:20'].mainConfirmArmed, true);
     const armedEdit = tg.calls.filter((c) => c.method === 'editMessageText').at(-1);
     const confirmBtn = armedEdit.body.reply_markup.inline_keyboard[0][0];
     const confirmCb = confirmBtn.callback_data;
@@ -792,7 +795,7 @@ test('4. 2-tap confirmation guard on main and ENABLE_SSM_DEPLOY=true (p before m
         data: backCb,
       },
     });
-    assert.equal(bridge.getState().gates['20'].mainConfirmArmed, false);
+    assert.equal(bridge.getState().gates['sample:20'].mainConfirmArmed, false);
 
     // Re-arm 'm' then confirm 'p' -> submits Approve & Merge to Jenkins!
     await bridge.processUpdate({
@@ -890,7 +893,7 @@ test('5. ForceReply cancel reason sanitization (<=500 chars, HTML escaping, cont
     const forceReplyMsg = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
     assert.equal(forceReplyMsg.body.reply_markup.force_reply, true);
     assert.equal(forceReplyMsg.body.reply_markup.selective, true);
-    const forceReplyMsgId = bridge.getState().gates['30'].pendingForceReplyMessageId;
+    const forceReplyMsgId = bridge.getState().gates['sample:30'].pendingForceReplyMessageId;
     assert.ok(Number.isInteger(forceReplyMsgId));
 
     // Foreign reply to ForceReply must be ignored
@@ -1056,10 +1059,10 @@ test('6. HTML cards (build_started, queued approval_requested, build_verdict), l
 
     // Wait briefly for background question watcher to bind q-42 and send the card
     for (let i = 0; i < 40; i += 1) {
-      if (bridge.getState().gates['42']?.messageId) break;
+      if (bridge.getState().gates['sample:42']?.messageId) break;
       await new Promise((r) => setTimeout(r, 20));
     }
-    const gate42 = bridge.getState().gates['42'];
+    const gate42 = bridge.getState().gates['sample:42'];
     assert.equal(gate42.questionId, 'q-42');
     assert.ok(Number.isInteger(gate42.messageId));
 
@@ -1467,8 +1470,8 @@ test('9. SRE P1-1, P2-1, P2-3, P3-1: clean-env setup URL check, <=5s timeouts, t
     const retryToast = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-503-first');
     assert.ok(retryToast, 'Expected answerCallbackQuery on transient Jenkins 503 so Telegram spinner does not hang');
     assert.match(retryToast.body.text, /temporarily unreachable.*retry/i);
-    assert.equal(bridge.getState().gates['99'].consumed, false);
-    assert.equal(bridge.getState().gates['99'].buttonsLocked, false);
+    assert.equal(bridge.getState().gates['sample:99'].consumed, false);
+    assert.equal(bridge.getState().gates['sample:99'].buttonsLocked, false);
 
     // 2nd tap after Jenkins recovers -> succeeds, consumes gate, locks buttons
     jk.setAnswerOverrideStatus(null);
@@ -1484,8 +1487,8 @@ test('9. SRE P1-1, P2-1, P2-3, P3-1: clean-env setup URL check, <=5s timeouts, t
     const okToast = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-503-retry-ok');
     assert.ok(okToast);
     assert.match(okToast.body.text, /Approved/i);
-    assert.equal(bridge.getState().gates['99'].consumed, true);
-    assert.equal(bridge.getState().gates['99'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:99'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:99'].buttonsLocked, true);
   } finally {
     await bridge.stop();
     await tg.close();
@@ -1616,7 +1619,7 @@ test('10. QA P2-2 & QA P3: Pre-escape HTML truncation (balanced tags, zero broke
         data: reasonCb,
       },
     });
-    const forceReplyMsgId = bridge.getState().gates['105'].pendingForceReplyMessageId;
+    const forceReplyMsgId = bridge.getState().gates['sample:105'].pendingForceReplyMessageId;
     assert.ok(Number.isInteger(forceReplyMsgId));
 
     // Advance 6 minutes (> 5m ForceReply window, < 60m gate SLA)
@@ -1635,8 +1638,8 @@ test('10. QA P2-2 & QA P3: Pre-escape HTML truncation (balanced tags, zero broke
     const timeoutNotice = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
     assert.match(timeoutNotice.body.text, /Cancel-reason prompt timed out/i);
     assert.match(timeoutNotice.body.text, /still awaiting approval/i);
-    assert.equal(bridge.getState().gates['105'].consumed, false);
-    assert.equal(bridge.getState().gates['105'].pendingForceReplyMessageId, null);
+    assert.equal(bridge.getState().gates['sample:105'].consumed, false);
+    assert.equal(bridge.getState().gates['sample:105'].pendingForceReplyMessageId, null);
     assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
   } finally {
     await bridge.stop();
@@ -1738,10 +1741,10 @@ test('11. Stapler canonical trailing-slash paths, strict redirect: error SSRF gu
     assert.equal(ev112.json.queued, true);
 
     for (let i = 0; i < 40; i += 1) {
-      if (bridge.getState().gates['112']?.messageId) break;
+      if (bridge.getState().gates['sample:112']?.messageId) break;
       await new Promise((r) => setTimeout(r, 20));
     }
-    const gate112 = bridge.getState().gates['112'];
+    const gate112 = bridge.getState().gates['sample:112'];
     assert.equal(gate112.questionId, 'q-112');
     assert.ok(Number.isInteger(gate112.messageId));
 
@@ -1773,8 +1776,8 @@ test('11. Stapler canonical trailing-slash paths, strict redirect: error SSRF gu
     assert.ok(jk.calls.some((c) => c.method === 'GET' && c.pathname === '/interactive-input/api/v1/questions/'));
     assert.ok(jk.calls.some((c) => c.method === 'GET' && c.pathname === '/interactive-input/api/v1/questions/q-112/'));
     assert.ok(jk.calls.some((c) => c.method === 'POST' && c.pathname === '/interactive-input/api/v1/questions/q-112/answer'));
-    assert.equal(bridge.getState().gates['112'].consumed, true);
-    assert.equal(bridge.getState().gates['112'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:112'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:112'].buttonsLocked, true);
 
     // 11c. Defense-in-depth fallback: if questionPollTimeoutMs expires before Jenkins registers question,
     // card STILL renders inline buttons and tapping resolves questionId on-demand once Jenkins is ready!
@@ -1792,10 +1795,10 @@ test('11. Stapler canonical trailing-slash paths, strict redirect: error SSRF gu
     assert.equal(ev113.json.queued, true);
 
     for (let i = 0; i < 40; i += 1) {
-      if (bridge.getState().gates['113']?.messageId) break;
+      if (bridge.getState().gates['sample:113']?.messageId) break;
       await new Promise((r) => setTimeout(r, 20));
     }
-    const gate113 = bridge.getState().gates['113'];
+    const gate113 = bridge.getState().gates['sample:113'];
     assert.equal(gate113.questionId, '');
     assert.ok(Number.isInteger(gate113.messageId));
 
@@ -1828,9 +1831,9 @@ test('11. Stapler canonical trailing-slash paths, strict redirect: error SSRF gu
         data: confirmCb113,
       },
     });
-    assert.equal(bridge.getState().gates['113'].questionId, 'q-113');
-    assert.equal(bridge.getState().gates['113'].consumed, true);
-    assert.equal(bridge.getState().gates['113'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:113'].questionId, 'q-113');
+    assert.equal(bridge.getState().gates['sample:113'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:113'].buttonsLocked, true);
     assert.ok(jk.calls.some((c) => c.method === 'POST' && c.pathname === '/interactive-input/api/v1/questions/q-113/answer'));
   } finally {
     await bridge.stop();
@@ -1939,11 +1942,11 @@ test('12. Build #28 regression: real interactive-ci WAITING schema matching, zer
     }, 100);
 
     for (let i = 0; i < 60; i += 1) {
-      if (bridge.getState().gates['28']?.messageId && bridge.getState().gates['28']?.questionId) break;
+      if (bridge.getState().gates['sample:28']?.messageId && bridge.getState().gates['sample:28']?.questionId) break;
       await new Promise((r) => setTimeout(r, 25));
     }
 
-    const gate28 = bridge.getState().gates['28'];
+    const gate28 = bridge.getState().gates['sample:28'];
     assert.equal(gate28.questionId, '80fc58b1-c7a6-49c0-af05-3033853fed9d');
     assert.ok(Number.isInteger(gate28.messageId));
 
@@ -1976,8 +1979,8 @@ test('12. Build #28 regression: real interactive-ci WAITING schema matching, zer
     });
     const cbAck = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-28-approve');
     assert.equal(cbAck.body.text, 'Approved! Merging PR...');
-    assert.equal(bridge.getState().gates['28'].consumed, true);
-    assert.equal(bridge.getState().gates['28'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:28'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:28'].buttonsLocked, true);
   } finally {
     await bridge.stop();
     await tg.close();
@@ -2043,10 +2046,10 @@ test('13. Early callback tap during Stage 4 -> Stage 5 polls until askInteractiv
 
     // Wait until fallback card ("still initializing") is sent with questionId === ''
     for (let i = 0; i < 40; i += 1) {
-      if (bridge.getState().gates['120']?.messageId) break;
+      if (bridge.getState().gates['sample:120']?.messageId) break;
       await new Promise((r) => setTimeout(r, 20));
     }
-    const gate120 = bridge.getState().gates['120'];
+    const gate120 = bridge.getState().gates['sample:120'];
     assert.equal(gate120.questionId, '');
     assert.ok(Number.isInteger(gate120.messageId));
     const initCard = tg.calls.find((c) => c.method === 'sendMessage');
@@ -2075,9 +2078,9 @@ test('13. Early callback tap during Stage 4 -> Stage 5 polls until askInteractiv
 
     const cbAck = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-120-early-tap');
     assert.equal(cbAck.body.text, 'Approved! Merging PR...');
-    assert.equal(bridge.getState().gates['120'].questionId, 'q-120-late');
-    assert.equal(bridge.getState().gates['120'].consumed, true);
-    assert.equal(bridge.getState().gates['120'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:120'].questionId, 'q-120-late');
+    assert.equal(bridge.getState().gates['sample:120'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:120'].buttonsLocked, true);
 
     // Verify build/wfapi inspection calls happened AND all outbound fetches enforced redirect: 'error'
     assert.ok(jk.calls.some((c) => c.pathname === '/job/sample/120/api/json'));
@@ -2145,7 +2148,7 @@ test('13. Early callback tap during Stage 4 -> Stage 5 polls until askInteractiv
       // Now Jenkins registers q-121 BEFORE sendMessage finishes, and syncPendingGates discovers it!
       jk.setQuestion({ id: 'q-121-ready', jobFullName: 'sample', buildNumber: 121, status: 'WAITING' });
       await bridgeSlow.syncPendingGates();
-      assert.equal(bridgeSlow.getState().gates['121'].questionId, 'q-121-ready');
+      assert.equal(bridgeSlow.getState().gates['sample:121'].questionId, 'q-121-ready');
 
       // Release slow sendMessage -> bridge saves messageId=921, preserves questionId, and edits out "still initializing"!
       releaseSlowSend();
@@ -2153,8 +2156,8 @@ test('13. Early callback tap during Stage 4 -> Stage 5 polls until askInteractiv
         if (slowTgCalls.some((c) => c.method === 'editMessageText')) break;
         await new Promise((r) => setTimeout(r, 15));
       }
-      assert.equal(bridgeSlow.getState().gates['121'].messageId, 921);
-      assert.equal(bridgeSlow.getState().gates['121'].questionId, 'q-121-ready');
+      assert.equal(bridgeSlow.getState().gates['sample:121'].messageId, 921);
+      assert.equal(bridgeSlow.getState().gates['sample:121'].questionId, 'q-121-ready');
       const editCall = slowTgCalls.find((c) => c.method === 'editMessageText');
       assert.ok(editCall, 'Expected editMessageText to clear initializing banner after slow sendMessage');
       assert.equal(editCall.args.text.includes('still initializing'), false);
@@ -2212,10 +2215,10 @@ test('14. Stage 6 tap (building: true, Stage 5 SUCCESS), already-finished build 
     });
     assert.equal(ev128.status, 200);
     for (let i = 0; i < 40; i += 1) {
-      if (bridge.getState().gates['128']?.messageId) break;
+      if (bridge.getState().gates['sample:128']?.messageId) break;
       await new Promise((r) => setTimeout(r, 20));
     }
-    const gate128 = bridge.getState().gates['128'];
+    const gate128 = bridge.getState().gates['sample:128'];
     assert.equal(gate128.questionId, '');
     const send128 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
     const approve128Cb = send128.body.reply_markup.inline_keyboard[0][0].callback_data;
@@ -2253,8 +2256,8 @@ test('14. Stage 6 tap (building: true, Stage 5 SUCCESS), already-finished build 
 
     const cb128Ack = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-128-stage6');
     assert.equal(cb128Ack.body.text, 'Build #128 (PR #44) is already approved — merge in progress');
-    assert.equal(bridge.getState().gates['128'].consumed, true);
-    assert.equal(bridge.getState().gates['128'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:128'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:128'].buttonsLocked, true);
     const edit128 = tg.calls.filter((c) => c.method === 'editMessageText' && c.body.message_id === gate128.messageId).at(-1);
     assert.deepEqual(edit128.body.reply_markup, { inline_keyboard: [] });
     assert.match(edit128.body.text, /already approved/i);
@@ -2285,10 +2288,10 @@ test('14. Stage 6 tap (building: true, Stage 5 SUCCESS), already-finished build 
     });
     assert.equal(ev129.status, 200);
     for (let i = 0; i < 40; i += 1) {
-      if (bridge.getState().gates['129']?.messageId) break;
+      if (bridge.getState().gates['sample:129']?.messageId) break;
       await new Promise((r) => setTimeout(r, 20));
     }
-    const gate129 = bridge.getState().gates['129'];
+    const gate129 = bridge.getState().gates['sample:129'];
     const send129 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
     const approve129Cb = send129.body.reply_markup.inline_keyboard[0][0].callback_data;
 
@@ -2310,8 +2313,8 @@ test('14. Stage 6 tap (building: true, Stage 5 SUCCESS), already-finished build 
     });
     const cb129Ack = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-129-finished');
     assert.equal(cb129Ack.body.text, 'Build #129 (PR #45) already finished (SUCCESS)');
-    assert.equal(bridge.getState().gates['129'].consumed, true);
-    assert.equal(bridge.getState().gates['129'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:129'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:129'].buttonsLocked, true);
 
     // 14c. Automatic syncPendingGates locks an open card BEFORE build_verdict arrives when approved in Jenkins Web UI
     jk.setQuestion({
@@ -2337,8 +2340,8 @@ test('14. Stage 6 tap (building: true, Stage 5 SUCCESS), already-finished build 
     });
     assert.equal(ev130.status, 200);
     assert.equal(ev130.json.questionId, 'q-130');
-    assert.equal(bridge.getState().gates['130'].consumed, false);
-    assert.equal(bridge.getState().gates['130'].buttonsLocked, false);
+    assert.equal(bridge.getState().gates['sample:130'].consumed, false);
+    assert.equal(bridge.getState().gates['sample:130'].buttonsLocked, false);
 
     // Approve in Jenkins Web UI while Stage 6 runs (before build_verdict)
     jk.setQuestion({
@@ -2360,8 +2363,8 @@ test('14. Stage 6 tap (building: true, Stage 5 SUCCESS), already-finished build 
 
     const syncRes = await bridge.syncPendingGates();
     assert.equal(syncRes.locked, 1);
-    assert.equal(bridge.getState().gates['130'].consumed, true);
-    assert.equal(bridge.getState().gates['130'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:130'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:130'].buttonsLocked, true);
     const edit130 = tg.calls.filter((c) => c.method === 'editMessageText' && c.body.message_id === ev130.json.messageId).at(-1);
     assert.deepEqual(edit130.body.reply_markup, { inline_keyboard: [] });
     assert.match(edit130.body.text, /already approved/i);
@@ -2443,7 +2446,7 @@ test('15. Pre-PR-44 approval_requested fallback discovers cloudflareTunnelUrl fr
       localPreviewUrl: 'http://localhost:5173',
     });
     assert.equal(ev29.status, 200);
-    assert.equal(bridge.getState().gates['29'].cloudflareTunnelUrl, 'https://pre-pr44-branch-preview.trycloudflare.com');
+    assert.equal(bridge.getState().gates['sample:29'].cloudflareTunnelUrl, 'https://pre-pr44-branch-preview.trycloudflare.com');
     assert.equal(observedHealthzFetches.length, 1);
     assert.equal(observedHealthzFetches[0].redirect, 'error');
 
@@ -2492,7 +2495,7 @@ test('15. Pre-PR-44 approval_requested fallback discovers cloudflareTunnelUrl fr
       headSha: SHA_B,
     });
     assert.equal(ev30.status, 200);
-    assert.equal(bridge.getState().gates['30'].cloudflareTunnelUrl, '');
+    assert.equal(bridge.getState().gates['sample:30'].cloudflareTunnelUrl, '');
     const card30 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
     const buttons30 = card30.body.reply_markup.inline_keyboard.flat();
     assert.equal(buttons30.some((b) => b.text === '🌐 Open HTTPS Preview'), false);
@@ -3370,9 +3373,9 @@ test('16. QA P1-1: serialized m/b/r callback edits racing with build_verdict/loc
 
     const finalEdit140 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev140.messageId).at(-1);
     assert.deepEqual(finalEdit140.args.replyMarkup, { inline_keyboard: [] });
-    assert.equal(bridge.getState().gates['140'].consumed, true);
-    assert.equal(bridge.getState().gates['140'].buttonsLocked, true);
-    assert.equal(bridge.getState().gates['140'].mainConfirmArmed, false);
+    assert.equal(bridge.getState().gates['sample:140'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:140'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:140'].mainConfirmArmed, false);
     const ack140 = tgCalls.find((c) => c.method === 'answerCallbackQuery' && c.args.callbackQueryId === 'cb-140-m-race');
     assert.equal(ack140.args.text, 'This approval gate was already resolved');
 
@@ -3431,9 +3434,9 @@ test('16. QA P1-1: serialized m/b/r callback edits racing with build_verdict/loc
 
     const finalEdit141 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev141.messageId).at(-1);
     assert.deepEqual(finalEdit141.args.replyMarkup, { inline_keyboard: [] });
-    assert.equal(bridge.getState().gates['141'].consumed, true);
-    assert.equal(bridge.getState().gates['141'].buttonsLocked, true);
-    assert.equal(bridge.getState().gates['141'].mainConfirmArmed, false);
+    assert.equal(bridge.getState().gates['sample:141'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:141'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:141'].mainConfirmArmed, false);
     const ack141 = tgCalls.find((c) => c.method === 'answerCallbackQuery' && c.args.callbackQueryId === 'cb-141-b-race');
     assert.equal(ack141.args.text, 'This approval gate was already resolved');
 
@@ -3484,9 +3487,9 @@ test('16. QA P1-1: serialized m/b/r callback edits racing with build_verdict/loc
     const edits142 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev142.messageId);
     assert.equal(edits142.length, 1, 'r must not emit an active-button editMessageText after concurrent build_verdict');
     assert.deepEqual(edits142[0].args.replyMarkup, { inline_keyboard: [] });
-    assert.equal(bridge.getState().gates['142'].consumed, true);
-    assert.equal(bridge.getState().gates['142'].buttonsLocked, true);
-    assert.equal(bridge.getState().gates['142'].pendingForceReplyMessageId, null);
+    assert.equal(bridge.getState().gates['sample:142'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:142'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:142'].pendingForceReplyMessageId, null);
     const ack142 = tgCalls.find((c) => c.method === 'answerCallbackQuery' && c.args.callbackQueryId === 'cb-142-r-send-race');
     assert.equal(ack142.args.text, 'This approval gate was already resolved');
 
@@ -3534,9 +3537,9 @@ test('16. QA P1-1: serialized m/b/r callback edits racing with build_verdict/loc
 
     const finalEdit143 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev143.messageId).at(-1);
     assert.deepEqual(finalEdit143.args.replyMarkup, { inline_keyboard: [] });
-    assert.equal(bridge.getState().gates['143'].consumed, true);
-    assert.equal(bridge.getState().gates['143'].buttonsLocked, true);
-    assert.equal(bridge.getState().gates['143'].pendingForceReplyMessageId, null);
+    assert.equal(bridge.getState().gates['sample:143'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:143'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:143'].pendingForceReplyMessageId, null);
 
     // 16e. Concurrent syncPendingGates (Web UI approval) racing with 'm' -> final card stays locked
     const ev144 = await bridge.handleEvent({
@@ -3552,7 +3555,7 @@ test('16. QA P1-1: serialized m/b/r callback edits racing with build_verdict/loc
     const card144 = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
     const step1Cb144 = card144.args.replyMarkup.inline_keyboard[0][0].callback_data;
     const reasonCb144 = card144.args.replyMarkup.inline_keyboard[1][0].callback_data;
-    const gate144Snapshot = bridge.getState().gates['144'];
+    const gate144Snapshot = bridge.getState().gates['sample:144'];
     const backCb144 = signCallbackData({
       secret: secrets.callbackSigningSecret,
       job: 'sample',
@@ -3597,18 +3600,18 @@ test('16. QA P1-1: serialized m/b/r callback edits racing with build_verdict/loc
 
     const finalEdit144 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev144.messageId).at(-1);
     assert.deepEqual(finalEdit144.args.replyMarkup, { inline_keyboard: [] });
-    assert.equal(bridge.getState().gates['144'].consumed, true);
-    assert.equal(bridge.getState().gates['144'].buttonsLocked, true);
-    assert.equal(bridge.getState().gates['144'].mainConfirmArmed, false);
+    assert.equal(bridge.getState().gates['sample:144'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:144'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['sample:144'].mainConfirmArmed, false);
 
     // 16f. Persisted gate with buttonsLocked === true (even if consumed === false) rejects m, b, and r inside enqueueGateCardUpdate
     const statePath = path.join(stateDir, 'state.json');
     const persisted = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    persisted.gates['144'].consumed = false;
-    persisted.gates['144'].buttonsLocked = true;
-    persisted.gates['144'].mainConfirmArmed = false;
-    persisted.gates['144'].pendingForceReplyMessageId = null;
-    persisted.consumedNonces = persisted.consumedNonces.filter((n) => n !== persisted.gates['144'].nonce);
+    persisted.gates['sample:144'].consumed = false;
+    persisted.gates['sample:144'].buttonsLocked = true;
+    persisted.gates['sample:144'].mainConfirmArmed = false;
+    persisted.gates['sample:144'].pendingForceReplyMessageId = null;
+    persisted.consumedNonces = persisted.consumedNonces.filter((n) => n !== persisted.gates['sample:144'].nonce);
     fs.writeFileSync(statePath, JSON.stringify(persisted, null, 2), { mode: 0o600 });
 
     const lockedBridge = createTelegramJenkinsBridge({
@@ -3667,8 +3670,8 @@ test('16. QA P1-1: serialized m/b/r callback edits racing with build_verdict/loc
         sendsBeforeLocked144,
         'r must never send a ForceReply message when gate.buttonsLocked is true'
       );
-      assert.equal(lockedBridge.getState().gates['144'].mainConfirmArmed, false);
-      assert.equal(lockedBridge.getState().gates['144'].pendingForceReplyMessageId, null);
+      assert.equal(lockedBridge.getState().gates['sample:144'].mainConfirmArmed, false);
+      assert.equal(lockedBridge.getState().gates['sample:144'].pendingForceReplyMessageId, null);
       for (const cbId of ['cb-144-m-locked', 'cb-144-b-locked', 'cb-144-r-locked']) {
         const ack = tgCalls.find((c) => c.method === 'answerCallbackQuery' && c.args.callbackQueryId === cbId);
         assert.equal(ack.args.text, 'This approval gate was already resolved');
@@ -3753,7 +3756,7 @@ test('17. QA P2-1: missing cloudflareTunnelUrl with null or hanging /healthz pro
     assert.equal(ev150.status, 200);
     assert.equal(ev150.json.queued, false);
     assert.equal(healthzHits, 1, `Expected exactly 1 /healthz probe on fast-path null result, got ${healthzHits}`);
-    assert.equal(bridge.getState().gates['150'].cloudflareTunnelUrl, '');
+    assert.equal(bridge.getState().gates['sample:150'].cloudflareTunnelUrl, '');
 
     // 17b. Queued approval_requested (watcher later calls sendApprovalCardForGate) still invokes /healthz strictly once
     healthzHits = 0;
@@ -3770,10 +3773,10 @@ test('17. QA P2-1: missing cloudflareTunnelUrl with null or hanging /healthz pro
     assert.equal(ev151.status, 200);
     assert.equal(ev151.json.queued, true);
     for (let i = 0; i < 40; i += 1) {
-      if (bridge.getState().gates['151']?.messageId) break;
+      if (bridge.getState().gates['sample:151']?.messageId) break;
       await new Promise((r) => setTimeout(r, 20));
     }
-    assert.ok(Number.isInteger(bridge.getState().gates['151'].messageId));
+    assert.ok(Number.isInteger(bridge.getState().gates['sample:151'].messageId));
     assert.equal(healthzHits, 1, `Expected exactly 1 /healthz probe across queued approval_requested lifecycle, got ${healthzHits}`);
 
     // 17c. Hanging /healthz hits the 1500ms timeout once (NOT twice / ~3000ms) and completes in < 2000ms
@@ -3794,7 +3797,7 @@ test('17. QA P2-1: missing cloudflareTunnelUrl with null or hanging /healthz pro
     assert.equal(ev152.json.queued, false);
     assert.equal(healthzHits, 1, `Expected at most 1 /healthz probe when /healthz hangs, got ${healthzHits}`);
     assert.ok(elapsedMs < 2000, `Expected hanging /healthz approval_requested to complete in < 2000ms, took ${elapsedMs}ms`);
-    assert.equal(bridge.getState().gates['152'].cloudflareTunnelUrl, '');
+    assert.equal(bridge.getState().gates['sample:152'].cloudflareTunnelUrl, '');
     const card152 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
     const buttons152 = card152.body.reply_markup.inline_keyboard.flat();
     assert.equal(buttons152.some((b) => b.text === '🌐 Open HTTPS Preview'), false);
@@ -4094,7 +4097,7 @@ test('18. Build #36 duplicate-card regression (a): sendMessage executes strictly
         1,
         `${sc.label}: expected strictly 1 sendMessage across callMethod + concurrent handleEvent + pollForInteractiveQuestion, got ${sendCountsByBuild.get(sc.buildNumber)}`
       );
-      const gateState = bridge.getState().gates[String(sc.buildNumber)];
+      const gateState = bridge.getState().gates[makeGateKey('sample', sc.buildNumber)];
       assert.equal(gateState.cardSendIndeterminate, true, `${sc.label}: gate.cardSendIndeterminate must be persisted true`);
       assert.equal(gateState.messageId, null, `${sc.label}: gate.messageId stays null`);
 
@@ -4148,7 +4151,7 @@ test('18. Build #36 duplicate-card regression (a): sendMessage executes strictly
     assert.equal(res1.json.messageId, 1064);
     assert.equal(res2.json.messageId, 1064);
     assert.equal(sendCountsByBuild.get(364), 1, 'Concurrent fast-path handleEvent must deliver strictly 1 approval card');
-    assert.equal(bridge.getState().gates['364'].cardSendIndeterminate, false);
+    assert.equal(bridge.getState().gates['sample:364'].cardSendIndeterminate, false);
     assert.equal(unhandledRejections.length, 0, 'Must never emit UnhandledPromiseRejection');
   } finally {
     process.off('unhandledRejection', onUnhandled);
@@ -4270,10 +4273,10 @@ test('19. Build #36 duplicate-card regression (b & c): sendMessage retries prova
     assert.equal(ev.json.queued, true);
 
     for (let i = 0; i < 40; i += 1) {
-      if (bridge.getState().gates['365']?.messageId) break;
+      if (bridge.getState().gates['sample:365']?.messageId) break;
       await new Promise((r) => setTimeout(r, 15));
     }
-    const gate365 = bridge.getState().gates['365'];
+    const gate365 = bridge.getState().gates['sample:365'];
     assert.equal(gate365.messageId, 8865, 'Poll tick 2 must retry and deliver card after pre-write Connect Timeout Error');
     assert.equal(gate365.cardSendIndeterminate, false);
     assert.equal(pollSendAttempts, 4, 'Expected 3 pre-write attempts on tick 1 + 1 successful attempt on tick 2');
@@ -4343,4 +4346,474 @@ test('19. Build #36 duplicate-card regression (b & c): sendMessage retries prova
   assert.equal(answerRetryOk, true);
   assert.equal(attempts, 3);
   assert.deepEqual(delays, [30, 60]);
+});
+
+test('20. prod-ssm-refresh E2E 2-tap Telegram flow, decision mapping, zero key/in-flight collision with sample#N, 1:1 DM cancel-reason flow, and legacy state migration', async () => {
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  const stateDir = makeTempDir();
+  const secrets = makeValidSecrets();
+
+  let healthzHits = 0;
+  const healthzServer = http.createServer((req, res) => {
+    healthzHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, activeMode: 'idle', tunnelStatus: 'inactive' }));
+  });
+  await new Promise((resolve) => healthzServer.listen(0, '127.0.0.1', resolve));
+  const healthzPort = healthzServer.address().port;
+
+  // Register WAITING questions for prod-ssm-refresh#5, #6, #7, #9 AND sample#5 simultaneously!
+  jk.setQuestion({
+    id: 'q-ssm-5',
+    jobFullName: 'prod-ssm-refresh',
+    buildNumber: 5,
+    status: 'WAITING',
+    parameters: [
+      { name: 'DECISION', choices: ['Confirm Production Refresh', 'Cancel Refresh'] },
+      { name: 'CANCEL_REASON', defaultValue: '' },
+    ],
+  });
+  jk.setQuestion({
+    id: 'q-sample-5',
+    jobFullName: 'sample',
+    buildNumber: 5,
+    status: 'WAITING',
+    parameters: [
+      { name: 'DECISION', choices: ['Approve & Merge', 'Cancel Merge'] },
+      { name: 'CANCEL_REASON', defaultValue: '' },
+    ],
+  });
+  jk.setQuestion({
+    id: 'q-ssm-6',
+    jobFullName: 'prod-ssm-refresh',
+    buildNumber: 6,
+    status: 'WAITING',
+    parameters: [
+      { name: 'DECISION', choices: ['Confirm Production Refresh', 'Cancel Refresh'] },
+      { name: 'CANCEL_REASON', defaultValue: '' },
+    ],
+  });
+  jk.setQuestion({
+    id: 'q-ssm-7',
+    jobFullName: 'prod-ssm-refresh',
+    buildNumber: 7,
+    status: 'WAITING',
+  });
+  jk.setQuestion({
+    id: 'q-ssm-9',
+    jobFullName: 'prod-ssm-refresh',
+    buildNumber: 9,
+    status: 'WAITING',
+    parameters: [
+      { name: 'DECISION', choices: ['Confirm Production Refresh', 'Cancel Refresh'] },
+      { name: 'CANCEL_REASON', defaultValue: '' },
+    ],
+  });
+
+  // Seed a legacy state.json containing a bare numeric key "199" to verify backward-compatible migration to "sample:199"
+  const legacyExpiresAtMs = Date.now() + 30 * 60_000;
+  fs.writeFileSync(
+    path.join(stateDir, 'state.json'),
+    JSON.stringify(
+      {
+        version: 1,
+        lastUpdateOffset: 0,
+        gates: {
+          '199': {
+            job: 'sample',
+            buildNumber: 199,
+            headSha: SHA_A,
+            baseBranch: 'development',
+            nonce: '0123456789abcdef',
+            createdAtMs: Date.now() - 1000,
+            expiresAtMs: legacyExpiresAtMs,
+            questionId: 'q-199',
+            messageId: 1990,
+            consumed: false,
+            buttonsLocked: false,
+          },
+        },
+        consumedNonces: [],
+      },
+      null,
+      2,
+    ),
+    { mode: 0o600 },
+  );
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    localPreviewHealthzUrl: `http://127.0.0.1:${healthzPort}/healthz`,
+    pollEnabled: false,
+  });
+
+  try {
+    // 20a. Legacy bare key "199" migrated to "sample:199" on load
+    const migratedState = bridge.getState();
+    assert.equal(migratedState.gates['199'], undefined, 'Legacy bare key should be migrated');
+    assert.equal(migratedState.gates['sample:199']?.questionId, 'q-199');
+    assert.equal(makeGateKey('prod-ssm-refresh', 5), 'prod-ssm-refresh:5');
+
+    const addr = await bridge.start();
+
+    // 20b. Unknown job still rejected with 403 FORBIDDEN_JOB, and sample approval_requested without headSha still 400
+    const badJob = await postEvent(addr.port, secrets.hookToken, {
+      event: 'build_started',
+      job: 'unauthorized-prod-job',
+      buildNumber: 1,
+    });
+    assert.equal(badJob.status, 403);
+    assert.equal(badJob.json.error, 'FORBIDDEN_JOB');
+
+    const sampleMissingSha = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 999,
+      baseBranch: 'development',
+    });
+    assert.equal(sampleMissingSha.status, 400);
+
+    // 20c. prod-ssm-refresh#5 build_started -> concurrent approval_requested with sample#5 (zero gateEventInFlight/gateCardSendInFlight/state.gates collision!)
+    const startRes = await postEvent(addr.port, secrets.hookToken, {
+      event: 'build_started',
+      job: 'prod-ssm-refresh',
+      buildNumber: 5,
+      buildUrl: 'http://localhost:8080/job/prod-ssm-refresh/5/',
+      flowMode: 'ssm-refresh',
+      refreshTarget: 'cka-simulator',
+      refreshReason: 'Rotate OAuth secret',
+      awsRegion: 'ap-southeast-2',
+      ssmPath: '/cka-simulator/production',
+    });
+    assert.equal(startRes.status, 200);
+    const startMsg = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    assert.ok(startMsg.body.text.includes('prod-ssm-refresh'));
+    assert.ok(startMsg.body.text.includes('cka-simulator'));
+    assert.ok(startMsg.body.text.includes('Rotate OAuth secret'));
+
+    // Fire prod-ssm-refresh#5 and sample#5 concurrently to verify gateEventInFlight & gateCardSendInFlight never collide on buildNumber=5!
+    const [ssmReq5, sampleReq5] = await Promise.all([
+      postEvent(addr.port, secrets.hookToken, {
+        event: 'approval_requested',
+        job: 'prod-ssm-refresh',
+        buildNumber: 5,
+        buildUrl: 'http://localhost:8080/job/prod-ssm-refresh/5/',
+        flowMode: 'ssm-refresh',
+        refreshTarget: 'cka-simulator',
+        refreshReason: 'Rotate OAuth secret',
+        awsRegion: 'ap-southeast-2',
+        ssmPath: '/cka-simulator/production',
+        slaMinutes: 8,
+      }),
+      postEvent(addr.port, secrets.hookToken, {
+        event: 'approval_requested',
+        job: 'sample',
+        buildNumber: 5,
+        prNumber: 505,
+        headBranch: 'feat/concurrent-sample',
+        baseBranch: 'development',
+        headSha: SHA_A,
+      }),
+    ]);
+    assert.equal(ssmReq5.status, 200);
+    assert.equal(ssmReq5.json.queued, false);
+    assert.equal(ssmReq5.json.questionId, 'q-ssm-5');
+    assert.equal(sampleReq5.status, 200);
+    assert.equal(sampleReq5.json.questionId, 'q-sample-5');
+    assert.notEqual(ssmReq5.json.messageId, sampleReq5.json.messageId, 'Concurrent sample#5 and prod-ssm-refresh#5 must send distinct cards');
+
+    const bothState = bridge.getState();
+    const ssmGate5 = bothState.gates['prod-ssm-refresh:5'];
+    const sampleGate5 = bothState.gates['sample:5'];
+    assert.ok(ssmGate5 && sampleGate5, 'Both prod-ssm-refresh:5 and sample:5 must coexist in state.gates');
+    assert.equal(ssmGate5.requiresTwoStepConfirmation, true);
+    assert.equal(ssmGate5.questionId, 'q-ssm-5');
+    assert.equal(sampleGate5.questionId, 'q-sample-5');
+
+    // Inspect signed callback tokens on prod-ssm-refresh#5 card (<= 64 bytes, 2-tap enforced!)
+    const ssmCard5 = tg.calls.find((c) => c.method === 'sendMessage' && c.body.text.includes('PROD SSM REFRESH APPROVAL'));
+    assert.ok(ssmCard5, 'Expected PROD SSM REFRESH APPROVAL card');
+    const step1Btn5 = ssmCard5.body.reply_markup.inline_keyboard[0][0];
+    assert.ok(step1Btn5.text.includes('Step 1/2'));
+    assert.ok(step1Btn5.callback_data.startsWith('cka2:ssm:m:5:'));
+    assert.ok(Buffer.byteLength(step1Btn5.callback_data, 'utf8') <= MAX_CALLBACK_DATA_BYTES);
+    const parsedStep1 = parseCallbackData(step1Btn5.callback_data);
+    assert.equal(parsedStep1.jobHint, 'prod-ssm-refresh');
+    assert.equal(parsedStep1.actionCode, 'm');
+
+    // Forged direct 'a' and premature 'p' before 'm' must fail closed!
+    const forgedA = signCallbackData({
+      secret: secrets.callbackSigningSecret,
+      job: 'prod-ssm-refresh',
+      buildNumber: 5,
+      actionCode: 'a',
+      refreshTarget: 'cka-simulator',
+      expiresAtMs: ssmGate5.expiresAtMs,
+      nonce: ssmGate5.nonce,
+    });
+    const prematureP = signCallbackData({
+      secret: secrets.callbackSigningSecret,
+      job: 'prod-ssm-refresh',
+      buildNumber: 5,
+      actionCode: 'p',
+      refreshTarget: 'cka-simulator',
+      expiresAtMs: ssmGate5.expiresAtMs,
+      nonce: ssmGate5.nonce,
+    });
+    await bridge.processUpdate({
+      update_id: 2000,
+      callback_query: {
+        id: 'cb-ssm-forged-a',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ssmGate5.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: forgedA,
+      },
+    });
+    await bridge.processUpdate({
+      update_id: 2001,
+      callback_query: {
+        id: 'cb-ssm-premature-p',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ssmGate5.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: prematureP,
+      },
+    });
+    const getAnswerCalls = () => jk.calls.filter((c) => c.pathname.endsWith('/answer'));
+    assert.equal(getAnswerCalls().length, 0, 'Direct a and premature p must NOT submit to Jenkins');
+
+    // Tap 1 ('m') arms Step 2/2 on prod-ssm-refresh:5 without touching sample:5
+    await bridge.processUpdate({
+      update_id: 2002,
+      callback_query: {
+        id: 'cb-ssm-m-5',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ssmGate5.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: step1Btn5.callback_data,
+      },
+    });
+    assert.equal(bridge.getState().gates['prod-ssm-refresh:5'].mainConfirmArmed, true);
+    assert.equal(bridge.getState().gates['sample:5'].mainConfirmArmed, false);
+
+    const armedEdit5 = tg.calls.filter((c) => c.method === 'editMessageText' && c.body.message_id === ssmGate5.messageId).at(-1);
+    const confirmBtn5 = armedEdit5.body.reply_markup.inline_keyboard[0][0];
+    const backBtn5 = armedEdit5.body.reply_markup.inline_keyboard[0][1];
+    assert.equal(confirmBtn5.text, '✅ Confirm Refresh (cka-simulator)');
+    assert.ok(confirmBtn5.callback_data.startsWith('cka2:ssm:p:5:'));
+    assert.ok(Buffer.byteLength(confirmBtn5.callback_data, 'utf8') <= MAX_CALLBACK_DATA_BYTES);
+    assert.ok(backBtn5.callback_data.startsWith('cka2:ssm:b:5:'));
+
+    // Tap Back ('b') disarms, then re-arm ('m') and Tap 2 ('p') confirms!
+    await bridge.processUpdate({
+      update_id: 2003,
+      callback_query: {
+        id: 'cb-ssm-b-5',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ssmGate5.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: backBtn5.callback_data,
+      },
+    });
+    assert.equal(bridge.getState().gates['prod-ssm-refresh:5'].mainConfirmArmed, false);
+
+    await bridge.processUpdate({
+      update_id: 2004,
+      callback_query: {
+        id: 'cb-ssm-m-5b',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ssmGate5.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: step1Btn5.callback_data,
+      },
+    });
+    await bridge.processUpdate({
+      update_id: 2005,
+      callback_query: {
+        id: 'cb-ssm-p-5',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ssmGate5.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: confirmBtn5.callback_data,
+      },
+    });
+
+    const ans1 = getAnswerCalls();
+    assert.equal(ans1.length, 1);
+    assert.equal(ans1[0].pathname, '/interactive-input/api/v1/questions/q-ssm-5/answer');
+    assert.equal(ans1[0].body.parameters.DECISION, 'Confirm Production Refresh');
+    assert.equal(bridge.getState().gates['prod-ssm-refresh:5'].consumed, true);
+    assert.equal(bridge.getState().gates['sample:5'].consumed, false, 'Confirming prod-ssm-refresh#5 must NOT consume sample#5');
+
+    // Now approve sample#5 -> submits 'Approve & Merge' to q-sample-5!
+    const sampleCard5 = tg.calls.find((c) => c.method === 'sendMessage' && c.body.text.includes('#505'));
+    const sampleApproveCb5 = sampleCard5.body.reply_markup.inline_keyboard[0][0].callback_data;
+    assert.ok(sampleApproveCb5.startsWith('cka:a:5:'));
+    await bridge.processUpdate({
+      update_id: 2006,
+      callback_query: {
+        id: 'cb-sample-a-5',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: sampleGate5.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: sampleApproveCb5,
+      },
+    });
+    const ans2 = getAnswerCalls();
+    assert.equal(ans2.length, 2);
+    assert.equal(ans2[1].pathname, '/interactive-input/api/v1/questions/q-sample-5/answer');
+    assert.equal(ans2[1].body.parameters.DECISION, 'Approve & Merge');
+    assert.equal(bridge.getState().gates['sample:5'].consumed, true);
+
+    // 20d. prod-ssm-refresh#6 1-tap Cancel Immediately ('x') submits 'Cancel Refresh' and does NOT probe /healthz
+    healthzHits = 0;
+    const ssmReq6 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'prod-ssm-refresh',
+      buildNumber: 6,
+      refreshTarget: 'all',
+    });
+    assert.equal(ssmReq6.status, 200);
+    assert.equal(healthzHits, 0, 'prod-ssm-refresh must not probe local preview /healthz');
+    const ssmGate6 = bridge.getState().gates['prod-ssm-refresh:6'];
+    const ssmCard6 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const cancelNowCb6 = ssmCard6.body.reply_markup.inline_keyboard[1][1].callback_data;
+    assert.ok(cancelNowCb6.startsWith('cka2:ssm:x:6:'));
+    await bridge.processUpdate({
+      update_id: 2007,
+      callback_query: {
+        id: 'cb-ssm-x-6',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ssmGate6.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: cancelNowCb6,
+      },
+    });
+    const ans3 = getAnswerCalls();
+    assert.equal(ans3.length, 3);
+    assert.equal(ans3[2].pathname, '/interactive-input/api/v1/questions/q-ssm-6/answer');
+    assert.equal(ans3[2].body.parameters.DECISION, 'Cancel Refresh');
+
+    // 20e. prod-ssm-refresh#7 ForceReply cancel ('r' + reply) submits 'Cancel Refresh' with reason
+    const ssmReq7 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'prod-ssm-refresh',
+      buildNumber: 7,
+      refreshTarget: 'cka-alloy',
+    });
+    assert.equal(ssmReq7.status, 200);
+    const ssmGate7 = bridge.getState().gates['prod-ssm-refresh:7'];
+    const ssmCard7 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const cancelReasonCb7 = ssmCard7.body.reply_markup.inline_keyboard[1][0].callback_data;
+    assert.ok(cancelReasonCb7.startsWith('cka2:ssm:r:7:'));
+    await bridge.processUpdate({
+      update_id: 2008,
+      callback_query: {
+        id: 'cb-ssm-r-7',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ssmGate7.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: cancelReasonCb7,
+      },
+    });
+    const forceReplyMsgId7 = bridge.getState().gates['prod-ssm-refresh:7'].pendingForceReplyMessageId;
+    assert.ok(Number.isInteger(forceReplyMsgId7));
+    await bridge.processUpdate({
+      update_id: 2009,
+      message: {
+        message_id: 9007,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        reply_to_message: { message_id: forceReplyMsgId7 },
+        text: 'Hold off until maintenance window',
+      },
+    });
+    const ans4 = getAnswerCalls();
+    assert.equal(ans4.length, 4);
+    assert.equal(ans4[3].pathname, '/interactive-input/api/v1/questions/q-ssm-7/answer');
+    assert.equal(ans4[3].body.parameters.DECISION, 'Cancel Refresh');
+    assert.equal(ans4[3].body.parameters.CANCEL_REASON, 'Hold off until maintenance window');
+
+    // 20f. prod-ssm-refresh#9 1:1 DM omitted reply_to_message cancel reason (PR #54 flow) submits 'Cancel Refresh'
+    const ssmReq9 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'prod-ssm-refresh',
+      buildNumber: 9,
+      refreshTarget: 'cka-simulator',
+    });
+    assert.equal(ssmReq9.status, 200);
+    const ssmGate9 = bridge.getState().gates['prod-ssm-refresh:9'];
+    const ssmCard9 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const cancelReasonCb9 = ssmCard9.body.reply_markup.inline_keyboard[1][0].callback_data;
+    await bridge.processUpdate({
+      update_id: 2010,
+      callback_query: {
+        id: 'cb-ssm-r-9',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ssmGate9.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: cancelReasonCb9,
+      },
+    });
+    // Send plain 1:1 DM without reply_to_message (single armed prod-ssm-refresh gate)
+    await bridge.processUpdate({
+      update_id: 2011,
+      message: {
+        message_id: 9009,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        text: 'Waiting for secret rotation confirmation',
+      },
+    });
+    const ans5 = getAnswerCalls();
+    assert.equal(ans5.length, 5);
+    assert.equal(ans5[4].pathname, '/interactive-input/api/v1/questions/q-ssm-9/answer');
+    assert.equal(ans5[4].body.parameters.DECISION, 'Cancel Refresh');
+    assert.equal(ans5[4].body.parameters.CANCEL_REASON, 'Waiting for secret rotation confirmation');
+
+    // 20g. Stage matching for "Owner Production Refresh Confirmation" in wfapi/describe + build_verdict
+    jk.setBuildStatus('prod-ssm-refresh', 8, {
+      building: true,
+      result: null,
+      workflowStatus: 'IN_PROGRESS',
+      stages: [
+        { name: 'Validate Target & Parameters', status: 'SUCCESS' },
+        { name: 'Owner Production Refresh Confirmation', status: 'SUCCESS' },
+        { name: 'Pre-Validate SSM & Restart EC2 Service(s)', status: 'IN_PROGRESS' },
+      ],
+    });
+    const jkClient = createJenkinsInteractiveClient({
+      jenkinsBaseUrl: jk.baseUrl,
+      jenkinsUser: 'admin',
+      jenkinsApiToken: secrets.jenkinsApiToken,
+    });
+    const status8 = await jkClient.getBuildStatus('prod-ssm-refresh', 8);
+    assert.equal(status8.approvalStage?.name, 'Owner Production Refresh Confirmation');
+    assert.equal(status8.approvalStage?.status, 'SUCCESS');
+    const inactive8 = classifyInactiveGateState({
+      gate: { job: 'prod-ssm-refresh', buildNumber: 8 },
+      latestQuestion: null,
+      buildStatus: status8,
+    });
+    assert.equal(inactive8.state, 'already_approved');
+    assert.match(inactive8.callbackText, /refresh in progress/);
+
+    const verdictRes = await postEvent(addr.port, secrets.hookToken, {
+      event: 'build_verdict',
+      job: 'prod-ssm-refresh',
+      buildNumber: 6,
+      result: 'ABORTED',
+      refreshTarget: 'all',
+      cancelReason: 'Cancelled via Telegram inline button',
+    });
+    assert.equal(verdictRes.status, 200);
+    const verdictMsg = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    assert.ok(verdictMsg.body.text.includes('PROD REFRESH CANCELLED (ABORTED)'));
+  } finally {
+    await bridge.stop();
+    await new Promise((r) => healthzServer.close(r));
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
 });

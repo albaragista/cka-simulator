@@ -6,10 +6,13 @@ while IFS= read -r -d '' file; do bash -n "$file"; done < <(find . -path './node
 bash -n ci/setup-telegram-jenkins.sh
 bash -n ci/vercel-ignore-build.sh
 test -x ci/vercel-ignore-build.sh
+bash -n ci/refresh-prod-ssm.sh
+test -x ci/refresh-prod-ssm.sh
 ./ci/test-deploy-policy.sh
 node ./ci/test-local-preview-daemon.mjs
 node ./ci/test-preview-tunnel-proxy.mjs
 node ./ci/test-telegram-jenkins-bridge.mjs
+node ./ci/test-refresh-prod-ssm.mjs
 node ./infra/grafana/validate-grafana.mjs
 node ./infra/ec2-ssm/test-ec2-ssm-tmpfs.mjs
 test -f .env.example

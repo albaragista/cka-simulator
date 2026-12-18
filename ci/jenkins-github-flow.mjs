@@ -18,7 +18,27 @@ export const DEFAULT_TELEGRAM_BRIDGE_TIMEOUT_MS = 5000;
 export const DEFAULT_POLL_SECONDS = 15;
 export const DEFAULT_TIMEOUT_SECONDS = 900;
 export const ALLOWED_BASE_BRANCHES = new Set(['development', 'main']);
-export const ALLOWED_TELEGRAM_JOBS = new Set(['sample']);
+export const ALLOWED_TELEGRAM_JOBS = new Set(['sample', 'prod-ssm-refresh']);
+const TELEGRAM_JOB_NAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+export function parseAllowedTelegramJobs(raw) {
+  if (raw == null || String(raw).trim() === '') {
+    return new Set(ALLOWED_TELEGRAM_JOBS);
+  }
+  const jobs = new Set();
+  for (const part of String(raw).split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (!TELEGRAM_JOB_NAME_PATTERN.test(trimmed)) {
+      throw new Error(`Invalid TELEGRAM_JENKINS_JOBS entry '${trimmed}'.`);
+    }
+    jobs.add(trimmed);
+  }
+  if (jobs.size === 0) {
+    throw new Error('Invalid TELEGRAM_JENKINS_JOBS: must specify at least one valid job name.');
+  }
+  return jobs;
+}
 export const VALID_TELEGRAM_EVENTS = new Set([
   'build_started',
   'approval_requested',
@@ -1665,13 +1685,14 @@ export async function notifyTelegramBridge(env = process.env, { fetchImpl = fetc
     );
   }
 
+  const allowedJobs = parseAllowedTelegramJobs(env.TELEGRAM_JENKINS_JOBS);
   const job = String(env.JOB_NAME || 'sample').trim();
-  if (!ALLOWED_TELEGRAM_JOBS.has(job)) {
+  if (!allowedJobs.has(job)) {
     return {
       ok: true,
       skipped: true,
       event,
-      reason: `Job '${job}' is outside Telegram bridge scope (sample only).`,
+      reason: `Job '${job}' is outside Telegram bridge scope (${[...allowedJobs].join(', ')}).`,
     };
   }
 
@@ -1702,11 +1723,20 @@ export async function notifyTelegramBridge(env = process.env, { fetchImpl = fetc
   const checksReport = readOptionalJson(path.join(stateDir, 'github-checks-report.json'));
   const mergeResult = readOptionalJson(path.join(stateDir, 'merge-result.json'));
 
-  const prNumberRaw = target?.prNumber ?? (env.PR_NUMBER ? validatePr(env.PR_NUMBER) : null);
-  const headSha = String(target?.headSha || env.HEAD_SHA || '').trim();
-  const baseBranch = String(target?.baseBranch || env.BASE_BRANCH || '').trim();
-  const headBranch = String(target?.headBranch || env.HEAD_BRANCH || '').trim();
-  const flowMode = String(target?.mode || env.FLOW_MODE || '').trim();
+  const isSsmRefresh = job === 'prod-ssm-refresh';
+  const prNumberRaw = isSsmRefresh ? null : (target?.prNumber ?? (env.PR_NUMBER ? validatePr(env.PR_NUMBER) : null));
+  const headSha = isSsmRefresh
+    ? String(env.HEAD_SHA || '').trim()
+    : String(target?.headSha || env.HEAD_SHA || '').trim();
+  const baseBranch = isSsmRefresh
+    ? String(env.BASE_BRANCH || '').trim()
+    : String(target?.baseBranch || env.BASE_BRANCH || '').trim();
+  const headBranch = isSsmRefresh
+    ? String(env.HEAD_BRANCH || '').trim()
+    : String(target?.headBranch || env.HEAD_BRANCH || '').trim();
+  const flowMode = isSsmRefresh
+    ? String(env.FLOW_MODE || 'ssm-refresh').trim()
+    : String(target?.mode || env.FLOW_MODE || '').trim();
 
   const payload = {
     event,
@@ -1715,16 +1745,27 @@ export async function notifyTelegramBridge(env = process.env, { fetchImpl = fetc
     buildUrl: String(env.BUILD_URL || '').trim(),
     flowMode,
     prNumber: prNumberRaw,
-    prTitle: String(target?.prTitle || env.PR_TITLE || '').trim(),
-    githubPrUrl: String(target?.prUrl || env.PR_URL || '').trim(),
+    prTitle: isSsmRefresh ? '' : String(target?.prTitle || env.PR_TITLE || '').trim(),
+    githubPrUrl: isSsmRefresh ? '' : String(target?.prUrl || env.PR_URL || '').trim(),
     headBranch,
     baseBranch,
     headSha,
-    vercelPreviewUrl: String(checksReport?.previewUrl || env.PREVIEW_URL || '').trim(),
-    localPreviewUrl: String(env.LOCAL_PREVIEW_WEB_URL || checksReport?.localPreviewUrl || '').trim(),
-    checksSummary: String(checksReport?.summary || '').trim(),
+    vercelPreviewUrl: isSsmRefresh ? '' : String(checksReport?.previewUrl || env.PREVIEW_URL || '').trim(),
+    localPreviewUrl: isSsmRefresh ? '' : String(env.LOCAL_PREVIEW_WEB_URL || checksReport?.localPreviewUrl || '').trim(),
+    checksSummary: isSsmRefresh ? '' : String(checksReport?.summary || '').trim(),
     enableSsmDeploy: String(env.ENABLE_SSM_DEPLOY || 'false').toLowerCase() === 'true',
   };
+
+  if (isSsmRefresh || env.REFRESH_TARGET || env.REFRESH_REASON) {
+    const refreshTarget = String(env.REFRESH_TARGET || env.TARGET || '').trim();
+    const refreshReason = String(env.REFRESH_REASON || env.REASON || '').trim();
+    const awsRegion = String(env.AWS_REGION || '').trim();
+    const ssmPath = String(env.SSM_PATH || '').trim();
+    if (refreshTarget) payload.refreshTarget = refreshTarget;
+    if (refreshReason) payload.refreshReason = refreshReason;
+    if (awsRegion) payload.awsRegion = awsRegion;
+    if (ssmPath) payload.ssmPath = ssmPath;
+  }
 
   if (env.TELEGRAM_APPROVAL_SLA_MINUTES) {
     payload.slaMinutes = parsePositiveInt(env.TELEGRAM_APPROVAL_SLA_MINUTES, 60, 'TELEGRAM_APPROVAL_SLA_MINUTES');
