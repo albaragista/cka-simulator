@@ -1,11 +1,35 @@
-import { useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 
-import { useTerminalSession, type TerminalStatus } from '../hooks/useTerminal.ts';
+import {
+  useTerminalSession,
+  type TerminalAdminOverrideState,
+  type TerminalPolicyDisconnectReason,
+  type TerminalPolicyNotice,
+  type TerminalStatus,
+} from '../hooks/useTerminal.ts';
+import { lockTerminalAdminOverride, unlockTerminalAdminOverride } from '../lib/api.ts';
+import {
+  canSubmitTerminalAdminPassphrase,
+  createInitialTerminalAdminModalState,
+  createTerminalAdminController,
+  formatAdminCooldown,
+  formatAdminOverrideRemaining,
+  formatAdminRateLimitMessage,
+  INITIAL_ADMIN_OVERRIDE_STATE,
+  type TerminalAdminController,
+  type TerminalAdminModalState,
+} from '../lib/terminalPolicy.ts';
 
-interface TerminalPaneProps {
+export interface TerminalPaneProps {
   sessionId: string | null;
   cluster: string | null;
   onBackHome?: () => void;
+  /** Optional initial state overrides for deterministic SSR/unit rendering tests. */
+  initialPolicyNotice?: TerminalPolicyNotice | null;
+  initialAdminOverride?: TerminalAdminOverrideState;
+  initialPolicyDisconnect?: TerminalPolicyDisconnectReason | null;
+  initialAdminModalState?: TerminalAdminModalState;
+  initialNowMs?: number;
 }
 
 const STATUS_LABEL: Record<TerminalStatus, string> = {
@@ -13,6 +37,7 @@ const STATUS_LABEL: Record<TerminalStatus, string> = {
   open: 'connected',
   closed: 'closed',
   error: 'error',
+  policy_locked: 'restricted',
 };
 
 const STATUS_CLASS: Record<TerminalStatus, string> = {
@@ -20,21 +45,455 @@ const STATUS_CLASS: Record<TerminalStatus, string> = {
   open: 'bg-green/15 text-green',
   closed: 'bg-ink-3 text-inv-muted',
   error: 'bg-critical/20 text-critical',
+  policy_locked: 'bg-critical/20 text-critical',
 };
 
+export interface TerminalPolicyBannerProps {
+  notice: TerminalPolicyNotice;
+  onDismiss: () => void;
+}
+
+/** Accessible WCAG AA restriction / workstation tip banner strip rendered above xterm. */
+export function TerminalPolicyBanner({ notice, onDismiss }: TerminalPolicyBannerProps) {
+  const isBlocked = notice.severity === 'blocked';
+
+  return (
+    <div
+      role={isBlocked ? 'alert' : 'status'}
+      aria-live={isBlocked ? 'assertive' : 'polite'}
+      data-testid="terminal-policy-banner"
+      data-severity={notice.severity}
+      className={`shrink-0 border-b border-l-4 px-3 py-2 text-[12px] leading-snug text-inv ${
+        isBlocked
+          ? 'border-b-critical/50 border-l-critical bg-ink-2'
+          : 'border-b-caution/50 border-l-caution bg-ink-2'
+      }`}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+          <span
+            className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 font-mono text-[10.5px] font-semibold uppercase tracking-[0.08em] ${
+              isBlocked
+                ? 'border border-red-500/50 bg-red-800 text-red-50'
+                : 'border border-amber-500/50 bg-amber-800 text-amber-50'
+            }`}
+          >
+            {isBlocked
+              ? `RESTRICTED · Strike ${notice.strikes}/${notice.maxStrikes}`
+              : 'WORKSTATION TIP · 0 Strikes'}
+          </span>
+          {notice.commandPreview ? (
+            <code
+              data-testid="terminal-policy-command"
+              className="max-w-full truncate rounded border border-ink-line bg-ink px-1.5 py-0.5 font-mono text-[11.5px] text-inv"
+            >
+              {notice.commandPreview}
+            </code>
+          ) : null}
+          <span className="min-w-0 break-words text-[12px] text-inv">{notice.message}</span>
+        </div>
+        <button
+          type="button"
+          aria-label="Dismiss terminal policy notice"
+          data-testid="terminal-policy-dismiss"
+          onClick={onDismiss}
+          className="shrink-0 rounded border border-ink-line bg-ink-3 px-2 py-0.5 text-[11px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export interface TerminalPolicyDisconnectCalloutProps {
+  reason: TerminalPolicyDisconnectReason;
+  onReconnect: () => void;
+  onBackHome?: () => void;
+}
+
+/** High-contrast callout shown after WS 1008 POLICY_VIOLATION or ADMIN_UNLOCK_LOCKOUT. */
+export function TerminalPolicyDisconnectCallout({
+  reason,
+  onReconnect,
+  onBackHome,
+}: TerminalPolicyDisconnectCalloutProps) {
+  const message =
+    reason === 'policy_violation'
+      ? 'Terminal disconnected after reaching 5/5 blocked commands. Your lab cluster is still running — click Reconnect to open a fresh shell.'
+      : 'Terminal disconnected because admin override is locked out for 15 minutes after 3 failed attempts. Your lab cluster is still running — click Reconnect to open a fresh sandboxed shell.';
+
+  return (
+    <div
+      role="alert"
+      aria-live="assertive"
+      data-testid="terminal-policy-disconnect-callout"
+      data-reason={reason}
+      className="absolute inset-x-3 bottom-3 z-20 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-critical/60 border-l-4 border-l-critical bg-ink-2/98 px-3.5 py-3 shadow-lift backdrop-blur"
+    >
+      <p className="min-w-0 flex-1 text-[12.5px] leading-relaxed text-inv">{message}</p>
+      <div className="flex shrink-0 items-center gap-2">
+        <button
+          type="button"
+          data-testid="terminal-policy-reconnect"
+          onClick={onReconnect}
+          className="rounded-md bg-green px-3 py-1.5 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green"
+        >
+          Reconnect
+        </button>
+        {onBackHome ? (
+          <button
+            type="button"
+            onClick={onBackHome}
+            className="rounded-md border border-ink-line bg-ink px-2.5 py-1.5 text-[12px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
+          >
+            Back to home
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export interface TerminalAdminOverrideModalProps {
+  modalState: TerminalAdminModalState;
+  onSubmitPassphrase: (passphrase: string, onPassphraseCleared?: () => void) => Promise<boolean>;
+  onClose: (onPassphraseCleared?: () => void) => void;
+}
+
+/** Accessible masked break-glass admin override modal (rendered only when server enables it). */
+export function TerminalAdminOverrideModal({
+  modalState,
+  onSubmitPassphrase,
+  onClose,
+}: TerminalAdminOverrideModalProps) {
+  const [passphrase, setPassphrase] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  // Focus the passphrase input on mount and guarantee plaintext state clears on unmount (TSB-EDGE-05).
+  useEffect(() => {
+    inputRef.current?.focus();
+    return () => {
+      setPassphrase('');
+    };
+  }, []);
+
+  // Support Escape key to close the modal when not submitting.
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !modalState.submitting) {
+        event.preventDefault();
+        setPassphrase('');
+        onClose(() => setPassphrase(''));
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [modalState.submitting, onClose]);
+
+  const activeError =
+    modalState.cooldownSeconds > 0
+      ? formatAdminRateLimitMessage(modalState.cooldownSeconds)
+      : modalState.errorMessage;
+
+  const submitAllowed = canSubmitTerminalAdminPassphrase(modalState, passphrase);
+
+  const handleCancel = () => {
+    if (modalState.submitting) return;
+    setPassphrase('');
+    onClose(() => setPassphrase(''));
+  };
+
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!submitAllowed) return;
+    const submittedValue = passphrase;
+    try {
+      await onSubmitPassphrase(submittedValue, () => setPassphrase(''));
+    } finally {
+      // Defense in depth (TSB-EDGE-05): clear plaintext passphrase on every outcome.
+      setPassphrase('');
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 py-6 backdrop-blur-xs">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="terminal-admin-modal-title"
+        data-testid="terminal-admin-modal"
+        className="w-full max-w-md rounded-xl border border-ink-line bg-ink-2 p-5 text-inv shadow-lift"
+      >
+        <h2
+          id="terminal-admin-modal-title"
+          className="text-[16px] font-semibold tracking-tight text-inv"
+        >
+          Terminal Admin Override
+        </h2>
+        <p className="mt-1.5 text-[12.5px] leading-relaxed text-inv-muted">
+          Enter the administrator override passphrase to temporarily lift terminal sandbox
+          command restrictions for 5 minutes. All override activity is audited.
+        </p>
+
+        {activeError ? (
+          <div
+            id="terminal-admin-error"
+            data-testid="terminal-admin-error"
+            role="alert"
+            aria-live="assertive"
+            className="mt-3.5 rounded-lg border border-critical/50 border-l-4 border-l-critical bg-ink px-3 py-2 text-[12px] leading-relaxed text-inv"
+          >
+            {activeError}
+          </div>
+        ) : null}
+
+        <form onSubmit={(event) => void handleSubmit(event)} noValidate className="mt-4 space-y-4">
+          <div>
+            <label
+              htmlFor="terminal-admin-passphrase"
+              className="block text-[12.5px] font-medium text-inv"
+            >
+              Admin override passphrase
+            </label>
+            <input
+              ref={inputRef}
+              id="terminal-admin-passphrase"
+              data-testid="terminal-admin-passphrase-input"
+              name="passphrase"
+              type="password"
+              autoComplete="off"
+              required
+              value={passphrase}
+              onChange={(event) => setPassphrase(event.target.value)}
+              disabled={modalState.submitting}
+              aria-invalid={Boolean(activeError)}
+              aria-describedby={activeError ? 'terminal-admin-error' : undefined}
+              placeholder="Enter admin override passphrase"
+              className="mt-1.5 block w-full rounded-lg border border-ink-line bg-ink px-3 py-2 text-[13.5px] text-inv placeholder:text-inv-muted/75 focus:border-green focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-60"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              data-testid="terminal-admin-cancel"
+              onClick={handleCancel}
+              disabled={modalState.submitting}
+              className="rounded-md border border-ink-line bg-ink-3 px-3 py-1.5 text-[12.5px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              data-testid="terminal-admin-submit"
+              disabled={!submitAllowed}
+              aria-busy={modalState.submitting}
+              className="rounded-md bg-green px-3.5 py-1.5 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {modalState.submitting
+                ? 'Verifying…'
+                : modalState.cooldownSeconds > 0
+                  ? `Locked (${formatAdminCooldown(modalState.cooldownSeconds)})`
+                  : 'Enable Override'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 /** The right-hand pane: a title strip over a live xterm bound to the session. */
-export function TerminalPane({ sessionId, cluster, onBackHome }: TerminalPaneProps) {
+export function TerminalPane({
+  sessionId,
+  cluster,
+  onBackHome,
+  initialPolicyNotice = null,
+  initialAdminOverride = INITIAL_ADMIN_OVERRIDE_STATE,
+  initialPolicyDisconnect = null,
+  initialAdminModalState,
+  initialNowMs,
+}: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
-  const [status, setStatus] = useState<TerminalStatus>('connecting');
+  const [status, setStatus] = useState<TerminalStatus>(
+    initialPolicyDisconnect ? 'policy_locked' : 'connecting',
+  );
   const [reconnectKey, setReconnectKey] = useState(0);
+  const [policyNotice, setPolicyNotice] = useState<TerminalPolicyNotice | null>(
+    initialPolicyNotice,
+  );
+  const [noticeDismissed, setNoticeDismissed] = useState(false);
+  const [strikes, setStrikes] = useState<number>(initialPolicyNotice?.strikes ?? 0);
+  const [maxStrikes, setMaxStrikes] = useState<number>(initialPolicyNotice?.maxStrikes ?? 5);
+  const [adminOverride, setAdminOverride] = useState<TerminalAdminOverrideState>(
+    initialAdminOverride,
+  );
+  const [policyDisconnect, setPolicyDisconnect] = useState<TerminalPolicyDisconnectReason | null>(
+    initialPolicyDisconnect,
+  );
+  const [adminModalState, setAdminModalState] = useState<TerminalAdminModalState>(
+    () => initialAdminModalState ?? createInitialTerminalAdminModalState(),
+  );
+  const [nowMs, setNowMs] = useState<number>(() => initialNowMs ?? Date.now());
 
-  useTerminalSession(hostRef, sessionId, setStatus, reconnectKey);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
 
-  const disconnected = Boolean(sessionId) && (status === 'closed' || status === 'error');
+  const adminControllerRef = useRef<TerminalAdminController | null>(null);
+
+  useEffect(() => {
+    const controller = createTerminalAdminController({
+      unlock: async (passphrase) => {
+        const activeSessionId = sessionIdRef.current;
+        if (!activeSessionId) {
+          throw new Error('No active terminal session.');
+        }
+        return unlockTerminalAdminOverride(activeSessionId, passphrase);
+      },
+      lock: async () => {
+        const activeSessionId = sessionIdRef.current;
+        if (!activeSessionId) {
+          throw new Error('No active terminal session.');
+        }
+        return lockTerminalAdminOverride(activeSessionId);
+      },
+      onOverrideChange: (nextState) => {
+        setAdminOverride(nextState);
+        if (nextState.active) {
+          setNowMs(Date.now());
+        }
+      },
+    });
+    adminControllerRef.current = controller;
+    const unsubscribe = controller.subscribe((next) => setAdminModalState(next));
+    return () => {
+      unsubscribe();
+      controller.dispose();
+      if (adminControllerRef.current === controller) {
+        adminControllerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handlePolicyNotice = useCallback((notice: TerminalPolicyNotice) => {
+    setPolicyNotice(notice);
+    setNoticeDismissed(false);
+    setStrikes(notice.strikes);
+    setMaxStrikes(notice.maxStrikes);
+  }, []);
+
+  const handleAdminOverride = useCallback((nextState: TerminalAdminOverrideState) => {
+    setAdminOverride(nextState);
+    if (nextState.active) {
+      setNowMs(Date.now());
+    }
+  }, []);
+
+  const handlePolicyDisconnect = useCallback((reason: TerminalPolicyDisconnectReason) => {
+    setPolicyDisconnect(reason);
+    if (reason === 'admin_lockout') {
+      adminControllerRef.current?.close();
+    }
+  }, []);
+
+  const { focusTerminal, refitTerminal } = useTerminalSession(
+    hostRef,
+    sessionId,
+    setStatus,
+    reconnectKey,
+    {
+      onPolicyNotice: handlePolicyNotice,
+      onAdminOverride: handleAdminOverride,
+      onPolicyDisconnect: handlePolicyDisconnect,
+    },
+  );
+
+  // Reset per-session policy, override, disconnect, and modal state cleanly when sessionId changes.
+  const prevSessionIdRef = useRef(sessionId);
+  useEffect(() => {
+    if (prevSessionIdRef.current === sessionId) return;
+    prevSessionIdRef.current = sessionId;
+    setPolicyNotice(null);
+    setNoticeDismissed(false);
+    setStrikes(0);
+    setMaxStrikes(5);
+    setAdminOverride(INITIAL_ADMIN_OVERRIDE_STATE);
+    setPolicyDisconnect(null);
+    adminControllerRef.current?.reset();
+  }, [sessionId]);
+
+  // Live 1-second countdown while admin override is active with an expiry timestamp.
+  useEffect(() => {
+    if (!adminOverride.active || !adminOverride.expiresAt) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [adminOverride.active, adminOverride.expiresAt]);
+
+  const showBanner = Boolean(policyNotice) && !noticeDismissed;
+
+  // Refit xterm whenever the banner mounts/unmounts or disconnect callout changes so
+  // xterm recalculates row count cleanly without clipping the shell prompt.
+  useEffect(() => {
+    refitTerminal();
+  }, [showBanner, policyDisconnect, refitTerminal]);
+
+  const handlePolicyReconnect = useCallback(() => {
+    setPolicyDisconnect(null);
+    setPolicyNotice(null);
+    setNoticeDismissed(false);
+    setStrikes(0);
+    setReconnectKey((k) => k + 1);
+  }, []);
+
+  const handleOpenAdminModal = useCallback(() => {
+    adminControllerRef.current?.open();
+  }, []);
+
+  const handleCloseAdminModal = useCallback(
+    (onPassphraseCleared?: () => void) => {
+      adminControllerRef.current?.close(onPassphraseCleared);
+      focusTerminal();
+    },
+    [focusTerminal],
+  );
+
+  const handleSubmitAdminPassphrase = useCallback(
+    async (passphrase: string, onPassphraseCleared?: () => void): Promise<boolean> => {
+      const controller = adminControllerRef.current;
+      if (!controller) {
+        onPassphraseCleared?.();
+        return false;
+      }
+      const succeeded = await controller.submitPassphrase(passphrase, onPassphraseCleared);
+      if (succeeded) {
+        focusTerminal();
+      }
+      return succeeded;
+    },
+    [focusTerminal],
+  );
+
+  const handleRevokeAdminOverride = useCallback(() => {
+    void adminControllerRef.current?.revoke().then(() => {
+      focusTerminal();
+    });
+  }, [focusTerminal]);
+
+  const disconnected =
+    Boolean(sessionId) && !policyDisconnect && (status === 'closed' || status === 'error');
+  const overrideRemaining = adminOverride.active
+    ? formatAdminOverrideRemaining(adminOverride.expiresAt, nowMs)
+    : null;
+  const showAdminModal =
+    adminOverride.available && !adminOverride.active && adminModalState.open;
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-term">
-      <div className="flex h-9 shrink-0 items-center gap-2 border-b border-ink-line bg-ink-2 px-3">
+      <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-2 border-b border-ink-line bg-ink-2 px-3 py-1">
         <span className="flex items-center gap-1.5" aria-hidden>
           <span className="h-2.5 w-2.5 rounded-full bg-critical/80" />
           <span className="h-2.5 w-2.5 rounded-full bg-time/80" />
@@ -43,15 +502,85 @@ export function TerminalPane({ sessionId, cluster, onBackHome }: TerminalPanePro
         <span className="ml-1 font-mono text-[11.5px] text-inv-muted">
           bash — {cluster ?? 'session'}
         </span>
-        <span
-          className={`ml-auto rounded px-1.5 py-0.5 font-mono text-[10.5px] uppercase tracking-[0.12em] ${STATUS_CLASS[status]}`}
-        >
-          {STATUS_LABEL[status]}
-        </span>
+
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          {adminOverride.active ? (
+            <>
+              <span
+                data-testid="terminal-admin-active-pill"
+                className="inline-flex items-center rounded border border-amber-500/50 bg-amber-800 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold uppercase tracking-[0.08em] text-amber-50"
+              >
+                {overrideRemaining
+                  ? `ADMIN OVERRIDE · ${overrideRemaining}`
+                  : 'ADMIN OVERRIDE ACTIVE'}
+              </span>
+              <button
+                type="button"
+                data-testid="terminal-admin-revoke-button"
+                onClick={handleRevokeAdminOverride}
+                disabled={adminModalState.revoking}
+                aria-busy={adminModalState.revoking}
+                className="rounded border border-amber-500/60 bg-ink-3 px-2 py-0.5 text-[11px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {adminModalState.revoking ? 'Revoking…' : 'Revoke'}
+              </button>
+            </>
+          ) : (
+            <>
+              <span
+                data-testid="terminal-sandbox-pill"
+                className="inline-flex items-center rounded border border-ink-line bg-ink-3 px-1.5 py-0.5 font-mono text-[10.5px] uppercase tracking-[0.1em] text-inv-muted"
+              >
+                SANDBOXED
+              </span>
+              {strikes > 0 ? (
+                <span
+                  data-testid="terminal-strikes-pill"
+                  className="inline-flex items-center rounded border border-red-500/50 bg-red-800 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-red-50"
+                >
+                  {strikes}/{maxStrikes} strikes
+                </span>
+              ) : null}
+              {adminOverride.available ? (
+                <button
+                  type="button"
+                  data-testid="terminal-admin-trigger"
+                  onClick={handleOpenAdminModal}
+                  className="rounded border border-ink-line bg-ink-3 px-2 py-0.5 text-[11px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
+                >
+                  Admin Override
+                </button>
+              ) : null}
+            </>
+          )}
+
+          <span
+            className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] uppercase tracking-[0.12em] ${STATUS_CLASS[status]}`}
+          >
+            {STATUS_LABEL[status]}
+          </span>
+        </div>
       </div>
+
+      {showBanner && policyNotice ? (
+        <TerminalPolicyBanner
+          notice={policyNotice}
+          onDismiss={() => {
+            setNoticeDismissed(true);
+            focusTerminal();
+          }}
+        />
+      ) : null}
 
       <div className="relative min-h-0 flex-1">
         <div ref={hostRef} className="absolute inset-0 px-2 py-2" />
+        {policyDisconnect ? (
+          <TerminalPolicyDisconnectCallout
+            reason={policyDisconnect}
+            onReconnect={handlePolicyReconnect}
+            onBackHome={onBackHome}
+          />
+        ) : null}
         {disconnected ? (
           <div
             role="status"
@@ -87,6 +616,14 @@ export function TerminalPane({ sessionId, cluster, onBackHome }: TerminalPanePro
           </div>
         )}
       </div>
+
+      {showAdminModal ? (
+        <TerminalAdminOverrideModal
+          modalState={adminModalState}
+          onSubmitPassphrase={handleSubmitAdminPassphrase}
+          onClose={handleCloseAdminModal}
+        />
+      ) : null}
     </section>
   );
 }
