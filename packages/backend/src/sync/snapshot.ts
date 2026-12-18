@@ -56,12 +56,22 @@ export class SnapshotTooLargeError extends Error {
   }
 }
 
+export type SnapshotCorruptReason =
+  | 'SNAPSHOT_INTEGRITY_CONFLICT'
+  | 'FOREIGN_ACCOUNT_CONFLICT'
+  | 'CHECKSUM_OR_SCHEMA_INVALID';
+
 export class SnapshotCorruptError extends Error {
   readonly code = 'SNAPSHOT_CORRUPT';
   readonly statusCode = 409;
-  constructor(message = 'Remote snapshot is corrupt or failed validation') {
+  readonly reason: SnapshotCorruptReason;
+  constructor(
+    message = 'Remote snapshot is corrupt or failed validation',
+    reason: SnapshotCorruptReason = 'CHECKSUM_OR_SCHEMA_INVALID',
+  ) {
     super(message);
     this.name = 'SnapshotCorruptError';
+    this.reason = reason;
   }
 }
 

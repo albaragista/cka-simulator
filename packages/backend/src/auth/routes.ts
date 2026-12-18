@@ -50,6 +50,7 @@ import {
   summarizeSnapshotData,
   validateClientLocalStorage,
   type ClientLocalStoragePayload,
+  type SnapshotCorruptReason,
   type SyncSnapshotData,
 } from '../sync/snapshot.ts';
 
@@ -168,6 +169,7 @@ function assertSnapshotReferentialIntegrity(data: SyncSnapshotData): void {
     if (a.sessionId !== null && !sessionIds.has(a.sessionId)) {
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        'SNAPSHOT_INTEGRITY_CONFLICT',
       );
     }
   }
@@ -176,6 +178,7 @@ function assertSnapshotReferentialIntegrity(data: SyncSnapshotData): void {
     if (!attemptIds.has(qr.attemptId)) {
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        'SNAPSHOT_INTEGRITY_CONFLICT',
       );
     }
   }
@@ -222,7 +225,10 @@ function assertSnapshotOwnedByAccount(
     (row) => row.accountId !== undefined && row.accountId !== null && !allowed.has(row.accountId),
   );
   if (foreign) {
-    throw new SnapshotCorruptError('Remote snapshot contains rows owned by another account.');
+    throw new SnapshotCorruptError(
+      'Remote snapshot contains rows owned by another account.',
+      'FOREIGN_ACCOUNT_CONFLICT',
+    );
   }
 }
 
@@ -238,11 +244,13 @@ function assertNoLocalForeignAccountConflict(
       if (existing.accountId !== null && existing.accountId !== undefined && existing.accountId !== accountId) {
         throw new SnapshotCorruptError(
           'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+          'FOREIGN_ACCOUNT_CONFLICT',
         );
       }
       if ((existing.accountId === null || existing.accountId === undefined) && !allowUnownedLocal) {
         throw new SnapshotCorruptError(
           'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+          'SNAPSHOT_INTEGRITY_CONFLICT',
         );
       }
     }
@@ -262,11 +270,13 @@ function assertNoLocalForeignAccountConflict(
     if (existingOwner !== null && existingOwner !== accountId) {
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        'FOREIGN_ACCOUNT_CONFLICT',
       );
     }
     if (existingOwner === null && !allowUnownedLocal) {
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        'SNAPSHOT_INTEGRITY_CONFLICT',
       );
     }
   }
@@ -315,8 +325,13 @@ function applySnapshotToStore(
       code === 'ERR_SQLITE_ERROR' ||
       /constraint|foreign key|FOREIGN_ACCOUNT_CONFLICT|SNAPSHOT_INTEGRITY_CONFLICT/i.test(msg)
     ) {
+      const reason: SnapshotCorruptReason =
+        /FOREIGN_ACCOUNT_CONFLICT/i.test(msg) && !/ownerless/i.test(msg)
+          ? 'FOREIGN_ACCOUNT_CONFLICT'
+          : 'SNAPSHOT_INTEGRITY_CONFLICT';
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        reason,
       );
     }
     throw err;
@@ -479,6 +494,7 @@ function sendSyncError(
   observability?: AuthSyncObservabilityHooks,
 ) {
   const result = classifyDriveSyncErrorResult(err);
+  const corruptReason = err instanceof SnapshotCorruptError ? err.reason : undefined;
   if (strategy) {
     observability?.recordDriveSync?.(strategy, result);
     observability?.emitAuditLog?.({
@@ -486,6 +502,14 @@ function sendSyncError(
       level: result === 'conflict_409' || result === 'auth_error' ? 'warn' : 'error',
       strategy,
       result,
+      ...(corruptReason ? { reason: corruptReason } : {}),
+    });
+  } else if (corruptReason) {
+    observability?.emitAuditLog?.({
+      event: 'drive_sync_error',
+      level: 'warn',
+      result,
+      reason: corruptReason,
     });
   }
   if (err instanceof SnapshotTooLargeError) {
@@ -502,7 +526,7 @@ function sendSyncError(
       lastError: err.message,
       updatedAt: nowIso,
     });
-    return reply.code(409).send({ error: err.code, message: err.message });
+    return reply.code(409).send({ error: err.code, reason: err.reason, message: err.message });
   }
   if (err instanceof TokenExpiredError) {
     store.upsertSyncState(accountId, {
@@ -866,7 +890,17 @@ export function registerAuthAndSyncRoutes(
         nowIso,
       });
 
-      deps.store.ensureSyncState(account.id, nowIso);
+      const syncState = deps.store.ensureSyncState(account.id, nowIso);
+      if (isLocalSingleUserSqliteSyncMode(deps, deps.store, account.id)) {
+        deps.store.adoptUnownedLocalData?.(account.id);
+      }
+      if (syncState.driveEnabled !== 1 && (syncState.lastStatus === 'error' || syncState.lastError !== null)) {
+        deps.store.upsertSyncState(account.id, {
+          lastStatus: 'idle',
+          lastError: null,
+          updatedAt: nowIso,
+        });
+      }
 
       // Rotate any existing browser session cookie on sign-in.
       const existingCookies = parseCookies(request.headers.cookie);
@@ -1003,7 +1037,7 @@ export function registerAuthAndSyncRoutes(
         remoteSummary,
       };
     } catch (err) {
-      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err);
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, undefined, deps.observability);
     }
   });
 
@@ -1368,6 +1402,7 @@ export function registerAuthAndSyncRoutes(
     Body?: {
       enabled?: unknown;
       autoSync?: unknown;
+      clearError?: unknown;
     };
   }>('/api/sync/drive/settings', async (request, reply) => {
     reply.header('cache-control', 'no-store');
@@ -1376,7 +1411,10 @@ export function registerAuthAndSyncRoutes(
     const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: false });
     if (!ctx) return reply;
 
-    const body = request.body ?? {};
+    const body =
+      request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+        ? request.body
+        : {};
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
       return reply.code(400).send({
         error: 'INVALID_SETTINGS',
@@ -1389,6 +1427,18 @@ export function registerAuthAndSyncRoutes(
         message: 'autoSync must be a boolean.',
       });
     }
+    if (body.clearError !== undefined && typeof body.clearError !== 'boolean') {
+      return reply.code(400).send({
+        error: 'INVALID_SETTINGS',
+        message: 'clearError must be a boolean.',
+      });
+    }
+    if (body.enabled === undefined && body.autoSync === undefined && body.clearError === undefined) {
+      return reply.code(400).send({
+        error: 'INVALID_SETTINGS',
+        message: 'At least one of enabled, autoSync, or clearError must be provided.',
+      });
+    }
     if (body.enabled === true && !hasDriveScope(ctx.account.scopes)) {
       return reply.code(403).send({
         error: 'DRIVE_SCOPE_REQUIRED',
@@ -1397,9 +1447,11 @@ export function registerAuthAndSyncRoutes(
     }
 
     const nowIso = getNow().toISOString();
+    const shouldClearError = body.enabled === false || body.clearError === true;
     const updated = ctx.store.upsertSyncState(ctx.account.id, {
       ...(body.enabled !== undefined ? { driveEnabled: body.enabled ? 1 : 0 } : {}),
       ...(body.autoSync !== undefined ? { autoSync: body.autoSync ? 1 : 0 } : {}),
+      ...(shouldClearError ? { lastStatus: 'idle' as const, lastError: null } : {}),
       updatedAt: nowIso,
     });
 

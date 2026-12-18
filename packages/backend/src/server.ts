@@ -342,6 +342,7 @@ async function gradeExamAttempt(
   session: Session,
   now: number,
   persist: boolean,
+  accountId?: string,
 ): Promise<{
   attemptId: string | null;
   score: number;
@@ -412,6 +413,7 @@ async function gradeExamAttempt(
   if (deps.store && persist) {
     const startedAt = new Date(exam.startedAt).toISOString();
     const submittedAt = new Date(now).toISOString();
+    const ownerId = accountId ?? deps.store.getSession(session.id)?.accountId ?? undefined;
     const id = deps.store.insertAttempt({
       sessionId: session.id,
       kind: 'exam',
@@ -425,7 +427,7 @@ async function gradeExamAttempt(
       startedAt,
       submittedAt,
       detail: {
-        ...((deps.store?.getSession(session.id)?.accountId) ? { accountId: deps.store.getSession(session.id)?.accountId } : {}),
+        ...(ownerId ? { accountId: ownerId } : {}),
         reason: exam.submittedReason ?? 'manual',
         passingScore,
         perQuestion: questionResults.map((q) => ({
@@ -485,7 +487,7 @@ async function persistExerciseAttempt(
   try {
     // Pull the learner's note + elapsed timer for this lab so the history row
     // carries the study context, not just the grade.
-    const ownerId = accountId ?? deps.store.getSession(session.id)?.accountId ?? null;
+    const ownerId = accountId ?? deps.store.getSession(session.id)?.accountId ?? undefined;
     const progressKey = `lab:${session.id}:${exercise.number}`;
     const progress = deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(
       ownerId ? `account:${ownerId}:${progressKey}` : progressKey,
@@ -2367,8 +2369,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       // provisioning a second control plane. If `resumeOnly` is set and no
       // paused match exists, respond 404.
       if (!exam && exerciseNumber !== undefined) {
-        const pausedIds: string[] = deps.store
-          ? deps.store.listSessions({ kind: 'exercise', status: ['paused'], exerciseNumber }).map((r) => r.id)
+        const sessionStore = scopedOrLocalStore(request);
+        const pausedIds: string[] = sessionStore
+          ? sessionStore.listSessions({ kind: 'exercise', status: ['paused'], exerciseNumber }).map((r) => r.id)
           : deps.sessions
               .list()
               .filter((s) => s.status === 'paused' && s.exerciseNumber === exerciseNumber)
@@ -2592,7 +2595,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       // a repeat submit so the client can always render the review screen.
       let result: Awaited<ReturnType<typeof gradeExamAttempt>>;
       try {
-        result = await gradeExamAttempt(deps, session, now, !alreadySubmitted);
+        result = await gradeExamAttempt(
+          deps,
+          session,
+          now,
+          !alreadySubmitted,
+          resolveOptionalStudyAccount(request)?.id,
+        );
       } catch (err) {
         metrics.recordExamGrade('exam', 'error');
         throw err;

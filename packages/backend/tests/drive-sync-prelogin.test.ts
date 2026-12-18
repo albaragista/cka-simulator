@@ -369,20 +369,20 @@ test('(a) pre-login local SQLite history is adopted, exported via upload_local, 
     // Non-allowlisted internal key must never be migrated, deleted, or exported.
     local.store.setLearnerState('production:internal_marker', { keep: true }, '2026-06-01T09:00:00.000Z');
 
-    // Sign in 1 local Google user
+    // Sign in 1 local Google user — single-user local SQLite pre-login rows are immediately adopted at OAuth callback
     const localAuth = await local.loginAs('google-sub-owner', 'owner@example.com');
+    assert.equal(local.store.getSession('pre-sess-1')?.accountId, localAuth.accountId);
+    assert.equal((local.store.getAttempt('pre-att-1')?.detail as { accountId?: string }).accountId, localAuth.accountId);
+    assert.deepEqual(local.store.getLearnerState(`account:${localAuth.accountId}:study:progress`), {
+      pathId: 'foundations',
+      done: [1, 2, 3],
+    });
+    assert.equal(local.store.getLearnerState('study:progress'), null);
+    assert.equal(local.store.getLearnerState('study:knowledge_read'), null);
 
-    // Simulate user clicking around AFTER login (before first sync) creating post-login scoped state too
-    local.store.setLearnerState(
-      `account:${localAuth.accountId}:study:progress`,
-      { pathId: null, done: [4] },
-      '2026-06-15T09:55:00.000Z',
-    );
-    local.store.setLearnerState(
-      `account:${localAuth.accountId}:study:knowledge_read`,
-      ['network-policies'],
-      '2026-06-15T09:55:00.000Z',
-    );
+    // Simulate residual unowned keys alongside adopted account state before first sync
+    local.store.setLearnerState('study:progress', { pathId: null, done: [4] }, '2026-06-15T09:55:00.000Z');
+    local.store.setLearnerState('study:knowledge_read', ['network-policies'], '2026-06-15T09:55:00.000Z');
 
     // 1. GET /api/sync/drive/preview reports full merged pre-login + post-login summary WITHOUT mutating SQLite
     const previewRes = await local.app.inject({
@@ -401,8 +401,8 @@ test('(a) pre-login local SQLite history is adopted, exported via upload_local, 
     assert.equal(previewBody.localSummary.completedExercises, 4); // [1, 2, 3, 4]
     assert.equal(previewBody.localSummary.knowledgeRead, 3); // ['network-policies', 'pods-basics', 'rbac-guide']
     assert.equal(previewBody.localSummary.hasProfile, true);
-    // Preview is strictly read-only: unprefixed key was not mutated yet
-    assert.deepEqual(local.store.getLearnerState('study:progress'), { pathId: 'foundations', done: [1, 2, 3] });
+    // Preview is strictly read-only: residual unprefixed key was not mutated yet
+    assert.deepEqual(local.store.getLearnerState('study:progress'), { pathId: null, done: [4] });
 
     // 2. POST /api/sync/drive/init (upload_local) exports full history & adopts SQLite rows
     const uploadRes = await local.app.inject({
@@ -975,6 +975,12 @@ test('(c) multi-tenant, cloud, public, preview, Neon, and multi-account modes NE
       useHydrationHook: scenario.useHydrationHook,
     });
     try {
+      if (scenario.addSecondAccount) {
+        // Register a second account before seeding ownerless rows so the DB is already multi-account
+        // when user1 completes OAuth callback (proving callback never adopts when >= 2 accounts exist).
+        await inst.loginAs('sub-second', 'second@example.com');
+      }
+
       // Seed ownerless rows in SQLite
       inst.store.createSession({
         id: 'ownerless-sess',
@@ -999,7 +1005,6 @@ test('(c) multi-tenant, cloud, public, preview, Neon, and multi-account modes NE
 
       const user1 = await inst.loginAs('sub-only', 'only@example.com');
       if (scenario.addSecondAccount) {
-        await inst.loginAs('sub-second', 'second@example.com');
         // Direct store guard must also refuse to adopt when >= 2 accounts exist
         assert.equal(inst.store.adoptUnownedLocalData?.(user1.accountId), false, `${scenario.name}: direct adopt must return false`);
       }

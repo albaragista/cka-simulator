@@ -1101,6 +1101,7 @@ test('Negative 409 cases over HTTP: prototype pollution keys and disallowed lear
   try {
     dev1.store.setLearnerState('study:progress', { pathId: 'safe', done: [1] });
     const { cookie } = await dev1.login('drive', '/settings');
+    const accountId1 = (dev1.store.db.prepare('SELECT id FROM auth_accounts LIMIT 1').get() as { id: string }).id;
     const res = await dev1.app.inject({
       method: 'GET',
       url: '/api/sync/drive/preview',
@@ -1108,7 +1109,8 @@ test('Negative 409 cases over HTTP: prototype pollution keys and disallowed lear
     });
     assert.equal(res.statusCode, 409);
     assert.equal(res.json().error, 'SNAPSHOT_CORRUPT');
-    assert.deepEqual(dev1.store.getLearnerState('study:progress'), { pathId: 'safe', done: [1] });
+    assert.equal(res.json().reason, 'CHECKSUM_OR_SCHEMA_INVALID');
+    assert.deepEqual(dev1.store.getLearnerState(`account:${accountId1}:study:progress`), { pathId: 'safe', done: [1] });
   } finally {
     await dev1.close();
   }
@@ -1131,6 +1133,7 @@ test('Negative 409 cases over HTTP: prototype pollution keys and disallowed lear
   try {
     dev2.store.setLearnerState('study:progress', { pathId: 'intact', done: [4] });
     const { cookie } = await dev2.login('drive', '/settings');
+    const accountId2 = (dev2.store.db.prepare('SELECT id FROM auth_accounts LIMIT 1').get() as { id: string }).id;
     const res = await dev2.app.inject({
       method: 'POST',
       url: '/api/sync/drive/init',
@@ -1139,8 +1142,10 @@ test('Negative 409 cases over HTTP: prototype pollution keys and disallowed lear
     });
     assert.equal(res.statusCode, 409);
     assert.equal(res.json().error, 'SNAPSHOT_CORRUPT');
+    assert.equal(res.json().reason, 'CHECKSUM_OR_SCHEMA_INVALID');
     assert.equal(dev2.store.getLearnerState('auth:injected'), null);
-    assert.deepEqual(dev2.store.getLearnerState('study:progress'), { pathId: 'intact', done: [4] });
+    assert.equal(dev2.store.getLearnerState(`account:${accountId2}:auth:injected`), null);
+    assert.deepEqual(dev2.store.getLearnerState(`account:${accountId2}:study:progress`), { pathId: 'intact', done: [4] });
   } finally {
     await dev2.close();
   }
