@@ -274,6 +274,64 @@ export function parseServerTerminalFrame(raw: string): ServerTerminalFrame {
   return { kind: 'raw_output', data: raw };
 }
 
+/**
+ * Resolve effective admin override state at `nowMs`. When `active` is true and
+ * `expiresAt` is a valid timestamp at or before `nowMs`, immediately transitions
+ * to `{ ...state, active: false, expiresAt: null }` so the header never stalls
+ * at `ADMIN OVERRIDE · 00:00`.
+ */
+export function resolveEffectiveAdminOverride(
+  state: TerminalAdminOverrideState,
+  nowMs = Date.now(),
+): TerminalAdminOverrideState {
+  if (!state.active || typeof state.expiresAt !== 'string') {
+    return state;
+  }
+  const expiryMs = Date.parse(state.expiresAt);
+  if (Number.isFinite(expiryMs) && nowMs >= expiryMs) {
+    return {
+      ...state,
+      active: false,
+      expiresAt: null,
+    };
+  }
+  return state;
+}
+
+/**
+ * Update session strike counters from an incoming `policy_notice`.
+ * Warning notices (workstation tips) never mutate or reset accumulated strikes.
+ */
+export function applyPolicyNoticeToStrikeCount(
+  currentStrikes: number,
+  currentMaxStrikes: number,
+  notice: TerminalPolicyNotice,
+): { strikes: number; maxStrikes: number } {
+  if (notice.severity !== 'blocked') {
+    return {
+      strikes: currentStrikes,
+      maxStrikes: currentMaxStrikes,
+    };
+  }
+  return {
+    strikes: notice.strikes,
+    maxStrikes: notice.maxStrikes,
+  };
+}
+
+/**
+ * Handle any terminal policy disconnect (`policy_violation` or `admin_lockout`)
+ * by unconditionally closing an open admin override modal and clearing any
+ * in-progress passphrase state (`P3-1` / `TSB-EDGE-05`).
+ */
+export function closeAdminModalOnPolicyDisconnect(
+  _reason: TerminalPolicyDisconnectReason,
+  controller: Pick<TerminalAdminController, 'close'> | null,
+  onPassphraseCleared?: () => void,
+): void {
+  controller?.close(onPassphraseCleared);
+}
+
 /** Format active admin override expiry as `mm:ss`, or `null` when unavailable/unparseable. */
 export function formatAdminOverrideRemaining(
   expiresAt: string | null,

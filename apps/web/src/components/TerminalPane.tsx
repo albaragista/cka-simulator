@@ -9,13 +9,16 @@ import {
 } from '../hooks/useTerminal.ts';
 import { lockTerminalAdminOverride, unlockTerminalAdminOverride } from '../lib/api.ts';
 import {
+  applyPolicyNoticeToStrikeCount,
   canSubmitTerminalAdminPassphrase,
+  closeAdminModalOnPolicyDisconnect,
   createInitialTerminalAdminModalState,
   createTerminalAdminController,
   formatAdminCooldown,
   formatAdminOverrideRemaining,
   formatAdminRateLimitMessage,
   INITIAL_ADMIN_OVERRIDE_STATE,
+  resolveEffectiveAdminOverride,
   type TerminalAdminController,
   type TerminalAdminModalState,
 } from '../lib/terminalPolicy.ts';
@@ -26,6 +29,7 @@ export interface TerminalPaneProps {
   onBackHome?: () => void;
   /** Optional initial state overrides for deterministic SSR/unit rendering tests. */
   initialPolicyNotice?: TerminalPolicyNotice | null;
+  initialStrikes?: number;
   initialAdminOverride?: TerminalAdminOverrideState;
   initialPolicyDisconnect?: TerminalPolicyDisconnectReason | null;
   initialAdminModalState?: TerminalAdminModalState;
@@ -45,7 +49,7 @@ const STATUS_CLASS: Record<TerminalStatus, string> = {
   open: 'bg-green/15 text-green',
   closed: 'bg-ink-3 text-inv-muted',
   error: 'bg-critical/20 text-critical',
-  policy_locked: 'bg-critical/20 text-critical',
+  policy_locked: 'border border-red-500/50 bg-red-800 text-red-50',
 };
 
 export interface TerminalPolicyBannerProps {
@@ -310,6 +314,7 @@ export function TerminalPane({
   cluster,
   onBackHome,
   initialPolicyNotice = null,
+  initialStrikes,
   initialAdminOverride = INITIAL_ADMIN_OVERRIDE_STATE,
   initialPolicyDisconnect = null,
   initialAdminModalState,
@@ -324,8 +329,12 @@ export function TerminalPane({
     initialPolicyNotice,
   );
   const [noticeDismissed, setNoticeDismissed] = useState(false);
-  const [strikes, setStrikes] = useState<number>(initialPolicyNotice?.strikes ?? 0);
-  const [maxStrikes, setMaxStrikes] = useState<number>(initialPolicyNotice?.maxStrikes ?? 5);
+  const [strikeCounter, setStrikeCounter] = useState(() => ({
+    strikes:
+      initialStrikes ??
+      (initialPolicyNotice?.severity === 'blocked' ? initialPolicyNotice.strikes : 0),
+    maxStrikes: initialPolicyNotice?.severity === 'blocked' ? initialPolicyNotice.maxStrikes : 5,
+  }));
   const [adminOverride, setAdminOverride] = useState<TerminalAdminOverrideState>(
     initialAdminOverride,
   );
@@ -379,8 +388,9 @@ export function TerminalPane({
   const handlePolicyNotice = useCallback((notice: TerminalPolicyNotice) => {
     setPolicyNotice(notice);
     setNoticeDismissed(false);
-    setStrikes(notice.strikes);
-    setMaxStrikes(notice.maxStrikes);
+    setStrikeCounter((prev) =>
+      applyPolicyNoticeToStrikeCount(prev.strikes, prev.maxStrikes, notice),
+    );
   }, []);
 
   const handleAdminOverride = useCallback((nextState: TerminalAdminOverrideState) => {
@@ -392,9 +402,7 @@ export function TerminalPane({
 
   const handlePolicyDisconnect = useCallback((reason: TerminalPolicyDisconnectReason) => {
     setPolicyDisconnect(reason);
-    if (reason === 'admin_lockout') {
-      adminControllerRef.current?.close();
-    }
+    closeAdminModalOnPolicyDisconnect(reason, adminControllerRef.current);
   }, []);
 
   const { focusTerminal, refitTerminal } = useTerminalSession(
@@ -416,36 +424,61 @@ export function TerminalPane({
     prevSessionIdRef.current = sessionId;
     setPolicyNotice(null);
     setNoticeDismissed(false);
-    setStrikes(0);
-    setMaxStrikes(5);
+    setStrikeCounter({ strikes: 0, maxStrikes: 5 });
     setAdminOverride(INITIAL_ADMIN_OVERRIDE_STATE);
     setPolicyDisconnect(null);
     adminControllerRef.current?.reset();
   }, [sessionId]);
 
-  // Live 1-second countdown while admin override is active with an expiry timestamp.
+  // Live 1-second countdown while admin override is active with a valid expiry timestamp.
+  // Auto-expires `adminOverride.active` and clears the interval immediately at/past `expiresAt`.
   useEffect(() => {
     if (!adminOverride.active || !adminOverride.expiresAt) return;
-    setNowMs(Date.now());
+    const expiryMs = Date.parse(adminOverride.expiresAt);
+    if (!Number.isFinite(expiryMs)) return;
+
+    const initialNow = Date.now();
+    setNowMs(initialNow);
+    if (initialNow >= expiryMs) {
+      setAdminOverride((prev) => (prev.active ? { ...prev, active: false, expiresAt: null } : prev));
+      return;
+    }
+
     const id = window.setInterval(() => {
-      setNowMs(Date.now());
+      const currentNow = Date.now();
+      setNowMs(currentNow);
+      if (currentNow >= expiryMs) {
+        window.clearInterval(id);
+        setAdminOverride((prev) =>
+          prev.active ? { ...prev, active: false, expiresAt: null } : prev,
+        );
+      }
     }, 1000);
     return () => window.clearInterval(id);
   }, [adminOverride.active, adminOverride.expiresAt]);
 
+  const effectiveAdminOverride = resolveEffectiveAdminOverride(adminOverride, nowMs);
+  const { strikes, maxStrikes } = strikeCounter;
   const showBanner = Boolean(policyNotice) && !noticeDismissed;
 
-  // Refit xterm whenever the banner mounts/unmounts or disconnect callout changes so
+  // Refit xterm whenever banner content, header override state, or disconnect callout changes so
   // xterm recalculates row count cleanly without clipping the shell prompt.
   useEffect(() => {
     refitTerminal();
-  }, [showBanner, policyDisconnect, refitTerminal]);
+  }, [
+    showBanner,
+    policyNotice,
+    adminOverride.active,
+    effectiveAdminOverride.active,
+    policyDisconnect,
+    refitTerminal,
+  ]);
 
   const handlePolicyReconnect = useCallback(() => {
     setPolicyDisconnect(null);
     setPolicyNotice(null);
     setNoticeDismissed(false);
-    setStrikes(0);
+    setStrikeCounter({ strikes: 0, maxStrikes: 5 });
     setReconnectKey((k) => k + 1);
   }, []);
 
@@ -485,11 +518,11 @@ export function TerminalPane({
 
   const disconnected =
     Boolean(sessionId) && !policyDisconnect && (status === 'closed' || status === 'error');
-  const overrideRemaining = adminOverride.active
-    ? formatAdminOverrideRemaining(adminOverride.expiresAt, nowMs)
+  const overrideRemaining = effectiveAdminOverride.active
+    ? formatAdminOverrideRemaining(effectiveAdminOverride.expiresAt, nowMs)
     : null;
   const showAdminModal =
-    adminOverride.available && !adminOverride.active && adminModalState.open;
+    effectiveAdminOverride.available && !effectiveAdminOverride.active && adminModalState.open;
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-term">
@@ -504,7 +537,7 @@ export function TerminalPane({
         </span>
 
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
-          {adminOverride.active ? (
+          {effectiveAdminOverride.active ? (
             <>
               <span
                 data-testid="terminal-admin-active-pill"
@@ -541,7 +574,7 @@ export function TerminalPane({
                   {strikes}/{maxStrikes} strikes
                 </span>
               ) : null}
-              {adminOverride.available ? (
+              {effectiveAdminOverride.available ? (
                 <button
                   type="button"
                   data-testid="terminal-admin-trigger"

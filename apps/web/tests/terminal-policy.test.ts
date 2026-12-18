@@ -14,12 +14,15 @@ import {
   unlockTerminalAdminOverride,
 } from '../src/lib/api.ts';
 import {
+  applyPolicyNoticeToStrikeCount,
   canSubmitTerminalAdminPassphrase,
+  closeAdminModalOnPolicyDisconnect,
   createInitialTerminalAdminModalState,
   createTerminalAdminController,
   formatAdminCooldown,
   formatAdminOverrideRemaining,
   parseServerTerminalFrame,
+  resolveEffectiveAdminOverride,
   sanitizePolicyNotice,
   sanitizeTerminalNoticeText,
   type TerminalAdminOverrideState,
@@ -723,5 +726,166 @@ test('secret & XSS hygiene: zero dangerouslySetInnerHTML, zero VITE_TERMINAL_ADM
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: originalLocal });
     Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: originalSession });
     Object.defineProperty(globalThis, 'document', { configurable: true, value: originalDocument });
+  }
+});
+
+test('P1-1: resolveEffectiveAdminOverride auto-expires past expiresAt and SSR restores SANDBOXED + Admin Override trigger', () => {
+  const expiresAt = '2026-12-18T12:05:00.000Z';
+  const expiryMs = Date.parse(expiresAt);
+  const activeState: TerminalAdminOverrideState = {
+    active: true,
+    available: true,
+    expiresAt,
+  };
+
+  // Before expiry: remains active
+  assert.deepEqual(resolveEffectiveAdminOverride(activeState, expiryMs - 1000), activeState);
+
+  // At exact expiry and past expiry: auto-transitions to inactive with expiresAt: null
+  assert.deepEqual(resolveEffectiveAdminOverride(activeState, expiryMs), {
+    active: false,
+    available: true,
+    expiresAt: null,
+  });
+  assert.deepEqual(resolveEffectiveAdminOverride(activeState, expiryMs + 65_000), {
+    active: false,
+    available: true,
+    expiresAt: null,
+  });
+
+  // Active without expiresAt stays active (renders ADMIN OVERRIDE ACTIVE)
+  const noExpiryState: TerminalAdminOverrideState = {
+    active: true,
+    available: true,
+    expiresAt: null,
+  };
+  assert.deepEqual(resolveEffectiveAdminOverride(noExpiryState, expiryMs + 65_000), noExpiryState);
+
+  // SSR render past expiresAt must NOT show terminal-admin-active-pill or 00:00; restores SANDBOXED + Admin Override trigger
+  const expiredHtml = renderToStaticMarkup(
+    React.createElement(TerminalPane, {
+      sessionId: 'sess-expired',
+      cluster: 'cka-1',
+      initialAdminOverride: activeState,
+      initialNowMs: expiryMs + 65_000,
+    }),
+  );
+  assert.equal(expiredHtml.includes('data-testid="terminal-admin-active-pill"'), false);
+  assert.equal(expiredHtml.includes('00:00'), false);
+  assert.match(expiredHtml, /data-testid="terminal-sandbox-pill"/);
+  assert.match(expiredHtml, /SANDBOXED/);
+  assert.match(expiredHtml, /data-testid="terminal-admin-trigger"/);
+});
+
+test('P1-2: warning policy notices never mutate or reset accumulated blocked strike counts', () => {
+  const blocked1: TerminalPolicyNotice = {
+    severity: 'blocked',
+    code: 'HOST_POWER_CONTROL',
+    commandPreview: 'reboot',
+    message: 'Blocked.',
+    strikes: 1,
+    maxStrikes: 5,
+    timestamp: '2026-12-18T12:00:00Z',
+  };
+  const blocked2: TerminalPolicyNotice = {
+    ...blocked1,
+    strikes: 2,
+    timestamp: '2026-12-18T12:00:10Z',
+  };
+  const warningZero: TerminalPolicyNotice = {
+    severity: 'warning',
+    code: 'NODE_TOOL_ON_WORKSTATION',
+    commandPreview: 'systemctl status kubelet',
+    message: 'SSH into a cluster node first.',
+    strikes: 0,
+    maxStrikes: 5,
+    timestamp: '2026-12-18T12:00:20Z',
+  };
+  const warningNonZero: TerminalPolicyNotice = {
+    ...warningZero,
+    strikes: 4,
+    maxStrikes: 9,
+  };
+
+  const after1 = applyPolicyNoticeToStrikeCount(0, 5, blocked1);
+  assert.deepEqual(after1, { strikes: 1, maxStrikes: 5 });
+
+  const after2 = applyPolicyNoticeToStrikeCount(after1.strikes, after1.maxStrikes, blocked2);
+  assert.deepEqual(after2, { strikes: 2, maxStrikes: 5 });
+
+  // Followed by warning (strikes: 0 or strikes: 4) -> preserves 2/5 unchanged
+  assert.deepEqual(
+    applyPolicyNoticeToStrikeCount(after2.strikes, after2.maxStrikes, warningZero),
+    { strikes: 2, maxStrikes: 5 },
+  );
+  assert.deepEqual(
+    applyPolicyNoticeToStrikeCount(after2.strikes, after2.maxStrikes, warningNonZero),
+    { strikes: 2, maxStrikes: 5 },
+  );
+
+  // SSR render with initialStrikes={2} + warning notice simultaneously shows WORKSTATION TIP · 0 Strikes and 2/5 strikes
+  const combinedHtml = renderToStaticMarkup(
+    React.createElement(TerminalPane, {
+      sessionId: 'sess-warn-strikes',
+      cluster: 'cka-1',
+      initialStrikes: 2,
+      initialPolicyNotice: warningZero,
+    }),
+  );
+  assert.match(combinedHtml, /data-testid="terminal-policy-banner"/);
+  assert.match(combinedHtml, /data-severity="warning"/);
+  assert.match(combinedHtml, /WORKSTATION TIP · 0 Strikes/);
+  assert.match(combinedHtml, /data-testid="terminal-strikes-pill"/);
+  assert.match(combinedHtml, /2\/5 strikes/);
+
+  // SSR render with warning notice alone initializes strikes to 0 (even if payload carries non-zero strikes) and omits strikes pill
+  const warningOnlyHtml = renderToStaticMarkup(
+    React.createElement(TerminalPane, {
+      sessionId: 'sess-warn-only',
+      cluster: 'cka-1',
+      initialPolicyNotice: warningNonZero,
+    }),
+  );
+  assert.match(warningOnlyHtml, /WORKSTATION TIP · 0 Strikes/);
+  assert.equal(warningOnlyHtml.includes('data-testid="terminal-strikes-pill"'), false);
+});
+
+test('P2-1: policy_locked status badge renders high-contrast WCAG AA bg-red-800 text-red-50 styling', () => {
+  const lockedHtml = renderToStaticMarkup(
+    React.createElement(TerminalPane, {
+      sessionId: 'sess-locked',
+      cluster: 'cka-1',
+      initialPolicyDisconnect: 'policy_violation',
+    }),
+  );
+  assert.match(
+    lockedHtml,
+    /class="[^"]*border border-red-500\/50 bg-red-800 text-red-50[^"]*">restricted<\/span>/,
+  );
+});
+
+test('P3-1: policy disconnect unconditionally closes an open TerminalAdminController and clears passphrase state for all reasons', () => {
+  for (const reason of ['policy_violation', 'admin_lockout'] as const) {
+    let passphraseBox = 'in-progress-input';
+    let defaultClearedCount = 0;
+    const controller = createTerminalAdminController({
+      unlock: async () => ({ active: true, available: true, expiresAt: null }),
+      lock: async () => ({ active: false, available: true, expiresAt: null }),
+      onPassphraseCleared: () => {
+        defaultClearedCount += 1;
+      },
+    });
+
+    controller.open();
+    assert.equal(controller.getState().open, true);
+
+    closeAdminModalOnPolicyDisconnect(reason, controller, () => {
+      passphraseBox = '';
+    });
+
+    assert.equal(controller.getState().open, false, `Modal must close on ${reason}`);
+    assert.equal(passphraseBox, '', `Passphrase must clear on ${reason}`);
+    assert.equal(defaultClearedCount, 1);
+    controller.dispose();
   }
 });
