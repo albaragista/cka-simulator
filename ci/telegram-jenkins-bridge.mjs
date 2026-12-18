@@ -1846,8 +1846,9 @@ export function createTelegramJenkinsBridge(options = {}) {
 
   async function sendApprovalCardForGate(gate, statusNote = '', { isInitializingNote = false } = {}) {
     return enqueueGateCardUpdate(gate, async () => {
-      if (gate.consumed) return null;
-      if (!gate.cloudflareTunnelUrl && !gate.messageId && localPreviewHealthzUrl) {
+      if (gate.consumed || gate.buttonsLocked) return null;
+      if (!gate.cloudflareTunnelUrl && !gate.tunnelFallbackAttempted && !gate.messageId && localPreviewHealthzUrl) {
+        gate.tunnelFallbackAttempted = true;
         const discoveredTunnelUrl = await fetchActivePreviewTunnelUrl({
           healthzUrl: localPreviewHealthzUrl,
           expectedHeadSha: gate.headSha,
@@ -1857,6 +1858,8 @@ export function createTelegramJenkinsBridge(options = {}) {
         if (discoveredTunnelUrl) {
           gate.cloudflareTunnelUrl = discoveredTunnelUrl;
         }
+        persistState();
+        if (gate.consumed || gate.buttonsLocked) return null;
       }
       // If questionId was already discovered while this card update was queued, clear stale initializing note.
       const effectiveIsInitNote = isInitializingNote && !gate.questionId;
@@ -2104,7 +2107,8 @@ export function createTelegramJenkinsBridge(options = {}) {
       const createdAtMs = now();
       const expiresAtMs = createdAtMs + Math.min(payload.slaMinutes || MAX_APPROVAL_SLA_MINUTES, MAX_APPROVAL_SLA_MINUTES) * 60_000;
       const payloadTunnelUrl = validateTryCloudflareUrl(payload.cloudflareTunnelUrl) || '';
-      const discoveredTunnelUrl = (!payloadTunnelUrl && localPreviewHealthzUrl)
+      const shouldProbeTunnelFallback = !payloadTunnelUrl && Boolean(localPreviewHealthzUrl);
+      const discoveredTunnelUrl = shouldProbeTunnelFallback
         ? await fetchActivePreviewTunnelUrl({
             healthzUrl: localPreviewHealthzUrl,
             expectedHeadSha: payload.headSha,
@@ -2126,6 +2130,7 @@ export function createTelegramJenkinsBridge(options = {}) {
         vercelPreviewUrl: payload.vercelPreviewUrl,
         localPreviewUrl: payload.localPreviewUrl,
         cloudflareTunnelUrl: payloadTunnelUrl || discoveredTunnelUrl || '',
+        tunnelFallbackAttempted: shouldProbeTunnelFallback,
         checksSummary: payload.checksSummary,
         enableSsmDeploy: payload.enableSsmDeploy,
         nonce,
@@ -2513,14 +2518,12 @@ export function createTelegramJenkinsBridge(options = {}) {
         });
         return;
       }
-      gate.mainConfirmArmed = true;
-      persistState();
-      await telegramClient.answerCallbackQuery({
-        callbackQueryId,
-        text: 'Confirm production deploy (Step 2/2)',
-        showAlert: false,
-      });
-      if (gate.messageId) {
+      const armed = await enqueueGateCardUpdate(gate, async () => {
+        if (gate.consumed || gate.buttonsLocked || !gate.messageId) {
+          return false;
+        }
+        gate.mainConfirmArmed = true;
+        persistState();
         const sha8 = String(gate.headSha || '').slice(0, 8);
         const confirmLabel = gate.baseBranch === 'main'
           ? `✅ Confirm main @ ${sha8}`
@@ -2536,19 +2539,23 @@ export function createTelegramJenkinsBridge(options = {}) {
           text: armedCard.text,
           replyMarkup: armedCard.replyMarkup,
         });
-      }
+        return !gate.consumed && !gate.buttonsLocked;
+      });
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: armed ? 'Confirm production deploy (Step 2/2)' : 'This approval gate was already resolved',
+        showAlert: false,
+      });
       return;
     }
 
     if (parsed.actionCode === 'b') {
-      gate.mainConfirmArmed = false;
-      persistState();
-      await telegramClient.answerCallbackQuery({
-        callbackQueryId,
-        text: 'Disarmed production confirmation',
-        showAlert: false,
-      });
-      if (gate.messageId) {
+      const disarmed = await enqueueGateCardUpdate(gate, async () => {
+        if (gate.consumed || gate.buttonsLocked || !gate.messageId) {
+          return false;
+        }
+        gate.mainConfirmArmed = false;
+        persistState();
         const disarmedCard = formatApprovalCardMessage(gate, {
           secret: secrets.callbackSigningSecret,
           includeActionButtons: true,
@@ -2559,7 +2566,13 @@ export function createTelegramJenkinsBridge(options = {}) {
           text: disarmedCard.text,
           replyMarkup: disarmedCard.replyMarkup,
         });
-      }
+        return !gate.consumed && !gate.buttonsLocked;
+      });
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: disarmed ? 'Disarmed production confirmation' : 'This approval gate was already resolved',
+        showAlert: false,
+      });
       return;
     }
 
@@ -2590,31 +2603,31 @@ export function createTelegramJenkinsBridge(options = {}) {
     }
 
     if (parsed.actionCode === 'r') {
-      const prLabel = gate.prNumber ? `PR #${gate.prNumber}` : `Build #${gate.buildNumber}`;
-      const promptText = [
-        `✏️ <b>Cancel ${escapeTelegramHtml(prLabel)} · Jenkins #${gate.buildNumber}</b>`,
-        'Reply to this message with your cancel reason (≤ 500 chars), or tap <b>Cancel Without Reason</b> on the card above.',
-      ].join('\n');
-      const sent = await telegramClient.sendMessage({
-        chatId: telegramChatId,
-        text: promptText,
-        replyMarkup: {
-          force_reply: true,
-          selective: true,
-          input_field_placeholder: 'Reason for cancelling (<= 500 chars)...',
-        },
-      });
-      gate.pendingForceReplyMessageId = sent?.message_id ?? null;
-      gate.forceReplyExpiresAtMs = Math.min(gate.expiresAtMs, now() + FORCE_REPLY_WINDOW_MS);
-      persistState();
+      const forceReplyArmed = await enqueueGateCardUpdate(gate, async () => {
+        if (gate.consumed || gate.buttonsLocked || !gate.messageId) {
+          return false;
+        }
+        const prLabel = gate.prNumber ? `PR #${gate.prNumber}` : `Build #${gate.buildNumber}`;
+        const promptText = [
+          `✏️ <b>Cancel ${escapeTelegramHtml(prLabel)} · Jenkins #${gate.buildNumber}</b>`,
+          'Reply to this message with your cancel reason (≤ 500 chars), or tap <b>Cancel Without Reason</b> on the card above.',
+        ].join('\n');
+        const sent = await telegramClient.sendMessage({
+          chatId: telegramChatId,
+          text: promptText,
+          replyMarkup: {
+            force_reply: true,
+            selective: true,
+            input_field_placeholder: 'Reason for cancelling (<= 500 chars)...',
+          },
+        });
+        if (gate.consumed || gate.buttonsLocked || !gate.messageId) {
+          return false;
+        }
+        gate.pendingForceReplyMessageId = sent?.message_id ?? null;
+        gate.forceReplyExpiresAtMs = Math.min(gate.expiresAtMs, now() + FORCE_REPLY_WINDOW_MS);
+        persistState();
 
-      await telegramClient.answerCallbackQuery({
-        callbackQueryId,
-        text: 'Reply with your cancel reason (5 min window)',
-        showAlert: false,
-      });
-
-      if (gate.messageId) {
         const updatedCard = formatApprovalCardMessage(gate, {
           secret: secrets.callbackSigningSecret,
           statusNote: '✏️ <i>Waiting for cancel reason reply (or tap Cancel Without Reason below)...</i>',
@@ -2627,7 +2640,13 @@ export function createTelegramJenkinsBridge(options = {}) {
           text: updatedCard.text,
           replyMarkup: updatedCard.replyMarkup,
         });
-      }
+        return !gate.consumed && !gate.buttonsLocked;
+      });
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: forceReplyArmed ? 'Reply with your cancel reason (5 min window)' : 'This approval gate was already resolved',
+        showAlert: false,
+      });
       return;
     }
 
