@@ -1,8 +1,8 @@
 [Unit]
 Description=Grafana Alloy observability agent for CKA Simulator (t3.small hardened)
 Documentation=https://grafana.com/docs/alloy/latest/
-Requires=cka-alloy-ssm-secrets.service
-After=network-online.target systemd-journald.service cka-alloy-ssm-secrets.service cka-simulator.service
+Requires=cka-alloy-ssm-secrets.service cka-imds-isolation.service
+After=network-online.target systemd-journald.service cka-alloy-ssm-secrets.service cka-imds-isolation.service cka-simulator.service
 Wants=network-online.target
 PartOf=cka-alloy-ssm-secrets.service
 

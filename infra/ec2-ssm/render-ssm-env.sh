@@ -157,6 +157,9 @@ REQUIRED_CKA_SIMULATOR_KEYS = (
     "CKA_DB_PATH",
     "CKA_ENVIRONMENT",
     "CKA_KUBECTL",
+    "CKA_LOCKSCREEN_ENABLED",
+    "CKA_LOCKSCREEN_PASSPHRASE_HASH",
+    "CKA_LOCKSCREEN_SIGNING_SECRET",
     "CKA_PRODUCTION_BOUNDARY",
     "CKA_PUBLIC_MODE",
     "CKA_RUNNER_SIGNING_SECRET",
@@ -170,6 +173,16 @@ REQUIRED_CKA_SIMULATOR_KEYS = (
     "NEON_DATABASE_URL_PRODUCTION",
     "NODE_ENV",
     "PORT",
+)
+
+PRODUCTION_SAFETY_INVARIANTS = (
+    ("CKA_ENVIRONMENT", "production"),
+    ("CKA_PRODUCTION_BOUNDARY", "true"),
+    ("CKA_PUBLIC_MODE", "true"),
+    ("CKA_STORAGE_ADAPTER", "neon"),
+    ("NODE_ENV", "production"),
+    ("CKA_LOCKSCREEN_ENABLED", "true"),
+    ("HOST", "127.0.0.1"),
 )
 
 ALLOY_ONLY_KEYS = frozenset(
@@ -364,6 +377,16 @@ def validate_required(params: dict[str, tuple[str, str]], required: tuple[str, .
         fail(f"missing or empty required SSM parameters for {label}: {', '.join(missing)}")
 
 
+def validate_production_invariants(params: dict[str, tuple[str, str]]) -> None:
+    violations = [
+        f"{key} (expected '{expected}')"
+        for key, expected in PRODUCTION_SAFETY_INVARIANTS
+        if params.get(key, ("", ""))[0] != expected
+    ]
+    if violations:
+        fail(f"production safety invariant violation for cka-simulator: {', '.join(violations)}")
+
+
 def main() -> None:
     target, region, ssm_path, run_root, aws_bin = sys.argv[1:6]
     params = fetch_ssm_parameters(aws_bin, region, ssm_path)
@@ -372,6 +395,7 @@ def main() -> None:
 
     if target in ("cka-simulator", "all"):
         validate_required(params, REQUIRED_CKA_SIMULATOR_KEYS, "cka-simulator")
+        validate_production_invariants(params)
         cka_pairs = sorted(
             (k, v) for k, (v, _) in params.items() if k not in ALLOY_ONLY_KEYS
         )

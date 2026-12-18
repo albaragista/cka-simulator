@@ -19,6 +19,8 @@ CONFIG_SRC="$SCRIPT_DIR/alloy-production.alloy"
 UNIT_SRC="$SCRIPT_DIR/cka-alloy.service"
 SSM_RENDER_SRC="$SSM_INFRA_DIR/render-ssm-env.sh"
 SSM_ALLOY_UNIT_SRC="$SSM_INFRA_DIR/cka-alloy-ssm-secrets.service"
+IMDS_SCRIPT_SRC="$SSM_INFRA_DIR/cka-imds-isolation.sh"
+IMDS_UNIT_SRC="$SSM_INFRA_DIR/cka-imds-isolation.service"
 
 CONFIG_DIR="/etc/cka-alloy"
 CONFIG_DEST="$CONFIG_DIR/alloy-production.alloy"
@@ -28,6 +30,8 @@ DATA_DIR="/var/lib/cka-alloy"
 UNIT_DEST="/etc/systemd/system/cka-alloy.service"
 SSM_RENDER_DEST="/usr/local/sbin/render-ssm-env.sh"
 SSM_ALLOY_UNIT_DEST="/etc/systemd/system/cka-alloy-ssm-secrets.service"
+IMDS_SCRIPT_DEST="/usr/local/sbin/cka-imds-isolation.sh"
+IMDS_UNIT_DEST="/etc/systemd/system/cka-imds-isolation.service"
 
 if [[ "${OPEN_FIREWALL_PORTS:-false}" == "true" ]]; then
   echo "Refusing to open any UFW or EC2 Security Group ports; Alloy scrapes loopback 127.0.0.1 only." >&2
@@ -39,8 +43,8 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-if [[ ! -f "$CONFIG_SRC" || ! -f "$UNIT_SRC" || ! -f "$SSM_RENDER_SRC" || ! -f "$SSM_ALLOY_UNIT_SRC" ]]; then
-  echo "Required files missing (expected alloy-production.alloy, cka-alloy.service, and infra/ec2-ssm renderer/unit)." >&2
+if [[ ! -f "$CONFIG_SRC" || ! -f "$UNIT_SRC" || ! -f "$SSM_RENDER_SRC" || ! -f "$SSM_ALLOY_UNIT_SRC" || ! -f "$IMDS_SCRIPT_SRC" || ! -f "$IMDS_UNIT_SRC" ]]; then
+  echo "Required files missing (expected alloy-production.alloy, cka-alloy.service, and infra/ec2-ssm renderer/IMDS units)." >&2
   exit 1
 fi
 
@@ -110,7 +114,9 @@ install -m 0640 -o root -g alloy "$CONFIG_SRC" "$CONFIG_DEST"
 # by cka-alloy-ssm-secrets.service before cka-alloy.service starts.
 install -d -m 0755 -o root -g root /usr/local/sbin
 install -m 0750 -o root -g root "$SSM_RENDER_SRC" "$SSM_RENDER_DEST"
+install -m 0750 -o root -g root "$IMDS_SCRIPT_SRC" "$IMDS_SCRIPT_DEST"
 install -m 0644 -o root -g root "$SSM_ALLOY_UNIT_SRC" "$SSM_ALLOY_UNIT_DEST"
+install -m 0644 -o root -g root "$IMDS_UNIT_SRC" "$IMDS_UNIT_DEST"
 
 # Validate Alloy config syntax before enabling systemd unit
 /usr/bin/alloy fmt --test "$CONFIG_DEST" >/dev/null 2>&1 || /usr/bin/alloy fmt "$CONFIG_DEST" >/dev/null
@@ -122,6 +128,8 @@ fi
 
 install -m 0644 -o root -g root "$UNIT_SRC" "$UNIT_DEST"
 systemctl daemon-reload
+systemctl enable --now cka-imds-isolation.service
+"$IMDS_SCRIPT_DEST" --verify
 systemctl enable cka-alloy-ssm-secrets.service cka-alloy.service
 
 if systemctl restart cka-alloy-ssm-secrets.service; then

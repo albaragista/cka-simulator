@@ -205,6 +205,31 @@ with open(dst, "w", encoding="utf-8") as out:
 PY
   chmod 0600 "$tmp_policy"
 
+  echo "Validating rendered IAM identity and trust policies with IAM Access Analyzer..."
+  local id_validate_json trust_validate_json
+  id_validate_json="$(aws accessanalyzer validate-policy \
+    --region "$AWS_REGION" \
+    --policy-type IDENTITY_POLICY \
+    --policy-document "file://${tmp_policy}" \
+    --output json)"
+  trust_validate_json="$(aws accessanalyzer validate-policy \
+    --region "$AWS_REGION" \
+    --policy-type RESOURCE_POLICY \
+    --validate-policy-resource-type AWS::IAM::AssumeRolePolicyDocument \
+    --policy-document "file://${trust_policy}" \
+    --output json)"
+
+  python3 - "$id_validate_json" "$trust_validate_json" <<'PY'
+import json, sys
+
+for label, raw in (("iam-ec2-ssm-policy.json", sys.argv[1]), ("iam-ec2-trust-policy.json", sys.argv[2])):
+    findings = json.loads(raw).get("findings", [])
+    blocking = [f for f in findings if f.get("findingType") in ("ERROR", "SECURITY_WARNING")]
+    if blocking:
+        summary = "; ".join(f"{f.get('findingType')}:{f.get('issueCode')}" for f in blocking)
+        raise SystemExit(f"ERROR: IAM Access Analyzer blocked {label}: {summary}")
+PY
+
   echo "Provisioning IAM role '${ROLE_NAME}' in account ${account_id}..."
   if aws iam get-role --role-name "$ROLE_NAME" >/dev/null 2>&1; then
     aws iam update-assume-role-policy \
@@ -312,23 +337,25 @@ PY
     echo "Instance profile '${PROFILE_NAME}' is already associated with '${INSTANCE_ID}'."
   fi
 
-  echo "Enforcing IMDSv2 (HttpTokens=required, HttpPutResponseHopLimit=1) on '${INSTANCE_ID}'..."
+  echo "Enforcing IMDSv2 (HttpTokens=required, HttpPutResponseHopLimit=1, HttpProtocolIpv6=disabled) on '${INSTANCE_ID}'..."
   aws ec2 modify-instance-metadata-options \
     --region "$AWS_REGION" \
     --instance-id "$INSTANCE_ID" \
     --http-tokens required \
     --http-put-response-hop-limit 1 \
+    --http-protocol-ipv6 disabled \
     --http-endpoint enabled >/dev/null
 
-  local verified_tokens verified_hops
+  local verified_tokens verified_hops verified_ipv6
   verified_tokens="$(aws ec2 describe-instances --region "$AWS_REGION" --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].MetadataOptions.HttpTokens' --output text)"
   verified_hops="$(aws ec2 describe-instances --region "$AWS_REGION" --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].MetadataOptions.HttpPutResponseHopLimit' --output text)"
-  if [[ "$verified_tokens" != "required" || "$verified_hops" != "1" ]]; then
-    echo "ERROR: IMDSv2 verification failed (HttpTokens=${verified_tokens}, HttpPutResponseHopLimit=${verified_hops})." >&2
+  verified_ipv6="$(aws ec2 describe-instances --region "$AWS_REGION" --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].MetadataOptions.HttpProtocolIpv6' --output text)"
+  if [[ "$verified_tokens" != "required" || "$verified_hops" != "1" || "$verified_ipv6" != "disabled" ]]; then
+    echo "ERROR: IMDSv2 verification failed (HttpTokens=${verified_tokens}, HttpPutResponseHopLimit=${verified_hops}, HttpProtocolIpv6=${verified_ipv6})." >&2
     exit 1
   fi
 
-  echo "AWS control-plane setup complete: role=${ROLE_NAME}, profile=${PROFILE_NAME}, HttpTokens=required, HttpPutResponseHopLimit=1."
+  echo "AWS control-plane setup complete: role=${ROLE_NAME}, profile=${PROFILE_NAME}, HttpTokens=required, HttpPutResponseHopLimit=1, HttpProtocolIpv6=disabled."
 }
 
 run_host_install() {

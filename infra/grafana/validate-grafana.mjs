@@ -681,7 +681,7 @@ function assertCommonAlloyHardening(relPath, raw) {
   for (const directive of [
     'User=alloy',
     'SupplementaryGroups=systemd-journal adm',
-    'Requires=cka-alloy-ssm-secrets.service',
+    'Requires=cka-alloy-ssm-secrets.service cka-imds-isolation.service',
     'PartOf=cka-alloy-ssm-secrets.service',
     'MemoryHigh=96M',
     'MemoryMax=128M',
@@ -699,6 +699,11 @@ function assertCommonAlloyHardening(relPath, raw) {
     unitRaw,
     /^After=.*cka-alloy-ssm-secrets\.service/m,
     'cka-alloy.service must order After=cka-alloy-ssm-secrets.service to prevent ENOENT before tmpfs render',
+  );
+  assert.match(
+    unitRaw,
+    /^After=.*cka-imds-isolation\.service/m,
+    'cka-alloy.service must order After=cka-imds-isolation.service so IMDS block is active before startup',
   );
   assert.doesNotMatch(
     unitRaw,

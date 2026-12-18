@@ -19,6 +19,9 @@ const REQUIRED_CKA_KEYS = [
   'CKA_DB_PATH',
   'CKA_ENVIRONMENT',
   'CKA_KUBECTL',
+  'CKA_LOCKSCREEN_ENABLED',
+  'CKA_LOCKSCREEN_PASSPHRASE_HASH',
+  'CKA_LOCKSCREEN_SIGNING_SECRET',
   'CKA_PRODUCTION_BOUNDARY',
   'CKA_PUBLIC_MODE',
   'CKA_RUNNER_SIGNING_SECRET',
@@ -46,6 +49,8 @@ const REQUIRED_ALLOY_KEYS = [
 // Synthetic canary values constructed dynamically (never real secrets or Gitleaks-matching tokens).
 const CANARY_SECRETS = {
   CKA_CALLBACK_SIGNING_SECRET: ['cb', 'canary', 'val', '981234'].join('-'),
+  CKA_LOCKSCREEN_PASSPHRASE_HASH: ['scrypt', 'N=16384,r=8,p=1', 'canarysalt11', 'canaryhash22'].join('$'),
+  CKA_LOCKSCREEN_SIGNING_SECRET: ['ls', 'canary', 'val', '887654'].join('-'),
   CKA_RUNNER_SIGNING_SECRET: ['rn', 'canary', 'val', '774321'].join('-'),
   CKA_TOKEN_ENCRYPTION_KEY: ['ek', 'canary', 'val', '665432'].join('-'),
   GOOGLE_CLIENT_SECRET: ['gcs', 'canary', 'val', '554321'].join('-'),
@@ -68,7 +73,10 @@ function makeFullParameterList(overrides = {}) {
     CKA_DB_PATH: '/var/lib/cka-simulator/cka.sqlite',
     CKA_ENVIRONMENT: 'production',
     CKA_KUBECTL: '/usr/local/bin/kubectl',
-    CKA_PRODUCTION_BOUNDARY: 'strict',
+    CKA_LOCKSCREEN_ENABLED: 'true',
+    CKA_LOCKSCREEN_PASSPHRASE_HASH: CANARY_SECRETS.CKA_LOCKSCREEN_PASSPHRASE_HASH,
+    CKA_LOCKSCREEN_SIGNING_SECRET: CANARY_SECRETS.CKA_LOCKSCREEN_SIGNING_SECRET,
+    CKA_PRODUCTION_BOUNDARY: 'true',
     CKA_PUBLIC_MODE: 'true',
     CKA_RUNNER_SIGNING_SECRET: CANARY_SECRETS.CKA_RUNNER_SIGNING_SECRET,
     CKA_STORAGE_ADAPTER: 'neon',
@@ -157,6 +165,59 @@ sys.stdout.write(json.dumps(page))
   );
 }
 
+function installMockIptables(binDir, name, stateFile, { failOnInsert = false } = {}) {
+  writeExecutable(
+    path.join(binDir, name),
+    `#!/usr/bin/env python3
+import json, sys
+
+state_path = ${JSON.stringify(stateFile)}
+fail_on_insert = ${failOnInsert ? 'True' : 'False'}
+with open(state_path, "r", encoding="utf-8") as fh:
+    state = json.load(fh)
+
+args = [a for a in sys.argv[1:] if a != "-w"]
+op = args[0]
+chain = args[1]
+
+if op == "-L":
+    sys.exit(0 if chain in state["chains"] else 1)
+elif op == "-N":
+    if chain in state["chains"]:
+        sys.exit(1)
+    state["chains"][chain] = []
+elif op == "-C":
+    rule = " ".join(args[2:])
+    sys.exit(0 if rule in state["chains"].get(chain, []) else 1)
+elif op == "-D":
+    rule = " ".join(args[2:])
+    rules = state["chains"].get(chain, [])
+    if rule not in rules:
+        sys.exit(1)
+    rules.remove(rule)
+elif op == "-I":
+    if fail_on_insert:
+        sys.stderr.write("iptables: simulated insert failure\\n")
+        sys.exit(1)
+    pos = int(args[2]) - 1
+    rule = " ".join(args[3:])
+    state["chains"].setdefault(chain, []).insert(pos, rule)
+elif op == "-S":
+    if chain not in state["chains"]:
+        sys.exit(1)
+    sys.stdout.write(f"-N {chain}\\n")
+    for r in state["chains"][chain]:
+        sys.stdout.write(f"-A {chain} {r}\\n")
+    sys.exit(0)
+else:
+    sys.exit(2)
+
+with open(state_path, "w", encoding="utf-8") as fh:
+    json.dump(state, fh)
+`,
+  );
+}
+
 function runRenderer(binDir, runRoot, extraArgs = [], extraEnv = {}) {
   return spawnSync(
     'bash',
@@ -190,7 +251,7 @@ function readText(relPath) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Multi-page SSM --next-token pagination, permissions, secret isolation, zero eval & zero leak
+// 1. Multi-page SSM --next-token pagination, 22+6 keys, permissions, secret isolation, zero eval & zero leak
 // ---------------------------------------------------------------------------
 {
   const { dir, binDir, runRoot } = makeTempWorkspace('cka-ssm-paginated-');
@@ -200,9 +261,9 @@ function readText(relPath) {
     const allParams = makeFullParameterList({
       CKA_ALLOWED_ORIGINS: shellInjectionValue,
     });
-    const page1 = allParams.slice(0, 9);
-    const page2 = allParams.slice(9, 18);
-    const page3 = allParams.slice(18);
+    const page1 = allParams.slice(0, 10);
+    const page2 = allParams.slice(10, 20);
+    const page3 = allParams.slice(20);
     const awsLog = path.join(dir, 'aws-calls.log');
 
     installMockFindmnt(binDir, 'tmpfs');
@@ -249,9 +310,10 @@ function readText(relPath) {
     assert.equal(fs.lstatSync(alloyDir).mode & 0o777, 0o700, 'cka-alloy dir must be 0700');
     assert.equal(fs.lstatSync(alloyFile).mode & 0o777, 0o400, 'alloy.env must be 0400');
 
-    // Verify least-privilege key isolation between cka.env and alloy.env.
+    // Verify least-privilege key isolation between cka.env and alloy.env (22 required + shared token).
     const ckaRaw = fs.readFileSync(ckaFile, 'utf8');
     const ckaKeys = new Set(ckaRaw.trim().split('\n').map((l) => l.split('=', 1)[0]));
+    assert.equal(REQUIRED_CKA_KEYS.length, 22, 'Expected 22 required cka-simulator keys');
     for (const k of REQUIRED_CKA_KEYS) {
       assert.ok(ckaKeys.has(k), `cka.env missing required key ${k}`);
     }
@@ -259,13 +321,17 @@ function readText(relPath) {
     for (const excluded of ['GRAFANA_LOKI_URL', 'GRAFANA_LOKI_USER', 'GRAFANA_PROMETHEUS_URL', 'GRAFANA_PROMETHEUS_USER', 'GRAFANA_API_KEY']) {
       assert.ok(!ckaKeys.has(excluded), `cka.env must not include Alloy-only key ${excluded}`);
     }
-    // Verify special-char value was safely double-quoted and escaped without eval.
+    // Verify special-char values ($ in scrypt hash and shell metacharacters) were safely quoted.
     assert.ok(
       ckaRaw.includes('CKA_ALLOWED_ORIGINS="safe $(touch '),
       'Special-character value must be safely double-quoted for systemd EnvironmentFile',
     );
     assert.ok(ckaRaw.includes('\\"quoted\\"'), 'Double quotes in values must be escaped');
     assert.ok(ckaRaw.includes('\\\\slash'), 'Backslashes in values must be escaped');
+    assert.ok(
+      ckaRaw.includes(`CKA_LOCKSCREEN_PASSPHRASE_HASH="${CANARY_SECRETS.CKA_LOCKSCREEN_PASSPHRASE_HASH}"`),
+      'scrypt hash containing $ must be double-quoted safely',
+    );
 
     const alloyRaw = fs.readFileSync(alloyFile, 'utf8');
     const alloyKeys = alloyRaw.trim().split('\n').map((l) => l.split('=', 1)[0]).sort();
@@ -285,24 +351,73 @@ function readText(relPath) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Fail-closed on missing or empty required keys (both cka-simulator & cka-alloy)
+// 2. Fail-closed on missing/empty required keys (including CKA_LOCKSCREEN_*) & Production safety invariants
 // ---------------------------------------------------------------------------
 {
-  const { dir, binDir, runRoot } = makeTempWorkspace('cka-ssm-missing-');
+  const missingKeyCases = [
+    'NEON_DATABASE_URL_PRODUCTION',
+    'CKA_LOCKSCREEN_ENABLED',
+    'CKA_LOCKSCREEN_PASSPHRASE_HASH',
+    'CKA_LOCKSCREEN_SIGNING_SECRET',
+  ];
+  for (const missingKey of missingKeyCases) {
+    const { dir, binDir, runRoot } = makeTempWorkspace('cka-ssm-missing-');
+    try {
+      installMockFindmnt(binDir, 'tmpfs');
+      const filtered = makeFullParameterList().filter(
+        (p) => p.Name !== `/cka-simulator/production/${missingKey}`,
+      );
+      installMockAws(binDir, { __first__: { Parameters: filtered } });
+
+      const res = runRenderer(binDir, runRoot, ['--target', 'cka-simulator']);
+      assert.notEqual(res.status, 0, `Must fail closed when ${missingKey} is missing`);
+      assert.match(res.stderr, new RegExp(missingKey), `Error should name missing key ${missingKey}`);
+      assertNoCanaryLeak(res);
+      assert.ok(!fs.existsSync(path.join(runRoot, 'cka-simulator/cka.env')), 'Must not write cka.env on missing key');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // SEC-35-02(b): Every single Production safety invariant mismatch must fail closed.
+  const invariantCases = [
+    { key: 'CKA_ENVIRONMENT', badVal: 'preview', expected: 'production' },
+    { key: 'CKA_PRODUCTION_BOUNDARY', badVal: 'strict', expected: 'true' },
+    { key: 'CKA_PUBLIC_MODE', badVal: 'false', expected: 'true' },
+    { key: 'CKA_STORAGE_ADAPTER', badVal: 'sqlite', expected: 'neon' },
+    { key: 'NODE_ENV', badVal: 'development', expected: 'production' },
+    { key: 'CKA_LOCKSCREEN_ENABLED', badVal: 'false', expected: 'true' },
+    { key: 'HOST', badVal: '0.0.0.0', expected: '127.0.0.1' },
+  ];
+  for (const tc of invariantCases) {
+    const { dir, binDir, runRoot } = makeTempWorkspace('cka-ssm-inv-');
+    try {
+      installMockFindmnt(binDir, 'tmpfs');
+      installMockAws(binDir, {
+        __first__: { Parameters: makeFullParameterList({ [tc.key]: tc.badVal }) },
+      });
+
+      const res = runRenderer(binDir, runRoot, ['--target', 'cka-simulator']);
+      assert.notEqual(res.status, 0, `Invariant mismatch ${tc.key}=${tc.badVal} must fail closed`);
+      assert.match(
+        res.stderr,
+        new RegExp(`production safety invariant violation.*${tc.key}.*${tc.expected.replace(/\./g, '\\.')}`),
+        `Unexpected stderr for ${tc.key}=${tc.badVal}: ${res.stderr}`,
+      );
+      assertNoCanaryLeak(res);
+      assert.ok(
+        !fs.existsSync(path.join(runRoot, 'cka-simulator/cka.env')),
+        `Must not write cka.env when invariant ${tc.key} fails`,
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Missing Alloy key must fail cka-alloy target while cka-simulator still succeeds independently.
+  const { dir, binDir, runRoot } = makeTempWorkspace('cka-ssm-alloy-missing-');
   try {
     installMockFindmnt(binDir, 'tmpfs');
-    const missingNeon = makeFullParameterList().filter(
-      (p) => p.Name !== '/cka-simulator/production/NEON_DATABASE_URL_PRODUCTION',
-    );
-    installMockAws(binDir, { __first__: { Parameters: missingNeon } });
-
-    const res = runRenderer(binDir, runRoot, ['--target', 'cka-simulator']);
-    assert.notEqual(res.status, 0, 'Must fail closed when a required cka-simulator key is missing');
-    assert.match(res.stderr, /NEON_DATABASE_URL_PRODUCTION/, 'Error should name the missing key');
-    assertNoCanaryLeak(res);
-    assert.ok(!fs.existsSync(path.join(runRoot, 'cka-simulator/cka.env')), 'Must not write cka.env on missing key');
-
-    // Missing Alloy key must fail cka-alloy target, while cka-simulator target still succeeds independently.
     const missingGrafana = makeFullParameterList().filter(
       (p) => p.Name !== '/cka-simulator/production/GRAFANA_API_KEY',
     );
@@ -367,9 +482,25 @@ function readText(relPath) {
       leaks: ['canary-badkey-666'],
     },
     {
-      name: 'Sensitive key stored as plaintext String instead of SecureString',
+      name: 'GOOGLE_CLIENT_SECRET stored as plaintext String instead of SecureString',
       mutate: (params) => {
         params.find((p) => p.Name.endsWith('/GOOGLE_CLIENT_SECRET')).Type = 'String';
+      },
+      expectErr: /must be stored as SSM SecureString/,
+      leaks: [],
+    },
+    {
+      name: 'CKA_LOCKSCREEN_PASSPHRASE_HASH stored as plaintext String instead of SecureString',
+      mutate: (params) => {
+        params.find((p) => p.Name.endsWith('/CKA_LOCKSCREEN_PASSPHRASE_HASH')).Type = 'String';
+      },
+      expectErr: /must be stored as SSM SecureString/,
+      leaks: [],
+    },
+    {
+      name: 'CKA_LOCKSCREEN_SIGNING_SECRET stored as plaintext String instead of SecureString',
+      mutate: (params) => {
+        params.find((p) => p.Name.endsWith('/CKA_LOCKSCREEN_SIGNING_SECRET')).Type = 'String';
       },
       expectErr: /must be stored as SSM SecureString/,
       leaks: [],
@@ -460,83 +591,112 @@ function readText(relPath) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. DOCKER-USER IMDS isolation script functional test (stateful mock iptables)
+// 5. SEC-35-01: IPv4 + IPv6 DOCKER-USER & non-root OUTPUT IMDS isolation + precedence & fail-closed
 // ---------------------------------------------------------------------------
 {
   const { dir, binDir } = makeTempWorkspace('cka-imds-fw-');
   try {
-    const stateFile = path.join(dir, 'iptables-state.json');
-    fs.writeFileSync(stateFile, JSON.stringify({ chains: { FORWARD: [] } }), 'utf8');
-
-    writeExecutable(
-      path.join(binDir, 'iptables'),
-      `#!/usr/bin/env python3
-import json, sys
-
-state_path = ${JSON.stringify(stateFile)}
-with open(state_path, "r", encoding="utf-8") as fh:
-    state = json.load(fh)
-
-args = [a for a in sys.argv[1:] if a != "-w"]
-op = args[0]
-chain = args[1]
-
-if op == "-L":
-    sys.exit(0 if chain in state["chains"] else 1)
-elif op == "-N":
-    if chain in state["chains"]:
-        sys.exit(1)
-    state["chains"][chain] = []
-elif op == "-C":
-    rule = " ".join(args[2:])
-    sys.exit(0 if rule in state["chains"].get(chain, []) else 1)
-elif op == "-I":
-    pos = int(args[2]) - 1
-    rule = " ".join(args[3:])
-    state["chains"].setdefault(chain, []).insert(pos, rule)
-else:
-    sys.exit(2)
-
-with open(state_path, "w", encoding="utf-8") as fh:
-    json.dump(state, fh)
-`,
+    const v4StateFile = path.join(dir, 'iptables-v4-state.json');
+    const v6StateFile = path.join(dir, 'iptables-v6-state.json');
+    // Pre-seed Docker's default `-j RETURN` and a permissive OUTPUT `-j ACCEPT` to verify top-of-chain precedence.
+    fs.writeFileSync(
+      v4StateFile,
+      JSON.stringify({ chains: { FORWARD: [], 'DOCKER-USER': ['-j RETURN'], OUTPUT: ['-j ACCEPT'] } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      v6StateFile,
+      JSON.stringify({ chains: { FORWARD: [], 'DOCKER-USER': ['-j RETURN'], OUTPUT: ['-j ACCEPT'] } }),
+      'utf8',
     );
 
-    const runImds = (flag) =>
+    installMockIptables(binDir, 'iptables', v4StateFile);
+    installMockIptables(binDir, 'ip6tables', v6StateFile);
+
+    const runImds = (flag, extraEnv = {}) =>
       spawnSync('bash', [IMDS_SCRIPT, flag], {
         encoding: 'utf8',
         env: {
           ...process.env,
           PATH: `${binDir}:${process.env.PATH}`,
-          IP6TABLES_BIN: '/nonexistent-ip6tables',
           CKA_SSM_ALLOW_NON_ROOT_TEST: '1',
           CKA_SSM_SKIP_NETFILTER_SAVE: '1',
+          ...extraEnv,
         },
       });
 
     // Verify must fail before apply
-    const before = runImds('--verify');
-    assert.notEqual(before.status, 0, 'IMDS verify must fail before rule is applied');
-
-    // Apply once
-    const apply1 = runImds('--apply');
-    assert.equal(apply1.status, 0, `IMDS apply failed: ${apply1.stderr}`);
+    assert.notEqual(runImds('--verify').status, 0, 'IMDS verify must fail before rules are applied');
 
     // Apply twice (idempotency check)
+    const apply1 = runImds('--apply');
+    assert.equal(apply1.status, 0, `IMDS apply failed: ${apply1.stderr}`);
     const apply2 = runImds('--apply');
     assert.equal(apply2.status, 0, `IMDS second apply failed: ${apply2.stderr}`);
 
-    // Verify succeeds
+    // Verify succeeds for both IPv4 & IPv6
     const after = runImds('--verify');
     assert.equal(after.status, 0, `IMDS verify failed after apply: ${after.stderr}`);
+    assert.match(after.stdout, /IPv4 & IPv6/);
 
-    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-    assert.deepEqual(state.chains.FORWARD, ['-j DOCKER-USER']);
-    assert.equal(state.chains['DOCKER-USER'].length, 1, 'DOCKER-USER IMDS DROP rule must be idempotent (no duplicates)');
-    assert.equal(
-      state.chains['DOCKER-USER'][0],
+    const v4 = JSON.parse(fs.readFileSync(v4StateFile, 'utf8'));
+    assert.deepEqual(v4.chains.FORWARD, ['-j DOCKER-USER']);
+    assert.deepEqual(v4.chains['DOCKER-USER'], [
       '-d 169.254.169.254/32 -m comment --comment cka-block-container-imds -j DROP',
+      '-j RETURN',
+    ]);
+    assert.deepEqual(v4.chains.OUTPUT, [
+      '-d 169.254.169.254/32 -m owner --uid-owner 1-4294967294 -m comment --comment cka-block-nonroot-imds -j REJECT',
+      '-j ACCEPT',
+    ]);
+
+    const v6 = JSON.parse(fs.readFileSync(v6StateFile, 'utf8'));
+    assert.deepEqual(v6.chains.FORWARD, ['-j DOCKER-USER']);
+    assert.equal(v6.chains['DOCKER-USER'].at(-1), '-j RETURN', 'IPv6 DOCKER-USER DROP rules must precede -j RETURN');
+    assert.equal(v6.chains['DOCKER-USER'].length, 3, 'Expected 2 IPv6 DOCKER-USER DROP rules + trailing -j RETURN');
+    assert.ok(
+      v6.chains['DOCKER-USER'].includes('-d fd00:ec2::254/128 -m comment --comment cka-block-container-imds -j DROP'),
     );
+    assert.ok(
+      v6.chains['DOCKER-USER'].includes(
+        '-d ::ffff:169.254.169.254/128 -m comment --comment cka-block-container-imds -j DROP',
+      ),
+    );
+    assert.equal(v6.chains.OUTPUT.at(-1), '-j ACCEPT', 'IPv6 OUTPUT REJECT rules must precede -j ACCEPT');
+    assert.equal(v6.chains.OUTPUT.length, 3, 'Expected 2 IPv6 OUTPUT REJECT rules + trailing -j ACCEPT');
+    assert.ok(
+      v6.chains.OUTPUT.includes(
+        '-d fd00:ec2::254/128 -m owner --uid-owner 1-4294967294 -m comment --comment cka-block-nonroot-imds -j REJECT',
+      ),
+    );
+    assert.ok(
+      v6.chains.OUTPUT.includes(
+        '-d ::ffff:169.254.169.254/128 -m owner --uid-owner 1-4294967294 -m comment --comment cka-block-nonroot-imds -j REJECT',
+      ),
+    );
+
+    // Negative precedence test: move DOCKER-USER DROP rule AFTER -j RETURN -> --verify must FAIL, --apply must self-heal.
+    v4.chains['DOCKER-USER'] = [
+      '-j RETURN',
+      '-d 169.254.169.254/32 -m comment --comment cka-block-container-imds -j DROP',
+    ];
+    fs.writeFileSync(v4StateFile, JSON.stringify(v4), 'utf8');
+    const badOrderVerify = runImds('--verify');
+    assert.notEqual(badOrderVerify.status, 0, '--verify must fail when DOCKER-USER DROP rule sits after -j RETURN');
+    assert.match(badOrderVerify.stderr, /does not precede RETURN\/ACCEPT/);
+
+    assert.equal(runImds('--apply').status, 0, '--apply must self-heal misordered DOCKER-USER rule');
+    assert.equal(runImds('--verify').status, 0, '--verify must pass after self-healing');
+
+    // Negative IPv6 fail-closed test: when ip6tables tables exist, insert failure MUST fail non-zero (no `|| true`).
+    fs.writeFileSync(
+      v6StateFile,
+      JSON.stringify({ chains: { FORWARD: [], 'DOCKER-USER': ['-j RETURN'], OUTPUT: ['-j ACCEPT'] } }),
+      'utf8',
+    );
+    installMockIptables(binDir, 'ip6tables', v6StateFile, { failOnInsert: true });
+    const v6Fail = runImds('--apply');
+    assert.notEqual(v6Fail.status, 0, 'ip6tables failure must fail closed when IPv6 filter tables exist');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -546,7 +706,7 @@ with open(state_path, "w", encoding="utf-8") as fh:
 // 6. Static contract validation: IAM policies, systemd units, drop-in, installer, runbook
 // ---------------------------------------------------------------------------
 {
-  // IAM SSM/KMS policy
+  // IAM SSM/KMS policy (including bare-path ARN for SEC-35-03b)
   const iamPolicy = JSON.parse(readText('infra/ec2-ssm/iam-ec2-ssm-policy.json'));
   assert.equal(iamPolicy.Version, '2012-10-17');
   assert.equal(iamPolicy.Statement.length, 2, 'IAM policy must contain exactly 2 least-privilege statements');
@@ -556,6 +716,7 @@ with open(state_path, "w", encoding="utf-8") as fh:
   assert.equal(ssmStmt.Effect, 'Allow');
   assert.deepEqual([...ssmStmt.Action].sort(), ['ssm:GetParameters', 'ssm:GetParametersByPath']);
   assert.deepEqual(ssmStmt.Resource, [
+    'arn:aws:ssm:ap-southeast-2:123456789012:parameter/cka-simulator/production',
     'arn:aws:ssm:ap-southeast-2:123456789012:parameter/cka-simulator/production/*',
   ]);
   assert.equal(ssmStmt.Condition?.StringEquals?.['aws:RequestedRegion'], 'ap-southeast-2');
@@ -582,7 +743,7 @@ with open(state_path, "w", encoding="utf-8") as fh:
   assert.equal(trustPolicy.Statement[0].Principal?.Service, 'ec2.amazonaws.com');
   assert.equal(trustPolicy.Statement[0].Action, 'sts:AssumeRole');
 
-  // Systemd units & drop-in ordering
+  // Systemd units & drop-in ordering (including SEC-35-01c cka-imds-isolation.service ordering)
   const simSecretsUnit = readText('infra/ec2-ssm/cka-ssm-secrets.service');
   for (const line of [
     'After=network-online.target',
@@ -612,8 +773,8 @@ with open(state_path, "w", encoding="utf-8") as fh:
 
   const simDropIn = readText('infra/ec2-ssm/cka-simulator-ssm-tmpfs.conf');
   for (const line of [
-    'Requires=cka-ssm-secrets.service',
-    'After=cka-ssm-secrets.service',
+    'Requires=cka-ssm-secrets.service cka-imds-isolation.service',
+    'After=cka-ssm-secrets.service cka-imds-isolation.service',
     'PartOf=cka-ssm-secrets.service',
     'EnvironmentFile=/run/cka-simulator/cka.env',
   ]) {
@@ -633,12 +794,17 @@ with open(state_path, "w", encoding="utf-8") as fh:
     assert.ok(imdsUnit.includes(line), `cka-imds-isolation.service missing: ${line}`);
   }
 
-  // Installer & cutover script invariants
+  // Installer & cutover script invariants (SEC-35-01b + SEC-35-03b)
   const installerRaw = readText('infra/ec2-ssm/install-ec2-ssm-tmpfs.sh');
   for (const needle of [
+    'aws accessanalyzer validate-policy',
+    '--policy-type IDENTITY_POLICY',
+    'AWS::IAM::AssumeRolePolicyDocument',
     'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore',
     '--http-tokens required',
     '--http-put-response-hop-limit 1',
+    '--http-protocol-ipv6 disabled',
+    'HttpProtocolIpv6',
     'cka-imds-isolation.service',
     'cka-ssm-secrets.service',
     'http://127.0.0.1:5174/api/health',
@@ -652,21 +818,41 @@ with open(state_path, "w", encoding="utf-8") as fh:
     assert.ok(installerRaw.includes(needle), `install-ec2-ssm-tmpfs.sh missing required control: ${needle}`);
   }
 
-  // Runbook doc checks
+  // Runbook doc checks (SEC-35-01c + SEC-35-02c + SEC-35-03a)
   const docRaw = readText('docs/ec2-ssm-parameter-store.md');
   for (const needle of [
     'AmazonSSMManagedInstanceCore',
     'HttpPutResponseHopLimit=1',
+    'HttpProtocolIpv6=disabled',
     'DOCKER-USER',
     '169.254.169.254',
+    'sudo -u cka',
     '/run/cka-simulator/cka.env',
     '/run/cka-alloy/alloy.env',
     '--purge-ebs-secrets',
+    'CKA_LOCKSCREEN_ENABLED',
+    'CKA_LOCKSCREEN_PASSPHRASE_HASH',
+    'CKA_LOCKSCREEN_SIGNING_SECRET',
+    'CKA_TRUST_PROXY=true',
+    'UPSTASH_REDIS_REST_URL_PRODUCTION',
+    'UPSTASH_REDIS_REST_TOKEN_PRODUCTION',
+    '--cli-input-json',
+    'file:///dev/stdin',
   ]) {
     assert.ok(docRaw.includes(needle), `docs/ec2-ssm-parameter-store.md missing section: ${needle}`);
   }
+  assert.doesNotMatch(
+    docRaw,
+    /CKA_ADMIN_PASSPHRASE_HASH/,
+    'docs/ec2-ssm-parameter-store.md must not reference misnamed CKA_ADMIN_PASSPHRASE_HASH',
+  );
+  assert.doesNotMatch(
+    docRaw,
+    /"--value",\s*val/,
+    'docs/ec2-ssm-parameter-store.md must not pass secrets via --value argv',
+  );
 }
 
 console.log(
-  'All EC2 SSM Parameter Store -> tmpfs, pagination, fail-closed, IAM, systemd, and DOCKER-USER IMDS isolation tests passed.',
+  'All EC2 SSM Parameter Store -> tmpfs, lockscreen/invariant, pagination, fail-closed, IAM, systemd, and IPv4/IPv6 IMDS isolation tests passed.',
 );
