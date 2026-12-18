@@ -44,7 +44,9 @@ import {
 } from '../src/sync/snapshot.ts';
 import type { ClusterClient, GradeReport } from '../src/grader/types.ts';
 import type { ClusterHandle, ClusterManagerLike } from '../src/cluster/kind.ts';
+import type { PtyProcessLike } from '../src/terminal.ts';
 import Fastify from 'fastify';
+import WebSocket from 'ws';
 
 const CONTENT = loadContent();
 const LOCAL_ORIGIN = 'http://localhost:5173';
@@ -272,6 +274,7 @@ function createLocalServer(
     authEnvOverrides?: Record<string, string | undefined>;
     initialNow?: string;
     realSessions?: boolean;
+    createPty?: () => Promise<PtyProcessLike>;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'cka-hardening-'));
@@ -308,6 +311,7 @@ function createLocalServer(
     fetchFn,
     authNow: () => new Date(nowMs),
     webDistDir: null,
+    ...(opts.createPty ? { createPty: opts.createPty } : {}),
   });
 
   async function loginAs(sub: string, email: string, scope: 'profile' | 'drive' = 'drive') {
@@ -2328,5 +2332,180 @@ test('QA P1-1 & P2-1: GET /api/sync/drive/preview enforces referential integrity
   } finally {
     await app.close();
     store.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Final QA Parity Polish: Local-mode /ws/terminal ownership (QA P1-1)
+//                         and GET /api/sessions filtering (QA P2-1)
+// ---------------------------------------------------------------------------
+
+function makeFakePty(): PtyProcessLike {
+  let onDataCb: ((data: string) => void) | null = null;
+  let onExitCb: ((event: { exitCode: number }) => void) | null = null;
+  return {
+    write(data: string) {
+      onDataCb?.(`echo:${data}`);
+    },
+    resize() {},
+    kill() {
+      onExitCb?.({ exitCode: 0 });
+    },
+    onData(cb: (data: string) => void) {
+      onDataCb = cb;
+    },
+    onExit(cb: (event: { exitCode: number }) => void) {
+      onExitCb = cb;
+    },
+  };
+}
+
+function connectWs(url: string, headers: Record<string, string> = {}): Promise<{ ok: boolean; ws?: WebSocket }> {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(url, { headers });
+    let settled = false;
+    const finish = (res: { ok: boolean; ws?: WebSocket }) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+    ws.once('open', () => finish({ ok: true, ws }));
+    ws.once('error', () => finish({ ok: false }));
+    ws.once('unexpected-response', () => finish({ ok: false }));
+    ws.once('close', () => finish({ ok: false }));
+  });
+}
+
+test('QA P1-1 (local mode): /ws/terminal enforces session ownership for owned sessions while allowing unowned local sessions without cookie', async () => {
+  const cloud = createMockGoogleCloud();
+  const srv = createLocalServer(cloud, {
+    realSessions: true,
+    authEnvOverrides: { CKA_PUBLIC_MODE: 'false' },
+    createPty: async () => makeFakePty(),
+  });
+  try {
+    const address = await srv.app.listen({ host: '127.0.0.1', port: 0 });
+    const wsBase = address.replace(/^http/, 'ws');
+
+    const alice = await srv.loginAs('sub-ws-local-a', 'alice@example.com', 'profile');
+    const bob = await srv.loginAs('sub-ws-local-b', 'bob@example.com', 'profile');
+
+    // Owned session created by Account A
+    const ownedRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: alice.cookie },
+      payload: { exerciseNumber: 1 },
+    });
+    assert.equal(ownedRes.statusCode, 201);
+    const ownedSessionId = (ownedRes.json() as { id: string }).id;
+    assert.equal(srv.store.getSession(ownedSessionId)?.accountId, alice.accountId);
+
+    // Unowned session created without cookie in local mode
+    const unownedRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      payload: { exerciseNumber: 2 },
+    });
+    assert.equal(unownedRes.statusCode, 201);
+    const unownedSessionId = (unownedRes.json() as { id: string }).id;
+    assert.equal(srv.store.getSession(unownedSessionId)?.accountId, null);
+
+    // 1. Authenticated Account A succeeds attaching to Account A's owned session
+    const aliceConn = await connectWs(`${wsBase}/ws/terminal?session=${encodeURIComponent(ownedSessionId)}`, {
+      cookie: alice.cookie,
+    });
+    assert.equal(aliceConn.ok, true, 'authenticated owner must be able to attach to owned session');
+    aliceConn.ws?.close();
+
+    // 2. Unauthenticated (post-logout) caller is DENIED on Account A's owned session
+    const anonOwnedConn = await connectWs(`${wsBase}/ws/terminal?session=${encodeURIComponent(ownedSessionId)}`);
+    assert.equal(anonOwnedConn.ok, false, 'unauthenticated caller must be denied on owned session');
+
+    // 3. Authenticated Account B is DENIED on Account A's owned session
+    const bobOwnedConn = await connectWs(`${wsBase}/ws/terminal?session=${encodeURIComponent(ownedSessionId)}`, {
+      cookie: bob.cookie,
+    });
+    assert.equal(bobOwnedConn.ok, false, 'cross-account Account B must be denied on Account A owned session');
+
+    // 4. Unauthenticated local caller STILL succeeds on unowned (owner === null) local session
+    const anonUnownedConn = await connectWs(`${wsBase}/ws/terminal?session=${encodeURIComponent(unownedSessionId)}`);
+    assert.equal(anonUnownedConn.ok, true, 'unauthenticated local caller must succeed on unowned local session');
+    anonUnownedConn.ws?.close();
+  } finally {
+    await srv.close();
+  }
+});
+
+test('QA P2-1 (local mode): GET /api/sessions hides account-owned sessions from unauthenticated post-logout callers and isolates accounts', async () => {
+  const cloud = createMockGoogleCloud();
+  const srv = createLocalServer(cloud, {
+    realSessions: true,
+    authEnvOverrides: { CKA_PUBLIC_MODE: 'false' },
+  });
+  try {
+    const alice = await srv.loginAs('sub-list-local-a', 'alice@example.com', 'profile');
+    const bob = await srv.loginAs('sub-list-local-b', 'bob@example.com', 'profile');
+
+    // Create 1 session owned by Alice, 1 owned by Bob, and 1 unowned local session
+    const aliceRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: alice.cookie },
+      payload: { exerciseNumber: 1 },
+    });
+    const aliceId = (aliceRes.json() as { id: string }).id;
+
+    const bobRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: bob.cookie },
+      payload: { exerciseNumber: 2 },
+    });
+    const bobId = (bobRes.json() as { id: string }).id;
+
+    const unownedRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      payload: { exerciseNumber: 3 },
+    });
+    const unownedId = (unownedRes.json() as { id: string }).id;
+
+    // Authenticated Alice sees ONLY Alice's session
+    const listAlice = await srv.app.inject({
+      method: 'GET',
+      url: '/api/sessions',
+      headers: { cookie: alice.cookie },
+    });
+    assert.equal(listAlice.statusCode, 200);
+    assert.deepEqual(
+      (listAlice.json().sessions as Array<{ id: string }>).map((s) => s.id),
+      [aliceId],
+    );
+
+    // Authenticated Bob sees ONLY Bob's session
+    const listBob = await srv.app.inject({
+      method: 'GET',
+      url: '/api/sessions',
+      headers: { cookie: bob.cookie },
+    });
+    assert.equal(listBob.statusCode, 200);
+    assert.deepEqual(
+      (listBob.json().sessions as Array<{ id: string }>).map((s) => s.id),
+      [bobId],
+    );
+
+    // Unauthenticated post-logout caller sees ONLY unowned (owner === null) sessions — ZERO owned sessions!
+    const listAnon = await srv.app.inject({
+      method: 'GET',
+      url: '/api/sessions',
+    });
+    assert.equal(listAnon.statusCode, 200);
+    assert.deepEqual(
+      (listAnon.json().sessions as Array<{ id: string }>).map((s) => s.id),
+      [unownedId],
+    );
+  } finally {
+    await srv.close();
   }
 });

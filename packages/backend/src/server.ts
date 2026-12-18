@@ -1285,6 +1285,51 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
   });
 
+  async function verifyLocalWsSessionOwnership(
+    request: import('node:http').IncomingMessage,
+    session: Session,
+    rawToken: string | undefined,
+  ): Promise<boolean> {
+    const check = async (): Promise<boolean> => {
+      if (deps.neonStoreSync) {
+        try {
+          await deps.neonStoreSync.ensureHydrated();
+        } catch (err) {
+          recordStorageError('neon', 'hydrate');
+          throw err;
+        }
+      }
+      const owner = resolveSessionOwnerId(session.id, session);
+      if (owner === null) return true;
+      if (!deps.store || !rawToken) return false;
+      const nowMs = (deps.authNow ?? (() => new Date()))().getTime();
+      const resolvedAuth = resolveAuthenticatedAccount(
+        { headers: request.headers } as import('fastify').FastifyRequest,
+        deps.store,
+        nowMs,
+      );
+      const allowed = Boolean(
+        resolvedAuth &&
+          isAllowedAccountEmail(resolvedAuth.account.email) &&
+          resolvedAuth.account.id === owner,
+      );
+      if (deps.neonStoreSync?.isDirty()) {
+        try {
+          await deps.neonStoreSync.flush();
+        } catch (err) {
+          recordStorageError('neon', 'flush');
+          throw err;
+        }
+      }
+      return allowed;
+    };
+    try {
+      return deps.neonStoreSync ? await deps.neonStoreSync.runWithRequest(check) : await check();
+    } catch {
+      return false;
+    }
+  }
+
   function accountStore(accountId: string): Store {
     const base = deps.store!;
     return new Proxy(base, {
@@ -2500,9 +2545,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         filter.exerciseNumber = ex;
       }
 
+      const callerAccount = resolveOptionalStudyAccount(request);
       if (deps.store) {
-        const storeForSessions = scopedOrLocalStore(request)!;
-        const rows = storeForSessions.listSessions(filter);
+        const storeForSessions = callerAccount ? accountStore(callerAccount.id) : deps.store;
+        const rows = callerAccount
+          ? storeForSessions.listSessions(filter)
+          : deps.store
+              .listSessions(filter)
+              .filter((row) => resolveSessionOwnerId(row.id, deps.sessions.get(row.id)) === null);
         return {
           sessions: rows.map((row) =>
             sessionSummaryWire(
@@ -2518,6 +2568,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       const mem = deps.sessions
         .list()
+        .filter((s) => {
+          const ownerId = resolveSessionOwnerId(s.id, s);
+          return callerAccount ? ownerId === callerAccount.id : ownerId === null;
+        })
         .map((s): import('./store.ts').SessionRow => ({
           id: s.id,
           kind: s.exam || s.pendingExam ? 'exam' : 'exercise',
@@ -2981,6 +3035,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         metrics.recordWsRejection('unauthorized');
         socket.destroy();
         return;
+      }
+      if (!requireAuth) {
+        const localAllowed = await verifyLocalWsSessionOwnership(request, session, rawToken);
+        if (socket.destroyed || !localAllowed) {
+          if (!localAllowed) {
+            metrics.recordWsRejection('unauthorized');
+          }
+          socket.destroy();
+          return;
+        }
       }
       if (connectionCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION) {
         metrics.recordWsRejection('connection_limit');
