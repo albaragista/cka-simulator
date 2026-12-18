@@ -303,7 +303,7 @@ const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const IMDS_LITERAL_RE =
   /(?:^|[^0-9a-zA-Z._-])(?:169\.254\.169\.254|169\.254\.170\.2|fd00:ec2::254|metadata\.google\.internal|metadata\.goog)(?:$|[^0-9a-zA-Z._-])/i;
 const IMDS_HEX_DECIMAL_OCTAL_RE =
-  /(?:^|[^0-9a-zA-Z])(?:0x0*a9fea9fe|0x0*a9\.0x0*fe\.0x0*a9\.0x0*fe|0x0*a9\.0x0*fe\.0x0*a9fe|2852039166|0251\.0376\.0251\.0376|025177524776|169\.254\.43518|169\.16689662|\[?(?:::|(?:0+:){5})ffff:(?:a9fe:a9fe|169\.254\.169\.254)\]?)(?:$|[^0-9a-zA-Z])/i;
+  /(?:^|[^0-9a-zA-Z])(?:0x0*a9fea9fe|0x0*a9\.0x0*fe\.0x0*a9\.0x0*fe|0x0*a9\.0x0*fe\.0x0*a9fe|2852039166|0251\.0376\.0251\.0376|025177524776|169\.254\.43518|169\.16689662|\[?(?:::|(?:0+:){1,4}:|(?:0+:){5})ffff:(?:a9fe:a9fe|169\.254\.169\.254)\]?)(?:$|[^0-9a-zA-Z])/i;
 const DEV_TCP_UDP_RE = /\/dev\/(?:tcp|udp)\//i;
 
 // Fork bomb signatures (`:(){ :|:& };:`, `f() { f|f& }; f`, etc.)
@@ -556,6 +556,149 @@ function extractCommandSubstitutions(input: string): string[] {
   return subs;
 }
 
+export type StrictShellTokenizeResult =
+  | { ok: true; tokens: string[] }
+  | {
+      ok: false;
+      reason: 'unterminated_quote' | 'trailing_escape' | 'outer_shell_operator' | 'outer_expansion';
+    };
+
+export type DirectSshLineParseResult =
+  | { kind: 'passthrough' }
+  | { kind: 'reject'; error: string }
+  | { kind: 'execute'; args: string[] };
+
+const OUTER_SHELL_OPERATORS = new Set(['|', ';', '&', '<', '>', '(', ')', '\n', '\r']);
+
+/**
+ * Quote-aware strict shell tokenizer for `onDirectSshLine` (`QA P2-1a` & `QA P2-1b`).
+ *
+ * - Allows `&&`, `||`, `|`, `;`, `<`, `>`, `(`, `)` inside single or double quotes.
+ * - Allows literal `$` and `` ` `` inside single quotes `'...'`; rejects unescaped
+ *   `$` or `` ` `` when unquoted or inside double quotes `"..."`.
+ * - Rejects outer unquoted shell operators (`|`, `;`, `&`, `<`, `>`, `(`, `)`, `\n`, `\r`).
+ * - Fails closed on unterminated `'...'` / `"..."` quotes and trailing unescaped `\`.
+ */
+export function tokenizeShellLineStrict(input: string): StrictShellTokenizeResult {
+  const tokens: string[] = [];
+  let current = '';
+  let hasToken = false;
+  let quote: 'none' | "'" | '"' = 'none';
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = 'none';
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '\\') {
+        if (i + 1 >= input.length) {
+          return { ok: false, reason: 'trailing_escape' };
+        }
+        const next = input[i + 1]!;
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          current += next;
+        } else {
+          current += ch + next;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === '$' || ch === '`') {
+        return { ok: false, reason: 'outer_expansion' };
+      }
+      if (ch === '"') {
+        quote = 'none';
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+
+    // quote === 'none'
+    if (ch === ' ' || ch === '\t') {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    if (OUTER_SHELL_OPERATORS.has(ch)) {
+      return { ok: false, reason: 'outer_shell_operator' };
+    }
+    if (ch === '$' || ch === '`') {
+      return { ok: false, reason: 'outer_expansion' };
+    }
+    if (ch === '\\') {
+      if (i + 1 >= input.length) {
+        return { ok: false, reason: 'trailing_escape' };
+      }
+      current += input[i + 1]!;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  if (quote !== 'none') {
+    return { ok: false, reason: 'unterminated_quote' };
+  }
+  if (hasToken) {
+    tokens.push(current);
+  }
+  return { ok: true, tokens };
+}
+
+/**
+ * Evaluate a workstation command line for host-mediated direct `ssh <node>`
+ * handling (`QA P2-1a` & `QA P2-1b`).
+ *
+ * - Non-`ssh` commands or lines with outer unquoted pipelines/redirections/expansions
+ *   return `{ kind: 'passthrough' }` (0 host `docker exec` calls).
+ * - Unterminated quotes or trailing unescaped `\` fail closed with `{ kind: 'reject' }`
+ *   (0 host `docker exec` calls and prevents bash `PS2` continuation smuggling).
+ * - Valid quoted/unquoted `ssh <node> [cmd...]` returns `{ kind: 'execute', args }`.
+ */
+export function evaluateDirectSshLine(line: string): DirectSshLineParseResult {
+  const trimmed = line.trim();
+  if (!/^(?:ssh|cka_ssh)(?:\s|$)/.test(trimmed)) {
+    return { kind: 'passthrough' };
+  }
+  const strict = tokenizeShellLineStrict(trimmed);
+  if (!strict.ok) {
+    if (strict.reason === 'outer_shell_operator' || strict.reason === 'outer_expansion') {
+      return { kind: 'passthrough' };
+    }
+    return {
+      kind: 'reject',
+      error: 'ssh: unbalanced quotes or trailing escape in command',
+    };
+  }
+  if (strict.tokens.length === 0) {
+    return { kind: 'passthrough' };
+  }
+  const cmd = strict.tokens[0]!;
+  if (cmd !== 'ssh' && cmd !== 'cka_ssh') {
+    return { kind: 'passthrough' };
+  }
+  return { kind: 'execute', args: strict.tokens.slice(1) };
+}
+
 /**
  * Tokenize a single command segment, unquoting single/double quotes and
  * removing backslash escapes so `\docker`, `"docker"`, `'doc'ker`, `d""ocker`
@@ -571,12 +714,14 @@ function tokenizeShellSegment(segment: string): string[] {
   let current = '';
   let hasToken = false;
   let quote: "'" | '"' | null = null;
+  let openQuoteStartIdx = -1;
 
   for (let i = 0; i < segment.length; i += 1) {
     const ch = segment[i]!;
     if (quote === "'") {
       if (ch === "'") {
         quote = null;
+        openQuoteStartIdx = -1;
       } else {
         current += ch;
       }
@@ -593,6 +738,7 @@ function tokenizeShellSegment(segment: string): string[] {
         i += 1;
       } else if (ch === '"') {
         quote = null;
+        openQuoteStartIdx = -1;
       } else {
         current += ch;
       }
@@ -615,6 +761,7 @@ function tokenizeShellSegment(segment: string): string[] {
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      openQuoteStartIdx = i;
       hasToken = true;
       continue;
     }
@@ -622,7 +769,16 @@ function tokenizeShellSegment(segment: string): string[] {
     hasToken = true;
   }
 
-  if (hasToken) tokens.push(current);
+  // Fail-closed policy classification: if a quote was left unterminated (e.g.
+  // `"docker ps` or `ssh control-plane 'reboot`), split the trailing unclosed
+  // quote text on whitespace so dangerous commands cannot hide inside an
+  // unclosed quote token (`QA P2-1b` security invariant).
+  if (quote !== null && openQuoteStartIdx >= 0) {
+    const splitParts = current.split(/\s+/).filter(Boolean);
+    tokens.push(...splitParts);
+  } else if (hasToken) {
+    tokens.push(current);
+  }
   return tokens;
 }
 

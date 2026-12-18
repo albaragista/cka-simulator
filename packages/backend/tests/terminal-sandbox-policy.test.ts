@@ -46,8 +46,10 @@ import {
   TERMINAL_POLICY_MAX_STRIKES,
   TerminalInputLineTracker,
   classifyTerminalCommand,
+  evaluateDirectSshLine,
   sanitizeCommandPreview,
   tokenizeShellLine,
+  tokenizeShellLineStrict,
   type ServerTerminalFrame,
 } from '../src/terminalPolicy.ts';
 import {
@@ -2611,10 +2613,171 @@ test('QA P3-1: IPv6-mapped hex and dotted-quad IMDS literals are blocked as NETW
     'curl -g http://[0000:0000:0000:0000:0000:ffff:a9fe:a9fe]/latest/meta-data/',
     'curl -g http://[::ffff:169.254.169.254]/latest/meta-data/',
     'wget http://::ffff:169.254.169.254/latest/meta-data/',
+    'curl -g http://[0::ffff:a9fe:a9fe]/latest/meta-data/',
+    'curl -g http://[0:0::ffff:a9fe:a9fe]/latest/meta-data/',
+    'curl -g http://[0::ffff:169.254.169.254]/latest/meta-data/',
   ];
   for (const cmd of ipv6MappedImdsCases) {
     const decision = classifyTerminalCommand(cmd, { context: 'workstation' });
     assert.equal(decision.action, 'blocked', `Expected blocked for: ${cmd}`);
     assert.equal(decision.code, 'NETWORK_OR_IMDS_ABUSE', `Expected NETWORK_OR_IMDS_ABUSE for: ${cmd}`);
+  }
+});
+
+test('QA P2-1a & P2-1b: quote-aware onDirectSshLine handles quoted &&/| remote commands, blocks quoted malicious chains, passes through outer pipelines, and fails closed on unbalanced quotes or trailing escapes', async () => {
+  // Unit assertions on tokenizeShellLineStrict & evaluateDirectSshLine
+  assert.deepEqual(
+    evaluateDirectSshLine("ssh control-plane 'systemctl restart kubelet && crictl ps'"),
+    { kind: 'execute', args: ['control-plane', 'systemctl restart kubelet && crictl ps'] },
+  );
+  assert.deepEqual(
+    evaluateDirectSshLine('ssh root@worker "cat /etc/kubernetes/kubelet.conf | grep server"'),
+    { kind: 'execute', args: ['root@worker', 'cat /etc/kubernetes/kubelet.conf | grep server'] },
+  );
+  assert.deepEqual(
+    evaluateDirectSshLine("ssh control-plane 'echo $HOSTNAME'"),
+    { kind: 'execute', args: ['control-plane', 'echo $HOSTNAME'] },
+  );
+  assert.deepEqual(
+    evaluateDirectSshLine('ssh control-plane "echo $HOME"'),
+    { kind: 'passthrough' },
+  );
+  assert.deepEqual(
+    evaluateDirectSshLine('ssh control-plane crictl ps | grep kube'),
+    { kind: 'passthrough' },
+  );
+  assert.equal(tokenizeShellLineStrict('ssh control-plane "unclosed').ok, false);
+  assert.equal(tokenizeShellLineStrict("ssh control-plane 'unclosed").ok, false);
+  assert.equal(tokenizeShellLineStrict('ssh control-plane crictl \\').ok, false);
+  assert.equal(evaluateDirectSshLine('ssh control-plane "unclosed').kind, 'reject');
+  assert.equal(evaluateDirectSshLine("ssh control-plane 'unclosed").kind, 'reject');
+  assert.equal(evaluateDirectSshLine('ssh control-plane crictl \\').kind, 'reject');
+
+  // Security invariant: classifyTerminalCommand STILL blocks dangerous commands with unbalanced quotes or trailing `\`
+  for (const [cmd, expectedCode] of [
+    ['reboot "unclosed', 'HOST_POWER_CONTROL'],
+    ['"docker ps', 'CONTAINER_OR_HOST_ESCAPE'],
+    ['rm -rf / \\', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ["ssh control-plane 'reboot", 'HOST_POWER_CONTROL'],
+  ] as const) {
+    const dec = classifyTerminalCommand(cmd, { context: 'workstation' });
+    assert.equal(dec.action, 'blocked', `Expected fail-closed block for malformed dangerous command: ${cmd}`);
+    assert.equal(dec.code, expectedCode, `Unexpected code for: ${cmd}`);
+  }
+
+  // End-to-end live `/ws/terminal` integration test exercising `onDirectSshLine` + `activeBroker.executeSshArgs`
+  const dir = mkdtempSync(join(tmpdir(), 'cka-qap21-'));
+  const hostKc = join(dir, 'kc.yaml');
+  writeFileSync(hostKc, SAMPLE_HOST_KUBECONFIG, 'utf8');
+  const dockerExecCalls: string[][] = [];
+  const fakeRunner: CommandRunner = {
+    async run(cmd, args): Promise<CommandResult> {
+      if (cmd === 'docker' && args[0] === 'exec') {
+        dockerExecCalls.push([...args]);
+        return { code: 0, stdout: 'NODE_EXEC_OK\n', stderr: '' };
+      }
+      if (cmd === 'docker' && args[0] === 'inspect' && args[2] === '{{.State.Running}}') {
+        return { code: 1, stdout: '', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+
+  const sid = 'sess-qap21-direct';
+  const liveSession = {
+    id: sid,
+    status: 'running' as const,
+    cluster: { name: 'cka-qap21', context: 'kind-cka-qap21', kubeconfig: hostKc },
+    createdAt: '2026-12-18T14:00:00.000Z',
+  };
+  const ptyCtrls: ReturnType<typeof makeFakePty>[] = [];
+  const app = buildServer({
+    content: loadContent(),
+    sessions: {
+      get: (id: string) => (id === sid ? liveSession : undefined),
+      list: () => [liveSession],
+      attachSocket: () => () => {},
+      now: () => new Date('2026-12-18T14:00:00.000Z'),
+    } as never,
+    createPty: async () => {
+      const ctrl = makeFakePty({ initialPrompt: 'mac@cka:~$ ' });
+      ptyCtrls.push(ctrl);
+      return ctrl.pty;
+    },
+    terminalSandboxRunner: fakeRunner,
+    terminalEnv: {
+      CKA_TERMINAL_SANDBOX_MODE: 'host',
+      CKA_TERMINAL_DIRECT_SSH: 'true',
+    },
+  });
+
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const addr = app.server.address();
+  assert.ok(addr && typeof addr !== 'string');
+
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws/terminal?session=${sid}`);
+    const frames: ServerTerminalFrame[] = [];
+    ws.on('message', (raw) => frames.push(JSON.parse(raw.toString()) as ServerTerminalFrame));
+    await waitFor(() => frames.some((f) => f.type === 'admin_override'));
+
+    // 1. Valid single-quoted && chain executes via 1 argv `docker exec` call
+    ws.send(JSON.stringify({ type: 'input', data: "ssh control-plane 'systemctl restart kubelet && crictl ps'\n" }));
+    await waitFor(() => dockerExecCalls.length === 1);
+    assert.deepEqual(dockerExecCalls[0]!.slice(-4), [
+      'cka-qap21-control-plane',
+      '/bin/bash',
+      '-c',
+      'systemctl restart kubelet && crictl ps',
+    ]);
+
+    // 2. Valid double-quoted pipe chain executes via 1 argv `docker exec` call
+    ws.send(JSON.stringify({ type: 'input', data: 'ssh root@worker "cat /etc/kubernetes/kubelet.conf | grep server"\n' }));
+    await waitFor(() => dockerExecCalls.length === 2);
+    assert.deepEqual(dockerExecCalls[1]!.slice(-4), [
+      'cka-qap21-worker',
+      '/bin/bash',
+      '-c',
+      'cat /etc/kubernetes/kubelet.conf | grep server',
+    ]);
+
+    // 3. Quoted malicious node commands are BLOCKED pre-execution (0 extra docker exec calls + policy_notice)
+    ws.send(JSON.stringify({ type: 'input', data: "ssh control-plane 'systemctl status kubelet && reboot'\n" }));
+    ws.send(JSON.stringify({ type: 'input', data: 'ssh control-plane "cat /proc/sysrq-trigger"\n' }));
+    await waitFor(
+      () => frames.filter((f) => f.type === 'policy_notice' && f.severity === 'blocked').length === 2,
+    );
+    assert.equal(dockerExecCalls.length, 2, 'Blocked quoted ssh commands must make 0 docker exec calls');
+
+    // 4. Outer unquoted pipeline passes through workstation PTY with 0 host docker exec calls
+    ws.send(JSON.stringify({ type: 'input', data: 'ssh control-plane crictl ps | grep kube\n' }));
+    await waitFor(() =>
+      frames.some((f) => f.type === 'output' && f.data.includes('echo:ssh control-plane crictl ps | grep kube\n')),
+    );
+    assert.equal(dockerExecCalls.length, 2, 'Outer unquoted pipeline must make 0 host docker exec calls');
+
+    // 5. Unbalanced quotes & trailing `\` fail closed with 0 docker exec calls and error output
+    for (const badLine of [
+      'ssh control-plane "unclosed\n',
+      "ssh control-plane 'unclosed\n",
+      'ssh control-plane crictl \\\n',
+    ]) {
+      const beforeErrs = frames.filter(
+        (f) => f.type === 'output' && f.data.includes('unbalanced quotes or trailing escape'),
+      ).length;
+      ws.send(JSON.stringify({ type: 'input', data: badLine }));
+      await waitFor(
+        () =>
+          frames.filter(
+            (f) => f.type === 'output' && f.data.includes('unbalanced quotes or trailing escape'),
+          ).length > beforeErrs,
+      );
+    }
+    assert.equal(dockerExecCalls.length, 2, 'Unbalanced quotes and trailing escape must make 0 docker exec calls');
+
+    ws.close();
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

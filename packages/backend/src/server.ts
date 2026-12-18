@@ -34,11 +34,11 @@ import {
 } from './terminal.ts';
 import {
   TERMINAL_POLICY_MAX_STRIKES,
+  evaluateDirectSshLine,
   makeTerminalAdminOverrideFrame,
   makeTerminalOutputFrame,
   makeTerminalPolicyNoticeFrame,
   sanitizeCommandPreview,
-  tokenizeShellLine,
   type TerminalPolicyContext,
   type TerminalPolicyDecision,
 } from './terminalPolicy.ts';
@@ -3608,17 +3608,23 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       // macOS Docker Desktop compatibility: VirtioFS does not forward host
       // AF_UNIX sockets into Linux containers, so intercept top-level
       // `ssh <node> [cmd...]` directly on the host broker when needed.
-      // SEC-40-03: Use proper shell quote-aware tokenization (`tokenizeShellLine`)
-      // so quoted remote commands like `ssh control-plane "systemctl status kubelet"`
-      // or `ssh control-plane 'crictl ps -a'` execute cleanly on macOS.
+      // QA P2-1a / P2-1b & SEC-40-03: Use quote-aware strict tokenization
+      // (`evaluateDirectSshLine`) so quoted remote commands containing `&&`/`|`
+      // execute via the host broker, outer unquoted pipelines pass through with
+      // 0 docker exec calls, and unbalanced quotes / trailing `\` fail closed.
       const onDirectSshLine =
-        activeBroker && process.platform === 'darwin'
+        activeBroker &&
+        (process.platform === 'darwin' || terminalRuntimeEnv.CKA_TERMINAL_DIRECT_SSH === 'true')
           ? (line: string): boolean => {
               if (currentContext !== 'workstation') return false;
-              const trimmed = line.trim();
-              if (!/^(?:ssh|cka_ssh)(?:\s|$)/.test(trimmed)) return false;
-              if (/[|;&$`<>]/.test(trimmed)) return false;
-              const parts = tokenizeShellLine(trimmed).slice(1);
+              const parsed = evaluateDirectSshLine(line);
+              if (parsed.kind === 'passthrough') return false;
+              if (parsed.kind === 'reject') {
+                ptyDataSink?.(`\r\n${parsed.error}\r\n`);
+                rawWorkstationPty.write('\r');
+                return true;
+              }
+              const parts = parsed.args;
               const pinned = parseAndPinSshArgs(parts, session.cluster.name);
               if (!pinned.ok) {
                 ptyDataSink?.(`\r\n${pinned.error}\r\n`);
