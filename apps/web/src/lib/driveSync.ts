@@ -1,7 +1,10 @@
-import { ApiRequestError } from './api.ts';
+import { ApiRequestError, runDriveSync } from './api.ts';
 import type {
   AuthSessionWire,
+  ClientLocalStoragePayload,
+  DriveSyncRequest,
   DriveSyncResponse,
+  DriveSyncStateWire,
   DriveSyncStatus,
   DriveSyncStrategy,
 } from './types.ts';
@@ -123,6 +126,100 @@ export interface DriveSyncErrorAction {
   message: string;
   canRetry: boolean;
   needsReconnect: boolean;
+  isSnapshotCorrupt?: boolean;
+  canOverwriteRemote?: boolean;
+}
+
+const SNAPSHOT_CORRUPT_MESSAGE_RE =
+  /failed integrity constraints|SNAPSHOT_CORRUPT|owned by another account|corrupt|invalid snapshot|checksum|schemaVersion|snapshot json is malformed|snapshot root must be a json object|snapshot missing data object|snapshot data arrays are missing or invalid|in snapshot payload|disallowed learnerstate key|invalid or missing |invalid nullable |invalid number field|invalid boolean |invalid accountid field|invalid session entry|invalid session kind|invalid session status|invalid attempt entry|invalid attempt kind|invalid attempt passed flag|invalid questionresult |invalid learnerstate entry|invalid clientpreferences|invalid knowledge reading time|in knowledge reading time|invalid value for "byentryms\.|invalid value for "bydayms\.|invalid study:knowledge_reading_time|invalid study:exam_calendar|in study:exam_calendar|unsupported or missing schemaversion/i;
+
+const AUTH_RECONNECT_MESSAGE_RE =
+  /401|403|revoked|expired|reconnect|unauthorized|forbidden|drive_scope_required|permission is required/i;
+
+const TRAILING_RECONNECT_HINT_RE =
+  /\s*reconnect google drive to resume syncing\.\s*local data is intact\.?\s*$/i;
+const TRAILING_RETRY_HINT_RE = /\s*local data is intact\s*[—-]\s*retry in a moment\.?\s*$/i;
+const TRAILING_LOCAL_DATA_INTACT_RE = /\s*local data is intact\.?\s*$/i;
+
+export function isSnapshotCorruptMessage(raw: string | null | undefined): boolean {
+  return typeof raw === 'string' && SNAPSHOT_CORRUPT_MESSAGE_RE.test(raw);
+}
+
+export function isSnapshotCorruptError(error: unknown): boolean {
+  if (!(error instanceof ApiRequestError)) return false;
+  return (
+    error.status === 409 ||
+    error.code === 'SNAPSHOT_CORRUPT' ||
+    isSnapshotCorruptMessage(error.message)
+  );
+}
+
+export function normalizeDriveErrorForSignature(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .replace(TRAILING_RECONNECT_HINT_RE, '')
+    .replace(TRAILING_RETRY_HINT_RE, '')
+    .replace(TRAILING_LOCAL_DATA_INTACT_RE, '')
+    .trim();
+}
+
+export function buildPersistedDriveErrorSignature(
+  drive: Pick<DriveSyncStateWire, 'lastError' | 'lastSyncedAt'> | null | undefined,
+): string {
+  return `${normalizeDriveErrorForSignature(drive?.lastError)}::${drive?.lastSyncedAt ?? ''}`;
+}
+
+export function resolvePersistedDriveError(
+  session: AuthSessionWire | null | undefined,
+  dismissedSignature?: string | null,
+): DriveSyncErrorAction | null {
+  if (!session?.authenticated || !session.drive.enabled || session.drive.lastStatus !== 'error') {
+    return null;
+  }
+  if (
+    dismissedSignature &&
+    dismissedSignature === buildPersistedDriveErrorSignature(session.drive)
+  ) {
+    return null;
+  }
+  const rawErr = session.drive.lastError?.trim() || 'Last Google Drive sync failed.';
+  const needsReconnect = AUTH_RECONNECT_MESSAGE_RE.test(rawErr);
+  const isCorrupt = !needsReconnect && isSnapshotCorruptMessage(rawErr);
+  return {
+    message: /local data is intact/i.test(rawErr) ? rawErr : `${rawErr} Local data is intact.`,
+    canRetry: !needsReconnect,
+    needsReconnect,
+    ...(isCorrupt ? { isSnapshotCorrupt: true, canOverwriteRemote: true } : {}),
+  };
+}
+
+export async function executeDrivePushOverwrite(
+  session: AuthSessionWire,
+  clientLocalStorage: ClientLocalStoragePayload,
+  syncFn: (req: DriveSyncRequest) => Promise<DriveSyncResponse> = runDriveSync,
+): Promise<{
+  result: DriveSyncResponse;
+  nextSession: AuthSessionWire;
+  statusMessage: string;
+}> {
+  const result = await syncFn({
+    direction: 'push',
+    clientLocalStorage,
+  });
+  return {
+    result,
+    nextSession: {
+      ...session,
+      drive: {
+        ...session.drive,
+        lastSyncedAt: result.syncedAt,
+        lastStatus: 'synced',
+        lastError: null,
+      },
+    },
+    statusMessage: `Replaced Google Drive backup with local progress (${result.summary.attempts} attempt(s), ${result.summary.completedExercises} exercise(s), ${result.summary.knowledgeRead} article(s)).`,
+  };
 }
 
 export function classifyDriveError(
@@ -152,6 +249,20 @@ export function classifyDriveError(
             : 'Google Drive authorization expired or was revoked. Reconnect Google Drive to resume syncing. Local data is intact.',
         canRetry: false,
         needsReconnect: true,
+      };
+    }
+    if (isSnapshotCorruptError(error)) {
+      return {
+        message:
+          error.message && !error.message.startsWith('request failed')
+            ? /local data is intact/i.test(error.message)
+              ? error.message
+              : `${error.message} Local data is intact.`
+            : 'Remote snapshot failed integrity constraints and was rolled back without modifying local data. Local data is intact.',
+        canRetry: true,
+        needsReconnect: false,
+        isSnapshotCorrupt: true,
+        canOverwriteRemote: true,
       };
     }
     if (error.status === 502 || error.status === 503 || error.status === 504) {
@@ -222,12 +333,27 @@ export const DRIVE_STRATEGY_META: Record<
 };
 
 export function canAutoSync(session: AuthSessionWire | null | undefined): boolean {
-  return Boolean(
-    session?.authenticated &&
-      session.drive.scopeGranted &&
-      session.drive.enabled &&
-      session.drive.autoSync,
-  );
+  if (
+    !session?.authenticated ||
+    !session.drive.scopeGranted ||
+    !session.drive.enabled ||
+    !session.drive.autoSync
+  ) {
+    return false;
+  }
+  if (session.drive.lastStatus === 'error' && isSnapshotCorruptMessage(session.drive.lastError)) {
+    return false;
+  }
+  return true;
+}
+
+export function shouldResumeAutoSync(session: AuthSessionWire | null | undefined): boolean {
+  if (!session) return false;
+  if (!session.authenticated) return true;
+  if (session.drive.lastStatus === 'idle' && !session.drive.lastError) {
+    return true;
+  }
+  return Boolean(session.drive.enabled && session.drive.lastStatus === 'synced');
 }
 
 export function resolveSyncDebounceMs(
@@ -244,7 +370,9 @@ export function resolveSyncDebounceMs(
 export interface AutoSyncController {
   schedule: () => void;
   cancel: () => void;
+  resume: () => void;
   isPending: () => boolean;
+  isPausedOnConflict: () => boolean;
 }
 
 export interface AutoSyncOptions {
@@ -262,7 +390,8 @@ export interface AutoSyncOptions {
  * Configurable debounced background auto-sync controller (US-5).
  * Coalesces rapid profile/progress milestones into a single non-blocking sync,
  * respects `drive.syncDebounceMs ?? 5000`, never throws/blocks local saves on
- * error or offline state, and supports cancellation (used on workspace reset).
+ * error or offline state, pauses background merges on 409/SNAPSHOT_CORRUPT
+ * conflicts until explicitly resumed, and supports cancellation (used on workspace reset).
  */
 export function createDebouncedAutoSync(options: AutoSyncOptions): AutoSyncController {
   const defaultDebounceMs = options.defaultDebounceMs ?? DEFAULT_SYNC_DEBOUNCE_MS;
@@ -272,6 +401,7 @@ export function createDebouncedAutoSync(options: AutoSyncOptions): AutoSyncContr
   let timerHandle: ReturnType<typeof setTimeout> | null = null;
   let inFlight = false;
   let pendingFollowUp = false;
+  let pausedOnConflict = false;
 
   const clearPendingTimer = () => {
     if (timerHandle !== null) {
@@ -283,7 +413,8 @@ export function createDebouncedAutoSync(options: AutoSyncOptions): AutoSyncContr
   const execute = async () => {
     timerHandle = null;
     const session = options.getSession();
-    if (!canAutoSync(session)) {
+    if (pausedOnConflict || !canAutoSync(session)) {
+      clearPendingTimer();
       pendingFollowUp = false;
       return;
     }
@@ -296,22 +427,30 @@ export function createDebouncedAutoSync(options: AutoSyncOptions): AutoSyncContr
     options.onSyncStart?.();
     try {
       const response = await options.syncFn();
+      pausedOnConflict = false;
       options.onSyncSuccess?.(response);
     } catch (err) {
+      if (isSnapshotCorruptError(err)) {
+        pausedOnConflict = true;
+        pendingFollowUp = false;
+        clearPendingTimer();
+      }
       // Non-blocking: offline or server failures must never break local saves.
       options.onSyncError?.(err);
     } finally {
       inFlight = false;
-      if (pendingFollowUp && canAutoSync(options.getSession())) {
+      if (!pausedOnConflict && pendingFollowUp && canAutoSync(options.getSession())) {
         pendingFollowUp = false;
         schedule();
+      } else if (pausedOnConflict) {
+        pendingFollowUp = false;
       }
     }
   };
 
   const schedule = () => {
     const session = options.getSession();
-    if (!canAutoSync(session)) {
+    if (pausedOnConflict || !canAutoSync(session)) {
       clearPendingTimer();
       pendingFollowUp = false;
       return;
@@ -328,9 +467,15 @@ export function createDebouncedAutoSync(options: AutoSyncOptions): AutoSyncContr
     pendingFollowUp = false;
   };
 
+  const resume = () => {
+    pausedOnConflict = false;
+  };
+
   return {
     schedule,
     cancel,
+    resume,
     isPending: () => timerHandle !== null,
+    isPausedOnConflict: () => pausedOnConflict,
   };
 }

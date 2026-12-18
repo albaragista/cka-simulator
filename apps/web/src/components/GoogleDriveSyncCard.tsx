@@ -13,7 +13,10 @@ import {
 import {
   DRIVE_STRATEGY_META,
   DRIVE_SYNC_STATUS_LABEL,
+  buildPersistedDriveErrorSignature,
   classifyDriveError,
+  executeDrivePushOverwrite,
+  resolvePersistedDriveError,
   resolveSyncDebounceMs,
   type DriveSyncErrorAction,
 } from '../lib/driveSync.ts';
@@ -54,6 +57,8 @@ export interface GoogleDriveSyncCardProps {
   onNavigateAuth?: (scope: 'profile' | 'drive', returnTo: string) => void;
   /** Optional initial preview modal open state for SSR/unit tests. */
   initialPreviewOpen?: boolean;
+  /** Optional initial overwrite confirmation state for SSR/unit tests. */
+  initialConfirmOverwrite?: boolean;
 }
 
 const DEFAULT_RETURN_TO = '/#settings';
@@ -94,6 +99,7 @@ export function GoogleDriveSyncCard({
   returnTo = DEFAULT_RETURN_TO,
   onNavigateAuth = startGoogleAuth,
   initialPreviewOpen = false,
+  initialConfirmOverwrite = false,
 }: GoogleDriveSyncCardProps) {
   const isControlled = controlledSession !== undefined || controlledLoading !== undefined;
   const [localSession, setLocalSession] = useState<AuthSessionWire | null>(null);
@@ -106,10 +112,12 @@ export function GoogleDriveSyncCard({
 
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [busyAction, setBusyAction] = useState<
-    null | 'logout' | 'sync' | 'settings' | 'disable' | 'delete'
+    null | 'logout' | 'sync' | 'overwrite' | 'settings' | 'disable' | 'delete'
   >(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<DriveSyncErrorAction | null>(null);
+  const [dismissedErrorSignature, setDismissedErrorSignature] = useState<string | null>(null);
+  const [confirmOverwriteRemote, setConfirmOverwriteRemote] = useState(initialConfirmOverwrite);
 
   const [previewOpen, setPreviewOpen] = useState(initialPreviewOpen);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -123,6 +131,16 @@ export function GoogleDriveSyncCard({
   useEffect(() => {
     setAvatarFailed(false);
   }, [session?.user?.pictureUrl]);
+
+  useEffect(() => {
+    if (
+      session?.drive.lastStatus === 'synced' ||
+      (session?.drive.lastStatus === 'idle' && !session.drive.lastError)
+    ) {
+      setDismissedErrorSignature(null);
+      setConfirmOverwriteRemote(false);
+    }
+  }, [session?.drive.lastStatus, session?.drive.lastError]);
 
   const commitSession = useCallback(
     (next: AuthSessionWire) => {
@@ -187,6 +205,8 @@ export function GoogleDriveSyncCard({
     setInitSubmitting(true);
     setInitError(null);
     setActionError(null);
+    setDismissedErrorSignature(null);
+    setConfirmOverwriteRemote(false);
     try {
       const result = await initDriveSync({
         strategy,
@@ -195,6 +215,7 @@ export function GoogleDriveSyncCard({
       applySyncedTheme(result.clientLocalStorage, result.syncedAt);
       setPreviewOpen(false);
       setPreviewData(null);
+      setPreviewError(null);
       const strategyLabel = DRIVE_STRATEGY_META[strategy]?.title ?? result.strategyApplied;
       setStatusMessage(
         `Google Drive sync enabled (${strategyLabel}). Synced ${result.summary.attempts} attempt(s), ${result.summary.completedExercises} exercise(s), and ${result.summary.knowledgeRead} article(s).`,
@@ -225,6 +246,8 @@ export function GoogleDriveSyncCard({
     setBusyAction('sync');
     setActionError(null);
     setStatusMessage(null);
+    setDismissedErrorSignature(null);
+    setConfirmOverwriteRemote(false);
     commitSession({
       ...session,
       drive: { ...session.drive, lastStatus: 'syncing', lastError: null },
@@ -264,6 +287,54 @@ export function GoogleDriveSyncCard({
     }
   };
 
+  const handleOverwriteRemoteWithLocal = async () => {
+    if (!session) return;
+    setBusyAction('overwrite');
+    setActionError(null);
+    setStatusMessage(null);
+    setDismissedErrorSignature(null);
+    commitSession({
+      ...session,
+      drive: { ...session.drive, lastStatus: 'syncing', lastError: null },
+    });
+    try {
+      const { result, nextSession, statusMessage: nextStatusMessage } =
+        await executeDrivePushOverwrite(session, getThemeSyncPayload());
+      setConfirmOverwriteRemote(false);
+      applySyncedTheme(result.clientLocalStorage, result.syncedAt);
+      commitSession(nextSession);
+      setStatusMessage(nextStatusMessage);
+      onDataSynced?.();
+    } catch (cause) {
+      const classified = classifyDriveError(cause);
+      setActionError(classified);
+      commitSession({
+        ...session,
+        drive: {
+          ...session.drive,
+          lastStatus: 'error',
+          lastError: classified.message,
+        },
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDismissError = () => {
+    const rawErrorForSig = session?.drive.lastError ?? actionError?.message ?? null;
+    setActionError(null);
+    setConfirmOverwriteRemote(false);
+    if (session?.drive || rawErrorForSig) {
+      setDismissedErrorSignature(
+        buildPersistedDriveErrorSignature({
+          lastError: rawErrorForSig,
+          lastSyncedAt: session?.drive.lastSyncedAt ?? null,
+        }),
+      );
+    }
+  };
+
   const handleToggleAutoSync = async () => {
     if (!session) return;
     const nextAutoSync = !session.drive.autoSync;
@@ -284,6 +355,7 @@ export function GoogleDriveSyncCard({
     if (!session) return;
     setBusyAction('disable');
     setActionError(null);
+    setConfirmOverwriteRemote(false);
     try {
       const res = await updateDriveSyncSettings({ enabled: false });
       commitSession({ ...session, drive: res.drive });
@@ -300,6 +372,8 @@ export function GoogleDriveSyncCard({
     if (!session) return;
     setBusyAction('delete');
     setActionError(null);
+    setDismissedErrorSignature(null);
+    setConfirmOverwriteRemote(false);
     try {
       await deleteDriveRemoteBackup();
       setConfirmDeleteBackup(false);
@@ -317,6 +391,8 @@ export function GoogleDriveSyncCard({
     setActionError(null);
     setStatusMessage(null);
     setConfirmDeleteBackup(false);
+    setConfirmOverwriteRemote(false);
+    setDismissedErrorSignature(null);
     try {
       await logoutAuth();
       if (session) {
@@ -344,24 +420,22 @@ export function GoogleDriveSyncCard({
     }
   };
 
-  const persistedDriveError: DriveSyncErrorAction | null =
-    !actionError && session?.authenticated && session.drive.lastStatus === 'error'
-      ? (() => {
-          const rawErr = session.drive.lastError?.trim() || 'Last Google Drive sync failed.';
-          const needsReconnect =
-            /401|403|revoked|expired|reconnect|unauthorized|forbidden|drive_scope_required|permission is required/i.test(
-              rawErr,
-            );
-          return {
-            message: rawErr.includes('Local data') ? rawErr : `${rawErr} Local data is intact.`,
-            canRetry: !needsReconnect,
-            needsReconnect,
-          };
-        })()
-      : null;
+  const persistedDriveError = !actionError
+    ? resolvePersistedDriveError(session, dismissedErrorSignature)
+    : null;
 
   const displayedError = actionError ?? persistedDriveError;
+  const canOverwriteRemoteNow = Boolean(
+    displayedError?.canOverwriteRemote &&
+      session?.authenticated &&
+      session.drive.scopeGranted &&
+      session.drive.enabled,
+  );
   const debounceSec = Math.round(resolveSyncDebounceMs(session) / 1000);
+  const badgeStatus: DriveSyncStatus =
+    busyAction === 'sync' || busyAction === 'overwrite'
+      ? 'syncing'
+      : (session?.drive.lastStatus ?? 'idle');
 
   return (
     <section
@@ -385,10 +459,10 @@ export function GoogleDriveSyncCard({
           <span
             data-testid="drive-sync-status"
             className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${statusBadgeStyle(
-              busyAction === 'sync' ? 'syncing' : session.drive.lastStatus,
+              badgeStatus,
             )}`}
           >
-            {DRIVE_SYNC_STATUS_LABEL[busyAction === 'sync' ? 'syncing' : session.drive.lastStatus]}
+            {DRIVE_SYNC_STATUS_LABEL[badgeStatus]}
           </span>
         ) : null}
       </div>
@@ -694,9 +768,20 @@ export function GoogleDriveSyncCard({
                 disabled={busyAction !== null}
                 data-testid="drive-error-retry-button"
                 onClick={() => void handleSyncNow()}
-                className="h-8 rounded-md bg-critical px-3 text-[12px] font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:opacity-45"
+                className="h-8 rounded-md bg-red-700 px-3 text-[12px] font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
               >
                 Retry
+              </button>
+            ) : null}
+            {canOverwriteRemoteNow ? (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                data-testid="drive-error-overwrite-button"
+                onClick={() => setConfirmOverwriteRemote(true)}
+                className="h-8 rounded-md border border-ink-line bg-ink-2 px-3 text-[12px] font-semibold text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Overwrite Drive with local data
               </button>
             ) : null}
             {displayedError.needsReconnect ? (
@@ -705,21 +790,55 @@ export function GoogleDriveSyncCard({
                 disabled={busyAction !== null}
                 data-testid="drive-error-reconnect-button"
                 onClick={() => onNavigateAuth('drive', returnTo)}
-                className="h-8 rounded-md bg-green px-3 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:opacity-45"
+                className="h-8 rounded-md bg-green px-3 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
               >
                 Reconnect Google Drive
               </button>
             ) : null}
-            {actionError ? (
-              <button
-                type="button"
-                onClick={() => setActionError(null)}
-                className="h-8 rounded-md border border-critical/40 px-2.5 text-[12px] text-critical hover:bg-critical/15"
-              >
-                Dismiss
-              </button>
-            ) : null}
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              data-testid="drive-error-dismiss-button"
+              onClick={handleDismissError}
+              className="h-8 rounded-md border border-critical/40 px-2.5 text-[12px] font-medium text-critical hover:bg-critical/15 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              Dismiss
+            </button>
           </div>
+
+          {confirmOverwriteRemote && canOverwriteRemoteNow ? (
+            <div
+              role="region"
+              aria-label="Confirm overwriting Google Drive backup"
+              data-testid="drive-overwrite-confirm-banner"
+              className="mt-3 rounded-md border border-critical/40 bg-ink px-3.5 py-3 text-[12px] text-inv"
+            >
+              <p className="font-medium text-inv">
+                Replace the Google Drive backup with this device’s current local progress? Your local workspace data stays intact, and the broken or outdated Drive snapshot will be overwritten.
+              </p>
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  aria-busy={busyAction === 'overwrite'}
+                  data-testid="drive-overwrite-confirm-button"
+                  onClick={() => void handleOverwriteRemoteWithLocal()}
+                  className="h-8 rounded-md bg-red-700 px-3 text-[12px] font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {busyAction === 'overwrite' ? 'Overwriting Drive…' : 'Confirm overwrite Drive'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  data-testid="drive-overwrite-cancel-button"
+                  onClick={() => setConfirmOverwriteRemote(false)}
+                  className="h-8 rounded-md border border-ink-line bg-ink-2 px-3 text-[12px] font-medium text-inv hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : null}
 

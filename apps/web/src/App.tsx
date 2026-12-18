@@ -6,6 +6,7 @@ import {
   consumeAuthCallbackFromLocation,
   createDebouncedAutoSync,
   formatAuthErrorReason,
+  shouldResumeAutoSync,
   type AutoSyncController,
 } from './lib/driveSync.ts';
 import type { AuthNoticeBanner } from './components/GoogleDriveSyncCard.tsx';
@@ -164,40 +165,79 @@ export function App() {
           clientLocalStorage: getThemeSyncPayload(),
         }),
       onSyncStart: () => {
-        setAuthSession((prev) =>
-          prev ? { ...prev, drive: { ...prev.drive, lastStatus: 'syncing', lastError: null } } : prev,
-        );
+        if (authSessionRef.current) {
+          authSessionRef.current = {
+            ...authSessionRef.current,
+            drive: {
+              ...authSessionRef.current.drive,
+              lastStatus: 'syncing',
+              lastError: null,
+            },
+          };
+        }
+        setAuthSession((prev) => {
+          const next = prev
+            ? { ...prev, drive: { ...prev.drive, lastStatus: 'syncing' as const, lastError: null } }
+            : prev;
+          authSessionRef.current = next;
+          return next;
+        });
       },
       onSyncSuccess: (res) => {
         applySyncedTheme(res.clientLocalStorage, res.syncedAt);
-        setAuthSession((prev) =>
-          prev
+        if (authSessionRef.current) {
+          authSessionRef.current = {
+            ...authSessionRef.current,
+            drive: {
+              ...authSessionRef.current.drive,
+              lastSyncedAt: res.syncedAt,
+              lastStatus: 'synced',
+              lastError: null,
+            },
+          };
+        }
+        setAuthSession((prev) => {
+          const next = prev
             ? {
                 ...prev,
                 drive: {
                   ...prev.drive,
                   lastSyncedAt: res.syncedAt,
-                  lastStatus: 'synced',
+                  lastStatus: 'synced' as const,
                   lastError: null,
                 },
               }
-            : prev,
-        );
+            : prev;
+          authSessionRef.current = next;
+          return next;
+        });
       },
       onSyncError: (cause) => {
         const classified = classifyDriveError(cause);
-        setAuthSession((prev) =>
-          prev
+        if (authSessionRef.current) {
+          authSessionRef.current = {
+            ...authSessionRef.current,
+            drive: {
+              ...authSessionRef.current.drive,
+              lastStatus: 'error',
+              lastError: classified.message,
+            },
+          };
+        }
+        setAuthSession((prev) => {
+          const next = prev
             ? {
                 ...prev,
                 drive: {
                   ...prev.drive,
-                  lastStatus: 'error',
+                  lastStatus: 'error' as const,
                   lastError: classified.message,
                 },
               }
-            : prev,
-        );
+            : prev;
+          authSessionRef.current = next;
+          return next;
+        });
       },
     });
   }
@@ -218,6 +258,9 @@ export function App() {
       if (next.authenticated) {
         setAuthRequired(false);
       }
+      if (shouldResumeAutoSync(next)) {
+        autoSyncRef.current?.resume();
+      }
       if (!canAutoSync(next)) {
         cancelAutoSync();
       }
@@ -233,6 +276,9 @@ export function App() {
       setAuthSessionError(null);
       if (next.authenticated) {
         setAuthRequired(false);
+      }
+      if (shouldResumeAutoSync(next)) {
+        autoSyncRef.current?.resume();
       }
       if (!canAutoSync(next)) {
         cancelAutoSync();
