@@ -1244,6 +1244,10 @@ function makeStore(db: DatabaseSync, path: string): Store {
               db.prepare(`DELETE FROM learner_state WHERE key LIKE ?`).run(`account:${input.accountId}:%`);
             }
           } else {
+            db.prepare(
+              `UPDATE attempts SET session_id = NULL
+               WHERE session_id IN (SELECT id FROM sessions WHERE account_id = ?)`,
+            ).run(input.accountId);
             db.prepare('DELETE FROM sessions WHERE account_id = ?').run(input.accountId);
             db.prepare(`DELETE FROM learner_state WHERE key LIKE ?`).run(`account:${input.accountId}:%`);
           }

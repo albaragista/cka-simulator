@@ -62,6 +62,7 @@ export {
   type SyncSnapshotV1,
   type SyncSnapshotData,
   type SnapshotSummary,
+  type SnapshotCorruptReason,
 } from './sync/snapshot.ts';
 export {
   KNOWLEDGE_READING_TIME_KEY,

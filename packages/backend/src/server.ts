@@ -342,6 +342,7 @@ async function gradeExamAttempt(
   session: Session,
   now: number,
   persist: boolean,
+  accountId?: string,
 ): Promise<{
   attemptId: string | null;
   score: number;
@@ -412,6 +413,7 @@ async function gradeExamAttempt(
   if (deps.store && persist) {
     const startedAt = new Date(exam.startedAt).toISOString();
     const submittedAt = new Date(now).toISOString();
+    const ownerId = deps.store.getSession(session.id)?.accountId ?? session.accountId ?? accountId ?? null;
     const id = deps.store.insertAttempt({
       sessionId: session.id,
       kind: 'exam',
@@ -425,7 +427,7 @@ async function gradeExamAttempt(
       startedAt,
       submittedAt,
       detail: {
-        ...((deps.store?.getSession(session.id)?.accountId) ? { accountId: deps.store.getSession(session.id)?.accountId } : {}),
+        ...(ownerId ? { accountId: ownerId } : {}),
         reason: exam.submittedReason ?? 'manual',
         passingScore,
         perQuestion: questionResults.map((q) => ({
@@ -485,7 +487,7 @@ async function persistExerciseAttempt(
   try {
     // Pull the learner's note + elapsed timer for this lab so the history row
     // carries the study context, not just the grade.
-    const ownerId = accountId ?? deps.store.getSession(session.id)?.accountId ?? null;
+    const ownerId = deps.store.getSession(session.id)?.accountId ?? session.accountId ?? accountId ?? null;
     const progressKey = `lab:${session.id}:${exercise.number}`;
     const progress = deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(
       ownerId ? `account:${ownerId}:${progressKey}` : progressKey,
@@ -1219,6 +1221,113 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (!deps.store) return undefined;
     const account = resolveOptionalStudyAccount(request);
     return account ? accountStore(account.id) : deps.store;
+  }
+
+  function resolveSessionOwnerId(id: string, activeSession?: Session | null): string | null {
+    const durable = deps.store?.getSession(id);
+    if (durable && durable.accountId !== undefined && durable.accountId !== null) {
+      return durable.accountId;
+    }
+    const mem = activeSession ?? deps.sessions.get(id);
+    if (mem && typeof mem.accountId === 'string' && mem.accountId.length > 0) {
+      return mem.accountId;
+    }
+    return null;
+  }
+
+  function assertCallerOwnsSession(
+    request: import('fastify').FastifyRequest,
+    reply: import('fastify').FastifyReply,
+    id: string,
+    activeSession?: Session | null,
+  ): boolean {
+    const durableOwnerId = resolveSessionOwnerId(id, activeSession);
+    const callerAccount = resolveOptionalStudyAccount(request);
+    if (publicBind || Boolean(deps.productionBoundary)) {
+      if (!callerAccount || durableOwnerId !== callerAccount.id) {
+        reply.code(404).send({ error: 'session not found' });
+        return false;
+      }
+      return true;
+    }
+    if (durableOwnerId !== null && (!callerAccount || callerAccount.id !== durableOwnerId)) {
+      reply.code(404).send({ error: 'session not found' });
+      return false;
+    }
+    return true;
+  }
+
+  const SESSION_OWNERSHIP_ROUTE_PATTERNS = new Set([
+    '/api/sessions/:id',
+    '/api/session/:id',
+    '/api/sessions/:id/pause',
+    '/api/session/:id/pause',
+    '/api/session/pause/:id',
+    '/api/sessions/:id/resume',
+    '/api/session/:id/resume',
+    '/api/session/resume/:id',
+    '/api/sessions/:id/prep',
+    '/api/sessions/:id/submit',
+    '/api/sessions/:id/reveal',
+    '/api/sessions/:id/setup',
+    '/api/sessions/:id/grade',
+    '/api/sessions/:id/verify-task',
+    '/api/sessions/:id/labs/:number/progress',
+  ]);
+
+  app.addHook('preHandler', async (request, reply) => {
+    const routeUrl = request.routeOptions?.url;
+    if (!routeUrl || !SESSION_OWNERSHIP_ROUTE_PATTERNS.has(routeUrl)) return;
+    const id = (request.params as { id?: unknown } | undefined)?.id;
+    if (typeof id !== 'string' || id.length === 0) return;
+    if (!assertCallerOwnsSession(request, reply, id)) {
+      return reply;
+    }
+  });
+
+  async function verifyLocalWsSessionOwnership(
+    request: import('node:http').IncomingMessage,
+    session: Session,
+    rawToken: string | undefined,
+  ): Promise<boolean> {
+    const check = async (): Promise<boolean> => {
+      if (deps.neonStoreSync) {
+        try {
+          await deps.neonStoreSync.ensureHydrated();
+        } catch (err) {
+          recordStorageError('neon', 'hydrate');
+          throw err;
+        }
+      }
+      const owner = resolveSessionOwnerId(session.id, session);
+      if (owner === null) return true;
+      if (!deps.store || !rawToken) return false;
+      const nowMs = (deps.authNow ?? (() => new Date()))().getTime();
+      const resolvedAuth = resolveAuthenticatedAccount(
+        { headers: request.headers } as import('fastify').FastifyRequest,
+        deps.store,
+        nowMs,
+      );
+      const allowed = Boolean(
+        resolvedAuth &&
+          isAllowedAccountEmail(resolvedAuth.account.email) &&
+          resolvedAuth.account.id === owner,
+      );
+      if (deps.neonStoreSync?.isDirty()) {
+        try {
+          await deps.neonStoreSync.flush();
+        } catch (err) {
+          recordStorageError('neon', 'flush');
+          throw err;
+        }
+      }
+      return allowed;
+    };
+    try {
+      return deps.neonStoreSync ? await deps.neonStoreSync.runWithRequest(check) : await check();
+    } catch {
+      return false;
+    }
   }
 
   function accountStore(accountId: string): Store {
@@ -2298,6 +2407,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Body: { examId?: string; durationMinutes?: number; exerciseNumber?: number; resumeOnly?: boolean; planPath?: number[] } }>(
     '/api/sessions',
     async (request, reply) => {
+      const callerAccount = resolveOptionalStudyAccount(request);
+      const matchesCallerOwnership = (candidateId: string, candidateSession?: Session | null): boolean => {
+        const ownerId = resolveSessionOwnerId(candidateId, candidateSession);
+        if (callerAccount !== null) {
+          return ownerId === callerAccount.id;
+        }
+        return ownerId === null;
+      };
       const body = request.body ?? {};
       let exam: { examId: string; durationMinutes: number } | undefined;
       if (body.examId) {
@@ -2326,7 +2443,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             (s) =>
               s.planPath &&
               s.planPath.length > 0 &&
-              (s.status === 'running' || s.status === 'preparing' || s.status === 'paused'),
+              (s.status === 'running' || s.status === 'preparing' || s.status === 'paused') &&
+              matchesCallerOwnership(s.id, s),
           );
         if (existing) {
           if (existing.status === 'paused') {
@@ -2342,11 +2460,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           body.exerciseNumber !== undefined && deps.content.byNumber.has(Number(body.exerciseNumber))
             ? Number(body.exerciseNumber)
             : planPath[0];
-        const planOwner = deps.store
-          ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
-          : undefined;
         const session = await provisionWithMetrics(() =>
-          deps.sessions.create({ exerciseNumber: initialLab, planPath, accountId: planOwner }),
+          deps.sessions.create({ exerciseNumber: initialLab, planPath, accountId: callerAccount?.id }),
         );
         return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
       }
@@ -2368,10 +2483,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       // paused match exists, respond 404.
       if (!exam && exerciseNumber !== undefined) {
         const pausedIds: string[] = deps.store
-          ? deps.store.listSessions({ kind: 'exercise', status: ['paused'], exerciseNumber }).map((r) => r.id)
+          ? deps.store
+              .listSessions({ kind: 'exercise', status: ['paused'], exerciseNumber })
+              .filter((r) => matchesCallerOwnership(r.id, deps.sessions.get(r.id)))
+              .map((r) => r.id)
           : deps.sessions
               .list()
-              .filter((s) => s.status === 'paused' && s.exerciseNumber === exerciseNumber)
+              .filter((s) => s.status === 'paused' && s.exerciseNumber === exerciseNumber && matchesCallerOwnership(s.id, s))
               .map((s) => s.id);
         if (pausedIds.length > 1) {
           request.log.warn(
@@ -2390,11 +2508,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
       }
 
-      const owner = deps.store
-        ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
-        : undefined;
       const session = await provisionWithMetrics(() =>
-        deps.sessions.create({ exam, exerciseNumber, accountId: owner }),
+        deps.sessions.create({ exam, exerciseNumber, accountId: callerAccount?.id }),
       );
       return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
     },
@@ -2430,9 +2545,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         filter.exerciseNumber = ex;
       }
 
+      const callerAccount = resolveOptionalStudyAccount(request);
       if (deps.store) {
-        const storeForSessions = scopedOrLocalStore(request)!;
-        const rows = storeForSessions.listSessions(filter);
+        const storeForSessions = callerAccount ? accountStore(callerAccount.id) : deps.store;
+        const rows = callerAccount
+          ? storeForSessions.listSessions(filter)
+          : deps.store
+              .listSessions(filter)
+              .filter((row) => resolveSessionOwnerId(row.id, deps.sessions.get(row.id)) === null);
         return {
           sessions: rows.map((row) =>
             sessionSummaryWire(
@@ -2448,6 +2568,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       const mem = deps.sessions
         .list()
+        .filter((s) => {
+          const ownerId = resolveSessionOwnerId(s.id, s);
+          return callerAccount ? ownerId === callerAccount.id : ownerId === null;
+        })
         .map((s): import('./store.ts').SessionRow => ({
           id: s.id,
           kind: s.exam || s.pendingExam ? 'exam' : 'exercise',
@@ -2592,7 +2716,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       // a repeat submit so the client can always render the review screen.
       let result: Awaited<ReturnType<typeof gradeExamAttempt>>;
       try {
-        result = await gradeExamAttempt(deps, session, now, !alreadySubmitted);
+        result = await gradeExamAttempt(
+          deps,
+          session,
+          now,
+          !alreadySubmitted,
+          resolveOptionalStudyAccount(request)?.id,
+        );
       } catch (err) {
         metrics.recordExamGrade('exam', 'error');
         throw err;
@@ -2905,6 +3035,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         metrics.recordWsRejection('unauthorized');
         socket.destroy();
         return;
+      }
+      if (!requireAuth) {
+        const localAllowed = await verifyLocalWsSessionOwnership(request, session, rawToken);
+        if (socket.destroyed || !localAllowed) {
+          if (!localAllowed) {
+            metrics.recordWsRejection('unauthorized');
+          }
+          socket.destroy();
+          return;
+        }
       }
       if (connectionCount >= TERMINAL_MAX_CONNECTIONS_PER_SESSION) {
         metrics.recordWsRejection('connection_limit');

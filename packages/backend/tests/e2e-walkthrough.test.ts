@@ -484,6 +484,7 @@ test('E2E mock-user: POST /api/admin/reset after backend restart destroys persis
     const pauseRes = await boot1.app.inject({
       method: 'POST',
       url: `/api/sessions/${created.id}/pause`,
+      headers: { cookie: boot1.authCookie },
     });
     assert.equal(pauseRes.statusCode, 200);
   } finally {

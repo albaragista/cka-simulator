@@ -47,6 +47,8 @@ export interface ExamPrepState {
 
 export interface Session {
   id: string;
+  /** Owning account ID when created by an authenticated user; absent/null for ownerless local sessions. */
+  accountId?: string | null;
   cluster: ClusterHandle;
   client: ClusterClient;
   createdAt: string;
@@ -216,6 +218,7 @@ export class SessionManager {
     const initialStatus = options.exam ? 'preparing' : 'running';
     const session: Session = {
       id,
+      accountId: options.accountId ?? null,
       cluster: handle,
       client: this.deps.makeClient(handle),
       createdAt: startedAt.toISOString(),
@@ -358,6 +361,7 @@ export class SessionManager {
     };
     const session: Session = {
       id: row.id,
+      accountId: row.accountId ?? null,
       cluster: handle,
       client: this.deps.makeClient(handle),
       createdAt: row.createdAt,
@@ -571,6 +575,7 @@ export class SessionManager {
     const title = clusterName.startsWith('cka-blank-') ? 'Blank Cluster' : `Attached (${clusterName})`;
     const session: Session = {
       id,
+      accountId: accountId ?? null,
       status: 'running',
       createdAt,
       cluster: handle,
@@ -665,6 +670,7 @@ export class SessionManager {
     const title = customTitle?.trim() || 'Blank Cluster';
     const session: Session = {
       id,
+      accountId: accountId ?? null,
       status: 'running',
       createdAt,
       cluster,
