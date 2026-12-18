@@ -1,4 +1,6 @@
 import {
+  isLockscreenRequiredError,
+  notifyLockscreenRequired,
   requestTerminalTicket,
   runtimeEnvironment,
   terminalTicketFrame,
@@ -38,6 +40,7 @@ export interface TerminalConnectionOptions {
   term: TerminalLike;
   refit: () => void;
   onStatus?: (status: TerminalStatus) => void;
+  onLockRequired?: () => void;
   currentOrigin?: string;
   env?: RuntimeEnv;
   getEnvironment?: (origin?: string, env?: RuntimeEnv) => WebRuntime;
@@ -77,6 +80,14 @@ const NOOP_HANDLE: TerminalConnectionHandle = {
  *   completed on the backend and avoiding the `1008 invalid terminal ticket`
  *   handshake race).
  */
+function isLockscreenWsClose(event?: { code?: number; reason?: string }): boolean {
+  return (
+    event?.code === 1008 &&
+    typeof event?.reason === 'string' &&
+    event.reason.includes('LOCKSCREEN_REQUIRED')
+  );
+}
+
 export function connectTerminalSession(
   options: TerminalConnectionOptions,
 ): TerminalConnectionHandle {
@@ -85,6 +96,7 @@ export function connectTerminalSession(
     term,
     refit,
     onStatus,
+    onLockRequired = notifyLockscreenRequired,
     currentOrigin,
     env,
     getEnvironment = runtimeEnvironment,
@@ -163,6 +175,14 @@ export function connectTerminalSession(
 
     ws.onclose = (event) => {
       if (cancelled || socket !== ws) return;
+      if (isLockscreenWsClose(event)) {
+        cancelled = true;
+        handshakeComplete = false;
+        socket = null;
+        onStatus?.('closed');
+        onLockRequired();
+        return;
+      }
       const failedBeforeHandshake = ticket !== null && !handshakeComplete;
       handshakeComplete = false;
       if (failedBeforeHandshake || event?.code === 1008) {
@@ -192,8 +212,16 @@ export function connectTerminalSession(
         }
         attachSocket(ticket);
       })
-      .catch(() => {
-        if (!cancelled) onStatus?.('error');
+      .catch((cause: unknown) => {
+        if (cancelled) return;
+        if (isLockscreenRequiredError(cause)) {
+          cancelled = true;
+          handshakeComplete = false;
+          onStatus?.('closed');
+          onLockRequired();
+          return;
+        }
+        onStatus?.('error');
       });
   }
 

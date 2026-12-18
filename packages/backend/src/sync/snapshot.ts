@@ -243,10 +243,19 @@ function asRequiredNumber(v: unknown, field: string): number {
   return v;
 }
 
-function validateSessionRecord(raw: unknown): SyncSessionRecord {
+function validateOptionalAccountId(raw: unknown, _schemaVersion: 1 | 2): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || raw.trim().length === 0 || raw !== raw.trim()) {
+    throw new SnapshotCorruptError('Invalid accountId field');
+  }
+  return raw;
+}
+
+function validateSessionRecord(raw: unknown, schemaVersion: 1 | 2): SyncSessionRecord {
   if (!isPlainObject(raw)) {
     throw new SnapshotCorruptError('Invalid session entry');
   }
+  const accountId = validateOptionalAccountId(raw.accountId, schemaVersion);
   const kind = raw.kind;
   if (kind !== 'exam' && kind !== 'exercise') {
     throw new SnapshotCorruptError('Invalid session kind');
@@ -256,7 +265,7 @@ function validateSessionRecord(raw: unknown): SyncSessionRecord {
     throw new SnapshotCorruptError('Invalid session status');
   }
   return {
-    ...(typeof raw.accountId === 'string' ? { accountId: raw.accountId } : {}),
+    ...(accountId !== undefined ? { accountId } : {}),
     id: asRequiredString(raw.id, 'sessions[].id'),
     kind,
     examId: asNullableString(raw.examId, 'sessions[].examId'),
@@ -269,10 +278,11 @@ function validateSessionRecord(raw: unknown): SyncSessionRecord {
   };
 }
 
-function validateAttemptRecord(raw: unknown): AttemptRow {
+function validateAttemptRecord(raw: unknown, schemaVersion: 1 | 2): AttemptRow {
   if (!isPlainObject(raw)) {
     throw new SnapshotCorruptError('Invalid attempt entry');
   }
+  const accountId = validateOptionalAccountId(raw.accountId, schemaVersion);
   const kind = raw.kind;
   if (kind !== 'exam' && kind !== 'exercise') {
     throw new SnapshotCorruptError('Invalid attempt kind');
@@ -287,7 +297,7 @@ function validateAttemptRecord(raw: unknown): AttemptRow {
   }
 
   return {
-    ...(typeof raw.accountId === 'string' ? { accountId: raw.accountId } : {}),
+    ...(accountId !== undefined ? { accountId } : {}),
     id: asRequiredString(raw.id, 'attempts[].id'),
     sessionId: asNullableString(raw.sessionId, 'attempts[].sessionId'),
     kind,
@@ -327,10 +337,11 @@ function validateQuestionResultRecord(raw: unknown): QuestionResultRow {
   };
 }
 
-function validateLearnerStateRecord(raw: unknown): LearnerStateRow {
+function validateLearnerStateRecord(raw: unknown, schemaVersion: 1 | 2): LearnerStateRow {
   if (!isPlainObject(raw)) {
     throw new SnapshotCorruptError('Invalid learnerState entry');
   }
+  const accountId = validateOptionalAccountId(raw.accountId, schemaVersion);
   const key = asRequiredString(raw.key, 'learnerState[].key');
   if (!isAllowedLearnerStateKey(key)) {
     throw new SnapshotCorruptError(`Disallowed learnerState key "${key}"`);
@@ -356,7 +367,7 @@ function validateLearnerStateRecord(raw: unknown): LearnerStateRow {
     }
   }
   const updatedAt = asRequiredString(raw.updatedAt, 'learnerState[].updatedAt');
-  return { key, value, updatedAt, ...(typeof raw.accountId === 'string' ? { accountId: raw.accountId } : {}) };
+  return { key, value, updatedAt, ...(accountId !== undefined ? { accountId } : {}) };
 }
 
 function validateClientPreferences(raw: unknown): SyncClientPreferences | undefined {
@@ -434,10 +445,11 @@ export function parseAndVerifySnapshot(raw: Buffer | Uint8Array | string): SyncS
     throw new SnapshotCorruptError('Snapshot data arrays are missing or invalid');
   }
 
-  const sessions = rawData.sessions.map(validateSessionRecord);
-  const attempts = rawData.attempts.map(validateAttemptRecord);
+  const schemaVersion = parsed.schemaVersion as 1 | 2;
+  const sessions = rawData.sessions.map((row) => validateSessionRecord(row, schemaVersion));
+  const attempts = rawData.attempts.map((row) => validateAttemptRecord(row, schemaVersion));
   const questionResults = rawData.questionResults.map(validateQuestionResultRecord);
-  const learnerState = rawData.learnerState.map(validateLearnerStateRecord);
+  const learnerState = rawData.learnerState.map((row) => validateLearnerStateRecord(row, schemaVersion));
   const clientPreferences = validateClientPreferences(rawData.clientPreferences);
 
   const data: SyncSnapshotData = {
@@ -449,7 +461,7 @@ export function parseAndVerifySnapshot(raw: Buffer | Uint8Array | string): SyncS
   };
 
   return {
-    schemaVersion: parsed.schemaVersion as 1 | 2,
+    schemaVersion,
     exportedAt,
     checksumSha256: checksumSha256.toLowerCase(),
     data,
@@ -499,46 +511,121 @@ export function clientLocalStorageFromPreferences(
   };
 }
 
+export interface ExtractLocalSnapshotOptions {
+  /**
+   * When true (single-user local SQLite only), also include pre-login ownerless
+   * rows (`account_id IS NULL`, attempts without `detail.accountId`, and
+   * unprefixed allowlisted `learner_state` keys) without mutating the store.
+   */
+  includeUnownedLocal?: boolean;
+  /**
+   * Optional portable owner identifier (e.g. `google:<providerSub>`) to stamp
+   * on exported snapshot rows instead of a DB-local random `accountId` UUID.
+   */
+  snapshotAccountId?: string;
+}
+
+function getAttemptOwnerId(row: AttemptRow): string | null {
+  if (typeof row.accountId === 'string' && row.accountId.length > 0) {
+    return row.accountId;
+  }
+  if (row.detail !== null && typeof row.detail === 'object' && !Array.isArray(row.detail)) {
+    const detAcc = (row.detail as { accountId?: unknown }).accountId;
+    if (typeof detAcc === 'string' && detAcc.length > 0) {
+      return detAcc;
+    }
+  }
+  return null;
+}
+
 /** Extract portable local snapshot data from SQLite + optional client theme preference. */
 export function extractLocalSnapshotData(
   store: Store,
   clientLocalStorage?: ClientLocalStoragePayload,
   accountId?: string,
+  options: ExtractLocalSnapshotOptions = {},
 ): SyncSnapshotData {
+  const includeUnowned = Boolean(accountId && options.includeUnownedLocal);
+  const outputAccountId = options.snapshotAccountId ?? accountId;
+
   const rawSessions = store.getUsageRows();
   const ownedSessions = accountId
-    ? rawSessions.filter((row) => row.accountId === accountId)
+    ? rawSessions.filter(
+        (row) =>
+          row.accountId === accountId ||
+          (includeUnowned && (row.accountId === null || row.accountId === undefined)),
+      )
     : rawSessions;
   const sessions = ownedSessions
-    .map((row) => ({ ...toSyncSessionRecord(row), ...(accountId ? { accountId } : {}) }))
+    .map((row) => ({ ...toSyncSessionRecord(row), ...(outputAccountId ? { accountId: outputAccountId } : {}) }))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
 
+  const exportedSessionIds = new Set(sessions.map((row) => row.id));
   const rawAttempts = store.getAttemptRows();
   const attempts = (accountId
-    ? rawAttempts.filter((row) => row.accountId === accountId ||
-      (row.detail !== null && typeof row.detail === 'object' && (row.detail as { accountId?: unknown }).accountId === accountId))
+    ? rawAttempts.filter((row) => {
+        const owner = getAttemptOwnerId(row);
+        return owner === accountId || (includeUnowned && owner === null);
+      })
     : rawAttempts)
-    .map((row) => ({ ...row, ...(accountId ? { accountId } : {}) }))
+    .map((row) => ({
+      ...row,
+      // Detach any local attempt whose session row is absent from the exported session set
+      // (attempts.session_id is nullable by design) so local extraction never emits broken FKs.
+      sessionId: row.sessionId !== null && exportedSessionIds.has(row.sessionId) ? row.sessionId : null,
+      ...(outputAccountId ? { accountId: outputAccountId } : {}),
+    }))
     .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt) || a.id.localeCompare(b.id));
 
   const ownedAttemptIds = new Set(attempts.map((row) => row.id));
   const questionResults = store
     .getAllQuestionResults()
-    .filter((row) => !accountId || ownedAttemptIds.has(row.attemptId))
+    .filter((row) => ownedAttemptIds.has(row.attemptId))
     .sort((a, b) => a.attemptId.localeCompare(b.attemptId) || a.questionNumber - b.questionNumber);
 
-  const learnerState = store
-    .labKeyRows()
-    .filter((row) => accountId
-      ? row.key.startsWith(`account:${accountId}:`)
-      : isAllowedLearnerStateKey(row.key))
-    .map((row) => {
-      const prefix = accountId ? `account:${accountId}:` : '';
-      return prefix && row.key.startsWith(prefix)
-        ? { ...row, key: row.key.slice(prefix.length), accountId }
-        : row;
-    })
-    .sort((a, b) => a.key.localeCompare(b.key));
+  let learnerState: LearnerStateRow[];
+  if (!accountId) {
+    learnerState = store
+      .labKeyRows()
+      .filter((row) => isAllowedLearnerStateKey(row.key))
+      .sort((a, b) => a.key.localeCompare(b.key));
+  } else {
+    const prefix = `account:${accountId}:`;
+    const allRows = store.labKeyRows();
+    const stateMap = new Map<string, LearnerStateRow>();
+    for (const row of allRows) {
+      if (!row.key.startsWith(prefix)) continue;
+      const logicalKey = row.key.slice(prefix.length);
+      if (!isAllowedLearnerStateKey(logicalKey)) continue;
+      stateMap.set(logicalKey, {
+        key: logicalKey,
+        value: row.value,
+        updatedAt: row.updatedAt,
+        ...(outputAccountId ? { accountId: outputAccountId } : {}),
+      });
+    }
+    if (includeUnowned) {
+      for (const row of allRows) {
+        if (!isAllowedLearnerStateKey(row.key)) continue;
+        const existing = stateMap.get(row.key);
+        if (!existing) {
+          stateMap.set(row.key, {
+            key: row.key,
+            value: row.value,
+            updatedAt: row.updatedAt,
+            ...(outputAccountId ? { accountId: outputAccountId } : {}),
+          });
+        } else {
+          const merged = mergeLearnerStateRow(existing, row);
+          stateMap.set(row.key, {
+            ...merged,
+            ...(outputAccountId ? { accountId: outputAccountId } : {}),
+          });
+        }
+      }
+    }
+    learnerState = [...stateMap.values()].sort((a, b) => a.key.localeCompare(b.key));
+  }
 
   const clientPreferences = clientPreferencesFromLocalStorage(clientLocalStorage);
 
@@ -654,6 +741,72 @@ function mergeThemePreference(
     : { ...localTheme };
 }
 
+/** Deterministically merge two `learner_state` rows sharing the same logical key. */
+export function mergeLearnerStateRow(
+  l: LearnerStateRow,
+  r: LearnerStateRow,
+): LearnerStateRow {
+  const key = l.key;
+  if (key === 'study:progress') {
+    const lp = parseStudyProgress(l.value);
+    const rp = parseStudyProgress(r.value);
+    const done = [...new Set([...lp.done, ...rp.done])].sort((a, b) => a - b);
+    const remoteWins = isStrictlyNewer(r.updatedAt, l.updatedAt);
+    const pathId = remoteWins
+      ? (rp.pathId ?? lp.pathId ?? null)
+      : (lp.pathId ?? rp.pathId ?? null);
+    return {
+      key,
+      value: JSON.stringify({ pathId, done }),
+      updatedAt: newerTimestamp(l.updatedAt, r.updatedAt),
+    };
+  }
+  if (key === 'study:knowledge_read') {
+    const lRead = parseKnowledgeRead(l.value);
+    const rRead = parseKnowledgeRead(r.value);
+    const mergedRead = [...new Set([...lRead, ...rRead])].sort();
+    return {
+      key,
+      value: JSON.stringify(mergedRead),
+      updatedAt: newerTimestamp(l.updatedAt, r.updatedAt),
+    };
+  }
+  if (key === KNOWLEDGE_READING_TIME_KEY) {
+    const localKt = parseKnowledgeReadingTimeRow(l.value);
+    const remoteKt = parseKnowledgeReadingTimeRow(r.value);
+    const mergedKt = mergeKnowledgeReadingTime(localKt, remoteKt, l.updatedAt, r.updatedAt);
+    const baseUpdatedAt = newerTimestamp(l.updatedAt, r.updatedAt);
+    const mergedUpdatedAt = mergedKt.updatedAt
+      ? newerTimestamp(baseUpdatedAt, mergedKt.updatedAt)
+      : baseUpdatedAt;
+    return {
+      key,
+      value: JSON.stringify(mergedKt),
+      updatedAt: mergedUpdatedAt,
+    };
+  }
+  if (key === EXAM_CALENDAR_KEY) {
+    const localCal = parseExamCalendarRow(l.value);
+    const remoteCal = parseExamCalendarRow(r.value);
+    const { config: mergedCal, winner } = mergeExamCalendarConfig(
+      localCal,
+      remoteCal,
+      l.updatedAt,
+      r.updatedAt,
+    );
+    const winningRowUpdatedAt = winner === 'remote' ? r.updatedAt : l.updatedAt;
+    const mergedUpdatedAt = mergedCal.updatedAt
+      ? newerTimestamp(winningRowUpdatedAt, mergedCal.updatedAt)
+      : winningRowUpdatedAt;
+    return {
+      key,
+      value: JSON.stringify(mergedCal),
+      updatedAt: mergedUpdatedAt,
+    };
+  }
+  return isStrictlyNewer(r.updatedAt, l.updatedAt) ? r : l;
+}
+
 /**
  * Deterministic smart merge of local and remote snapshot data:
  * - `attempts` (by `id`) & `questionResults` (by `(attemptId, questionNumber)`):
@@ -756,62 +909,7 @@ export function mergeSnapshotData(
     }
     if (!l || !r) continue;
 
-    if (key === 'study:progress') {
-      const lp = parseStudyProgress(l.value);
-      const rp = parseStudyProgress(r.value);
-      const done = [...new Set([...lp.done, ...rp.done])].sort((a, b) => a - b);
-      const remoteWins = isStrictlyNewer(r.updatedAt, l.updatedAt);
-      const pathId = remoteWins
-        ? (rp.pathId ?? lp.pathId ?? null)
-        : (lp.pathId ?? rp.pathId ?? null);
-      learnerState.push({
-        key,
-        value: JSON.stringify({ pathId, done }),
-        updatedAt: newerTimestamp(l.updatedAt, r.updatedAt),
-      });
-    } else if (key === 'study:knowledge_read') {
-      const lRead = parseKnowledgeRead(l.value);
-      const rRead = parseKnowledgeRead(r.value);
-      const mergedRead = [...new Set([...lRead, ...rRead])].sort();
-      learnerState.push({
-        key,
-        value: JSON.stringify(mergedRead),
-        updatedAt: newerTimestamp(l.updatedAt, r.updatedAt),
-      });
-    } else if (key === KNOWLEDGE_READING_TIME_KEY) {
-      const localKt = parseKnowledgeReadingTimeRow(l.value);
-      const remoteKt = parseKnowledgeReadingTimeRow(r.value);
-      const mergedKt = mergeKnowledgeReadingTime(localKt, remoteKt, l.updatedAt, r.updatedAt);
-      const baseUpdatedAt = newerTimestamp(l.updatedAt, r.updatedAt);
-      const mergedUpdatedAt = mergedKt.updatedAt
-        ? newerTimestamp(baseUpdatedAt, mergedKt.updatedAt)
-        : baseUpdatedAt;
-      learnerState.push({
-        key,
-        value: JSON.stringify(mergedKt),
-        updatedAt: mergedUpdatedAt,
-      });
-    } else if (key === EXAM_CALENDAR_KEY) {
-      const localCal = parseExamCalendarRow(l.value);
-      const remoteCal = parseExamCalendarRow(r.value);
-      const { config: mergedCal, winner } = mergeExamCalendarConfig(
-        localCal,
-        remoteCal,
-        l.updatedAt,
-        r.updatedAt,
-      );
-      const winningRowUpdatedAt = winner === 'remote' ? r.updatedAt : l.updatedAt;
-      const mergedUpdatedAt = mergedCal.updatedAt
-        ? newerTimestamp(winningRowUpdatedAt, mergedCal.updatedAt)
-        : winningRowUpdatedAt;
-      learnerState.push({
-        key,
-        value: JSON.stringify(mergedCal),
-        updatedAt: mergedUpdatedAt,
-      });
-    } else {
-      learnerState.push(isStrictlyNewer(r.updatedAt, l.updatedAt) ? r : l);
-    }
+    learnerState.push(mergeLearnerStateRow(l, r));
   }
 
   // 5. Client preferences (theme)

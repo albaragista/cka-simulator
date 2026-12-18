@@ -1,6 +1,10 @@
 name: Security Review
 
 on:
+  push:
+    branches:
+      - development
+      - main
   pull_request:
     branches:
       - development

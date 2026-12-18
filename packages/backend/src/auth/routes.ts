@@ -53,6 +53,21 @@ import {
   type SyncSnapshotData,
 } from '../sync/snapshot.ts';
 
+import type {
+  AuthLoginResult,
+  DriveSyncResult,
+  DriveSyncStrategy,
+  StorageAdapterLabel,
+  StorageOperationLabel,
+} from '../observability.ts';
+
+export interface AuthSyncObservabilityHooks {
+  recordAuthLogin?: (result: AuthLoginResult) => void;
+  recordDriveSync?: (strategy: DriveSyncStrategy, result: DriveSyncResult) => void;
+  recordStorageError?: (adapter: StorageAdapterLabel, operation: StorageOperationLabel) => void;
+  emitAuditLog?: (record: Record<string, unknown>) => void;
+}
+
 export interface AuthSyncRouteDeps {
   store?: Store;
   /** Optional lazy store hydration hook (Neon mode), invoked only after zero-DB pre-checks pass. */
@@ -67,6 +82,10 @@ export interface AuthSyncRouteDeps {
   driveTimeoutMs?: number;
   /** Optional clock for deterministic timestamps in tests. */
   now?: () => Date;
+  /** Explicitly disable single-user local SQLite pre-login adoption (e.g. Preview/Production/Neon). */
+  disableLocalAdoption?: boolean;
+  /** Optional observability hooks for Prometheus metrics & redacted Loki audit logs. */
+  observability?: AuthSyncObservabilityHooks;
 }
 
 export const OAUTH_START_LIMIT = 10;
@@ -162,34 +181,140 @@ function assertSnapshotReferentialIntegrity(data: SyncSnapshotData): void {
   }
 }
 
+function portableOwnerId(account: AuthAccountRow): string {
+  return `${account.provider}:${account.providerSub}`;
+}
+
+function isLocalSingleUserSqliteSyncMode(
+  deps: AuthSyncRouteDeps,
+  store: Store,
+  accountId: string,
+): boolean {
+  if (deps.disableLocalAdoption) {
+    return false;
+  }
+  if (Boolean(deps.ensureStoreHydrated) || Boolean(deps.consumeOAuthStateAtomic)) {
+    return false;
+  }
+  if (store.path.startsWith('neon:')) {
+    return false;
+  }
+  const env = (deps.authEnv ?? process.env) as Record<string, string | undefined>;
+  if (env.CKA_STORAGE_ADAPTER === 'neon') return false;
+  if (env.CKA_PRODUCTION_BOUNDARY === 'true') return false;
+  if (env.CKA_ENVIRONMENT === 'preview' || env.CKA_ENVIRONMENT === 'production') return false;
+  if (env.CKA_PUBLIC_MODE === 'true') return false;
+  if (typeof store.adoptUnownedLocalData !== 'function') return false;
+  const other = store.db
+    .prepare('SELECT COUNT(*) AS n FROM auth_accounts WHERE id != ?')
+    .get(accountId) as { n: number };
+  return other.n === 0;
+}
+
+function assertSnapshotOwnedByAccount(
+  data: SyncSnapshotData,
+  accountId: string,
+  ownerKey?: string,
+): void {
+  const allowed = new Set<string>([accountId]);
+  if (ownerKey) allowed.add(ownerKey);
+  const foreign = [...data.sessions, ...data.attempts, ...data.learnerState].find(
+    (row) => row.accountId !== undefined && row.accountId !== null && !allowed.has(row.accountId),
+  );
+  if (foreign) {
+    throw new SnapshotCorruptError('Remote snapshot contains rows owned by another account.');
+  }
+}
+
+function assertNoLocalForeignAccountConflict(
+  store: Store,
+  data: SyncSnapshotData,
+  accountId: string,
+  allowUnownedLocal = false,
+): void {
+  for (const s of data.sessions) {
+    const existing = store.getSession(s.id);
+    if (existing) {
+      if (existing.accountId !== null && existing.accountId !== undefined && existing.accountId !== accountId) {
+        throw new SnapshotCorruptError(
+          'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        );
+      }
+      if ((existing.accountId === null || existing.accountId === undefined) && !allowUnownedLocal) {
+        throw new SnapshotCorruptError(
+          'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        );
+      }
+    }
+  }
+  for (const a of data.attempts) {
+    const existing = store.getAttempt(a.id);
+    if (!existing) continue;
+    const existingOwner =
+      typeof existing.accountId === 'string' && existing.accountId.length > 0
+        ? existing.accountId
+        : existing.detail !== null &&
+            typeof existing.detail === 'object' &&
+            !Array.isArray(existing.detail) &&
+            typeof (existing.detail as { accountId?: unknown }).accountId === 'string'
+          ? (existing.detail as { accountId: string }).accountId
+          : null;
+    if (existingOwner !== null && existingOwner !== accountId) {
+      throw new SnapshotCorruptError(
+        'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+      );
+    }
+    if (existingOwner === null && !allowUnownedLocal) {
+      throw new SnapshotCorruptError(
+        'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+      );
+    }
+  }
+}
+
+function stampSnapshotOwner(data: SyncSnapshotData, ownerKey: string): SyncSnapshotData {
+  return {
+    ...data,
+    sessions: data.sessions.map((s) => ({ ...s, accountId: ownerKey })),
+    attempts: data.attempts.map((a) => ({ ...a, accountId: ownerKey })),
+    learnerState: data.learnerState.map((ls) => ({ ...ls, accountId: ownerKey })),
+  };
+}
+
 function applySnapshotToStore(
   store: Store,
   mode: 'replace' | 'merge',
   data: SyncSnapshotData,
   accountId?: string,
+  options: { ownerKey?: string; adoptUnownedLocal?: boolean } = {},
 ): void {
   try {
+    assertSnapshotReferentialIntegrity(data);
     if (accountId) {
-      const foreign = [...data.sessions, ...data.attempts, ...data.learnerState].find(
-        (row) => row.accountId !== undefined && row.accountId !== null && row.accountId !== accountId,
-      );
-      if (foreign) throw new SnapshotCorruptError('Remote snapshot contains rows owned by another account.');
+      assertSnapshotOwnedByAccount(data, accountId, options.ownerKey);
     }
     store.applySyncedData({
       mode,
       accountId,
+      adoptUnownedLocal: options.adoptUnownedLocal,
       sessions: data.sessions,
       attempts: data.attempts,
       questionResults: data.questionResults,
       learnerState: data.learnerState,
     });
   } catch (err) {
+    if (err instanceof SnapshotCorruptError) {
+      throw err;
+    }
     const code =
       typeof err === 'object' && err !== null && 'code' in err
         ? String((err as { code?: unknown }).code ?? '')
         : '';
     const msg = err instanceof Error ? err.message : '';
-    if (code === 'ERR_SQLITE_ERROR' || /constraint|foreign key/i.test(msg)) {
+    if (
+      code === 'ERR_SQLITE_ERROR' ||
+      /constraint|foreign key|FOREIGN_ACCOUNT_CONFLICT|SNAPSHOT_INTEGRITY_CONFLICT/i.test(msg)
+    ) {
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
       );
@@ -333,13 +458,36 @@ async function withValidAccessToken<T>(params: {
   }
 }
 
+function classifyDriveSyncErrorResult(err: unknown): DriveSyncResult {
+  if (err instanceof SnapshotCorruptError) return 'conflict_409';
+  if (err instanceof TokenExpiredError) return 'auth_error';
+  if (err instanceof DriveApiError) {
+    if (err.status === 401 || err.status === 403) return 'auth_error';
+    return 'upstream_error';
+  }
+  if (isUpstreamNetworkError(err)) return 'upstream_error';
+  return 'error';
+}
+
 function sendSyncError(
   reply: FastifyReply,
   store: Store,
   accountId: string,
   nowIso: string,
   err: unknown,
+  strategy?: DriveSyncStrategy,
+  observability?: AuthSyncObservabilityHooks,
 ) {
+  const result = classifyDriveSyncErrorResult(err);
+  if (strategy) {
+    observability?.recordDriveSync?.(strategy, result);
+    observability?.emitAuditLog?.({
+      event: 'drive_sync_error',
+      level: result === 'conflict_409' || result === 'auth_error' ? 'warn' : 'error',
+      strategy,
+      result,
+    });
+  }
   if (err instanceof SnapshotTooLargeError) {
     store.upsertSyncState(accountId, {
       lastStatus: 'error',
@@ -593,6 +741,15 @@ export function registerAuthAndSyncRoutes(
     },
   );
 
+  const recordAuthLogin = (result: AuthLoginResult): void => {
+    deps.observability?.recordAuthLogin?.(result);
+    deps.observability?.emitAuditLog?.({
+      event: 'auth_login_outcome',
+      level: result === 'success' ? 'info' : 'warn',
+      result,
+    });
+  };
+
   app.get<{
     Querystring: { code?: string; state?: string; error?: string };
   }>('/api/auth/google/callback', async (request, reply) => {
@@ -600,9 +757,11 @@ export function registerAuthAndSyncRoutes(
     const config = getConfig();
     const ip = request.raw.socket.remoteAddress || 'unknown';
     if (!oauthLimiter.allow(`callback:${ip}`, OAUTH_CALLBACK_LIMIT, getNow().getTime())) {
+      recordAuthLogin('rate_limited');
       return reply.redirect('/?auth=error&reason=rate_limited', 302);
     }
     if (!deps.store || !config.configured) {
+      recordAuthLogin('exchange_failed');
       return reply.redirect('/?auth=error&reason=exchange_failed', 302);
     }
 
@@ -611,35 +770,51 @@ export function registerAuthAndSyncRoutes(
 
     const stateParam = typeof request.query?.state === 'string' ? request.query.state : '';
     if (!stateParam) {
+      recordAuthLogin('invalid_state');
       return reply.redirect('/?auth=error&reason=invalid_state', 302);
     }
 
     const code = typeof request.query?.code === 'string' ? request.query.code : '';
     const publicMode = (deps.authEnv ?? process.env).CKA_PUBLIC_MODE === 'true';
     if (publicMode && !code) {
-      const reason = request.query?.error === 'access_denied' ? 'access_denied' : 'exchange_failed';
+      const reason: AuthLoginResult = request.query?.error === 'access_denied' ? 'access_denied' : 'exchange_failed';
+      recordAuthLogin(reason);
       return reply.redirect(`/?auth=error&reason=${reason}`, 302);
     }
 
     let stateRow: OAuthStateRow | null;
     if (deps.consumeOAuthStateAtomic) {
-      stateRow = await deps.consumeOAuthStateAtomic(stateParam, nowIso);
+      try {
+        stateRow = await deps.consumeOAuthStateAtomic(stateParam, nowIso);
+      } catch (err) {
+        deps.observability?.recordStorageError?.('neon', 'oauth_state');
+        deps.observability?.emitAuditLog?.({
+          event: 'storage_error',
+          level: 'error',
+          adapter: 'neon',
+          operation: 'oauth_state',
+        });
+        throw err;
+      }
     } else {
       await deps.ensureStoreHydrated?.();
       stateRow = deps.store.consumeOAuthState(stateParam, nowIso);
     }
     if (!stateRow) {
+      recordAuthLogin('invalid_state');
       return reply.redirect('/?auth=error&reason=invalid_state', 302);
     }
 
     const returnTo = sanitizeReturnTo(stateRow.returnTo);
 
     if (request.query?.error) {
-      const reason = request.query.error === 'access_denied' ? 'access_denied' : 'exchange_failed';
+      const reason: AuthLoginResult = request.query.error === 'access_denied' ? 'access_denied' : 'exchange_failed';
+      recordAuthLogin(reason);
       return reply.redirect(buildReturnToRedirectUrl(returnTo, `auth=error&reason=${reason}`), 302);
     }
 
     if (!code) {
+      recordAuthLogin('exchange_failed');
       return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=exchange_failed'), 302);
     }
 
@@ -651,6 +826,7 @@ export function registerAuthAndSyncRoutes(
         fetchFn,
       });
       if (!tokenRes.idToken) {
+        recordAuthLogin('exchange_failed');
         return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=exchange_failed'), 302);
       }
 
@@ -663,6 +839,7 @@ export function registerAuthAndSyncRoutes(
         jwksCache,
       });
       if (!claims.emailVerified || (publicMode && !config.allowedEmails.has(claims.email))) {
+        recordAuthLogin('not_allowed');
         return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=not_allowed'), 302);
       }
 
@@ -716,8 +893,10 @@ export function registerAuthAndSyncRoutes(
         stateRow.requestedScope === 'drive' && hasDriveScope(account.scopes)
           ? 'drive_connected'
           : 'ok';
+      recordAuthLogin('success');
       return reply.redirect(buildReturnToRedirectUrl(returnTo, `auth=${authStatus}`), 302);
     } catch {
+      recordAuthLogin('exchange_failed');
       return reply.redirect(buildReturnToRedirectUrl(returnTo, 'auth=error&reason=exchange_failed'), 302);
     }
   });
@@ -766,8 +945,11 @@ export function registerAuthAndSyncRoutes(
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
     const syncState = ctx.store.ensureSyncState(ctx.account.id, nowIso);
+    const canAdoptLocal = isLocalSingleUserSqliteSyncMode(deps, ctx.store, ctx.account.id);
 
-    const localData = extractLocalSnapshotData(ctx.store);
+    const localData = extractLocalSnapshotData(ctx.store, undefined, ctx.account.id, {
+      includeUnownedLocal: canAdoptLocal,
+    });
     const hasLocalData = hasMeaningfulData(localData);
     const localSummary = summarizeSnapshotData(localData);
 
@@ -859,6 +1041,8 @@ export function registerAuthAndSyncRoutes(
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
     const syncState = ctx.store.ensureSyncState(ctx.account.id, nowIso);
+    const canAdoptLocal = isLocalSingleUserSqliteSyncMode(deps, ctx.store, ctx.account.id);
+    const ownerKey = portableOwnerId(ctx.account);
 
     try {
       const outcome = await withValidAccessToken({
@@ -876,7 +1060,10 @@ export function registerAuthAndSyncRoutes(
           });
 
           if (strategy === 'upload_local') {
-            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id);
+            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id, {
+              includeUnownedLocal: canAdoptLocal,
+              snapshotAccountId: ownerKey,
+            });
             const snapshot = buildSnapshot(localData, nowIso);
             const uploaded = await uploadDriveSnapshot({
               accessToken,
@@ -885,6 +1072,9 @@ export function registerAuthAndSyncRoutes(
               fetchFn,
               timeoutMs: driveTimeoutMs,
             });
+            if (canAdoptLocal) {
+              ctx.store.adoptUnownedLocalData?.(ctx.account.id);
+            }
             return {
               driveFileId: uploaded.id,
               checksumSha256: snapshot.checksumSha256,
@@ -905,7 +1095,10 @@ export function registerAuthAndSyncRoutes(
             if (!remoteSnapshot) {
               return null;
             }
-            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data, ctx.account.id);
+            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data, ctx.account.id, {
+              ownerKey,
+              adoptUnownedLocal: canAdoptLocal,
+            });
             return {
               driveFileId: existingFile.id,
               checksumSha256: remoteSnapshot.checksumSha256,
@@ -914,7 +1107,10 @@ export function registerAuthAndSyncRoutes(
           }
 
           // strategy === 'merge'
-          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id);
+          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id, {
+            includeUnownedLocal: canAdoptLocal,
+            snapshotAccountId: ownerKey,
+          });
           let mergedData: SyncSnapshotData = localData;
           if (existingFile) {
             const remoteSnapshot = await downloadDriveSnapshot({
@@ -924,11 +1120,14 @@ export function registerAuthAndSyncRoutes(
               timeoutMs: driveTimeoutMs,
             });
             if (remoteSnapshot) {
+              assertSnapshotOwnedByAccount(remoteSnapshot.data, ctx.account.id, ownerKey);
               mergedData = mergeSnapshotData(localData, remoteSnapshot.data);
             }
           }
 
+          mergedData = stampSnapshotOwner(mergedData, ownerKey);
           assertSnapshotReferentialIntegrity(mergedData);
+          assertNoLocalForeignAccountConflict(ctx.store, mergedData, ctx.account.id, canAdoptLocal);
 
           const mergedSnapshot = buildSnapshot(mergedData, nowIso);
           const uploaded = await uploadDriveSnapshot({
@@ -939,7 +1138,13 @@ export function registerAuthAndSyncRoutes(
             timeoutMs: driveTimeoutMs,
           });
 
-            applySnapshotToStore(ctx.store, 'merge', mergedData, ctx.account.id);
+          applySnapshotToStore(ctx.store, 'merge', mergedData, ctx.account.id, {
+            ownerKey,
+            adoptUnownedLocal: canAdoptLocal,
+          });
+          if (canAdoptLocal) {
+            ctx.store.adoptUnownedLocalData?.(ctx.account.id);
+          }
           return {
             driveFileId: uploaded.id,
             checksumSha256: mergedSnapshot.checksumSha256,
@@ -949,6 +1154,7 @@ export function registerAuthAndSyncRoutes(
       });
 
       if (!outcome) {
+        deps.observability?.recordDriveSync?.(strategy, 'error');
         return reply.code(404).send({
           error: 'REMOTE_SNAPSHOT_NOT_FOUND',
           message: 'No remote snapshot found in Google Drive appDataFolder.',
@@ -965,6 +1171,7 @@ export function registerAuthAndSyncRoutes(
         updatedAt: nowIso,
       });
 
+      deps.observability?.recordDriveSync?.(strategy, 'success');
       return {
         ok: true,
         strategyApplied: strategy,
@@ -974,7 +1181,7 @@ export function registerAuthAndSyncRoutes(
         clientLocalStorage: clientLocalStorageFromPreferences(outcome.data.clientPreferences),
       };
     } catch (err) {
-      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err);
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, strategy, deps.observability);
     }
   });
 
@@ -1020,6 +1227,9 @@ export function registerAuthAndSyncRoutes(
       });
     }
 
+    const canAdoptLocal = isLocalSingleUserSqliteSyncMode(deps, ctx.store, ctx.account.id);
+    const ownerKey = portableOwnerId(ctx.account);
+
     try {
       const outcome = await withValidAccessToken({
         store: ctx.store,
@@ -1036,7 +1246,10 @@ export function registerAuthAndSyncRoutes(
           });
 
           if (direction === 'push') {
-            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id);
+            const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id, {
+              includeUnownedLocal: canAdoptLocal,
+              snapshotAccountId: ownerKey,
+            });
             const snapshot = buildSnapshot(localData, nowIso);
             const uploaded = await uploadDriveSnapshot({
               accessToken,
@@ -1045,6 +1258,9 @@ export function registerAuthAndSyncRoutes(
               fetchFn,
               timeoutMs: driveTimeoutMs,
             });
+            if (canAdoptLocal) {
+              ctx.store.adoptUnownedLocalData?.(ctx.account.id);
+            }
             return {
               driveFileId: uploaded.id,
               checksumSha256: snapshot.checksumSha256,
@@ -1061,7 +1277,10 @@ export function registerAuthAndSyncRoutes(
               timeoutMs: driveTimeoutMs,
             });
             if (!remoteSnapshot) return null;
-            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data, ctx.account.id);
+            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data, ctx.account.id, {
+              ownerKey,
+              adoptUnownedLocal: canAdoptLocal,
+            });
             return {
               driveFileId: existingFile.id,
               checksumSha256: remoteSnapshot.checksumSha256,
@@ -1070,7 +1289,10 @@ export function registerAuthAndSyncRoutes(
           }
 
           // direction === 'merge'
-          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id);
+          const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id, {
+            includeUnownedLocal: canAdoptLocal,
+            snapshotAccountId: ownerKey,
+          });
           let mergedData: SyncSnapshotData = localData;
           if (existingFile) {
             const remoteSnapshot = await downloadDriveSnapshot({
@@ -1080,11 +1302,14 @@ export function registerAuthAndSyncRoutes(
               timeoutMs: driveTimeoutMs,
             });
             if (remoteSnapshot) {
+              assertSnapshotOwnedByAccount(remoteSnapshot.data, ctx.account.id, ownerKey);
               mergedData = mergeSnapshotData(localData, remoteSnapshot.data);
             }
           }
 
+          mergedData = stampSnapshotOwner(mergedData, ownerKey);
           assertSnapshotReferentialIntegrity(mergedData);
+          assertNoLocalForeignAccountConflict(ctx.store, mergedData, ctx.account.id, canAdoptLocal);
 
           const mergedSnapshot = buildSnapshot(mergedData, nowIso);
           const uploaded = await uploadDriveSnapshot({
@@ -1095,7 +1320,13 @@ export function registerAuthAndSyncRoutes(
             timeoutMs: driveTimeoutMs,
           });
 
-            applySnapshotToStore(ctx.store, 'merge', mergedData, ctx.account.id);
+          applySnapshotToStore(ctx.store, 'merge', mergedData, ctx.account.id, {
+            ownerKey,
+            adoptUnownedLocal: canAdoptLocal,
+          });
+          if (canAdoptLocal) {
+            ctx.store.adoptUnownedLocalData?.(ctx.account.id);
+          }
           return {
             driveFileId: uploaded.id,
             checksumSha256: mergedSnapshot.checksumSha256,
@@ -1105,6 +1336,7 @@ export function registerAuthAndSyncRoutes(
       });
 
       if (!outcome) {
+        deps.observability?.recordDriveSync?.(direction, 'error');
         return reply.code(404).send({
           error: 'REMOTE_SNAPSHOT_NOT_FOUND',
           message: 'No remote snapshot found in Google Drive appDataFolder.',
@@ -1120,6 +1352,7 @@ export function registerAuthAndSyncRoutes(
         updatedAt: nowIso,
       });
 
+      deps.observability?.recordDriveSync?.(direction, 'success');
       return {
         ok: true,
         syncedAt: nowIso,
@@ -1127,7 +1360,7 @@ export function registerAuthAndSyncRoutes(
         clientLocalStorage: clientLocalStorageFromPreferences(outcome.data.clientPreferences),
       };
     } catch (err) {
-      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err);
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, direction, deps.observability);
     }
   });
 
@@ -1220,9 +1453,10 @@ export function registerAuthAndSyncRoutes(
         updatedAt: nowIso,
       });
 
+      deps.observability?.recordDriveSync?.('delete_remote', 'success');
       return { ok: true, deleted };
     } catch (err) {
-      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err);
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, 'delete_remote', deps.observability);
     }
   });
 }

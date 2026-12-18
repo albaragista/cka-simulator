@@ -8,21 +8,18 @@ typecheck, and starts the backend and web dev server. `compose.yaml` is a
 local convenience for inspecting build artifacts; it is not a deployment
 mechanism for the backend or labs.
 
-## Private Jenkins pipeline
+## Private Jenkins pipeline & GitHub-authoritative CI
 
-`Jenkinsfile` is intended for a private/local Jenkins controller and agents
-only (no public ingress). It runs secret/leak scanning, `npm ci`, high-severity
-dependency audit, tests, typecheck, production web build, Docker backend/web
-builds, backend health verification, and shell/config validation. The
-Dockerfile is a build and health artifact; it is not a deployment contract.
+GitHub Actions is the single authoritative runner for heavy CI validation (shell/config policy, `npm ci`, typecheck, unit tests, topology acceptance matrix, production web build, Docker backend/web image builds + container health check, Gitleaks secret scan, and `npm audit --audit-level=high`) across pull requests and pushes to `development` and `main`. The Dockerfile is a build and health artifact; it is not a deployment contract.
 
-The pipeline deliberately does not provision AWS/Vercel/DNS, merge branches,
-publish images, or deploy Compose. Development should map to a Vercel Preview
-with isolated state and mock-runner-only smoke tests. Promotion from
-development to main requires owner approval and protected-branch controls.
-Production deployment, when separately enabled by an owner, must run from
-main through AWS SSM using short-lived least-privilege credentials (OIDC or
-role assumption; never static keys).
+`Jenkinsfile` is intended for a private/local Jenkins controller (`agent any` with `tools { nodejs 'NodeJS' }`, no `docker`/`jq`/`gh` required) and orchestrates dynamic parameterized (`PR`, `BRANCH_NAME`) preflight, GitHub/Vercel check verification, owner preview approval, and SHA-locked merging via `ci/jenkins-github-flow.mjs`:
+
+1. **Resolve PR / BRANCH_NAME & Pin SHA**: validates `PR` and `BRANCH_NAME` (failing closed if both are provided and mismatch `headRefName`), resolves open PRs or standalone branch commits via the GitHub API using the `github-pat-cka` Jenkins Secret Text credential (overridable via `GITHUB_CREDENTIAL_ID`), checks out the exact pinned 40-char `HEAD_SHA`, and initializes the content submodule.
+2. **Jenkins-First Preflight & Preview Smoke**: verifies Node runtime, content submodule fixture, `./ci/validate-shell-config.sh`, and opt-in `./ci/preview-mock-runner-smoke.sh` (zero duplicate `npm ci` / Gitleaks / Docker builds).
+3. **Verify GitHub CI & Vercel Preview Checks**: polls GitHub Check Runs (`Typecheck, Test & Build`, `Docker Build & Health Validation`, `Secret & Token Leak Scan`, `Dependency & Security Patch Audit`) and Vercel status contexts (`Vercel`, `Vercel CI`) on exact `HEAD_SHA`, failing fast on check failures, merge conflicts, or SHA drift.
+4. **Owner Preview Approval Gate** (`FLOW_MODE=pr` only): presents the consolidated check summary and live Vercel Preview URL to `cka-simulator-owners` with `Approve & Merge` or `Cancel Merge` plus optional `CANCEL_REASON`. Cancelling or aborting executes zero merge/deploy, records the cancellation (and prompts for a reason if blank) on the PR and optional `ORCA_WEBHOOK_URL`, and marks the build `ABORTED`.
+5. **SHA-Locked PR Merge** (only after owner approval): merges the exact pinned `HEAD_SHA` via `squash` into `development` (with best-effort source branch cleanup) or `merge` into `main` (preserving `development -> main` ancestry).
+6. **AWS SSM deploy from main (explicit opt-in)** & **Post-deploy smoke gates (mandatory for production)**: production deployment only runs when explicitly enabled (`ENABLE_SSM_DEPLOY=true`) from `main` through AWS SSM using short-lived least-privilege credentials (OIDC or role assumption; never static keys). Development maps to a Vercel Preview with isolated state and mock-runner-only smoke tests.
 
 ### Remaining prerequisites and gates
 
@@ -107,3 +104,22 @@ Neon Free suspends idle compute after 5 minutes of inactivity. To preserve the 1
 - `GET /health`, `GET /ready`, `GET /api/health`, `GET /api/ready`, non-API static paths, bad-HMAC runner requests, missing/disallowed CSRF Origin requests, and unauthenticated requests without a `cka_session` cookie execute **zero** PostgreSQL queries and **never** instantiate a `pg.Pool`.
 - The Neon `pg.Pool` is created lazily on the first actual database operation with `min: 0`, short `idleTimeoutMillis` (default `10000` ms via `CKA_PG_IDLE_TIMEOUT_MS`, capped `<= 30000` ms), `max: 5` (`CKA_PG_POOL_MAX`), `connectionTimeoutMillis: 5000` (`CKA_PG_CONNECTION_TIMEOUT_MS`), `allowExitOnIdle: true`, and strict `ssl: { rejectUnauthorized: true }` (with query-string `sslmode`/`ssl`/`uselibpqcompat` stripped before passing to `pg`).
 - Expired nonces and terminal tickets are pruned opportunistically during write operations (`consume`, `issue`) with zero `setInterval`/cron DB polling so idle instances issue zero queries and let Neon auto-suspend cleanly.
+
+## All-Environment Grafana Cloud Observability
+
+`cka-simulator` ships redacted logs and zero-DB Prometheus metrics to Grafana Cloud across all three environments without waking idle Neon databases or opening new public ports:
+
+| Environment | Logs Pipeline | Metrics Pipeline | Cost & RAM Guardrails |
+| :--- | :--- | :--- | :--- |
+| **Local (`environment="local"`)** | `./run.sh` tees to `.cka/logs/{backend,web}.log` (10 MiB startup rotation, `chmod 700`), tailed alongside allowlisted Docker containers (`^/(jenkins-ci-cd\|cka-simulator.*\|cka-.*)$`) by local Grafana Alloy ([grafana-docker-compose.yaml](grafana-docker-compose.yaml) + [alloy-config.alloy](alloy-config.alloy)). | Alloy scrapes `http://host.docker.internal:5174/api/metrics` every `30s`. | Pinned `grafana/alloy:v1.11.2`, loopback-only `127.0.0.1:12345`, `mem_limit: 192m`, `167h` stale-log drop + pre-egress secret redaction. |
+| **Vercel Preview (`environment="preview"`)** | Backend opt-in redacted Loki HTTP batch shipper pushes directly to Grafana Cloud Loki when `GRAFANA_LOKI_*` env vars are configured. | Optional `300s` HTTPS scrape of `cka-sigma.vercel.app/api/metrics` (using distinct `CKA_PREVIEW_METRICS_BEARER_TOKEN`) from local Alloy. | `300s` scrape interval + zero-DB `/api/metrics` protects Vercel Hobby Fluid Compute and Neon 5-minute auto-suspend. |
+| **AWS EC2 Production (`environment="production"`)** | Hardened systemd Alloy ([alloy-production.alloy](infra/grafana/ec2/alloy-production.alloy)) tails `systemd-journal` for `cka-simulator.service` and Nginx `/var/log/nginx/{access,error}.log` (`service_name="cka-nginx"`) with client-IP anonymization, `167h` drop, and pre-egress secret redaction. | Alloy scrapes loopback `http://127.0.0.1:5174/api/metrics` every `60s` (`CKA_METRICS_BEARER_TOKEN` from `0600` `/etc/cka-alloy/alloy.env`) and drops duplicate `exported_environment`. | Zero new EC2 Security Group / UFW ports; [cka-alloy.service](infra/grafana/ec2/cka-alloy.service) enforces `MemoryHigh=96M`, `MemoryMax=128M`, `CPUQuota=15%`, and `-`-prefixed optional `ReadOnlyPaths` to protect `kind` + `kube-apiserver` on `t3.small`. |
+
+### Provisioning, Dashboards, Alerts & Validation
+
+- **Dashboard**: [infra/grafana/dashboards/cka-simulator-overview.json](infra/grafana/dashboards/cka-simulator-overview.json) (`uid: cka-simulator-overview`) uses `[$__rate_interval]` and `$environment` to cover API availability, request rate/status breakdown, HTTP p95 latency, RSS vs budget, Neon zero-DB idle-wake guard (`cka_neon_pool_initialized`), Lock Screen `429`/`423` activity, `kind`/lab provisioning outcomes, and live redacted Loki logs (`cka-backend`, `cka-web`, `cka-nginx`, `jenkins-ci-cd`).
+- **Unified Alerting (6 rules)**: [infra/grafana/alerts/cka-simulator-alerts.yaml](infra/grafana/alerts/cka-simulator-alerts.yaml) defines `CKAApiDown`, `CKAHigh5xxErrorRate`, `CKAHighMemoryUsage`, `CKALockscreenRateLimitSpike`, `CKAKindProvisionFailures`, and `CKANeonIdleWakeRegression` (`unless`-based zero-DB guard with `[15m]` preview-safe windows).
+- **Provisioning & EC2 Installer**: Env-substituted datasource provisioning ([grafana-cloud.yaml](infra/grafana/provisioning/datasources/grafana-cloud.yaml)) uses Grafana Cloud **query** base URLs (`GRAFANA_PROMETHEUS_QUERY_URL` such as `https://prometheus-prod-XX-prod-XX.grafana.net/api/prom` and `GRAFANA_LOKI_QUERY_URL` such as `https://logs-prod-XX.grafana.net`, never `/push` ingestion endpoints). The idempotent Ubuntu 24.04 SSM installer lives at [infra/grafana/ec2/install-alloy-systemd.sh](infra/grafana/ec2/install-alloy-systemd.sh) and verifies Grafana's APT GPG key fingerprint before trusting the keyring.
+- **Local stack & validation**:
+  - Start local Alloy (after setting `GRAFANA_*` and `CKA_METRICS_BEARER_TOKEN` in gitignored `.env`): `docker compose -f grafana-docker-compose.yaml up -d`
+  - Validate observability artifacts locally: `node ./infra/grafana/validate-grafana.mjs`

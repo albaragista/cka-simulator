@@ -148,6 +148,10 @@ export class LazyPgPool implements PgPoolLike {
     return this.pool !== null;
   }
 
+  isPoolInitialized(): boolean {
+    return this.pool !== null;
+  }
+
   private getOrCreate(): PgPoolLike {
     if (this.closed) throw new Error('neon_pool_closed');
     if (!this.pool) {
@@ -301,6 +305,12 @@ export function buildNeonSchemaStatements(rawSchema: NeonSchema): string[] {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS ${s}."lockscreen_attempts" (
+      ip_hash TEXT PRIMARY KEY,
+      failed_count INTEGER NOT NULL,
+      first_failed_at TIMESTAMPTZ NOT NULL,
+      locked_until TIMESTAMPTZ
     )`,
   ];
 }
@@ -1347,7 +1357,8 @@ export function createNeonBackedStore(
       }
 
       // Execute local SQLite transaction first so any constraint/FK failure rolls back before queuing Postgres ops.
-      currentInner.applySyncedData(input);
+      // Neon is multi-tenant by design; never allow inner SQLite to adopt ownerless rows.
+      currentInner.applySyncedData({ ...input, adoptUnownedLocal: false });
 
       if (input.accountId) {
         enqueue(
@@ -1392,7 +1403,11 @@ export function createNeonBackedStore(
       }
 
       for (const a of input.attempts) {
-        const detail = input.accountId ? { ...(a.detail as object), accountId: input.accountId } : a.detail;
+        const detailObj =
+          a.detail !== null && typeof a.detail === 'object' && !Array.isArray(a.detail)
+            ? (a.detail as Record<string, unknown>)
+            : { value: a.detail };
+        const detail = input.accountId ? { ...detailObj, accountId: input.accountId } : a.detail;
         enqueue(
           `INSERT INTO ${s}."attempts" (id, session_id, kind, exam_id, exercise_number, title, domain, score, passed, duration_ms, started_at, submitted_at, detail)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
@@ -1530,6 +1545,7 @@ export interface NeonEnvironmentAdapter {
   jobs: NeonJobStore;
   nonces: NeonNonceStore;
   tickets: NeonTerminalTicketStore;
+  isPoolInitialized(): boolean;
 }
 
 export function createNeonEnvironmentAdapter(options: {
@@ -1550,5 +1566,15 @@ export function createNeonEnvironmentAdapter(options: {
   const jobs = new NeonJobStore(pool, options.environment, schema, bootstrapper);
   const nonces = new NeonNonceStore(pool, schema, bootstrapper);
   const tickets = new NeonTerminalTicketStore(pool, options.environment, schema, bootstrapper);
-  return { pool, schema, bootstrapper, store, storeSync, jobs, nonces, tickets };
+  return {
+    pool,
+    schema,
+    bootstrapper,
+    store,
+    storeSync,
+    jobs,
+    nonces,
+    tickets,
+    isPoolInitialized: () => pool.isPoolInitialized(),
+  };
 }

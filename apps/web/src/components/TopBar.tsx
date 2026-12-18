@@ -1,4 +1,5 @@
 import { TIMER_TONE_CLASS, TIMER_TONE_LABEL, formatDuration, timerTone } from '../lib/timer.ts';
+import { LockButton } from './LockScreenGate.tsx';
 import { ThemeToggle } from './ThemeToggle.tsx';
 
 export type Mode = 'exam' | 'exercise';
@@ -30,6 +31,9 @@ interface TopBarProps {
   /** Client-only pause of the practice clock (lab-only exercise sessions). */
   paused?: boolean;
   onTogglePause?: () => void;
+  /** Present when the server admin passphrase lock screen is enabled and unlocked. */
+  onLock?: () => void;
+  locking?: boolean;
 }
 
 /**
@@ -53,6 +57,8 @@ export function TopBar({
   pausingSession = false,
   paused = false,
   onTogglePause,
+  onLock,
+  locking = false,
 }: TopBarProps) {
   const tone = timerTone(remainingMs);
 
@@ -139,6 +145,8 @@ export function TopBar({
         </div>
 
         <ThemeToggle compact />
+
+        {onLock ? <LockButton onLock={onLock} locking={locking} /> : null}
 
         {submitLabel !== '' ? (
           <button

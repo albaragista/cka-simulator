@@ -1,0 +1,46 @@
+[Unit]
+Description=Grafana Alloy observability agent for CKA Simulator (t3.small hardened)
+Documentation=https://grafana.com/docs/alloy/latest/
+Requires=cka-alloy-ssm-secrets.service cka-imds-isolation.service
+After=network-online.target systemd-journald.service cka-alloy-ssm-secrets.service cka-imds-isolation.service cka-simulator.service
+Wants=network-online.target
+PartOf=cka-alloy-ssm-secrets.service
+
+[Service]
+Type=simple
+User=alloy
+Group=alloy
+# SupplementaryGroups grants non-root alloy read access to systemd journal and
+# Ubuntu /var/log/nginx/*.log (0640 www-data:adm).
+SupplementaryGroups=systemd-journal adm
+# Loaded as root from RAM-backed tmpfs (0400 root:root) rendered by cka-alloy-ssm-secrets.service
+# before systemd drops privileges to User=alloy; zero persistent plaintext secrets on EBS.
+EnvironmentFile=/run/cka-alloy/alloy.env
+ExecStart=/usr/bin/alloy run --server.http.listen-addr=127.0.0.1:12345 --storage.path=/var/lib/cka-alloy /etc/cka-alloy/alloy-production.alloy
+Restart=on-failure
+RestartSec=5s
+
+# Resource caps to protect kind + kube-apiserver RAM on AWS EC2 t3.small (2 GiB)
+MemoryHigh=96M
+MemoryMax=128M
+CPUQuota=15%
+TasksMax=128
+
+# Least-privilege systemd sandboxing (zero public ingress ports)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/cka-alloy
+# Prefix optional log directories with '-' so systemd never aborts with 226/NAMESPACE
+# when /run/log/journal, /var/log/journal, or /var/log/nginx is absent on disk.
+ReadOnlyPaths=/etc/cka-alloy -/var/log/journal -/run/log/journal -/var/log/nginx
+
+[Install]
+WantedBy=multi-user.target
