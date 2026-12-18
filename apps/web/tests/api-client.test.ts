@@ -15,6 +15,7 @@ import {
   isLockscreenRequiredError,
   listSessions,
   lockLockscreen,
+  lockTerminalAdminOverride,
   onLockscreenRequired,
   pauseSession,
   request,
@@ -26,6 +27,7 @@ import {
   terminalUrl,
   terminalTicketFrame,
   unlockLockscreen,
+  unlockTerminalAdminOverride,
   validateBaseUrl,
   verifyTask,
 } from '../src/lib/api.ts';
@@ -651,6 +653,138 @@ test('lockscreen endpoints enforce credentials: include, parse retryAfterSeconds
       assert.equal(notified, 1);
     } finally {
       unsubscribe();
+      stub.restore();
+    }
+  }
+});
+
+test('terminal admin override API helpers handle 200, 401 remainingAttempts, 403, 429 Retry-After, 423 re-lock, and body-less lock POST', async () => {
+  // 1. 200 unlockTerminalAdminOverride
+  {
+    const stub = stubFetch(
+      jsonResponse({ active: true, available: true, expiresAt: '2026-12-18T12:05:00.000Z' }, 200),
+    );
+    try {
+      const state = await unlockTerminalAdminOverride(
+        'sess/1',
+        'ephemeral-input',
+        'http://localhost:5173',
+        {},
+      );
+      assert.deepEqual(state, {
+        active: true,
+        available: true,
+        expiresAt: '2026-12-18T12:05:00.000Z',
+      });
+      assert.equal(stub.calls[0]![0], '/api/sessions/sess%2F1/terminal-admin-unlock');
+      assert.equal(stub.calls[0]![1]!.method, 'POST');
+      assert.equal(stub.calls[0]![1]!.credentials, 'include');
+      assert.equal(stub.calls[0]![1]!.body, JSON.stringify({ passphrase: 'ephemeral-input' }));
+    } finally {
+      stub.restore();
+    }
+  }
+
+  // 2. 401 INVALID_ADMIN_PASSPHRASE parses remainingAttempts
+  {
+    const stub = stubFetch(
+      jsonResponse(
+        { error: 'INVALID_ADMIN_PASSPHRASE', message: 'Invalid passphrase', remainingAttempts: 2 },
+        401,
+      ),
+    );
+    try {
+      await assert.rejects(
+        unlockTerminalAdminOverride('sess-1', 'bad-input', 'http://localhost:5173', {}),
+        (error: unknown) => {
+          assert.ok(error instanceof ApiRequestError);
+          assert.equal(error.status, 401);
+          assert.equal(error.code, 'INVALID_ADMIN_PASSPHRASE');
+          assert.equal(error.remainingAttempts, 2);
+          return true;
+        },
+      );
+    } finally {
+      stub.restore();
+    }
+  }
+
+  // 3. 403 ADMIN_OVERRIDE_DISABLED
+  {
+    const stub = stubFetch(jsonResponse({ error: 'ADMIN_OVERRIDE_DISABLED' }, 403));
+    try {
+      await assert.rejects(
+        unlockTerminalAdminOverride('sess-1', 'input', 'http://localhost:5173', {}),
+        (error: unknown) => {
+          assert.ok(error instanceof ApiRequestError);
+          assert.equal(error.status, 403);
+          assert.equal(error.code, 'ADMIN_OVERRIDE_DISABLED');
+          return true;
+        },
+      );
+    } finally {
+      stub.restore();
+    }
+  }
+
+  // 4. 429 ADMIN_UNLOCK_RATE_LIMITED with Retry-After header fallback
+  {
+    const stub = stubFetch(
+      jsonResponse({ error: 'ADMIN_UNLOCK_RATE_LIMITED' }, 429, { 'Retry-After': '900' }),
+    );
+    try {
+      await assert.rejects(
+        unlockTerminalAdminOverride('sess-1', 'input', 'http://localhost:5173', {}),
+        (error: unknown) => {
+          assert.ok(error instanceof ApiRequestError);
+          assert.equal(error.status, 429);
+          assert.equal(error.code, 'ADMIN_UNLOCK_RATE_LIMITED');
+          assert.equal(error.retryAfterSeconds, 900);
+          return true;
+        },
+      );
+    } finally {
+      stub.restore();
+    }
+  }
+
+  // 5. 423 LOCKSCREEN_REQUIRED triggers global lockscreen re-lock listener
+  {
+    let notified = 0;
+    const unsubscribe = onLockscreenRequired(() => {
+      notified += 1;
+    });
+    const stub = stubFetch(jsonResponse({ error: 'LOCKSCREEN_REQUIRED' }, 423));
+    try {
+      await assert.rejects(
+        unlockTerminalAdminOverride('sess-1', 'input', 'http://localhost:5173', {}),
+        (error: unknown) => {
+          assert.equal(isLockscreenRequiredError(error), true);
+          return true;
+        },
+      );
+      assert.equal(notified, 1);
+    } finally {
+      unsubscribe();
+      stub.restore();
+    }
+  }
+
+  // 6. 200 lockTerminalAdminOverride omits body and Content-Type header (Fastify compatibility)
+  {
+    const stub = stubFetch(jsonResponse({ active: false, available: true, expiresAt: null }, 200));
+    try {
+      const state = await lockTerminalAdminOverride('sess/1', 'http://localhost:5173', {});
+      assert.deepEqual(state, { active: false, available: true, expiresAt: null });
+      assert.equal(stub.calls[0]![0], '/api/sessions/sess%2F1/terminal-admin-lock');
+      assert.equal(stub.calls[0]![1]!.method, 'POST');
+      assert.equal(stub.calls[0]![1]!.credentials, 'include');
+      assert.equal(stub.calls[0]![1]!.body, undefined);
+      assert.equal(
+        (stub.calls[0]![1]!.headers as Record<string, string> | undefined)?.['content-type'],
+        undefined,
+      );
+    } finally {
       stub.restore();
     }
   }

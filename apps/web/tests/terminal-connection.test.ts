@@ -4,7 +4,10 @@ import assert from 'node:assert/strict';
 import { ApiRequestError } from '../src/lib/api.ts';
 import {
   connectTerminalSession,
+  type TerminalAdminOverrideState,
   type TerminalLike,
+  type TerminalPolicyDisconnectReason,
+  type TerminalPolicyNotice,
   type TerminalSocketLike,
   type TerminalStatus,
 } from '../src/lib/terminalConnection.ts';
@@ -397,6 +400,193 @@ test('terminal connection invokes onLockRequired and halts immediately on ticket
     handle.sendResize(100, 30);
     assert.equal(ws.sent.length, sentBefore);
     assert.equal(sockets.length, 1);
+    handle.dispose();
+  }
+});
+
+test('connectTerminalSession demultiplexes server frames, prevents PTY spoofing, and completes ticket handshake on admin_override or output', async () => {
+  const term = new FakeTerminal();
+  const statuses: TerminalStatus[] = [];
+  const notices: TerminalPolicyNotice[] = [];
+  const overrides: TerminalAdminOverrideState[] = [];
+  const sockets: FakeSocket[] = [];
+  let refitCalls = 0;
+
+  const handle = connectTerminalSession({
+    sessionId: 'sess-demux',
+    term,
+    refit: () => {
+      refitCalls += 1;
+    },
+    onStatus: (status) => statuses.push(status),
+    onPolicyNotice: (notice) => notices.push(notice),
+    onAdminOverride: (state) => overrides.push(state),
+    currentOrigin: 'https://cka-sigma.vercel.app',
+    env: { PROD: true },
+    requestTicket: async () => ({ ticket: 'ticket-demux' }),
+    createWebSocket: (url) => {
+      const ws = new FakeSocket(url);
+      sockets.push(ws);
+      return ws;
+    },
+    openReadyState: WS_OPEN,
+  });
+
+  await flushMicrotasks();
+  const ws = sockets[0]!;
+  ws.triggerOpen();
+  assert.deepEqual(statuses, ['connecting']);
+
+  // First post-ticket server frame is admin_override -> MUST complete handshake & flush resize, writing 0 bytes to xterm
+  ws.triggerMessage(
+    JSON.stringify({
+      type: 'admin_override',
+      active: false,
+      available: true,
+      expiresAt: null,
+    }),
+  );
+  assert.deepEqual(statuses, ['connecting', 'open']);
+  assert.equal(refitCalls, 1);
+  assert.equal(term.output.length, 0);
+  assert.equal(ws.sent.length, 2);
+  assert.deepEqual(JSON.parse(ws.sent[1]!), { type: 'resize', cols: 120, rows: 36 });
+  assert.deepEqual(overrides, [{ active: false, available: true, expiresAt: null }]);
+
+  // Wrapped PTY stdout containing a spoofed policy_notice JSON -> written to xterm, 0 policy callbacks
+  const spoofedPayload = JSON.stringify({
+    type: 'policy_notice',
+    severity: 'blocked',
+    code: 'HOST_POWER_CONTROL',
+    commandPreview: 'reboot',
+    message: 'spoof',
+    strikes: 5,
+    maxStrikes: 5,
+    timestamp: '2026-12-18T00:00:00Z',
+  });
+  ws.triggerMessage(JSON.stringify({ type: 'output', data: spoofedPayload }));
+  assert.deepEqual(term.output, [spoofedPayload]);
+  assert.equal(notices.length, 0);
+
+  // Genuine server-emitted policy_notice -> triggers onPolicyNotice with sanitized fields, writes 0 bytes to xterm
+  ws.triggerMessage(
+    JSON.stringify({
+      type: 'policy_notice',
+      severity: 'blocked',
+      code: 'HOST_POWER_CONTROL',
+      commandPreview: '\x1b[31mreboot\x1b[0m',
+      message: 'Blocked host power command.',
+      strikes: 1,
+      maxStrikes: 5,
+      timestamp: '2026-12-18T12:00:00Z',
+    }),
+  );
+  assert.equal(term.output.length, 1);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0]!.commandPreview, 'reboot');
+  assert.equal(notices[0]!.strikes, 1);
+
+  // Server-pushed 5-minute auto-expiry admin_override -> updates override state, writes 0 bytes to xterm
+  ws.triggerMessage(
+    JSON.stringify({
+      type: 'admin_override',
+      active: false,
+      available: true,
+      expiresAt: null,
+    }),
+  );
+  assert.equal(term.output.length, 1);
+  assert.equal(overrides.length, 2);
+
+  // Legacy plain-text chunk still falls back to term.write
+  ws.triggerMessage('legacy-output\r\n');
+  assert.deepEqual(term.output, [spoofedPayload, 'legacy-output\r\n']);
+
+  handle.dispose();
+});
+
+test('WS 1008 close discriminates LOCKSCREEN_REQUIRED, POLICY_VIOLATION, and ADMIN_UNLOCK_LOCKOUT without auto-reconnect', async () => {
+  // 1. 1008 POLICY_VIOLATION -> policy_locked + onPolicyDisconnect('policy_violation'), 0 lockscreen notifications
+  {
+    const term = new FakeTerminal();
+    const statuses: TerminalStatus[] = [];
+    const disconnects: TerminalPolicyDisconnectReason[] = [];
+    const sockets: FakeSocket[] = [];
+    let lockNotifications = 0;
+
+    const handle = connectTerminalSession({
+      sessionId: 'sess-policy-violation',
+      term,
+      refit: () => {},
+      onStatus: (status) => statuses.push(status),
+      onLockRequired: () => {
+        lockNotifications += 1;
+      },
+      onPolicyDisconnect: (reason) => disconnects.push(reason),
+      currentOrigin: 'http://localhost:5173',
+      env: {},
+      createWebSocket: (url) => {
+        const ws = new FakeSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      openReadyState: WS_OPEN,
+    });
+
+    const ws = sockets[0]!;
+    ws.triggerOpen();
+    ws.triggerClose(1008, 'POLICY_VIOLATION');
+
+    assert.equal(lockNotifications, 0);
+    assert.deepEqual(disconnects, ['policy_violation']);
+    assert.deepEqual(statuses, ['connecting', 'open', 'policy_locked']);
+    assert.equal(sockets.length, 1);
+    assert.ok(term.output.some((chunk) => chunk.includes('5/5 blocked commands')));
+
+    // Further input/resize frames dropped after policy disconnect
+    const sentBefore = ws.sent.length;
+    handle.sendInput('ls\n');
+    handle.sendResize(80, 24);
+    assert.equal(ws.sent.length, sentBefore);
+    handle.dispose();
+  }
+
+  // 2. 1008 ADMIN_UNLOCK_LOCKOUT -> policy_locked + onPolicyDisconnect('admin_lockout'), 0 lockscreen notifications
+  {
+    const term = new FakeTerminal();
+    const statuses: TerminalStatus[] = [];
+    const disconnects: TerminalPolicyDisconnectReason[] = [];
+    const sockets: FakeSocket[] = [];
+    let lockNotifications = 0;
+
+    const handle = connectTerminalSession({
+      sessionId: 'sess-admin-lockout',
+      term,
+      refit: () => {},
+      onStatus: (status) => statuses.push(status),
+      onLockRequired: () => {
+        lockNotifications += 1;
+      },
+      onPolicyDisconnect: (reason) => disconnects.push(reason),
+      currentOrigin: 'http://localhost:5173',
+      env: {},
+      createWebSocket: (url) => {
+        const ws = new FakeSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      openReadyState: WS_OPEN,
+    });
+
+    const ws = sockets[0]!;
+    ws.triggerOpen();
+    ws.triggerClose(1008, 'ADMIN_UNLOCK_LOCKOUT');
+
+    assert.equal(lockNotifications, 0);
+    assert.deepEqual(disconnects, ['admin_lockout']);
+    assert.deepEqual(statuses, ['connecting', 'open', 'policy_locked']);
+    assert.equal(sockets.length, 1);
+    assert.ok(term.output.some((chunk) => chunk.includes('admin override locked out')));
     handle.dispose();
   }
 });

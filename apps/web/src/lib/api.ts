@@ -5,6 +5,7 @@
  * error code on `error.code`.
  */
 
+import type { TerminalAdminOverrideState } from './terminalPolicy.ts';
 import type {
   AuthSessionWire,
   CalendarPlannerReport,
@@ -56,15 +57,24 @@ export class ApiRequestError extends Error {
   readonly code?: string;
   /** Optional positive integer retry-after delay in seconds (e.g., 429 rate limits). */
   readonly retryAfterSeconds?: number;
+  /** Optional non-negative integer remaining attempts before lockout (e.g., 401 admin unlock). */
+  readonly remainingAttempts?: number;
   /** Set when the backend no longer knows the session (it restarted). */
   sessionsLost = false;
 
-  constructor(message: string, status: number, code?: string, retryAfterSeconds?: number) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    retryAfterSeconds?: number,
+    remainingAttempts?: number,
+  ) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = status;
     this.code = code;
     this.retryAfterSeconds = retryAfterSeconds;
+    this.remainingAttempts = remainingAttempts;
   }
 }
 
@@ -144,7 +154,13 @@ export async function request<T>(
   if (!response.ok) {
     const obj =
       payload && typeof payload === 'object'
-        ? (payload as { message?: unknown; error?: unknown; code?: unknown; retryAfterSeconds?: unknown })
+        ? (payload as {
+            message?: unknown;
+            error?: unknown;
+            code?: unknown;
+            retryAfterSeconds?: unknown;
+            remainingAttempts?: unknown;
+          })
         : null;
     const rawMessage =
       obj && typeof obj.message === 'string' && obj.message.trim().length > 0
@@ -165,13 +181,25 @@ export async function request<T>(
         ? parsePositiveRetryAfterSeconds(response.headers.get('retry-after'))
         : undefined;
     const retryAfterSeconds = payloadRetryAfter ?? headerRetryAfter;
+    const remainingAttempts =
+      typeof obj?.remainingAttempts === 'number' &&
+      Number.isFinite(obj.remainingAttempts) &&
+      obj.remainingAttempts >= 0
+        ? Math.floor(obj.remainingAttempts)
+        : undefined;
     const statusText = response.statusText?.trim();
     const statusFallback = statusText
       ? `request failed (${response.status} ${statusText})`
       : `request failed (${response.status})`;
     const message = rawMessage ?? rawError ?? statusFallback;
 
-    const error = new ApiRequestError(message, response.status, code, retryAfterSeconds);
+    const error = new ApiRequestError(
+      message,
+      response.status,
+      code,
+      retryAfterSeconds,
+      remainingAttempts,
+    );
 
     // The backend keeps sessions in memory: a restart makes every held session
     // id 404. The flag lets the screen start over instead of ticking at zero.
@@ -994,6 +1022,40 @@ export function lockLockscreen(
   // Omit `body` so `request()` does not attach `content-type: application/json`
   // on a body-less POST (avoids Fastify FST_ERR_CTP_EMPTY_JSON_BODY).
   return request<LockscreenLockResponse>('/api/lockscreen/lock', { method: 'POST' }, currentOrigin, env);
+}
+
+// ---- Terminal Sandbox Break-Glass Admin Override ---------------------------
+
+export function unlockTerminalAdminOverride(
+  sessionId: string,
+  passphrase: string,
+  currentOrigin = browserOrigin(),
+  env: RuntimeEnv = runtimeEnv(),
+): Promise<TerminalAdminOverrideState> {
+  return request<TerminalAdminOverrideState>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/terminal-admin-unlock`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ passphrase }),
+    },
+    currentOrigin,
+    env,
+  );
+}
+
+export function lockTerminalAdminOverride(
+  sessionId: string,
+  currentOrigin = browserOrigin(),
+  env: RuntimeEnv = runtimeEnv(),
+): Promise<TerminalAdminOverrideState> {
+  // Omit `body` so `request()` does not attach `content-type: application/json`
+  // on a body-less POST (avoids Fastify FST_ERR_CTP_EMPTY_JSON_BODY).
+  return request<TerminalAdminOverrideState>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/terminal-admin-lock`,
+    { method: 'POST' },
+    currentOrigin,
+    env,
+  );
 }
 
 // ---- Google Login & Drive Progress Sync ------------------------------------
