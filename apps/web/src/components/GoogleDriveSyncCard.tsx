@@ -133,11 +133,14 @@ export function GoogleDriveSyncCard({
   }, [session?.user?.pictureUrl]);
 
   useEffect(() => {
-    if (session?.drive.lastStatus === 'synced') {
+    if (
+      session?.drive.lastStatus === 'synced' ||
+      (session?.drive.lastStatus === 'idle' && !session.drive.lastError)
+    ) {
       setDismissedErrorSignature(null);
       setConfirmOverwriteRemote(false);
     }
-  }, [session?.drive.lastStatus]);
+  }, [session?.drive.lastStatus, session?.drive.lastError]);
 
   const commitSession = useCallback(
     (next: AuthSessionWire) => {
@@ -319,10 +322,16 @@ export function GoogleDriveSyncCard({
   };
 
   const handleDismissError = () => {
+    const rawErrorForSig = session?.drive.lastError ?? actionError?.message ?? null;
     setActionError(null);
     setConfirmOverwriteRemote(false);
-    if (session?.drive) {
-      setDismissedErrorSignature(buildPersistedDriveErrorSignature(session.drive));
+    if (session?.drive || rawErrorForSig) {
+      setDismissedErrorSignature(
+        buildPersistedDriveErrorSignature({
+          lastError: rawErrorForSig,
+          lastSyncedAt: session?.drive.lastSyncedAt ?? null,
+        }),
+      );
     }
   };
 

@@ -16,7 +16,9 @@ import {
   executeDrivePushOverwrite,
   isSnapshotCorruptError,
   isSnapshotCorruptMessage,
+  normalizeDriveErrorForSignature,
   resolvePersistedDriveError,
+  shouldResumeAutoSync,
 } from '../src/lib/driveSync.ts';
 import type { AuthSessionWire, DriveSyncResponse, DriveSyncStrategy } from '../src/lib/types.ts';
 
@@ -499,4 +501,244 @@ test('DriveSyncPreviewModal renders upload_local fallback on 409 SNAPSHOT_CORRUP
   } finally {
     initStub.restore();
   }
+});
+
+test('P1-1: all 21+ backend SnapshotCorruptError messages match isSnapshotCorruptMessage, enable overwrite recovery, and pause canAutoSync', () => {
+  const backendSnapshotCorruptMessages: string[] = [
+    // packages/backend/src/auth/routes.ts
+    'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+    'Remote snapshot contains rows owned by another account.',
+    // packages/backend/src/sync/snapshot.ts
+    'Disallowed key "__proto__" in snapshot payload',
+    'Snapshot JSON is malformed',
+    'Invalid or missing string field "sessions[].id"',
+    'Invalid nullable string field "sessions[].clusterName"',
+    'Invalid nullable number field "attempts[].score"',
+    'Invalid number field "questionResults[].questionNumber"',
+    'Invalid boolean field "passed"',
+    'Invalid accountId field',
+    'Invalid session entry',
+    'Invalid session kind',
+    'Invalid session status',
+    'Invalid attempt entry',
+    'Invalid attempt kind',
+    'Invalid attempt passed flag',
+    'Invalid questionResult entry',
+    'Invalid questionResult passed flag',
+    'Invalid questionResult report',
+    'Invalid learnerState entry',
+    'Disallowed learnerState key "evil:key"',
+    'Invalid study:knowledge_reading_time payload',
+    'Invalid knowledge reading time: must be a plain object',
+    'Disallowed key "constructor" in knowledge reading time',
+    'Invalid key "bad key" in knowledge reading time "byEntryMs"',
+    'Invalid value for "byEntryMs.entry-1": must be a finite non-negative integer',
+    'Invalid value for "byDayMs.2026-12-10": must be a finite non-negative integer',
+    'Invalid study:exam_calendar payload',
+    'Invalid study:exam_calendar "exam1Date": must be null or a valid YYYY-MM-DD date between 2020-01-01 and 2099-12-31',
+    'Disallowed key "prototype" in study:exam_calendar',
+    'Invalid clientPreferences',
+    'Invalid clientPreferences.theme',
+    'Invalid clientPreferences.theme value',
+    'Invalid clientPreferences.theme.updatedAt',
+    'Snapshot root must be a JSON object',
+    'Unsupported snapshot schemaVersion: 99',
+    'Unsupported or missing schemaVersion',
+    'Invalid checksumSha256 format',
+    'Snapshot missing data object',
+    'Snapshot checksumSha256 mismatch',
+    'Snapshot data arrays are missing or invalid',
+  ];
+
+  assert.ok(backendSnapshotCorruptMessages.length >= 21);
+
+  for (const msg of backendSnapshotCorruptMessages) {
+    assert.equal(
+      isSnapshotCorruptMessage(msg),
+      true,
+      `Expected isSnapshotCorruptMessage(${JSON.stringify(msg)}) to be true`,
+    );
+    const session = makeSession({}, { lastStatus: 'error', lastError: msg });
+    const resolved = resolvePersistedDriveError(session);
+    assert.ok(resolved, `Expected resolvePersistedDriveError to return action for ${JSON.stringify(msg)}`);
+    assert.equal(resolved.isSnapshotCorrupt, true, `Expected isSnapshotCorrupt=true for ${JSON.stringify(msg)}`);
+    assert.equal(resolved.canOverwriteRemote, true, `Expected canOverwriteRemote=true for ${JSON.stringify(msg)}`);
+    assert.equal(
+      canAutoSync(session),
+      false,
+      `Expected canAutoSync=false for persisted SnapshotCorruptError ${JSON.stringify(msg)}`,
+    );
+  }
+});
+
+test('P1-1 negative: transient HTTP, auth, network, and generic Drive errors do not match isSnapshotCorruptMessage', () => {
+  const nonCorruptMessages = [
+    '502 Bad Gateway',
+    '503 Service unavailable',
+    '500 Internal Server Error',
+    '401 Unauthorized',
+    '403 Forbidden',
+    '429 Too Many Requests',
+    'Failed to fetch',
+    'Network error while reaching the server. Local workspace data is safe and unchanged.',
+    'You appear to be offline. Local workspace data is safe and unchanged.',
+    'Sync operation failed',
+    'Last Google Drive sync failed.',
+    'Google Drive sync is temporarily unavailable.',
+    'Google Drive authorization expired; please reconnect Google Drive.',
+    'Google Drive permission was revoked or is missing required scope. Please reconnect Google Drive.',
+    'Google Drive request failed (HTTP 503)',
+    'Missing or disallowed Origin/Referer header.',
+    'SNAPSHOT_TOO_LARGE',
+  ];
+
+  for (const msg of nonCorruptMessages) {
+    assert.equal(
+      isSnapshotCorruptMessage(msg),
+      false,
+      `Expected isSnapshotCorruptMessage(${JSON.stringify(msg)}) to be false`,
+    );
+  }
+  assert.equal(isSnapshotCorruptMessage(null), false);
+  assert.equal(isSnapshotCorruptMessage(undefined), false);
+  assert.equal(isSnapshotCorruptMessage(''), false);
+});
+
+test('P2-1: Dismiss signature stays identical across live classifyDriveError suffix and raw backend GET /api/auth/session refresh', () => {
+  const rawBackend409 =
+    'Remote snapshot failed integrity constraints and was rolled back without modifying local data.';
+  const lastSyncedAt = '2026-12-10T10:00:00.000Z';
+
+  // 1. Live sync fails with 409 -> classifyDriveError adds "Local data is intact." and client stores classified.message
+  const classified409 = classifyDriveError(
+    new ApiRequestError(rawBackend409, 409, 'SNAPSHOT_CORRUPT'),
+    false,
+  );
+  assert.match(classified409.message, /Local data is intact\./);
+
+  const clientErrorSession = makeSession(
+    {},
+    { lastStatus: 'error', lastError: classified409.message, lastSyncedAt },
+  );
+  const dismissedSignature = buildPersistedDriveErrorSignature(clientErrorSession.drive);
+
+  // 2. Subsequent GET /api/auth/session returns raw unsuffixed backend sync_state.last_error
+  const refreshedBackendSession = makeSession(
+    {},
+    { lastStatus: 'error', lastError: rawBackend409, lastSyncedAt },
+  );
+  assert.equal(
+    buildPersistedDriveErrorSignature(refreshedBackendSession.drive),
+    dismissedSignature,
+  );
+  assert.equal(normalizeDriveErrorForSignature(classified409.message), rawBackend409);
+  assert.equal(resolvePersistedDriveError(refreshedBackendSession, dismissedSignature), null);
+
+  // Also verify transient 503 retry suffix & 401 reconnect suffix stay stable across refresh
+  const raw503 = 'Google Drive request failed (HTTP 503)';
+  const classified503 = classifyDriveError(new ApiRequestError(raw503, 503), false);
+  assert.equal(
+    buildPersistedDriveErrorSignature({ lastError: classified503.message, lastSyncedAt }),
+    buildPersistedDriveErrorSignature({ lastError: raw503, lastSyncedAt }),
+  );
+
+  const raw401 = 'Google Drive authorization expired; please reconnect Google Drive.';
+  const classified401 = classifyDriveError(new ApiRequestError(raw401, 401, 'TOKEN_EXPIRED'), false);
+  assert.equal(
+    buildPersistedDriveErrorSignature({ lastError: classified401.message, lastSyncedAt }),
+    buildPersistedDriveErrorSignature({ lastError: raw401, lastSyncedAt }),
+  );
+
+  // 3. A genuinely different error message still resurfaces after Dismiss
+  const differentErrorSession = makeSession(
+    {},
+    { lastStatus: 'error', lastError: 'Snapshot checksumSha256 mismatch', lastSyncedAt },
+  );
+  const resurfaced = resolvePersistedDriveError(differentErrorSession, dismissedSignature);
+  assert.ok(resurfaced);
+  assert.equal(resurfaced.isSnapshotCorrupt, true);
+  assert.equal(resurfaced.canOverwriteRemote, true);
+});
+
+test('P2-2: shouldResumeAutoSync unlatches pausedOnConflict on idle/lastError:null (DELETE remote / clearError), synced, sign-out, and clean disable', async () => {
+  // Pure predicate checks
+  assert.equal(shouldResumeAutoSync(null), false);
+  assert.equal(
+    shouldResumeAutoSync(makeSession({ authenticated: false, user: null }, { enabled: false, lastStatus: 'error', lastError: 'SNAPSHOT_CORRUPT' })),
+    true,
+  );
+  assert.equal(
+    shouldResumeAutoSync(makeSession({}, { enabled: true, lastStatus: 'synced', lastError: null })),
+    true,
+  );
+  assert.equal(
+    shouldResumeAutoSync(makeSession({}, { enabled: true, lastStatus: 'idle', lastError: null })),
+    true,
+  );
+  assert.equal(
+    shouldResumeAutoSync(makeSession({}, { enabled: false, lastStatus: 'idle', lastError: null })),
+    true,
+  );
+  assert.equal(
+    shouldResumeAutoSync(makeSession({}, { enabled: true, lastStatus: 'error', lastError: 'SNAPSHOT_CORRUPT' })),
+    false,
+  );
+  assert.equal(
+    shouldResumeAutoSync(makeSession({}, { enabled: true, lastStatus: 'idle', lastError: 'Stale error' })),
+    false,
+  );
+  assert.equal(
+    shouldResumeAutoSync(makeSession({}, { enabled: true, lastStatus: 'syncing', lastError: null })),
+    false,
+  );
+
+  // Integration with createDebouncedAutoSync: 409 latches pause -> DELETE remote / clearError returns idle+null -> resume() unlatches
+  const clock = createManualClock();
+  let session: AuthSessionWire | null = makeSession({}, { syncDebounceMs: 100 });
+  let shouldFail409 = true;
+  let syncCalls = 0;
+
+  const controller = createDebouncedAutoSync({
+    getSession: () => session,
+    syncFn: async (): Promise<DriveSyncResponse> => {
+      syncCalls += 1;
+      if (shouldFail409) {
+        throw new ApiRequestError(
+          'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+          409,
+          'SNAPSHOT_CORRUPT',
+        );
+      }
+      return {
+        ok: true,
+        syncedAt: '2026-12-10T13:00:00.000Z',
+        summary: { attempts: 2, completedExercises: 1, knowledgeRead: 3 },
+        clientLocalStorage: { theme: 'dark' },
+      };
+    },
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  // Trigger 409 conflict -> latches pausedOnConflict
+  controller.schedule();
+  await clock.flushAll();
+  assert.equal(syncCalls, 1);
+  assert.equal(controller.isPausedOnConflict(), true);
+
+  // Simulate DELETE /api/sync/drive/remote or PATCH /api/sync/drive/settings { clearError: true }
+  shouldFail409 = false;
+  session = makeSession({}, { enabled: true, lastStatus: 'idle', lastError: null, syncDebounceMs: 100 });
+  assert.equal(shouldResumeAutoSync(session), true);
+  if (shouldResumeAutoSync(session)) {
+    controller.resume();
+  }
+  assert.equal(controller.isPausedOnConflict(), false);
+
+  // Subsequent progress change schedules and completes auto-sync cleanly
+  controller.schedule();
+  assert.equal(controller.isPending(), true);
+  await clock.flushAll();
+  assert.equal(syncCalls, 2);
+  assert.equal(controller.isPausedOnConflict(), false);
 });

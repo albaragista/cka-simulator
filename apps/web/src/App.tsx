@@ -6,6 +6,7 @@ import {
   consumeAuthCallbackFromLocation,
   createDebouncedAutoSync,
   formatAuthErrorReason,
+  shouldResumeAutoSync,
   type AutoSyncController,
 } from './lib/driveSync.ts';
 import type { AuthNoticeBanner } from './components/GoogleDriveSyncCard.tsx';
@@ -257,7 +258,7 @@ export function App() {
       if (next.authenticated) {
         setAuthRequired(false);
       }
-      if (next.authenticated && next.drive.enabled && next.drive.lastStatus === 'synced') {
+      if (shouldResumeAutoSync(next)) {
         autoSyncRef.current?.resume();
       }
       if (!canAutoSync(next)) {
@@ -276,7 +277,7 @@ export function App() {
       if (next.authenticated) {
         setAuthRequired(false);
       }
-      if (next.authenticated && next.drive.enabled && next.drive.lastStatus === 'synced') {
+      if (shouldResumeAutoSync(next)) {
         autoSyncRef.current?.resume();
       }
       if (!canAutoSync(next)) {
