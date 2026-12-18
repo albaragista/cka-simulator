@@ -223,7 +223,7 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
           onChange={(e) => setClusterPrefix(e.target.value)}
           placeholder="cka-*"
           aria-label="Cluster filter prefix"
-          className="h-7 w-28 rounded border border-ink-line bg-ink px-2 font-mono text-[11.5px] text-inv focus:border-green focus:outline-none"
+          className="h-7 w-28 rounded border border-ink-line bg-ink px-2 font-mono text-base sm:text-[11.5px] text-inv focus:border-green focus:outline-none"
         />
         <button
           type="button"
@@ -347,7 +347,7 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
           placeholder="e.g. CNI Sandbox"
           aria-label="Blank cluster name"
           autoFocus
-          className="mt-3 h-9 w-full rounded border border-ink-line bg-ink px-3 text-xs text-inv focus:border-green focus:outline-none"
+          className="mt-3 h-9 w-full rounded border border-ink-line bg-ink px-3 text-base sm:text-xs text-inv focus:border-green focus:outline-none"
         />
         <div className="mt-4 flex justify-end gap-2">
           <button
@@ -528,7 +528,7 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
           onChange={(e) => setFilter(e.target.value)}
           placeholder="Filter by lab, status or cluster (A–Z)…"
           aria-label="Filter practice sessions"
-          className="h-9 w-full rounded-md border border-ink-line bg-ink px-3 font-mono text-[12.5px] text-inv placeholder:text-inv-muted/60 focus:border-green focus:outline-none sm:max-w-xs"
+          className="h-9 w-full rounded-md border border-ink-line bg-ink px-3 font-mono text-base sm:text-[12.5px] text-inv placeholder:text-inv-muted/60 focus:border-green focus:outline-none sm:max-w-xs"
         />
         <span className="font-mono text-[11.5px] text-inv-muted">
           {visible.length} of {active.length} · Latest activity (newest first)

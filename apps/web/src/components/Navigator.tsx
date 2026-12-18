@@ -7,6 +7,8 @@ interface NavigatorProps {
   /** Every question is marked done. */
   allDone: boolean;
   onSelect: (question: number) => void;
+  /** Render as a fitted full-pane touch selector grid inside Mobile Mode's Nav tab. */
+  mobileMode?: boolean;
 }
 
 type ChipState = 'answered' | 'flagged' | 'visited' | 'unseen';
@@ -23,8 +25,69 @@ function chipState(question: number, answered: Set<number>, flagged: Set<number>
  * answered (green), flagged (amber), visited (dim) — with the current question
  * ringed. Vertical on desktop, a strip on narrow screens.
  */
-export function Navigator({ total, current, answered, flagged, visited, allDone, onSelect }: NavigatorProps) {
+export function Navigator({
+  total,
+  current,
+  answered,
+  flagged,
+  visited,
+  allDone,
+  onSelect,
+  mobileMode = false,
+}: NavigatorProps) {
   const questions = Array.from({ length: total }, (_, index) => index + 1);
+
+  if (mobileMode) {
+    return (
+      <nav
+        aria-label="Question navigator"
+        data-testid="mobile-question-navigator"
+        className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-ink p-4 text-inv"
+      >
+        <div className="flex items-center justify-between gap-2 border-b border-ink-line pb-3">
+          <div>
+            <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-inv-muted">
+              Question Navigator
+            </p>
+            <p className="mt-0.5 text-[12px] text-inv-muted">
+              Tap a question to jump straight to its task.
+            </p>
+          </div>
+          <span className={`font-mono text-[13px] font-semibold tabular-nums ${allDone ? 'text-green' : 'text-inv'}`}>
+            {answered.size}/{total} done
+          </span>
+        </div>
+
+        <div className="mt-4 grid grid-cols-5 gap-2.5 sm:grid-cols-6">
+          {questions.map((question) => (
+            <Chip
+              key={question}
+              question={question}
+              state={chipState(question, answered, flagged, visited)}
+              active={question === current}
+              onSelect={onSelect}
+              mobileMode
+            />
+          ))}
+        </div>
+
+        <div className="mt-5 flex flex-wrap gap-3 border-t border-ink-line pt-3 text-[11.5px] text-inv-muted">
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden className="h-2.5 w-2.5 rounded bg-green" /> Answered
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden className="h-2.5 w-2.5 rounded bg-time" /> Flagged
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden className="h-2.5 w-2.5 rounded bg-ink-3" /> Visited
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden className="h-2.5 w-2.5 rounded border border-ink-line" /> Unseen
+          </span>
+        </div>
+      </nav>
+    );
+  }
 
   return (
     <nav
@@ -70,11 +133,13 @@ function Chip({
   state,
   active,
   onSelect,
+  mobileMode = false,
 }: {
   question: number;
   state: ChipState;
   active: boolean;
   onSelect: (question: number) => void;
+  mobileMode?: boolean;
 }) {
   return (
     <button
@@ -82,9 +147,9 @@ function Chip({
       onClick={() => onSelect(question)}
       aria-current={active ? 'true' : undefined}
       title={`Question ${question} — ${STATE_TITLE[state]}`}
-      className={`grid h-8 w-8 shrink-0 place-items-center rounded-md font-mono text-[12px] font-medium transition-transform hover:scale-105 lg:h-9 lg:w-9 ${
-        STATE_CLASS[state]
-      } ${active ? 'ring-2 ring-white/80 ring-offset-1 ring-offset-ink' : ''}`}
+      className={`grid shrink-0 place-items-center rounded-md font-mono font-medium transition-transform hover:scale-105 ${
+        mobileMode ? 'min-h-[44px] w-full text-[13px]' : 'h-8 w-8 text-[12px] lg:h-9 lg:w-9'
+      } ${STATE_CLASS[state]} ${active ? 'ring-2 ring-white/80 ring-offset-1 ring-offset-ink' : ''}`}
     >
       {question}
     </button>

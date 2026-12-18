@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { ThemeToggle } from './ThemeToggle.tsx';
+import { ViewModeToggle } from './ViewModeToggle.tsx';
 import { PrerequisiteChecklist } from './PrerequisiteChecklist.tsx';
 
 export type MainView =
@@ -246,8 +247,9 @@ export function Sidebar({ active, onSelect, mobileOpen, onCloseMobile, onOpenCom
         </div>
       ) : null}
       <NavList active={active} onSelect={onSelect} compact={isDesktop && collapsed} />
-      <div className={`mt-auto space-y-3 border-t border-ink-line p-3 ${isDesktop && collapsed ? 'hidden' : ''}`}>
+      <div className={`mt-auto space-y-2.5 border-t border-ink-line p-3 ${isDesktop && collapsed ? 'hidden' : ''}`}>
         <PrerequisiteChecklist />
+        <ViewModeToggle />
         <ThemeToggle />
       </div>
     </div>

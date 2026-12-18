@@ -1,7 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 
+import {
+  applyTerminalKeyboardMode,
+  canMeasureTerminalHost,
+  computeVisualViewportMetrics,
+  configureTerminalTextareaForMobile,
+  INITIAL_TERMINAL_KEYBOARD_STATE,
+  reduceTerminalKeyboardState,
+  type TerminalKeyboardState,
+} from '../lib/mobileMode.ts';
 import {
   connectTerminalSession,
   type TerminalAdminOverrideState,
@@ -24,9 +33,20 @@ export interface UseTerminalPolicyCallbacks {
   onPolicyDisconnect?: (reason: TerminalPolicyDisconnectReason) => void;
 }
 
+export interface UseTerminalSessionOptions {
+  mobileMode?: boolean;
+  /** Optional initial keyboardOpen override for deterministic SSR/unit tests. */
+  initialKeyboardOpen?: boolean;
+}
+
 export interface TerminalSessionControl {
   focusTerminal: () => void;
   refitTerminal: () => void;
+  sendTerminalInput: (data: string) => void;
+  keyboardOpen: boolean;
+  keyboardSuppressed: boolean;
+  showKeyboard: () => void;
+  hideKeyboard: () => void;
 }
 
 const THEME = {
@@ -69,6 +89,7 @@ export function useTerminalSession(
   onStatus?: (status: TerminalStatus) => void,
   reconnectKey = 0,
   callbacks?: UseTerminalPolicyCallbacks,
+  options?: UseTerminalSessionOptions,
 ): TerminalSessionControl {
   const statusRef = useRef(onStatus);
   statusRef.current = onStatus;
@@ -82,25 +103,88 @@ export function useTerminalSession(
   const policyDisconnectRef = useRef(callbacks?.onPolicyDisconnect);
   policyDisconnectRef.current = callbacks?.onPolicyDisconnect;
 
+  const mobileMode = options?.mobileMode ?? false;
+  const mobileModeRef = useRef(mobileMode);
+  mobileModeRef.current = mobileMode;
+
+  const [keyboardState, setKeyboardState] = useState<TerminalKeyboardState>(() => ({
+    ...INITIAL_TERMINAL_KEYBOARD_STATE,
+    keyboardOpen: options?.initialKeyboardOpen ?? false,
+  }));
+  const keyboardStateRef = useRef<TerminalKeyboardState>(keyboardState);
+  keyboardStateRef.current = keyboardState;
+
+  const updateKeyboardState = useCallback((next: TerminalKeyboardState) => {
+    keyboardStateRef.current = next;
+    setKeyboardState(next);
+  }, []);
+
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const connectionRef = useRef<TerminalConnectionHandle | null>(null);
 
-  const focusTerminal = useCallback(() => {
-    termRef.current?.focus();
-  }, []);
-
   const refitTerminal = useCallback(() => {
     const term = termRef.current;
     const fit = fitRef.current;
-    if (!term || !fit) return;
+    if (!term || !fit || !canMeasureTerminalHost(host.current)) return;
     try {
       fit.fit();
     } catch {
       /* pane is mid-layout; the next resize will settle it */
     }
     connectionRef.current?.sendResize(term.cols, term.rows);
+  }, [host]);
+
+  const focusTerminal = useCallback(() => {
+    if (
+      mobileModeRef.current &&
+      (!keyboardStateRef.current.keyboardOpen || keyboardStateRef.current.keyboardSuppressed)
+    ) {
+      return;
+    }
+    termRef.current?.focus();
   }, []);
+
+  const sendTerminalInput = useCallback((data: string) => {
+    connectionRef.current?.sendInput(data);
+  }, []);
+
+  const showKeyboard = useCallback(() => {
+    const term = termRef.current;
+    // Clear keyboardSuppressed before calling textarea.focus() so the synchronous
+    // focus listener never sees stale suppression and re-latches inputMode='none'.
+    const next = reduceTerminalKeyboardState(keyboardStateRef.current, 'show_button');
+    updateKeyboardState(next);
+    applyTerminalKeyboardMode(term?.textarea, true);
+    term?.focus();
+    try {
+      term?.scrollToBottom();
+    } catch {
+      /* ignore if buffer not initialized */
+    }
+  }, [updateKeyboardState]);
+
+  const hideKeyboard = useCallback(() => {
+    const term = termRef.current;
+    const next = reduceTerminalKeyboardState(keyboardStateRef.current, 'hide_button');
+    updateKeyboardState(next);
+    applyTerminalKeyboardMode(term?.textarea, false);
+    refitTerminal();
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => refitTerminal());
+    }
+  }, [refitTerminal, updateKeyboardState]);
+
+  // If the learner switches out of mobile mode while keyboard was suppressed, restore normal text inputMode.
+  useEffect(() => {
+    if (!mobileMode && keyboardStateRef.current.keyboardSuppressed) {
+      const textarea = termRef.current?.textarea;
+      if (textarea) {
+        textarea.inputMode = 'text';
+      }
+      updateKeyboardState({ keyboardOpen: false, keyboardSuppressed: false });
+    }
+  }, [mobileMode, updateKeyboardState]);
 
   useEffect(() => {
     const container = host.current;
@@ -119,10 +203,16 @@ export function useTerminalSession(
     term.loadAddon(fit);
     term.open(container);
 
+    // Always disable mobile autocorrect/autocapitalize/spellcheck on xterm's hidden textarea.
+    configureTerminalTextareaForMobile(term.textarea, {
+      suppressed: keyboardStateRef.current.keyboardSuppressed,
+    });
+
     termRef.current = term;
     fitRef.current = fit;
 
     const refit = () => {
+      if (!canMeasureTerminalHost(container)) return;
       try {
         fit.fit();
       } catch {
@@ -145,14 +235,79 @@ export function useTerminalSession(
     const inputDisposable = term.onData((data) => connection.sendInput(data));
 
     const observer = new ResizeObserver(() => {
+      if (!canMeasureTerminalHost(container)) return;
       refit();
       connection.sendResize(term.cols, term.rows);
     });
     observer.observe(container);
 
-    term.focus();
+    const textarea = term.textarea;
+    const handleTextareaFocus = () => {
+      if (keyboardStateRef.current.keyboardSuppressed && textarea) {
+        textarea.inputMode = 'none';
+        return;
+      }
+      updateKeyboardState(reduceTerminalKeyboardState(keyboardStateRef.current, 'textarea_focus'));
+    };
+    const handleTextareaBlur = () => {
+      updateKeyboardState(reduceTerminalKeyboardState(keyboardStateRef.current, 'textarea_blur'));
+    };
+    textarea?.addEventListener('focus', handleTextareaFocus);
+    textarea?.addEventListener('blur', handleTextareaBlur);
+
+    // Sync refit + prompt scroll + native OS keyboard dismissal on visualViewport resize.
+    let vvRafId: number | null = null;
+    let wasViewportKeyboardOpen = false;
+    const handleVisualViewportResize = () => {
+      if (vvRafId !== null) return;
+      vvRafId = window.requestAnimationFrame(() => {
+        vvRafId = null;
+        const vv = window.visualViewport;
+        const metrics = computeVisualViewportMetrics({
+          innerHeight: window.innerHeight,
+          viewportHeight: vv?.height,
+          viewportOffsetTop: vv?.offsetTop,
+        });
+
+        if (wasViewportKeyboardOpen && !metrics.keyboardLikelyOpen) {
+          updateKeyboardState(
+            reduceTerminalKeyboardState(keyboardStateRef.current, 'viewport_keyboard_closed'),
+          );
+        }
+        wasViewportKeyboardOpen = metrics.keyboardLikelyOpen;
+
+        if (!canMeasureTerminalHost(container)) return;
+        const buf = term.buffer?.active;
+        const nearBottom = !buf || buf.baseY - buf.viewportY <= 2;
+
+        refit();
+        connection.sendResize(term.cols, term.rows);
+
+        if (nearBottom || metrics.keyboardLikelyOpen) {
+          try {
+            term.scrollToBottom();
+          } catch {
+            /* ignore if buffer not initialized */
+          }
+        }
+      });
+    };
+
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    vv?.addEventListener('resize', handleVisualViewportResize);
+
+    // On mobile, do NOT auto-focus xterm on initial mount so the soft keyboard doesn't cover the pane.
+    if (!mobileModeRef.current) {
+      term.focus();
+    }
 
     return () => {
+      if (vvRafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(vvRafId);
+      }
+      vv?.removeEventListener('resize', handleVisualViewportResize);
+      textarea?.removeEventListener('focus', handleTextareaFocus);
+      textarea?.removeEventListener('blur', handleTextareaBlur);
       observer.disconnect();
       inputDisposable.dispose();
       connection.dispose();
@@ -161,10 +316,26 @@ export function useTerminalSession(
       if (fitRef.current === fit) fitRef.current = null;
       if (termRef.current === term) termRef.current = null;
     };
-  }, [host, sessionId, reconnectKey]);
+  }, [host, sessionId, reconnectKey, updateKeyboardState]);
 
   return useMemo(
-    () => ({ focusTerminal, refitTerminal }),
-    [focusTerminal, refitTerminal],
+    () => ({
+      focusTerminal,
+      refitTerminal,
+      sendTerminalInput,
+      keyboardOpen: keyboardState.keyboardOpen,
+      keyboardSuppressed: keyboardState.keyboardSuppressed,
+      showKeyboard,
+      hideKeyboard,
+    }),
+    [
+      focusTerminal,
+      refitTerminal,
+      sendTerminalInput,
+      keyboardState.keyboardOpen,
+      keyboardState.keyboardSuppressed,
+      showKeyboard,
+      hideKeyboard,
+    ],
   );
 }
