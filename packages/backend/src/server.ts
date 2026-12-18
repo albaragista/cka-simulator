@@ -4010,8 +4010,29 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     app.get('/*', serveStaticOrSpa);
   }
 
+  // Terminate active WebSocket connections BEFORE `app.server.close()` runs so
+  // `app.close()` never deadlocks waiting on lingering upgraded WS sockets.
+  app.addHook('preClose', async () => {
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // Ignore errors on already-closing sockets.
+      }
+    }
+    wss.close();
+    app.server.closeIdleConnections?.();
+  });
+
   app.addHook('onClose', async () => {
     terminalAdminController.close();
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // Ignore errors on already-closing sockets.
+      }
+    }
     wss.close();
     if (ownsSandboxManager) {
       await terminalSandboxManager.close();
