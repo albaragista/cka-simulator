@@ -858,6 +858,7 @@ test('submit grades all questions, persists the attempt and history endpoints re
     const submitted = await app.inject({
       method: 'POST',
       url: `/api/sessions/${id}/submit`,
+      headers: authHeaders,
       payload: { reason: 'manual' },
     });
     assert.equal(submitted.statusCode, 200);
@@ -927,6 +928,7 @@ test('grading a lab persists a kind=exercise attempt in history', async () => {
     const grade = await app.inject({
       method: 'POST',
       url: `/api/sessions/${id}/grade`,
+      headers: authHeaders,
       payload: { exerciseNumber: 1 },
     });
     assert.equal(grade.statusCode, 200);

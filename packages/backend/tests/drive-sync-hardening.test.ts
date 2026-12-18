@@ -1825,3 +1825,508 @@ test('1.4: 409 SNAPSHOT_CORRUPT returns closed non-secret reason enum + audit lo
     store.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// SEC-43-01(a): Cross-tenant & post-logout POST /api/sessions planPath & exerciseNumber scoping
+// ---------------------------------------------------------------------------
+
+test('SEC-43-01(a): POST /api/sessions planPath and exerciseNumber reuse/resume enforce strict session ownership across accounts and post-logout', async () => {
+  // Part 1: Multi-tenant public mode — cross-account planPath reuse is blocked; same-account reuse works
+  const cloudPub = createMockGoogleCloud();
+  const pubSrv = createLocalServer(cloudPub, {
+    realSessions: true,
+    authEnvOverrides: {
+      CKA_PUBLIC_MODE: 'true',
+      CKA_AUTH_ALLOWED_EMAILS: 'alice@example.com,bob@example.com',
+    },
+  });
+  try {
+    const alice = await pubSrv.loginAs('sub-sec43-a', 'alice@example.com', 'profile');
+    const bob = await pubSrv.loginAs('sub-sec43-b', 'bob@example.com', 'profile');
+
+    // Alice starts a guided Plan Path session
+    const alicePlan1 = await pubSrv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: alice.cookie, origin: LOCAL_ORIGIN },
+      payload: { planPath: [1, 2] },
+    });
+    assert.equal(alicePlan1.statusCode, 201);
+    const alicePlanId = (alicePlan1.json() as { id: string }).id;
+    assert.equal(pubSrv.store.getSession(alicePlanId)?.accountId, alice.accountId);
+    assert.equal(pubSrv.sessions.get(alicePlanId)?.accountId, alice.accountId);
+
+    // Bob requests the same planPath -> MUST spawn a distinct session owned by Bob, NEVER Alice's!
+    const bobPlan = await pubSrv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: bob.cookie, origin: LOCAL_ORIGIN },
+      payload: { planPath: [1, 2] },
+    });
+    assert.equal(bobPlan.statusCode, 201);
+    const bobPlanId = (bobPlan.json() as { id: string }).id;
+    assert.notEqual(bobPlanId, alicePlanId);
+    assert.equal(pubSrv.store.getSession(bobPlanId)?.accountId, bob.accountId);
+
+    // Alice requesting planPath again reuses HER OWN running session (200)
+    const alicePlanAgain = await pubSrv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: alice.cookie, origin: LOCAL_ORIGIN },
+      payload: { planPath: [1, 2] },
+    });
+    assert.equal(alicePlanAgain.statusCode, 200);
+    assert.equal((alicePlanAgain.json() as { id: string }).id, alicePlanId);
+
+    // Pause Alice's planPath session -> Alice resumes hers (200), Bob still reuses his own (200)
+    await pubSrv.sessions.pause(alicePlanId);
+    const alicePlanResume = await pubSrv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: alice.cookie, origin: LOCAL_ORIGIN },
+      payload: { planPath: [1, 2] },
+    });
+    assert.equal(alicePlanResume.statusCode, 200);
+    assert.equal((alicePlanResume.json() as { id: string }).id, alicePlanId);
+  } finally {
+    await pubSrv.close();
+  }
+
+  // Part 2: Local single-user mode — unauthenticated post-logout caller NEVER reuses/resumes an owned session
+  const cloudLocal = createMockGoogleCloud();
+  const localSrv = createLocalServer(cloudLocal, { realSessions: true });
+  try {
+    const owner = await localSrv.loginAs('sub-sec43-local', 'local@example.com', 'profile');
+
+    // Owner creates both a guided planPath session and a paused exerciseNumber session
+    const ownedPlan = await localSrv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: owner.cookie },
+      payload: { planPath: [1, 2] },
+    });
+    assert.equal(ownedPlan.statusCode, 201);
+    const ownedPlanId = (ownedPlan.json() as { id: string }).id;
+
+    const ownedLab = await localSrv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: owner.cookie },
+      payload: { exerciseNumber: 3 },
+    });
+    assert.equal(ownedLab.statusCode, 201);
+    const ownedLabId = (ownedLab.json() as { id: string }).id;
+    await localSrv.sessions.pause(ownedLabId);
+
+    // Unauthenticated post-logout caller MUST NOT reuse owner's planPath session!
+    const anonPlan = await localSrv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      payload: { planPath: [1, 2] },
+    });
+    assert.equal(anonPlan.statusCode, 201);
+    const anonPlanId = (anonPlan.json() as { id: string }).id;
+    assert.notEqual(anonPlanId, ownedPlanId);
+    assert.equal(localSrv.store.getSession(anonPlanId)?.accountId, null);
+
+    // Unauthenticated post-logout caller MUST NOT resume owner's paused exercise session!
+    const anonResumeOnly = await localSrv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      payload: { exerciseNumber: 3, resumeOnly: true },
+    });
+    assert.equal(anonResumeOnly.statusCode, 404);
+
+    const anonLab = await localSrv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      payload: { exerciseNumber: 3 },
+    });
+    assert.equal(anonLab.statusCode, 201);
+    const anonLabId = (anonLab.json() as { id: string }).id;
+    assert.notEqual(anonLabId, ownedLabId);
+    assert.equal(localSrv.store.getSession(anonLabId)?.accountId, null);
+  } finally {
+    await localSrv.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// SEC-43-01(b): Session-ownership guard across ALL /api/sessions/:id* & /api/session/:id* routes
+// ---------------------------------------------------------------------------
+
+test('SEC-43-01(b): cross-account and post-logout unauthenticated requests to /api/sessions/:id* and DELETE /api/session/:id return 404 while same-owner and ownerless local sessions succeed', async () => {
+  const cloud = createMockGoogleCloud();
+  const srv = createLocalServer(cloud, { realSessions: true });
+  try {
+    const alice = await srv.loginAs('sub-guard-a', 'alice@example.com', 'profile');
+    const bob = await srv.loginAs('sub-guard-b', 'bob@example.com', 'profile');
+
+    // Seed Alice's owned exercise session and Alice's owned exam session
+    const aliceExRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: alice.cookie },
+      payload: { exerciseNumber: 1 },
+    });
+    assert.equal(aliceExRes.statusCode, 201);
+    const aliceExId = (aliceExRes.json() as { id: string }).id;
+
+    const firstMock = CONTENT.mockExams[0]!;
+    const aliceExamRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: alice.cookie },
+      payload: { examId: firstMock.id, durationMinutes: 120 },
+    });
+    assert.equal(aliceExamRes.statusCode, 201);
+    const aliceExamId = (aliceExamRes.json() as { id: string }).id;
+    await srv.sessions.waitForPrep(aliceExamId);
+
+    // Every single /api/sessions/:id* & /api/session/:id* route must reject BOTH Bob (cross-account)
+    // AND unauthenticated (post-logout) callers with 404 { error: 'session not found' }!
+    const probeRequests = [
+      { method: 'GET' as const, url: `/api/sessions/${aliceExId}` },
+      { method: 'PATCH' as const, url: `/api/sessions/${aliceExId}`, payload: { exerciseNumber: 2 } },
+      { method: 'POST' as const, url: `/api/sessions/${aliceExId}/pause` },
+      { method: 'POST' as const, url: `/api/session/${aliceExId}/pause` },
+      { method: 'POST' as const, url: `/api/session/pause/${aliceExId}` },
+      { method: 'POST' as const, url: `/api/sessions/${aliceExId}/resume` },
+      { method: 'POST' as const, url: `/api/session/${aliceExId}/resume` },
+      { method: 'POST' as const, url: `/api/session/resume/${aliceExId}` },
+      { method: 'GET' as const, url: `/api/sessions/${aliceExamId}/prep` },
+      { method: 'POST' as const, url: `/api/sessions/${aliceExamId}/reveal`, payload: { questionNumber: firstMock.questions[0]!.number } },
+      { method: 'POST' as const, url: `/api/sessions/${aliceExamId}/submit`, payload: { reason: 'manual' } },
+      { method: 'GET' as const, url: `/api/sessions/${aliceExamId}/submit` },
+      { method: 'POST' as const, url: `/api/sessions/${aliceExId}/setup`, payload: { exerciseNumber: 1 } },
+      { method: 'POST' as const, url: `/api/sessions/${aliceExId}/grade`, payload: { exerciseNumber: 1 } },
+      { method: 'POST' as const, url: `/api/sessions/${aliceExId}/verify-task`, payload: { exerciseNumber: 1, index: 0 } },
+      { method: 'GET' as const, url: `/api/sessions/${aliceExId}/labs/1/progress` },
+      { method: 'PUT' as const, url: `/api/sessions/${aliceExId}/labs/1/progress`, payload: { note: 'hijack', elapsedMs: 999 } },
+      { method: 'DELETE' as const, url: `/api/sessions/${aliceExId}` },
+      { method: 'DELETE' as const, url: `/api/session/${aliceExId}` },
+    ];
+
+    for (const actor of [
+      { label: 'cross-account Bob', headers: { cookie: bob.cookie } },
+      { label: 'post-logout unauthenticated', headers: {} as Record<string, string> },
+    ]) {
+      for (const req of probeRequests) {
+        const res = await srv.app.inject({
+          method: req.method,
+          url: req.url,
+          headers: actor.headers,
+          ...(req.payload !== undefined ? { payload: req.payload } : {}),
+        });
+        assert.equal(res.statusCode, 404, `${actor.label} ${req.method} ${req.url} must return 404`);
+        assert.equal(res.json().error, 'session not found');
+      }
+    }
+
+    // Alice's sessions are 100% untouched (still running, not deleted/paused/mutated)
+    assert.equal(srv.sessions.get(aliceExId)?.status, 'running');
+    assert.equal(srv.sessions.get(aliceExamId)?.status, 'running');
+
+    // Same-owner Alice succeeds 200 across her own session routes
+    const aliceGet = await srv.app.inject({ method: 'GET', url: `/api/sessions/${aliceExId}`, headers: { cookie: alice.cookie } });
+    assert.equal(aliceGet.statusCode, 200);
+    const alicePutProg = await srv.app.inject({
+      method: 'PUT',
+      url: `/api/sessions/${aliceExId}/labs/1/progress`,
+      headers: { cookie: alice.cookie },
+      payload: { note: 'alice note', elapsedMs: 1200 },
+    });
+    assert.equal(alicePutProg.statusCode, 200);
+    const aliceGetProg = await srv.app.inject({
+      method: 'GET',
+      url: `/api/sessions/${aliceExId}/labs/1/progress`,
+      headers: { cookie: alice.cookie },
+    });
+    assert.equal(aliceGetProg.statusCode, 200);
+    assert.deepEqual(aliceGetProg.json(), { note: 'alice note', elapsedMs: 1200 });
+    const alicePatch = await srv.app.inject({
+      method: 'PATCH',
+      url: `/api/sessions/${aliceExId}`,
+      headers: { cookie: alice.cookie },
+      payload: { exerciseNumber: 2 },
+    });
+    assert.equal(alicePatch.statusCode, 200);
+    const alicePause = await srv.app.inject({ method: 'POST', url: `/api/sessions/${aliceExId}/pause`, headers: { cookie: alice.cookie } });
+    assert.equal(alicePause.statusCode, 200);
+    const aliceResume = await srv.app.inject({ method: 'POST', url: `/api/sessions/${aliceExId}/resume`, headers: { cookie: alice.cookie } });
+    assert.equal(aliceResume.statusCode, 200);
+    const aliceDelete = await srv.app.inject({ method: 'DELETE', url: `/api/session/${aliceExId}`, headers: { cookie: alice.cookie } });
+    assert.equal(aliceDelete.statusCode, 200);
+
+    // Ownerless local session (account_id IS NULL in local mode) still works seamlessly without cookie
+    const localSessRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      payload: { exerciseNumber: 1 },
+    });
+    assert.equal(localSessRes.statusCode, 201);
+    const localSessId = (localSessRes.json() as { id: string }).id;
+    assert.equal((await srv.app.inject({ method: 'GET', url: `/api/sessions/${localSessId}` })).statusCode, 200);
+    assert.equal((await srv.app.inject({ method: 'POST', url: `/api/sessions/${localSessId}/pause` })).statusCode, 200);
+    assert.equal((await srv.app.inject({ method: 'POST', url: `/api/sessions/${localSessId}/resume` })).statusCode, 200);
+    assert.equal((await srv.app.inject({ method: 'DELETE', url: `/api/sessions/${localSessId}` })).statusCode, 200);
+  } finally {
+    await srv.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// SEC-43-01(c): Attempt detail.accountId prioritizes durable session.accountId
+// ---------------------------------------------------------------------------
+
+test('SEC-43-01(c): gradeExamAttempt and persistExerciseAttempt prioritize durable session.accountId over fallback caller accountId', async () => {
+  const cloud = createMockGoogleCloud();
+  const srv = createLocalServer(cloud, { realSessions: true });
+  try {
+    // 1. Pre-login ownerless exercise & exam sessions created before login
+    const exCreate = await srv.app.inject({ method: 'POST', url: '/api/sessions', payload: { exerciseNumber: 1 } });
+    assert.equal(exCreate.statusCode, 201);
+    const exId = (exCreate.json() as { id: string }).id;
+
+    const firstMock = CONTENT.mockExams[0]!;
+    const examCreate = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      payload: { examId: firstMock.id, durationMinutes: 120 },
+    });
+    assert.equal(examCreate.statusCode, 201);
+    const examId = (examCreate.json() as { id: string }).id;
+    await srv.sessions.waitForPrep(examId);
+
+    // In-memory sessions currently have accountId === null, while OAuth callback adopts their durable rows!
+    assert.equal(srv.sessions.get(exId)?.accountId, null);
+    assert.equal(srv.sessions.get(examId)?.accountId, null);
+    const owner = await srv.loginAs('sub-priority-owner', 'priority@example.com', 'profile');
+    assert.equal(srv.store.getSession(exId)?.accountId, owner.accountId);
+    assert.equal(srv.store.getSession(examId)?.accountId, owner.accountId);
+
+    // Grade exercise & submit exam as owner -> durable session.accountId is stamped consistently
+    const gradeRes = await srv.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${exId}/grade`,
+      headers: { cookie: owner.cookie },
+      payload: { exerciseNumber: 1 },
+    });
+    assert.equal(gradeRes.statusCode, 200);
+    const exAttempt = srv.store.getAttemptRows().find((a) => a.sessionId === exId);
+    assert.ok(exAttempt);
+    assert.equal((exAttempt.detail as { accountId?: string }).accountId, owner.accountId);
+
+    const submitRes = await srv.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${examId}/submit`,
+      headers: { cookie: owner.cookie },
+      payload: { reason: 'manual' },
+    });
+    assert.equal(submitRes.statusCode, 200);
+    const examAttemptId = (submitRes.json() as { attemptId: string | null }).attemptId;
+    assert.ok(examAttemptId);
+    assert.equal(
+      (srv.store.getAttempt(examAttemptId)?.detail as { accountId?: string }).accountId,
+      owner.accountId,
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// QA P1-1 & QA P2-1: GET /api/sync/drive/preview enforces integrity/ownership
+//                    with 409 reason codes & NEVER mutates sync_state to error
+// ---------------------------------------------------------------------------
+
+test('QA P1-1 & P2-1: GET /api/sync/drive/preview enforces referential integrity & ownership (409 + reason + 0 remoteSummary) without mutating sync_state', async () => {
+  const auditLogs: Array<Record<string, unknown>> = [];
+  const cloud = createMockGoogleCloud();
+  const dir = mkdtempSync(join(tmpdir(), 'cka-preview-p1-p2-'));
+  const store = openStore(join(dir, 'preview.db'));
+  const encKey = randomBytes(32).toString('hex');
+  const nowMs = Date.parse('2026-06-15T10:00:00.000Z');
+  const app = Fastify({ logger: false });
+  registerAuthAndSyncRoutes(app, {
+    store,
+    authEnv: {
+      GOOGLE_CLIENT_ID: cloud.clientId,
+      GOOGLE_CLIENT_SECRET: 'hardening-secret',
+      GOOGLE_REDIRECT_URI: 'http://localhost:5173/api/auth/google/callback',
+      CKA_TOKEN_ENCRYPTION_KEY: encKey,
+      CKA_PUBLIC_MODE: 'true',
+      CKA_AUTH_ALLOWED_EMAILS: 'preview-owner@example.com',
+    },
+    fetchFn: cloud.makeFetch(() => nowMs),
+    now: () => new Date(nowMs),
+    observability: {
+      emitAuditLog: (record) => auditLogs.push(record),
+    },
+  });
+
+  try {
+    const startRes = await app.inject({ method: 'GET', url: '/api/auth/google/start?scope=drive&returnTo=/settings' });
+    const loc = new URL(String(startRes.headers.location));
+    const code = `code-${randomBytes(8).toString('hex')}`;
+    cloud.pendingCodes.set(code, {
+      nonce: loc.searchParams.get('nonce')!,
+      codeChallenge: loc.searchParams.get('code_challenge')!,
+      scope: loc.searchParams.get('scope')!,
+      sub: 'sub-preview-owner',
+      email: 'preview-owner@example.com',
+    });
+    const cbRes = await app.inject({
+      method: 'GET',
+      url: `/api/auth/google/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(loc.searchParams.get('state')!)}`,
+    });
+    const cookie = String(cbRes.headers['set-cookie'] ?? '').split(';')[0]!;
+    const accountId = store.getAuthSession(sha256Hex(cookie.replace('cka_session=', '')))!.accountId;
+
+    // Confirm initial sync_state is disabled & idle with null error
+    const initialSyncState = store.getSyncState(accountId)!;
+    assert.equal(initialSyncState.driveEnabled, 0);
+    assert.equal(initialSyncState.lastStatus, 'idle');
+    assert.equal(initialSyncState.lastError, null);
+
+    const setRemote = (content: string) => {
+      cloud.driveFiles.set('drive-preview-file', {
+        id: 'drive-preview-file',
+        name: DRIVE_SNAPSHOT_FILENAME,
+        content,
+        modifiedTime: '2026-06-15T09:00:00.000Z',
+      });
+    };
+
+    const foreignSub = 'sub-other-person-secret-777';
+    const previewCases: Array<{ label: string; content: string; expectedReason: string }> = [
+      {
+        label: 'dangling attempt.sessionId',
+        content: JSON.stringify(
+          buildSnapshot(
+            {
+              sessions: [],
+              attempts: [
+                {
+                  id: 'preview-dangling-att',
+                  sessionId: 'missing-session-999',
+                  kind: 'exercise',
+                  examId: null,
+                  exerciseNumber: 1,
+                  title: 'Dangling',
+                  domain: null,
+                  score: 100,
+                  passed: 1,
+                  durationMs: 1000,
+                  startedAt: null,
+                  submittedAt: '2026-06-15T08:00:00.000Z',
+                  detail: {},
+                },
+              ],
+              questionResults: [],
+              learnerState: [],
+            },
+            '2026-06-15T09:00:00.000Z',
+          ),
+        ),
+        expectedReason: 'SNAPSHOT_INTEGRITY_CONFLICT',
+      },
+      {
+        label: 'dangling questionResult.attemptId',
+        content: JSON.stringify(
+          buildSnapshot(
+            {
+              sessions: [],
+              attempts: [],
+              questionResults: [
+                {
+                  attemptId: 'missing-attempt-999',
+                  questionNumber: 1,
+                  awarded: 5,
+                  points: 10,
+                  score: 50,
+                  passed: 0,
+                  report: sampleReport,
+                  suggestion: null,
+                },
+              ],
+              learnerState: [],
+            },
+            '2026-06-15T09:00:00.000Z',
+          ),
+        ),
+        expectedReason: 'SNAPSHOT_INTEGRITY_CONFLICT',
+      },
+      {
+        label: 'foreign accountId',
+        content: JSON.stringify(
+          buildSnapshot(
+            {
+              sessions: [
+                {
+                  accountId: `google:${foreignSub}`,
+                  id: 'foreign-sess-secret',
+                  kind: 'exercise',
+                  examId: null,
+                  exerciseNumber: 4,
+                  status: 'completed',
+                  createdAt: '2026-06-01T00:00:00.000Z',
+                  startedAt: null,
+                  finishedAt: null,
+                  updatedAt: '2026-06-01T00:00:00.000Z',
+                },
+              ],
+              attempts: [],
+              questionResults: [],
+              learnerState: [],
+            },
+            '2026-06-15T09:00:00.000Z',
+          ),
+        ),
+        expectedReason: 'FOREIGN_ACCOUNT_CONFLICT',
+      },
+      {
+        label: 'corrupt checksum / malformed JSON',
+        content: '{bad-json',
+        expectedReason: 'CHECKSUM_OR_SCHEMA_INVALID',
+      },
+    ];
+
+    for (const tc of previewCases) {
+      setRemote(tc.content);
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/sync/drive/preview',
+        headers: { cookie },
+      });
+      assert.equal(res.statusCode, 409, `${tc.label}: preview must return 409`);
+      const body = res.json();
+      assert.equal(body.error, 'SNAPSHOT_CORRUPT', `${tc.label}: error code`);
+      assert.equal(body.reason, tc.expectedReason, `${tc.label}: reason enum`);
+      assert.equal(body.remoteSummary, undefined, `${tc.label}: must not disclose remoteSummary`);
+      assert.ok(!res.body.includes(foreignSub), `${tc.label}: must not leak foreign account ID`);
+      assert.equal(auditLogs.at(-1)?.reason, tc.expectedReason);
+
+      // QA P2-1: read-only preview MUST NOT mutate sync_state to error!
+      const stateAfter = store.getSyncState(accountId)!;
+      assert.equal(stateAfter.driveEnabled, 0, `${tc.label}: driveEnabled untouched`);
+      assert.equal(stateAfter.lastStatus, 'idle', `${tc.label}: preview must NOT set lastStatus=error`);
+      assert.equal(stateAfter.lastError, null, `${tc.label}: preview must NOT persist lastError`);
+    }
+
+    // Mutating POST /api/sync/drive/init STILL persists lastStatus='error' on failure
+    const initFail = await app.inject({
+      method: 'POST',
+      url: '/api/sync/drive/init',
+      headers: { cookie, origin: LOCAL_ORIGIN },
+      payload: { strategy: 'restore_drive' },
+    });
+    assert.equal(initFail.statusCode, 409);
+    const stateAfterInitFail = store.getSyncState(accountId)!;
+    assert.equal(stateAfterInitFail.lastStatus, 'error');
+    assert.ok(stateAfterInitFail.lastError);
+  } finally {
+    await app.close();
+    store.close();
+  }
+});

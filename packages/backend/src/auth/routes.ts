@@ -492,7 +492,17 @@ function sendSyncError(
   err: unknown,
   strategy?: DriveSyncStrategy,
   observability?: AuthSyncObservabilityHooks,
+  options: { persistSyncStateError?: boolean } = {},
 ) {
+  const persistSyncStateError = options.persistSyncStateError ?? true;
+  const recordSyncError = (lastError: string): void => {
+    if (!persistSyncStateError) return;
+    store.upsertSyncState(accountId, {
+      lastStatus: 'error',
+      lastError,
+      updatedAt: nowIso,
+    });
+  };
   const result = classifyDriveSyncErrorResult(err);
   const corruptReason = err instanceof SnapshotCorruptError ? err.reason : undefined;
   if (strategy) {
@@ -513,37 +523,21 @@ function sendSyncError(
     });
   }
   if (err instanceof SnapshotTooLargeError) {
-    store.upsertSyncState(accountId, {
-      lastStatus: 'error',
-      lastError: err.message,
-      updatedAt: nowIso,
-    });
+    recordSyncError(err.message);
     return reply.code(413).send({ error: err.code, message: err.message });
   }
   if (err instanceof SnapshotCorruptError) {
-    store.upsertSyncState(accountId, {
-      lastStatus: 'error',
-      lastError: err.message,
-      updatedAt: nowIso,
-    });
+    recordSyncError(err.message);
     return reply.code(409).send({ error: err.code, reason: err.reason, message: err.message });
   }
   if (err instanceof TokenExpiredError) {
-    store.upsertSyncState(accountId, {
-      lastStatus: 'error',
-      lastError: err.message,
-      updatedAt: nowIso,
-    });
+    recordSyncError(err.message);
     return reply.code(401).send({ error: 'TOKEN_EXPIRED', message: err.message });
   }
   if (err instanceof DriveApiError) {
     if (err.status === 401) {
       const safeMsg = 'Google Drive authorization expired; please reconnect Google Drive.';
-      store.upsertSyncState(accountId, {
-        lastStatus: 'error',
-        lastError: safeMsg,
-        updatedAt: nowIso,
-      });
+      recordSyncError(safeMsg);
       return reply.code(401).send({
         error: 'TOKEN_EXPIRED',
         message: safeMsg,
@@ -552,22 +546,14 @@ function sendSyncError(
     if (err.status === 403) {
       const safeMsg =
         'Google Drive permission was revoked or is missing required scope. Please reconnect Google Drive.';
-      store.upsertSyncState(accountId, {
-        lastStatus: 'error',
-        lastError: safeMsg,
-        updatedAt: nowIso,
-      });
+      recordSyncError(safeMsg);
       return reply.code(403).send({
         error: 'DRIVE_SCOPE_REQUIRED',
         message: safeMsg,
       });
     }
     const safeMsg = `Google Drive request failed (HTTP ${err.status})`;
-    store.upsertSyncState(accountId, {
-      lastStatus: 'error',
-      lastError: safeMsg,
-      updatedAt: nowIso,
-    });
+    recordSyncError(safeMsg);
     return reply.code(502).send({
       error: 'DRIVE_API_ERROR',
       message: safeMsg,
@@ -575,11 +561,7 @@ function sendSyncError(
   }
   if (isUpstreamNetworkError(err)) {
     const safeMsg = 'Could not reach Google Drive. Local workspace data is unchanged — please retry.';
-    store.upsertSyncState(accountId, {
-      lastStatus: 'error',
-      lastError: safeMsg,
-      updatedAt: nowIso,
-    });
+    recordSyncError(safeMsg);
     return reply.code(502).send({
       error: 'DRIVE_UPSTREAM_ERROR',
       message: safeMsg,
@@ -587,11 +569,7 @@ function sendSyncError(
   }
 
   const safeMsg = 'Sync operation failed cleanly without partial local changes.';
-  store.upsertSyncState(accountId, {
-    lastStatus: 'error',
-    lastError: safeMsg,
-    updatedAt: nowIso,
-  });
+  recordSyncError(safeMsg);
   return reply.code(500).send({ error: 'SYNC_INTERNAL_ERROR', message: safeMsg });
 }
 
@@ -1009,6 +987,8 @@ export function registerAuthAndSyncRoutes(
             timeoutMs: driveTimeoutMs,
           });
           if (!snapshot) return null;
+          assertSnapshotReferentialIntegrity(snapshot.data);
+          assertSnapshotOwnedByAccount(snapshot.data, ctx.account.id, portableOwnerId(ctx.account));
           return { file, snapshot };
         },
       });
@@ -1037,7 +1017,9 @@ export function registerAuthAndSyncRoutes(
         remoteSummary,
       };
     } catch (err) {
-      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, undefined, deps.observability);
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, undefined, deps.observability, {
+        persistSyncStateError: false,
+      });
     }
   });
 
