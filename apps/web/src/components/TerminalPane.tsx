@@ -18,7 +18,9 @@ import {
   formatAdminOverrideRemaining,
   formatAdminRateLimitMessage,
   INITIAL_ADMIN_OVERRIDE_STATE,
+  nextInfoBannerDismissedState,
   resolveEffectiveAdminOverride,
+  shouldShowTerminalRestrictionInfoBanner,
   type TerminalAdminController,
   type TerminalAdminModalState,
 } from '../lib/terminalPolicy.ts';
@@ -34,6 +36,7 @@ export interface TerminalPaneProps {
   initialPolicyDisconnect?: TerminalPolicyDisconnectReason | null;
   initialAdminModalState?: TerminalAdminModalState;
   initialNowMs?: number;
+  initialInfoBannerDismissed?: boolean;
 }
 
 const STATUS_LABEL: Record<TerminalStatus, string> = {
@@ -51,6 +54,48 @@ const STATUS_CLASS: Record<TerminalStatus, string> = {
   error: 'bg-critical/20 text-critical',
   policy_locked: 'border border-red-500/50 bg-red-800 text-red-50',
 };
+
+export interface TerminalRestrictionInfoBannerProps {
+  onDismiss: () => void;
+}
+
+const TERMINAL_RESTRICTION_INFO_BADGE = 'SANDBOXED TERMINAL · CKA POLICY';
+const TERMINAL_RESTRICTION_INFO_COPY =
+  'Allowed: kubectl, helm, etcdctl, jq, and ssh control-plane / worker (kubeadm, crictl, systemctl). Restricted: docker/kind, host/network/IMDS escape, power, and raw disk commands (5 blocked attempts lock terminal).';
+
+/** Accessible WCAG AA proactive sandbox restriction info strip rendered above xterm. */
+export function TerminalRestrictionInfoBanner({
+  onDismiss,
+}: TerminalRestrictionInfoBannerProps) {
+  return (
+    <div
+      role="region"
+      aria-label="Terminal sandbox command restrictions"
+      data-testid="terminal-restriction-info-banner"
+      className="shrink-0 border-b border-b-emerald-500/40 border-l-4 border-l-emerald-500 bg-ink-2 px-3 py-2 text-[12px] leading-snug text-inv"
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="inline-flex shrink-0 items-center rounded border border-emerald-500/50 bg-emerald-900 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold uppercase tracking-[0.08em] text-emerald-50">
+            {TERMINAL_RESTRICTION_INFO_BADGE}
+          </span>
+          <span className="min-w-0 break-words text-[12px] text-inv">
+            {TERMINAL_RESTRICTION_INFO_COPY}
+          </span>
+        </div>
+        <button
+          type="button"
+          aria-label="Dismiss terminal sandbox command restrictions"
+          data-testid="terminal-restriction-info-dismiss"
+          onClick={onDismiss}
+          className="shrink-0 rounded border border-ink-line bg-ink-3 px-2 py-0.5 text-[11px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export interface TerminalPolicyBannerProps {
   notice: TerminalPolicyNotice;
@@ -319,6 +364,7 @@ export function TerminalPane({
   initialPolicyDisconnect = null,
   initialAdminModalState,
   initialNowMs,
+  initialInfoBannerDismissed = false,
 }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<TerminalStatus>(
@@ -329,6 +375,7 @@ export function TerminalPane({
     initialPolicyNotice,
   );
   const [noticeDismissed, setNoticeDismissed] = useState(false);
+  const [infoBannerDismissed, setInfoBannerDismissed] = useState(initialInfoBannerDismissed);
   const [strikeCounter, setStrikeCounter] = useState(() => ({
     strikes:
       initialStrikes ??
@@ -424,6 +471,7 @@ export function TerminalPane({
     prevSessionIdRef.current = sessionId;
     setPolicyNotice(null);
     setNoticeDismissed(false);
+    setInfoBannerDismissed((prev) => nextInfoBannerDismissedState(prev, 'session_change'));
     setStrikeCounter({ strikes: 0, maxStrikes: 5 });
     setAdminOverride(INITIAL_ADMIN_OVERRIDE_STATE);
     setPolicyDisconnect(null);
@@ -460,14 +508,23 @@ export function TerminalPane({
   const effectiveAdminOverride = resolveEffectiveAdminOverride(adminOverride, nowMs);
   const { strikes, maxStrikes } = strikeCounter;
   const showBanner = Boolean(policyNotice) && !noticeDismissed;
+  const showInfoBanner = shouldShowTerminalRestrictionInfoBanner({
+    sessionId,
+    infoBannerDismissed,
+    showBanner,
+    adminOverrideActive: effectiveAdminOverride.active,
+    policyDisconnect,
+  });
 
   // Refit xterm whenever banner content, header override state, or disconnect callout changes so
   // xterm recalculates row count cleanly without clipping the shell prompt.
   useEffect(() => {
     refitTerminal();
   }, [
+    showInfoBanner,
     showBanner,
     policyNotice,
+    noticeDismissed,
     adminOverride.active,
     effectiveAdminOverride.active,
     policyDisconnect,
@@ -478,6 +535,7 @@ export function TerminalPane({
     setPolicyDisconnect(null);
     setPolicyNotice(null);
     setNoticeDismissed(false);
+    setInfoBannerDismissed((prev) => nextInfoBannerDismissedState(prev, 'reconnect'));
     setStrikeCounter({ strikes: 0, maxStrikes: 5 });
     setReconnectKey((k) => k + 1);
   }, []);
@@ -562,7 +620,7 @@ export function TerminalPane({
             <>
               <span
                 data-testid="terminal-sandbox-pill"
-                className="inline-flex items-center rounded border border-ink-line bg-ink-3 px-1.5 py-0.5 font-mono text-[10.5px] uppercase tracking-[0.1em] text-inv-muted"
+                className="inline-flex items-center rounded border border-emerald-500/40 bg-emerald-950 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold uppercase tracking-[0.1em] text-emerald-100"
               >
                 SANDBOXED
               </span>
@@ -600,6 +658,13 @@ export function TerminalPane({
           notice={policyNotice}
           onDismiss={() => {
             setNoticeDismissed(true);
+            focusTerminal();
+          }}
+        />
+      ) : showInfoBanner ? (
+        <TerminalRestrictionInfoBanner
+          onDismiss={() => {
+            setInfoBannerDismissed((prev) => nextInfoBannerDismissedState(prev, 'dismiss'));
             focusTerminal();
           }}
         />

@@ -34,6 +34,16 @@ export interface TerminalAdminOverrideState {
 
 export type TerminalPolicyDisconnectReason = 'policy_violation' | 'admin_lockout';
 
+export interface TerminalRestrictionInfoBannerVisibilityInput {
+  sessionId: string | null;
+  infoBannerDismissed: boolean;
+  showBanner: boolean;
+  adminOverrideActive: boolean;
+  policyDisconnect: TerminalPolicyDisconnectReason | null;
+}
+
+export type TerminalInfoBannerLifecycleEvent = 'dismiss' | 'session_change' | 'reconnect';
+
 export type ServerTerminalFrame =
   | { kind: 'output'; data: string }
   | { kind: 'policy_notice'; notice: TerminalPolicyNotice }
@@ -330,6 +340,40 @@ export function closeAdminModalOnPolicyDisconnect(
   onPassphraseCleared?: () => void,
 ): void {
   controller?.close(onPassphraseCleared);
+}
+
+/**
+ * Determine whether the proactive, per-session dismissible command-restriction
+ * info banner should occupy the single top banner slot above `xterm`.
+ */
+export function shouldShowTerminalRestrictionInfoBanner({
+  sessionId,
+  infoBannerDismissed,
+  showBanner,
+  adminOverrideActive,
+  policyDisconnect,
+}: TerminalRestrictionInfoBannerVisibilityInput): boolean {
+  return (
+    Boolean(sessionId) &&
+    !infoBannerDismissed &&
+    !showBanner &&
+    !adminOverrideActive &&
+    !policyDisconnect
+  );
+}
+
+/**
+ * Pure per-session dismiss & reset transition for the proactive command-restriction
+ * info banner. Dismiss hides it for the active session; session change or reconnect
+ * restores it to visible (`false`).
+ */
+export function nextInfoBannerDismissedState(
+  currentDismissed: boolean,
+  event: TerminalInfoBannerLifecycleEvent,
+): boolean {
+  if (event === 'dismiss') return true;
+  if (event === 'session_change' || event === 'reconnect') return false;
+  return currentDismissed;
 }
 
 /** Format active admin override expiry as `mm:ss`, or `null` when unavailable/unparseable. */

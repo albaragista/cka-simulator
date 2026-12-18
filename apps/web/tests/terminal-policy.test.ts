@@ -21,10 +21,12 @@ import {
   createTerminalAdminController,
   formatAdminCooldown,
   formatAdminOverrideRemaining,
+  nextInfoBannerDismissedState,
   parseServerTerminalFrame,
   resolveEffectiveAdminOverride,
   sanitizePolicyNotice,
   sanitizeTerminalNoticeText,
+  shouldShowTerminalRestrictionInfoBanner,
   type TerminalAdminOverrideState,
   type TerminalPolicyNotice,
 } from '../src/lib/terminalPolicy.ts';
@@ -80,6 +82,7 @@ const {
   TerminalPane,
   TerminalPolicyBanner,
   TerminalPolicyDisconnectCallout,
+  TerminalRestrictionInfoBanner,
 } = await import('../src/components/TerminalPane.tsx');
 
 function jsonResponse(
@@ -887,5 +890,258 @@ test('P3-1: policy disconnect unconditionally closes an open TerminalAdminContro
     assert.equal(passphraseBox, '', `Passphrase must clear on ${reason}`);
     assert.equal(defaultClearedCount, 1);
     controller.dispose();
+  }
+});
+
+function findReactElement(
+  node: React.ReactNode,
+  predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean,
+): React.ReactElement<Record<string, unknown>> | null {
+  if (!node || typeof node !== 'object') return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const match = findReactElement(child, predicate);
+      if (match) return match;
+    }
+    return null;
+  }
+  if (React.isValidElement<Record<string, unknown>>(node)) {
+    if (predicate(node)) return node;
+    return findReactElement(node.props.children as React.ReactNode, predicate);
+  }
+  return null;
+}
+
+test('Proactive restriction info banner renders by default when sessionId is present and hides when sessionId is null', () => {
+  const expectedBadge = 'SANDBOXED TERMINAL · CKA POLICY';
+  const expectedCopy =
+    'Allowed: kubectl, helm, etcdctl, jq, and ssh control-plane / worker (kubeadm, crictl, systemctl). Restricted: docker/kind, host/network/IMDS escape, power, and raw disk commands (5 blocked attempts lock terminal).';
+
+  const openHtml = renderToStaticMarkup(
+    React.createElement(TerminalPane, {
+      sessionId: 'sess-open-default',
+      cluster: 'cka-1',
+    }),
+  );
+
+  // Outer container attributes & accessible region landmark
+  assert.match(openHtml, /data-testid="terminal-restriction-info-banner"/);
+  assert.match(openHtml, /role="region"/);
+  assert.match(openHtml, /aria-label="Terminal sandbox command restrictions"/);
+  assert.match(openHtml, /border-l-4 border-l-emerald-500/);
+  assert.match(openHtml, /bg-ink-2/);
+
+  // Opaque high-contrast badge & exact learner guidance copy
+  assert.match(openHtml, /border border-emerald-500\/50 bg-emerald-900/);
+  assert.match(openHtml, /text-emerald-50/);
+  assert.equal(openHtml.includes(expectedBadge), true);
+  assert.equal(openHtml.includes(expectedCopy), true);
+
+  // Dismiss button attributes & label
+  assert.match(openHtml, /data-testid="terminal-restriction-info-dismiss"/);
+  assert.match(openHtml, /aria-label="Dismiss terminal sandbox command restrictions"/);
+  assert.match(
+    openHtml,
+    /<button[^>]*type="button"[^>]*data-testid="terminal-restriction-info-dismiss"[^>]*>Dismiss<\/button>/,
+  );
+
+  // Upgraded high-contrast opaque header SANDBOXED pill
+  assert.match(
+    openHtml,
+    /data-testid="terminal-sandbox-pill"[^>]*class="[^"]*border border-emerald-500\/40 bg-emerald-950[^"]*text-emerald-100[^"]*"/,
+  );
+
+  // Rendered above the xterm host container (and no policy banner stacked)
+  assert.equal(openHtml.includes('data-testid="terminal-policy-banner"'), false);
+
+  // When sessionId is null, render 0 info banners
+  const nullSessionHtml = renderToStaticMarkup(
+    React.createElement(TerminalPane, {
+      sessionId: null,
+      cluster: null,
+    }),
+  );
+  assert.equal(nullSessionHtml.includes('data-testid="terminal-restriction-info-banner"'), false);
+  assert.equal(nullSessionHtml.includes('data-testid="terminal-restriction-info-dismiss"'), false);
+});
+
+test('Proactive restriction info banner dismisses per session and resets on sessionId change or reconnect', () => {
+  // 1. Clicking dismiss button in TerminalRestrictionInfoBanner fires onDismiss callback
+  let dismissClicks = 0;
+  const tree = TerminalRestrictionInfoBanner({
+    onDismiss: () => {
+      dismissClicks += 1;
+    },
+  });
+  const dismissButton = findReactElement(
+    tree,
+    (el) => el.type === 'button' && el.props['data-testid'] === 'terminal-restriction-info-dismiss',
+  );
+  assert.ok(dismissButton, 'Expected dismiss button in TerminalRestrictionInfoBanner');
+  assert.equal(dismissButton.props.type, 'button');
+  assert.equal(
+    dismissButton.props['aria-label'],
+    'Dismiss terminal sandbox command restrictions',
+  );
+  (dismissButton.props.onClick as () => void)();
+  assert.equal(dismissClicks, 1);
+
+  // 2. Dismissing hides banner for current session; sessionId change and reconnect reset to visible
+  let dismissed = false;
+  assert.equal(
+    shouldShowTerminalRestrictionInfoBanner({
+      sessionId: 'sess-a',
+      infoBannerDismissed: dismissed,
+      showBanner: false,
+      adminOverrideActive: false,
+      policyDisconnect: null,
+    }),
+    true,
+  );
+
+  dismissed = nextInfoBannerDismissedState(dismissed, 'dismiss');
+  assert.equal(dismissed, true);
+  assert.equal(
+    shouldShowTerminalRestrictionInfoBanner({
+      sessionId: 'sess-a',
+      infoBannerDismissed: dismissed,
+      showBanner: false,
+      adminOverrideActive: false,
+      policyDisconnect: null,
+    }),
+    false,
+  );
+
+  // SSR render when dismissed omits the proactive banner
+  const dismissedHtml = renderToStaticMarkup(
+    React.createElement(TerminalPane, {
+      sessionId: 'sess-a',
+      cluster: 'cka-1',
+      initialInfoBannerDismissed: true,
+    }),
+  );
+  assert.equal(dismissedHtml.includes('data-testid="terminal-restriction-info-banner"'), false);
+
+  // Changing sessionId resets dismissed -> false so banner re-appears
+  dismissed = nextInfoBannerDismissedState(dismissed, 'session_change');
+  assert.equal(dismissed, false);
+  assert.equal(
+    shouldShowTerminalRestrictionInfoBanner({
+      sessionId: 'sess-b',
+      infoBannerDismissed: dismissed,
+      showBanner: false,
+      adminOverrideActive: false,
+      policyDisconnect: null,
+    }),
+    true,
+  );
+
+  // Dismiss again, then policy reconnect resets dismissed -> false
+  dismissed = nextInfoBannerDismissedState(dismissed, 'dismiss');
+  assert.equal(dismissed, true);
+  dismissed = nextInfoBannerDismissedState(dismissed, 'reconnect');
+  assert.equal(dismissed, false);
+  assert.equal(
+    shouldShowTerminalRestrictionInfoBanner({
+      sessionId: 'sess-b',
+      infoBannerDismissed: dismissed,
+      showBanner: false,
+      adminOverrideActive: false,
+      policyDisconnect: null,
+    }),
+    true,
+  );
+});
+
+test('Proactive restriction info banner never double-stacks with policy banner, active admin override, or policy disconnect', () => {
+  const blockedNotice: TerminalPolicyNotice = {
+    severity: 'blocked',
+    code: 'DOCKER_CLI_BLOCKED',
+    commandPreview: 'docker ps',
+    message: 'Docker CLI commands are disabled in the CKA sandbox.',
+    strikes: 1,
+    maxStrikes: 5,
+    timestamp: '2026-12-18T12:00:00Z',
+  };
+  const warningNotice: TerminalPolicyNotice = {
+    severity: 'warning',
+    code: 'NODE_TOOL_ON_WORKSTATION',
+    commandPreview: 'crictl ps',
+    message: 'SSH into a cluster node first.',
+    strikes: 0,
+    maxStrikes: 5,
+    timestamp: '2026-12-18T12:01:00Z',
+  };
+
+  // 1. Active blocked policy notice replaces info banner
+  const blockedHtml = renderToStaticMarkup(
+    React.createElement(TerminalPane, {
+      sessionId: 'sess-blocked',
+      cluster: 'cka-1',
+      initialPolicyNotice: blockedNotice,
+    }),
+  );
+  assert.match(blockedHtml, /data-testid="terminal-policy-banner"/);
+  assert.equal(blockedHtml.includes('data-testid="terminal-restriction-info-banner"'), false);
+
+  // 2. Active warning policy notice replaces info banner
+  const warningHtml = renderToStaticMarkup(
+    React.createElement(TerminalPane, {
+      sessionId: 'sess-warning',
+      cluster: 'cka-1',
+      initialPolicyNotice: warningNotice,
+    }),
+  );
+  assert.match(warningHtml, /data-testid="terminal-policy-banner"/);
+  assert.equal(warningHtml.includes('data-testid="terminal-restriction-info-banner"'), false);
+
+  // 3. Active admin override suppresses info banner
+  const nowMs = Date.parse('2026-12-18T12:00:00.000Z');
+  const overrideHtml = renderToStaticMarkup(
+    React.createElement(TerminalPane, {
+      sessionId: 'sess-override',
+      cluster: 'cka-1',
+      initialAdminOverride: {
+        active: true,
+        available: true,
+        expiresAt: '2026-12-18T12:05:00.000Z',
+      },
+      initialNowMs: nowMs,
+    }),
+  );
+  assert.match(overrideHtml, /data-testid="terminal-admin-active-pill"/);
+  assert.equal(overrideHtml.includes('data-testid="terminal-restriction-info-banner"'), false);
+
+  // 4. Expired admin override restores info banner automatically
+  const expiredOverrideHtml = renderToStaticMarkup(
+    React.createElement(TerminalPane, {
+      sessionId: 'sess-override-expired',
+      cluster: 'cka-1',
+      initialAdminOverride: {
+        active: true,
+        available: true,
+        expiresAt: '2026-12-18T12:05:00.000Z',
+      },
+      initialNowMs: Date.parse('2026-12-18T12:06:00.000Z'),
+    }),
+  );
+  assert.equal(expiredOverrideHtml.includes('data-testid="terminal-admin-active-pill"'), false);
+  assert.match(expiredOverrideHtml, /data-testid="terminal-restriction-info-banner"/);
+
+  // 5. Policy disconnect (both reasons) suppresses info banner
+  for (const reason of ['policy_violation', 'admin_lockout'] as const) {
+    const disconnectHtml = renderToStaticMarkup(
+      React.createElement(TerminalPane, {
+        sessionId: `sess-disconnect-${reason}`,
+        cluster: 'cka-1',
+        initialPolicyDisconnect: reason,
+      }),
+    );
+    assert.match(disconnectHtml, /data-testid="terminal-policy-disconnect-callout"/);
+    assert.equal(
+      disconnectHtml.includes('data-testid="terminal-restriction-info-banner"'),
+      false,
+      `Info banner must be suppressed during ${reason}`,
+    );
   }
 });
