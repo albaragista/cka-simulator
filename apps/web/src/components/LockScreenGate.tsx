@@ -125,7 +125,7 @@ export function LockScreenGate({
               aria-invalid={Boolean(activeError)}
               aria-describedby={activeError ? 'lockscreen-error' : undefined}
               placeholder="Enter passphrase"
-              className="mt-1.5 block w-full rounded-lg border border-ink-line bg-ink px-3.5 py-2.5 text-[14px] text-inv placeholder:text-inv-muted/70 focus:border-green focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-60"
+              className="mt-1.5 block w-full rounded-lg border border-ink-line bg-ink px-3.5 py-2.5 text-base sm:text-[14px] text-inv placeholder:text-inv-muted/70 focus:border-green focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-60"
             />
           </div>
 

@@ -155,7 +155,7 @@ export function CommandPalette({ open, onClose, onSelectView }: CommandPalettePr
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Jump to view, Lab 1–34, topic, or domain…"
-            className="w-full bg-transparent text-[13.5px] text-inv placeholder:text-ink-soft focus:outline-none"
+            className="w-full bg-transparent text-base sm:text-[13.5px] text-inv placeholder:text-ink-soft focus:outline-none"
           />
           <kbd className="shrink-0 rounded border border-ink-line bg-ink px-1.5 py-0.5 font-mono text-[10px] text-inv-muted">
             ESC

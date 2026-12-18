@@ -8,6 +8,7 @@ import {
   type TerminalStatus,
 } from '../hooks/useTerminal.ts';
 import { lockTerminalAdminOverride, unlockTerminalAdminOverride } from '../lib/api.ts';
+import { MOBILE_TERMINAL_SHORTCUT_KEYS, useMobileMode } from '../lib/mobileMode.ts';
 import {
   applyPolicyNoticeToStrikeCount,
   canSubmitTerminalAdminPassphrase,
@@ -37,6 +38,14 @@ export interface TerminalPaneProps {
   initialAdminModalState?: TerminalAdminModalState;
   initialNowMs?: number;
   initialInfoBannerDismissed?: boolean;
+  /** Optional mobile-mode override (defaults to `useMobileMode().isMobileMode`). */
+  mobileMode?: boolean;
+  /** Whether this pane is currently visible (used to trigger refit when switching back to Terminal tab). */
+  visible?: boolean;
+  /** Optional initial keyboard state override for deterministic SSR/unit tests. */
+  initialKeyboardOpen?: boolean;
+  /** Optional initial expanded state for mobile restriction info banner. */
+  initialInfoBannerExpanded?: boolean;
 }
 
 const STATUS_LABEL: Record<TerminalStatus, string> = {
@@ -57,6 +66,9 @@ const STATUS_CLASS: Record<TerminalStatus, string> = {
 
 export interface TerminalRestrictionInfoBannerProps {
   onDismiss: () => void;
+  mobileMode?: boolean;
+  expanded?: boolean;
+  onToggleExpanded?: () => void;
 }
 
 const TERMINAL_RESTRICTION_INFO_BADGE = 'SANDBOXED TERMINAL · CKA POLICY';
@@ -66,7 +78,52 @@ const TERMINAL_RESTRICTION_INFO_COPY =
 /** Accessible WCAG AA proactive sandbox restriction info strip rendered above xterm. */
 export function TerminalRestrictionInfoBanner({
   onDismiss,
+  mobileMode = false,
+  expanded = false,
+  onToggleExpanded,
 }: TerminalRestrictionInfoBannerProps) {
+  if (mobileMode) {
+    return (
+      <div
+        role="region"
+        aria-label="Terminal sandbox command restrictions"
+        data-testid="terminal-restriction-info-banner"
+        className="shrink-0 border-b border-b-emerald-500/40 border-l-4 border-l-emerald-500 bg-ink-2 px-2.5 py-1.5 text-[12px] leading-snug text-inv"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex min-w-0 truncate items-center rounded border border-emerald-500/50 bg-emerald-900 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-[0.06em] text-emerald-50">
+            {TERMINAL_RESTRICTION_INFO_BADGE}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="terminal-restriction-info-toggle"
+              aria-expanded={expanded}
+              onClick={onToggleExpanded}
+              className="rounded border border-ink-line bg-ink-3 px-2 py-0.5 text-[11px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
+            >
+              {expanded ? 'Hide' : 'Details'}
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss terminal sandbox command restrictions"
+              data-testid="terminal-restriction-info-dismiss"
+              onClick={onDismiss}
+              className="rounded border border-ink-line bg-ink-3 px-2 py-0.5 text-[11px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+        {expanded ? (
+          <p className="mt-1.5 break-words text-[12px] text-inv">
+            {TERMINAL_RESTRICTION_INFO_COPY}
+          </p>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div
       role="region"
@@ -319,7 +376,7 @@ export function TerminalAdminOverrideModal({
               aria-invalid={Boolean(activeError)}
               aria-describedby={activeError ? 'terminal-admin-error' : undefined}
               placeholder="Enter admin override passphrase"
-              className="mt-1.5 block w-full rounded-lg border border-ink-line bg-ink px-3 py-2 text-[13.5px] text-inv placeholder:text-inv-muted/75 focus:border-green focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-60"
+              className="mt-1.5 block w-full rounded-lg border border-ink-line bg-ink px-3 py-2 text-base sm:text-[13.5px] text-inv placeholder:text-inv-muted/75 focus:border-green focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-60"
             />
           </div>
 
@@ -365,7 +422,13 @@ export function TerminalPane({
   initialAdminModalState,
   initialNowMs,
   initialInfoBannerDismissed = false,
+  mobileMode,
+  visible = true,
+  initialKeyboardOpen,
+  initialInfoBannerExpanded = false,
 }: TerminalPaneProps) {
+  const { isMobileMode: detectedMobileMode } = useMobileMode();
+  const isMobileMode = mobileMode ?? detectedMobileMode;
   const hostRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<TerminalStatus>(
     initialPolicyDisconnect ? 'policy_locked' : 'connecting',
@@ -376,6 +439,7 @@ export function TerminalPane({
   );
   const [noticeDismissed, setNoticeDismissed] = useState(false);
   const [infoBannerDismissed, setInfoBannerDismissed] = useState(initialInfoBannerDismissed);
+  const [infoBannerExpanded, setInfoBannerExpanded] = useState(initialInfoBannerExpanded);
   const [strikeCounter, setStrikeCounter] = useState(() => ({
     strikes:
       initialStrikes ??
@@ -452,7 +516,14 @@ export function TerminalPane({
     closeAdminModalOnPolicyDisconnect(reason, adminControllerRef.current);
   }, []);
 
-  const { focusTerminal, refitTerminal } = useTerminalSession(
+  const {
+    focusTerminal,
+    refitTerminal,
+    sendTerminalInput,
+    keyboardOpen,
+    showKeyboard,
+    hideKeyboard,
+  } = useTerminalSession(
     hostRef,
     sessionId,
     setStatus,
@@ -461,6 +532,10 @@ export function TerminalPane({
       onPolicyNotice: handlePolicyNotice,
       onAdminOverride: handleAdminOverride,
       onPolicyDisconnect: handlePolicyDisconnect,
+    },
+    {
+      mobileMode: isMobileMode,
+      initialKeyboardOpen,
     },
   );
 
@@ -472,6 +547,7 @@ export function TerminalPane({
     setPolicyNotice(null);
     setNoticeDismissed(false);
     setInfoBannerDismissed((prev) => nextInfoBannerDismissedState(prev, 'session_change'));
+    setInfoBannerExpanded(false);
     setStrikeCounter({ strikes: 0, maxStrikes: 5 });
     setAdminOverride(INITIAL_ADMIN_OVERRIDE_STATE);
     setPolicyDisconnect(null);
@@ -516,18 +592,28 @@ export function TerminalPane({
     policyDisconnect,
   });
 
-  // Refit xterm whenever banner content, header override state, or disconnect callout changes so
-  // xterm recalculates row count cleanly without clipping the shell prompt.
+  // Refit xterm whenever banner content, header override state, disconnect callout,
+  // mobile mode, or tab visibility changes so xterm recalculates rows without clipping the prompt.
   useEffect(() => {
+    if (!visible) return;
     refitTerminal();
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      const rafId = window.requestAnimationFrame(() => refitTerminal());
+      return () => window.cancelAnimationFrame(rafId);
+    }
+    return undefined;
   }, [
+    visible,
+    isMobileMode,
     showInfoBanner,
+    infoBannerExpanded,
     showBanner,
     policyNotice,
     noticeDismissed,
     adminOverride.active,
     effectiveAdminOverride.active,
     policyDisconnect,
+    keyboardOpen,
     refitTerminal,
   ]);
 
@@ -536,6 +622,7 @@ export function TerminalPane({
     setPolicyNotice(null);
     setNoticeDismissed(false);
     setInfoBannerDismissed((prev) => nextInfoBannerDismissedState(prev, 'reconnect'));
+    setInfoBannerExpanded(false);
     setStrikeCounter({ strikes: 0, maxStrikes: 5 });
     setReconnectKey((k) => k + 1);
   }, []);
@@ -663,8 +750,12 @@ export function TerminalPane({
         />
       ) : showInfoBanner ? (
         <TerminalRestrictionInfoBanner
+          mobileMode={isMobileMode}
+          expanded={infoBannerExpanded}
+          onToggleExpanded={() => setInfoBannerExpanded((prev) => !prev)}
           onDismiss={() => {
             setInfoBannerDismissed((prev) => nextInfoBannerDismissedState(prev, 'dismiss'));
+            setInfoBannerExpanded(false);
             focusTerminal();
           }}
         />
@@ -714,6 +805,54 @@ export function TerminalPane({
           </div>
         )}
       </div>
+
+      {isMobileMode && Boolean(sessionId) ? (
+        <div
+          data-testid="terminal-mobile-toolbar"
+          className="flex shrink-0 items-center gap-1.5 border-t border-ink-line bg-ink-2 px-2 pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))]"
+        >
+          <button
+            type="button"
+            data-testid="terminal-keyboard-toggle"
+            aria-pressed={keyboardOpen}
+            onClick={() => {
+              if (keyboardOpen) {
+                hideKeyboard();
+              } else {
+                showKeyboard();
+              }
+            }}
+            className={`inline-flex min-h-[40px] shrink-0 items-center justify-center rounded-md border px-2.5 text-[12px] font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-green ${
+              keyboardOpen
+                ? 'border-emerald-500/50 bg-emerald-800 text-emerald-50'
+                : 'border-ink-line bg-ink-3 text-inv hover:bg-surface-hover'
+            }`}
+          >
+            {keyboardOpen ? 'Hide Keyboard' : 'Show Keyboard'}
+          </button>
+          <div
+            data-testid="terminal-mobile-keybar"
+            role="toolbar"
+            aria-label="Terminal special keys"
+            className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto scroll-slim py-0.5"
+          >
+            {MOBILE_TERMINAL_SHORTCUT_KEYS.map((key) => (
+              <button
+                key={key.id}
+                type="button"
+                data-testid={key.testId}
+                aria-label={key.ariaLabel}
+                onPointerDown={(e) => e.preventDefault()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => sendTerminalInput(key.seq)}
+                className="inline-flex min-h-[40px] min-w-[36px] shrink-0 items-center justify-center rounded-md border border-ink-line bg-ink-3 px-2.5 font-mono text-[12px] font-semibold text-inv transition-colors active:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
+              >
+                {key.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       {showAdminModal ? (
         <TerminalAdminOverrideModal

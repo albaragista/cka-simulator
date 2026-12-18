@@ -79,6 +79,8 @@ interface ExercisePanelProps {
   onVerify: (index: number) => void;
   /** Learner's own journey tick; never authoritative. */
   onSelfCheck: (index: number) => void;
+  /** When true (Mobile Mode), fill full available pane width instead of fixed desktop sidebar width. */
+  fullWidth?: boolean;
 }
 
 /**
@@ -104,6 +106,7 @@ export function ExercisePanel({
   onPrecheck,
   onVerify,
   onSelfCheck,
+  fullWidth = false,
 }: ExercisePanelProps) {
   const path = useMemo(() => {
     const runnable = runnableExercises(exercises);
@@ -117,9 +120,13 @@ export function ExercisePanel({
   const progress = sequenceProgress(path, passedNumbers);
   const detail = currentNumber === null ? null : exerciseDetail(exercises, currentNumber);
 
+  const sectionClass = fullWidth
+    ? 'flex min-h-0 w-full flex-1 flex-col bg-panel'
+    : 'flex min-h-0 w-full flex-1 flex-col bg-panel lg:w-[30rem] lg:shrink-0';
+
   if (exercises.length === 0) {
     return (
-      <section className="flex min-h-0 w-full flex-col bg-panel lg:w-[30rem] lg:shrink-0">
+      <section className={sectionClass}>
         <div className="grid h-full place-items-center text-center text-[13px] text-fg-soft">
           <div className="px-6">
             <p>The exercise path could not be loaded.</p>
@@ -138,7 +145,7 @@ export function ExercisePanel({
 
   if (!detail) {
     return (
-      <section className="flex min-h-0 w-full flex-col bg-panel lg:w-[30rem] lg:shrink-0">
+      <section className={sectionClass}>
         <div className="grid h-full place-items-center text-[13px] text-fg-soft">Select a lab from the path</div>
       </section>
     );
@@ -148,7 +155,7 @@ export function ExercisePanel({
   const isDone = passedNumbers.has(detail.exercise.number);
 
   return (
-    <section className="flex min-h-0 w-full flex-col bg-panel lg:w-[30rem] lg:shrink-0">
+    <section className={sectionClass}>
       <div className="min-h-0 flex-1 overflow-y-auto scroll-slim px-5 py-5 sm:px-6">
         <p className="font-mono text-[11px] font-medium uppercase tracking-[0.16em] text-fg-soft">
           {planPath && planPath.length > 0 ? 'Plan path' : 'Exercise sequence'} · {progress.done}/{progress.total} passed
@@ -623,7 +630,7 @@ function LabTools({
           onChange={(event) => setNote(event.target.value)}
           onBlur={saveNote}
           placeholder="Jot what clicked (or didn't) for this lab…"
-          className="mt-1 w-full resize-y rounded-md border border-line bg-panel px-2.5 py-2 text-[12.5px] leading-5 text-fg outline-none transition-colors focus:border-fg-soft/40"
+          className="mt-1 w-full resize-y rounded-md border border-line bg-panel px-2.5 py-2 text-base sm:text-[12.5px] leading-5 text-fg outline-none transition-colors focus:border-fg-soft/40"
         />
       </div>
     </div>

@@ -288,7 +288,7 @@ export function CalendarPlannerView({
                 setValidationError(null);
                 setDraft((prev) => ({ ...prev, killerShDate: e.target.value }));
               }}
-              className="h-9 rounded-md border border-ink-line bg-ink px-2.5 font-mono text-[12.5px] text-inv focus:border-green focus:outline-none"
+              className="h-9 rounded-md border border-ink-line bg-ink px-2.5 font-mono text-base sm:text-[12.5px] text-inv focus:border-green focus:outline-none"
             />
           </label>
 
@@ -304,7 +304,7 @@ export function CalendarPlannerView({
                 setValidationError(null);
                 setDraft((prev) => ({ ...prev, exam1Date: e.target.value }));
               }}
-              className="h-9 rounded-md border border-ink-line bg-ink px-2.5 font-mono text-[12.5px] text-inv focus:border-green focus:outline-none"
+              className="h-9 rounded-md border border-ink-line bg-ink px-2.5 font-mono text-base sm:text-[12.5px] text-inv focus:border-green focus:outline-none"
             />
           </label>
 
@@ -330,7 +330,7 @@ export function CalendarPlannerView({
                     dailyMinutes: raw === '' ? Number.NaN : Number(raw),
                   }));
                 }}
-                className="h-9 w-24 rounded-md border border-ink-line bg-ink px-2.5 font-mono text-[12.5px] text-inv focus:border-green focus:outline-none"
+                className="h-9 w-24 rounded-md border border-ink-line bg-ink px-2.5 font-mono text-base sm:text-[12.5px] text-inv focus:border-green focus:outline-none"
               />
               <span className="font-mono text-[11.5px] text-inv-muted">min/day</span>
             </div>

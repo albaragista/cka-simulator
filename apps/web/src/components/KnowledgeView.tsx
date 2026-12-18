@@ -160,7 +160,7 @@ export function KnowledgeView({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search topic, command, lab…"
-              className="rounded-md border border-ink-line bg-ink px-3 py-1.5 text-xs text-inv placeholder:text-ink-soft focus:border-green focus:outline-none"
+              className="rounded-md border border-ink-line bg-ink px-3 py-1.5 text-base sm:text-xs text-inv placeholder:text-ink-soft focus:border-green focus:outline-none"
             />
             {(['all', 'fundamental', 'lab', 'unread'] as FilterMode[]).map((mode) => (
               <button

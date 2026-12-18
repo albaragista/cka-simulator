@@ -147,7 +147,7 @@ export function DriveSyncPreviewModal({
         aria-describedby="drive-preview-modal-desc"
         tabIndex={-1}
         data-testid="drive-sync-preview-modal"
-        className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-ink-line bg-ink-2 shadow-lift focus:outline-none"
+        className="max-h-[90dvh] w-full max-w-2xl overflow-y-auto rounded-xl border border-ink-line bg-ink-2 shadow-lift focus:outline-none"
       >
         <div className="flex items-start justify-between gap-4 border-b border-ink-line px-5 py-4">
           <div className="min-w-0">

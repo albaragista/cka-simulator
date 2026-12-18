@@ -16,6 +16,7 @@ import {
   type KnowledgeTimerSnapshot,
   type KnowledgeTimerStatus,
 } from '../lib/knowledgeTime.ts';
+import { useMobileMode } from '../lib/mobileMode.ts';
 import type { KnowledgeIdleTimeoutMs } from '../lib/types.ts';
 
 export interface KnowledgeReadingTimerProps {
@@ -33,8 +34,10 @@ export interface KnowledgeReadingTimerProps {
   onTotalMsChange?: (totalMs: number) => void;
   /** Optional initial snapshot for SSR / deterministic component tests. */
   initialSnapshot?: Partial<KnowledgeTimerSnapshot>;
-  /** Optional initial minimized state (defaults to expanded). */
+  /** Optional initial minimized state (defaults to expanded on desktop, compact pill on mobile). */
   initialMinimized?: boolean;
+  /** Optional mobile-mode override for deterministic SSR/unit tests. */
+  mobileMode?: boolean;
 }
 
 const STATUS_DOT_CLASS: Record<KnowledgeTimerStatus, string> = {
@@ -89,12 +92,22 @@ export function KnowledgeReadingTimer({
   onProgressChanged,
   onTotalMsChange,
   initialSnapshot,
-  initialMinimized = false,
+  initialMinimized,
+  mobileMode,
 }: KnowledgeReadingTimerProps) {
-  const [minimized, setMinimized] = useState(initialMinimized);
+  const { isMobileMode: detectedMobileMode } = useMobileMode();
+  const isMobileMode = mobileMode ?? detectedMobileMode;
+  const [minimized, setMinimized] = useState<boolean>(() => initialMinimized ?? isMobileMode);
   const [snapshot, setSnapshot] = useState<KnowledgeTimerSnapshot>(() =>
     createInitialSnapshot(activeId, initialSnapshot),
   );
+
+  const prevMobileModeRef = useRef(isMobileMode);
+  useEffect(() => {
+    if (prevMobileModeRef.current === isMobileMode) return;
+    prevMobileModeRef.current = isMobileMode;
+    setMinimized(isMobileMode);
+  }, [isMobileMode]);
 
   const controllerRef = useRef<KnowledgeTimerController | null>(null);
   const onProgressChangedRef = useRef(onProgressChanged);
@@ -172,7 +185,7 @@ export function KnowledgeReadingTimer({
       aria-label="Knowledge reading timer"
       data-testid="knowledge-reading-timer"
       data-status={snapshot.status}
-      className="fixed bottom-20 right-6 z-40"
+      className={isMobileMode ? 'fixed bottom-20 right-3 z-40' : 'fixed bottom-20 right-6 z-40'}
     >
       {/* Transition-only polite live announcer: never announces 1-second ticks. */}
       <span
@@ -186,46 +199,71 @@ export function KnowledgeReadingTimer({
       </span>
 
       {minimized ? (
-        <div
-          data-testid="knowledge-timer-minimized"
-          className="flex items-center gap-2 rounded-full border border-ink-line bg-ink-2/95 px-3 py-1.5 text-inv shadow-lift backdrop-blur"
-        >
-          <span
-            aria-hidden="true"
-            className={`h-2 w-2 shrink-0 rounded-full ${STATUS_DOT_CLASS[snapshot.status]} ${
-              snapshot.status === 'counting' ? 'animate-pulse' : ''
-            }`}
-          />
-          <span className="sr-only">{snapshot.statusLabel}</span>
-          <span
-            data-testid="knowledge-timer-total"
-            className="font-mono text-xs font-semibold tabular-nums text-inv"
-          >
-            {formattedTotal}
-          </span>
+        isMobileMode ? (
           <button
             type="button"
             onClick={() => setMinimized(false)}
             aria-expanded={false}
             aria-label="Expand knowledge reading timer"
-            title="Expand reading timer"
-            data-testid="knowledge-timer-toggle"
-            className="ml-0.5 grid h-6 w-6 place-items-center rounded-full border border-ink-line bg-ink text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green"
+            data-testid="knowledge-timer-mobile-pill"
+            className="inline-flex min-h-[36px] items-center gap-2 rounded-full border border-ink-line bg-ink-2/95 px-3 py-1.5 text-inv shadow-lift backdrop-blur transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green"
           >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={2}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="h-3.5 w-3.5"
+            <span
               aria-hidden="true"
+              className={`h-2 w-2 shrink-0 rounded-full ${STATUS_DOT_CLASS[snapshot.status]} ${
+                snapshot.status === 'counting' ? 'animate-pulse' : ''
+              }`}
+            />
+            <span className="sr-only">{snapshot.statusLabel}</span>
+            <span
+              data-testid="knowledge-timer-total"
+              className="font-mono text-xs font-semibold tabular-nums text-inv"
             >
-              <path d="M18 15l-6-6-6 6" />
-            </svg>
+              {formattedTotal}
+            </span>
           </button>
-        </div>
+        ) : (
+          <div
+            data-testid="knowledge-timer-minimized"
+            className="flex items-center gap-2 rounded-full border border-ink-line bg-ink-2/95 px-3 py-1.5 text-inv shadow-lift backdrop-blur"
+          >
+            <span
+              aria-hidden="true"
+              className={`h-2 w-2 shrink-0 rounded-full ${STATUS_DOT_CLASS[snapshot.status]} ${
+                snapshot.status === 'counting' ? 'animate-pulse' : ''
+              }`}
+            />
+            <span className="sr-only">{snapshot.statusLabel}</span>
+            <span
+              data-testid="knowledge-timer-total"
+              className="font-mono text-xs font-semibold tabular-nums text-inv"
+            >
+              {formattedTotal}
+            </span>
+            <button
+              type="button"
+              onClick={() => setMinimized(false)}
+              aria-expanded={false}
+              aria-label="Expand knowledge reading timer"
+              title="Expand reading timer"
+              data-testid="knowledge-timer-toggle"
+              className="ml-0.5 grid h-6 w-6 place-items-center rounded-full border border-ink-line bg-ink text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="h-3.5 w-3.5"
+                aria-hidden="true"
+              >
+                <path d="M18 15l-6-6-6 6" />
+              </svg>
+            </button>
+          </div>
+        )
       ) : (
         <div
           data-testid="knowledge-timer-expanded"

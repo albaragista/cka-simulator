@@ -7,6 +7,8 @@ import { ExercisePanel, EMPTY_LAB_TASK_STATE, type LabTaskState } from '../compo
 import { TerminalPane } from '../components/TerminalPane.tsx';
 import { Navigator } from '../components/Navigator.tsx';
 import { useCountdown } from '../hooks/useCountdown.ts';
+import { useVisualViewport } from '../hooks/useVisualViewport.ts';
+import { useMobileMode } from '../lib/mobileMode.ts';
 import {
   getKnowledgeRead,
   getSession,
@@ -37,6 +39,8 @@ const CONFIRM_MS = 4_000;
 /** Re-render at least this often so the clock never waits on the server resync. */
 const MIN_TICK_MS = 500;
 
+export type MobileWorkspaceTab = 'task' | 'terminal' | 'aux';
+
 interface ExamScreenProps {
   session: SessionView;
   /** Null for a lab-only practice session opened from the sequence. */
@@ -54,6 +58,12 @@ interface ExamScreenProps {
   /** Present when the server admin passphrase lock screen is enabled and unlocked. */
   onLock?: () => void;
   locking?: boolean;
+  /** Optional mobile-mode override for deterministic SSR/unit tests (defaults to useMobileMode().isMobileMode). */
+  mobileMode?: boolean;
+  /** Optional initial mobile workspace tab for deterministic SSR/unit tests. */
+  initialMobileTab?: MobileWorkspaceTab;
+  /** Optional initial exercises list for deterministic SSR/unit tests. */
+  initialExercises?: ExerciseSummary[];
 }
 
 /** Verification state for one question or one lab: server verdicts + self notes. */
@@ -79,7 +89,17 @@ export function ExamScreen({
   onSwitchSession,
   onLock,
   locking = false,
+  mobileMode,
+  initialMobileTab = 'task',
+  initialExercises,
 }: ExamScreenProps) {
+  const { isMobileMode: detectedMobileMode } = useMobileMode();
+  const isMobileMode = mobileMode ?? detectedMobileMode;
+  useVisualViewport({ pinScrollTop: isMobileMode });
+
+  const [mobileTab, setMobileTab] = useState<MobileWorkspaceTab>(initialMobileTab);
+  const [taskPeekExpanded, setTaskPeekExpanded] = useState(false);
+
   const isLabOnly = exam === null;
   const questions = exam?.questions ?? [];
   const first = questions[0]?.number ?? 1;
@@ -446,7 +466,7 @@ export function ExamScreen({
 
   // Exercise mode runs off the authored practice bundle, loaded once.
   // Seed `lab` from `session.exerciseNumber` so starting or resuming Lab N opens Lab N directly.
-  const [exercises, setExercises] = useState<ExerciseSummary[]>([]);
+  const [exercises, setExercises] = useState<ExerciseSummary[]>(() => initialExercises ?? []);
   const [lab, setLab] = useState<number | null>(() => session.exerciseNumber ?? null);
   const [referenceOpen, setReferenceOpen] = useState(false);
   const [knowledgeReadIds, setKnowledgeReadIds] = useState<Set<string>>(new Set());
@@ -460,6 +480,9 @@ export function ExamScreen({
 
   const openDoc = useCallback(async (label: string, href: string) => {
     setDocViewer({ label, href, content: null, loading: true, error: null });
+    if (isMobileMode) {
+      setMobileTab('aux');
+    }
     try {
       const res = await fetch(href);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -474,7 +497,7 @@ export function ExamScreen({
         error: err instanceof Error ? err.message : 'Failed to load document',
       });
     }
-  }, []);
+  }, [isMobileMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -606,12 +629,33 @@ export function ExamScreen({
   // carries a suggestion the learner can open from the results table).
   const [openSuggestion, setOpenSuggestion] = useState<number | null>(null);
 
+  const isBlankClusterScreen = !exam && session.exerciseNumber == null;
+  const showMobileWorkspaceTabs = isMobileMode && !isBlankClusterScreen;
+  const activeExercise = lab === null ? null : exercises.find((ex) => ex.number === lab) ?? null;
+  const taskPeekTitle =
+    mode === 'exercise'
+      ? activeExercise
+        ? `Lab ${activeExercise.number}: ${activeExercise.title}`
+        : lab !== null
+          ? `Lab ${lab}`
+          : 'Practice Lab'
+      : question
+        ? `Q${question.number}: ${question.title} · ${question.points} pts`
+        : 'Exam Question';
+  const taskPeekSummary =
+    mode === 'exercise'
+      ? (activeExercise?.summary ?? '')
+      : (question?.prompt[0] ?? '');
+
   return (
-    <div className="flex h-full flex-col bg-ink">
+    <div
+      className="flex h-full flex-col overflow-hidden bg-ink"
+      style={{ height: 'var(--app-vvh, 100dvh)' }}
+    >
       <TopBar
         mode={mode}
         onModeChange={setMode}
-        visibleModes={!exam && session.exerciseNumber == null ? [] : isLabOnly ? ['exercise'] : ['exam']}
+        visibleModes={isBlankClusterScreen ? [] : isLabOnly ? ['exercise'] : ['exam']}
         remainingMs={displayRemainingMs}
         cluster={session.cluster}
         submitted={submitted}
@@ -629,6 +673,58 @@ export function ExamScreen({
         onLock={onLock}
         locking={locking}
       />
+
+      {showMobileWorkspaceTabs ? (
+        <div
+          role="tablist"
+          aria-label="Mobile workspace panels"
+          data-testid="mobile-workspace-tabs"
+          className="grid shrink-0 grid-cols-3 gap-1 border-b border-ink-line bg-ink-2 p-1.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            data-testid="mobile-tab-task"
+            aria-selected={mobileTab === 'task'}
+            onClick={() => setMobileTab('task')}
+            className={`min-h-[40px] rounded-md border px-2 text-[12.5px] transition-colors focus-visible:outline-2 focus-visible:outline-green ${
+              mobileTab === 'task'
+                ? 'border-emerald-500/50 bg-emerald-800 font-semibold text-emerald-50'
+                : 'border-ink-line bg-ink-3 font-medium text-inv hover:bg-surface-hover'
+            }`}
+          >
+            Task
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="mobile-tab-terminal"
+            aria-selected={mobileTab === 'terminal'}
+            onClick={() => setMobileTab('terminal')}
+            className={`min-h-[40px] rounded-md border px-2 text-[12.5px] transition-colors focus-visible:outline-2 focus-visible:outline-green ${
+              mobileTab === 'terminal'
+                ? 'border-emerald-500/50 bg-emerald-800 font-semibold text-emerald-50'
+                : 'border-ink-line bg-ink-3 font-medium text-inv hover:bg-surface-hover'
+            }`}
+          >
+            Terminal
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="mobile-tab-aux"
+            aria-selected={mobileTab === 'aux'}
+            onClick={() => setMobileTab('aux')}
+            className={`min-h-[40px] rounded-md border px-2 text-[12.5px] transition-colors focus-visible:outline-2 focus-visible:outline-green ${
+              mobileTab === 'aux'
+                ? 'border-emerald-500/50 bg-emerald-800 font-semibold text-emerald-50'
+                : 'border-ink-line bg-ink-3 font-medium text-inv hover:bg-surface-hover'
+            }`}
+          >
+            {mode === 'exercise' ? 'Ref' : 'Nav'}
+          </button>
+        </div>
+      ) : null}
 
       {onSwitchSession ? (
         <SessionTabs
@@ -688,160 +784,255 @@ export function ExamScreen({
         </div>
       ) : null}
 
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row animate-fade">
-        {!exam && session.exerciseNumber == null ? (
-          <TerminalPane sessionId={session.id} cluster={session.cluster} onBackHome={onExit} />
+      <div className={`flex min-h-0 flex-1 flex-col ${isMobileMode ? '' : 'lg:flex-row'} animate-fade`}>
+        {isBlankClusterScreen ? (
+          <TerminalPane
+            sessionId={session.id}
+            cluster={session.cluster}
+            onBackHome={onExit}
+            mobileMode={isMobileMode}
+            visible={true}
+          />
         ) : (
           <>
-            {mode === 'exercise' ? (
-          <ExercisePanel
-            exercises={exercises}
-            currentNumber={lab}
-            sessionId={session.id}
-            onSelect={setLab}
-            onRetry={loadExercises}
-            onGraded={onGraded}
-            planPath={session.planPath ?? null}
-            onLabPassed={(passedLab) => {
-              const plan = session.planPath;
-              if (!plan || plan.length === 0) return;
-              const nextPassed = new Set(passedNumbers);
-              nextPassed.add(passedLab);
-              const idx = plan.indexOf(passedLab);
-              const after = idx >= 0 ? plan.slice(idx + 1).find((n) => !nextPassed.has(n)) : undefined;
-              const nextLab = after ?? plan.find((n) => n !== passedLab && !nextPassed.has(n));
-              if (nextLab !== undefined) {
-                setLab(nextLab);
+            <div
+              data-testid="exam-task-pane-slot"
+              className={
+                isMobileMode
+                  ? mobileTab === 'task'
+                    ? 'flex min-h-0 w-full flex-1 flex-col'
+                    : 'hidden'
+                  : 'flex min-h-0 w-full flex-col lg:w-auto lg:shrink-0'
               }
-            }}
-            passedNumbers={passedNumbers}
-            taskState={labTaskState}
-            onPrecheck={(index) => {
-              if (lab !== null) void handlePrecheck({ kind: 'lab', number: lab }, index);
-            }}
-            onVerify={(index) => {
-              if (lab !== null) void handleVerify({ kind: 'lab', number: lab }, index, labTaskCount);
-            }}
-            onSelfCheck={(index) => {
-              if (lab !== null) handleSelfCheck({ kind: 'lab', number: lab }, index);
-            }}
-            referenceOpen={referenceOpen}
-            onToggleReference={() => {
-              setDocViewer(null);
-              setReferenceOpen((v) => !v);
-            }}
-            onOpenDoc={(label, href) => void openDoc(label, href)}
-          />
-        ) : (
-          <QuestionPanel
-            question={question}
-            index={index}
-            total={questions.length}
-            answered={question ? answered.has(question.number) : false}
-            flagged={question ? flagged.has(question.number) : false}
-            revealed={submitted || (question ? revealedNumbers.has(question.number) : false)}
-            revealedSolution={question ? revealedSolutions[question.number] ?? question.solution ?? null : null}
-            revealPhase={question ? phaseFor(question.number) : 'idle'}
-            submitted={submitted}
-            onRevealPress={handleRevealPress}
-            onRevealConfirm={handleRevealConfirm}
-            onRevealCancel={handleRevealCancel}
-            revealError={revealError}
-            canGoPrev={index > 0}
-            canGoNext={index >= 0 && index < questions.length - 1}
-            onPrev={() => goTo(current - 1)}
-            onNext={() => goTo(current + 1)}
-            onToggleAnswered={() => toggle(setAnswered)}
-            onToggleFlag={() => toggle(setFlagged)}
-            taskStates={rowStates(questionStore.results, questionTaskCount)}
-            taskSystem={questionStore.system}
-            taskResults={questionStore.results}
-            taskSelfChecked={questionStore.selfChecked}
-            onPrecheck={(taskIndex) => {
-              if (question) void handlePrecheck({ kind: 'question', number: question.number }, taskIndex);
-            }}
-            onVerify={(taskIndex) => {
-              if (question) void handleVerify({ kind: 'question', number: question.number }, taskIndex, questionTaskCount);
-            }}
-            onSelfCheck={(taskIndex) => {
-              if (question) handleSelfCheck({ kind: 'question', number: question.number }, taskIndex);
-            }}
-          />
-        )}
-
-        <TerminalPane sessionId={session.id} cluster={session.cluster} onBackHome={onExit} />
-
-        <Navigator
-          total={questions.length}
-          current={current}
-          answered={answered}
-          flagged={flagged}
-          visited={visited}
-          allDone={allDone}
-          onSelect={goTo}
-        />
-
-        {mode === 'exercise' && (docViewer || (referenceOpen && activeKnowledge)) ? (
-          <aside
-            aria-label={docViewer ? docViewer.label : 'Lab Knowledge Reference'}
-            data-testid="lab-reference-panel"
-            className="flex w-full max-w-[460px] shrink-0 flex-col border-l border-ink-line bg-ink text-inv"
-          >
-            <div className="flex items-center justify-between gap-2 border-b border-ink-line px-4 py-2.5">
-              <span className="truncate text-xs font-semibold uppercase tracking-wider text-inv-muted">
-                {docViewer ? docViewer.label : 'Knowledge Reference'}
-              </span>
-              <div className="flex shrink-0 items-center gap-1.5">
-                {docViewer && activeKnowledge ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDocViewer(null);
-                      setReferenceOpen(true);
-                    }}
-                    className="rounded px-2 py-0.5 text-xs font-medium text-green transition-colors hover:bg-white/10"
-                  >
-                    Lab Ref
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  data-testid="lab-reference-close"
-                  onClick={() => {
-                    setDocViewer(null);
-                    setReferenceOpen(false);
+            >
+              {mode === 'exercise' ? (
+                <ExercisePanel
+                  exercises={exercises}
+                  currentNumber={lab}
+                  sessionId={session.id}
+                  onSelect={setLab}
+                  onRetry={loadExercises}
+                  onGraded={onGraded}
+                  planPath={session.planPath ?? null}
+                  onLabPassed={(passedLab) => {
+                    const plan = session.planPath;
+                    if (!plan || plan.length === 0) return;
+                    const nextPassed = new Set(passedNumbers);
+                    nextPassed.add(passedLab);
+                    const idx = plan.indexOf(passedLab);
+                    const after = idx >= 0 ? plan.slice(idx + 1).find((n) => !nextPassed.has(n)) : undefined;
+                    const nextLab = after ?? plan.find((n) => n !== passedLab && !nextPassed.has(n));
+                    if (nextLab !== undefined) {
+                      setLab(nextLab);
+                    }
                   }}
-                  aria-label="Close reference panel"
-                  className="rounded px-2 py-0.5 text-xs font-medium text-inv-muted transition-colors hover:bg-white/10 hover:text-inv"
-                >
-                  ✕ Close
-                </button>
-              </div>
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-4">
-              {docViewer ? (
-                docViewer.loading ? (
-                  <p className="font-mono text-xs text-inv-muted">Loading {docViewer.label}…</p>
-                ) : docViewer.error ? (
-                  <p className="font-mono text-xs text-critical">Failed to load: {docViewer.error}</p>
-                ) : docViewer.content !== null ? (
-                  /\.md($|[?#])/i.test(docViewer.href) ? (
-                    <MarkdownReader markdown={docViewer.content} />
-                  ) : (
-                    <pre className="whitespace-pre-wrap font-mono text-xs text-inv">{docViewer.content}</pre>
-                  )
-                ) : null
-              ) : activeKnowledge ? (
-                <KnowledgeArticleCard
-                  entry={activeKnowledge}
-                  read={knowledgeReadIds.has(activeKnowledge.id)}
-                  onToggleRead={toggleKnowledgeRead}
-                  compact
+                  passedNumbers={passedNumbers}
+                  taskState={labTaskState}
+                  onPrecheck={(index) => {
+                    if (lab !== null) void handlePrecheck({ kind: 'lab', number: lab }, index);
+                  }}
+                  onVerify={(index) => {
+                    if (lab !== null) void handleVerify({ kind: 'lab', number: lab }, index, labTaskCount);
+                  }}
+                  onSelfCheck={(index) => {
+                    if (lab !== null) handleSelfCheck({ kind: 'lab', number: lab }, index);
+                  }}
+                  referenceOpen={referenceOpen}
+                  onToggleReference={() => {
+                    setDocViewer(null);
+                    if (isMobileMode) {
+                      setReferenceOpen(true);
+                      setMobileTab('aux');
+                    } else {
+                      setReferenceOpen((v) => !v);
+                    }
+                  }}
+                  onOpenDoc={(label, href) => void openDoc(label, href)}
+                  fullWidth={isMobileMode}
                 />
-              ) : null}
+              ) : (
+                <QuestionPanel
+                  question={question}
+                  index={index}
+                  total={questions.length}
+                  answered={question ? answered.has(question.number) : false}
+                  flagged={question ? flagged.has(question.number) : false}
+                  revealed={submitted || (question ? revealedNumbers.has(question.number) : false)}
+                  revealedSolution={question ? revealedSolutions[question.number] ?? question.solution ?? null : null}
+                  revealPhase={question ? phaseFor(question.number) : 'idle'}
+                  submitted={submitted}
+                  onRevealPress={handleRevealPress}
+                  onRevealConfirm={handleRevealConfirm}
+                  onRevealCancel={handleRevealCancel}
+                  revealError={revealError}
+                  canGoPrev={index > 0}
+                  canGoNext={index >= 0 && index < questions.length - 1}
+                  onPrev={() => goTo(current - 1)}
+                  onNext={() => goTo(current + 1)}
+                  onToggleAnswered={() => toggle(setAnswered)}
+                  onToggleFlag={() => toggle(setFlagged)}
+                  taskStates={rowStates(questionStore.results, questionTaskCount)}
+                  taskSystem={questionStore.system}
+                  taskResults={questionStore.results}
+                  taskSelfChecked={questionStore.selfChecked}
+                  onPrecheck={(taskIndex) => {
+                    if (question) void handlePrecheck({ kind: 'question', number: question.number }, taskIndex);
+                  }}
+                  onVerify={(taskIndex) => {
+                    if (question) void handleVerify({ kind: 'question', number: question.number }, taskIndex, questionTaskCount);
+                  }}
+                  onSelfCheck={(taskIndex) => {
+                    if (question) handleSelfCheck({ kind: 'question', number: question.number }, taskIndex);
+                  }}
+                  fullWidth={isMobileMode}
+                />
+              )}
             </div>
-          </aside>
-        ) : null}
+
+            <div
+              data-testid="exam-terminal-pane-slot"
+              className={
+                isMobileMode
+                  ? mobileTab === 'terminal'
+                    ? 'flex min-h-0 min-w-0 flex-1 flex-col'
+                    : 'hidden'
+                  : 'flex min-h-0 min-w-0 flex-1 flex-col'
+              }
+            >
+              {isMobileMode ? (
+                <div
+                  data-testid="mobile-task-peek"
+                  className="shrink-0 border-b border-ink-line bg-ink-2 px-3 py-1.5 text-[12px] text-inv"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setTaskPeekExpanded((prev) => !prev)}
+                      aria-expanded={taskPeekExpanded}
+                      className="min-w-0 flex-1 truncate text-left font-medium text-inv focus-visible:outline-2 focus-visible:outline-green"
+                    >
+                      {taskPeekTitle}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMobileTab('task')}
+                      className="shrink-0 rounded border border-ink-line bg-ink-3 px-2 py-0.5 text-[11px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
+                    >
+                      Task
+                    </button>
+                  </div>
+                  {taskPeekExpanded && taskPeekSummary ? (
+                    <p className="mt-1.5 border-t border-ink-line pt-1.5 text-[12px] leading-snug text-inv-muted">
+                      {taskPeekSummary}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+              <TerminalPane
+                sessionId={session.id}
+                cluster={session.cluster}
+                onBackHome={onExit}
+                mobileMode={isMobileMode}
+                visible={!isMobileMode || mobileTab === 'terminal'}
+              />
+            </div>
+
+            {!isMobileMode || (mode === 'exam' && mobileTab === 'aux') ? (
+              <Navigator
+                total={questions.length}
+                current={current}
+                answered={answered}
+                flagged={flagged}
+                visited={visited}
+                allDone={allDone}
+                mobileMode={isMobileMode}
+                onSelect={(n) => {
+                  goTo(n);
+                  if (isMobileMode) {
+                    setMobileTab('task');
+                  }
+                }}
+              />
+            ) : null}
+
+            {mode === 'exercise' &&
+            (isMobileMode
+              ? mobileTab === 'aux'
+              : Boolean(docViewer || (referenceOpen && activeKnowledge))) ? (
+              <aside
+                aria-label={docViewer ? docViewer.label : 'Lab Knowledge Reference'}
+                data-testid="lab-reference-panel"
+                className={
+                  isMobileMode
+                    ? 'flex min-h-0 w-full max-w-none flex-1 flex-col bg-ink text-inv'
+                    : 'flex w-full max-w-[460px] shrink-0 flex-col border-l border-ink-line bg-ink text-inv'
+                }
+              >
+                <div className="flex items-center justify-between gap-2 border-b border-ink-line px-4 py-2.5">
+                  <span className="truncate text-xs font-semibold uppercase tracking-wider text-inv-muted">
+                    {docViewer ? docViewer.label : 'Knowledge Reference'}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {docViewer && activeKnowledge ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDocViewer(null);
+                          setReferenceOpen(true);
+                        }}
+                        className="rounded px-2 py-0.5 text-xs font-medium text-green transition-colors hover:bg-white/10"
+                      >
+                        Lab Ref
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      data-testid="lab-reference-close"
+                      onClick={() => {
+                        setDocViewer(null);
+                        setReferenceOpen(false);
+                        if (isMobileMode) {
+                          setMobileTab('task');
+                        }
+                      }}
+                      aria-label="Close reference panel"
+                      className="rounded px-2 py-0.5 text-xs font-medium text-inv-muted transition-colors hover:bg-white/10 hover:text-inv"
+                    >
+                      ✕ Close
+                    </button>
+                  </div>
+                </div>
+                <div className="min-h-0 flex-1 overflow-y-auto p-4">
+                  {docViewer ? (
+                    docViewer.loading ? (
+                      <p className="font-mono text-xs text-inv-muted">Loading {docViewer.label}…</p>
+                    ) : docViewer.error ? (
+                      <p className="font-mono text-xs text-critical">Failed to load: {docViewer.error}</p>
+                    ) : docViewer.content !== null ? (
+                      /\.md($|[?#])/i.test(docViewer.href) ? (
+                        <MarkdownReader markdown={docViewer.content} />
+                      ) : (
+                        <pre className="whitespace-pre-wrap font-mono text-xs text-inv">{docViewer.content}</pre>
+                      )
+                    ) : null
+                  ) : activeKnowledge ? (
+                    <KnowledgeArticleCard
+                      entry={activeKnowledge}
+                      read={knowledgeReadIds.has(activeKnowledge.id)}
+                      onToggleRead={toggleKnowledgeRead}
+                      compact
+                    />
+                  ) : (
+                    <div
+                      data-testid="lab-reference-empty"
+                      className="rounded-lg border border-ink-line bg-ink-2 p-4 text-[13px] text-inv-muted"
+                    >
+                      No knowledge article or document is open yet. Select a doc link or CKA cheatsheet from the Task tab to read it here.
+                    </div>
+                  )}
+                </div>
+              </aside>
+            ) : null}
           </>
         )}
       </div>

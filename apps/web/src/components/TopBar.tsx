@@ -1,6 +1,7 @@
 import { TIMER_TONE_CLASS, TIMER_TONE_LABEL, formatDuration, timerTone } from '../lib/timer.ts';
 import { LockButton } from './LockScreenGate.tsx';
 import { ThemeToggle } from './ThemeToggle.tsx';
+import { ViewModeToggle } from './ViewModeToggle.tsx';
 
 export type Mode = 'exam' | 'exercise';
 
@@ -63,17 +64,19 @@ export function TopBar({
   const tone = timerTone(remainingMs);
 
   return (
-    <header className="flex h-12 shrink-0 items-center gap-3 border-b border-ink-line bg-ink px-3 sm:px-4">
-      <div className="flex min-w-0 items-center gap-2">
-        <span aria-hidden className="grid h-6 w-6 place-items-center rounded bg-green text-[11px] font-bold text-ink">
+    <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-ink-line bg-ink px-2.5 py-1.5 sm:gap-x-3 sm:px-4">
+      <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+        <span aria-hidden className="grid h-6 w-6 shrink-0 place-items-center rounded bg-green text-[11px] font-bold text-ink">
           K8s
         </span>
-        <span className="font-mono text-[12px] font-semibold tracking-[0.16em] text-inv">CKA SIMULATOR</span>
+        <span className="truncate font-mono text-[11px] font-semibold tracking-[0.12em] text-inv sm:text-[12px] sm:tracking-[0.16em]">
+          CKA SIMULATOR
+        </span>
       </div>
 
       <ModeControl mode={mode} onChange={onModeChange} visibleModes={visibleModes} />
 
-      <div className="ml-auto flex items-center gap-3">
+      <div className="ml-auto flex flex-wrap items-center gap-1.5 sm:gap-2.5">
         {cluster ? (
           <span className="hidden font-mono text-[11px] text-inv-muted md:inline" title="Disposable kind cluster">
             {cluster}
@@ -87,7 +90,7 @@ export function TopBar({
             disabled={pausingSession}
             data-testid="pause-session-button"
             title="Pause session (keep cluster & workloads alive) and return to Practice"
-            className="flex h-8 items-center rounded-md border border-green/40 bg-green/10 px-3 text-[12.5px] font-medium text-green transition-colors hover:bg-green/20 disabled:cursor-not-allowed disabled:opacity-50"
+            className="flex h-8 items-center rounded-md border border-green/40 bg-green/10 px-2 text-[12px] font-medium text-green transition-colors hover:bg-green/20 disabled:cursor-not-allowed disabled:opacity-50 sm:px-3 sm:text-[12.5px]"
           >
             {pausingSession ? 'Pausing…' : 'Pause & leave'}
           </button>
@@ -99,7 +102,7 @@ export function TopBar({
             onClick={onEnd}
             data-testid="end-session-button"
             title="Tear down the lab cluster and return to the start screen"
-            className="flex h-8 items-center rounded-md border border-ink-line px-3 text-[12.5px] font-medium text-inv-muted transition-colors hover:bg-white/5 hover:text-inv"
+            className="flex h-8 items-center rounded-md border border-ink-line px-2 text-[12px] font-medium text-inv-muted transition-colors hover:bg-white/5 hover:text-inv sm:px-3 sm:text-[12.5px]"
           >
             End session
           </button>
@@ -112,7 +115,7 @@ export function TopBar({
             data-testid="pause-button"
             aria-pressed={paused}
             title={paused ? 'Resume the practice clock' : 'Pause the practice clock and blur the screen'}
-            className={`flex h-8 items-center gap-1.5 rounded-md border px-3 text-[12.5px] font-medium transition-colors ${
+            className={`flex h-8 items-center gap-1.5 rounded-md border px-2 text-[12px] font-medium transition-colors sm:px-3 sm:text-[12.5px] ${
               paused
                 ? 'border-green/40 bg-green/10 text-green hover:bg-green/20'
                 : 'border-ink-line text-inv-muted hover:bg-white/5 hover:text-inv'
@@ -132,17 +135,19 @@ export function TopBar({
           </button>
         ) : null}
 
-        <div className="flex items-center gap-2" title={TIMER_TONE_LABEL[tone]}>
+        <div className="flex items-center gap-1.5 sm:gap-2" title={TIMER_TONE_LABEL[tone]}>
           <span className="hidden text-[11px] uppercase tracking-[0.14em] text-inv-muted sm:inline">
             {submitted ? 'Finished' : 'Time left'}
           </span>
           <span
-            className={`font-mono text-[15px] font-semibold tabular-nums ${submitted ? 'text-inv-muted' : TIMER_TONE_CLASS[tone]}`}
+            className={`font-mono text-[14px] font-semibold tabular-nums sm:text-[15px] ${submitted ? 'text-inv-muted' : TIMER_TONE_CLASS[tone]}`}
             aria-label={`Time remaining ${formatDuration(remainingMs)}`}
           >
             {formatDuration(remainingMs)}
           </span>
         </div>
+
+        <ViewModeToggle compact />
 
         <ThemeToggle compact />
 
@@ -154,7 +159,7 @@ export function TopBar({
             onClick={onSubmit}
             disabled={submitDisabled}
             title={allDone ? 'All questions are marked done' : 'Submitted straight away once every question is marked done'}
-            className={`flex h-8 items-center gap-1.5 rounded-md px-3.5 text-[12.5px] font-semibold text-white transition-colors disabled:cursor-not-allowed ${
+            className={`flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[12px] font-semibold text-white transition-colors disabled:cursor-not-allowed sm:px-3.5 sm:text-[12.5px] ${
               submitLabel === 'Confirm submit?' ? 'bg-critical hover:bg-critical/90' : 'bg-green hover:bg-green-2'
             } disabled:bg-ink-3 disabled:text-inv-muted`}
           >
@@ -185,7 +190,13 @@ function ModeControl({
   const activeIndex = Math.max(0, options.findIndex((o) => o.id === mode));
 
   return (
-    <div role="tablist" aria-label="Practice mode" className="relative ml-2 hidden items-center gap-0.5 rounded-md bg-ink-2 p-0.5 sm:flex">
+    <div
+      role="tablist"
+      aria-label="Practice mode"
+      className={`relative items-center gap-0.5 rounded-md bg-ink-2 p-0.5 ${
+        options.length > 1 ? 'flex sm:ml-2' : 'ml-2 hidden sm:flex'
+      }`}
+    >
       {/* Sliding indicator — one button-width step per mode, transform avoids layout jumps */}
       <span
         aria-hidden
