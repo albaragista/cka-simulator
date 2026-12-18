@@ -187,7 +187,14 @@ async function runTests() {
       // GET /healthz before deploy
       const health0 = await sendHttpRequest({ port, method: 'GET', pathname: '/healthz' });
       assert.equal(health0.status, 200);
-      assert.deepEqual(health0.json, { ok: true, activeMode: null, activeSha: null, busy: false });
+      assert.deepEqual(health0.json, {
+        ok: true,
+        activeMode: null,
+        activeSha: null,
+        busy: false,
+        tunnelStatus: 'inactive',
+        tunnelUrl: null,
+      });
       assert.equal(health0.text.includes(TEST_TOKEN), false);
 
       // 404 on unknown route
@@ -320,6 +327,8 @@ async function runTests() {
         activeMode: 'rollback-development',
         activeSha: SHA_DEV,
         busy: false,
+        tunnelStatus: 'inactive',
+        tunnelUrl: null,
       });
     } finally {
       await serverInstance.close();
@@ -453,6 +462,35 @@ async function runTests() {
       fs.unlinkSync(primaryEnvPath);
       assert.equal(syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath), false);
       assert.equal(fs.existsSync(worktreeEnvPath), false);
+
+      // SEC-44-02: tunnelEnabled=true strips ALL CKA_LOCKSCREEN_* (incl. CKA_LOCKSCREEN_ENABLED) and CKA_TERMINAL_ADMIN_*
+      const tunnelRawEnv = [
+        'KEEP_APP=yes',
+        'CKA_LOCKSCREEN_ENABLED=true',
+        'CKA_LOCKSCREEN_TTL_SECONDS=3600',
+        'CKA_LOCKSCREEN_PASSPHRASE_HASH=scrypt$placeholder',
+        'CKA_LOCKSCREEN_SIGNING_SECRET=placeholder',
+        'CKA_TERMINAL_ADMIN_PASSPHRASE_HASH=scrypt$placeholder',
+        'CKA_TERMINAL_ADMIN_ENABLED=true',
+        'CKA_TERMINAL_SANDBOX_MODE=host',
+        'CKA_PREVIEW_TUNNEL_PASSPHRASE_HASH=scrypt$placeholder',
+        '',
+      ].join('\n');
+      const tunnelFiltered = filterPreviewEnvContent(tunnelRawEnv, { tunnelEnabled: true });
+      assert.match(tunnelFiltered, /^KEEP_APP=yes$/m);
+      assert.match(tunnelFiltered, /^CKA_TERMINAL_SANDBOX_MODE=container$/m);
+      for (const forbidden of [
+        'CKA_LOCKSCREEN_ENABLED',
+        'CKA_LOCKSCREEN_TTL_SECONDS',
+        'CKA_LOCKSCREEN_PASSPHRASE_HASH',
+        'CKA_LOCKSCREEN_SIGNING_SECRET',
+        'CKA_TERMINAL_ADMIN_PASSPHRASE_HASH',
+        'CKA_TERMINAL_ADMIN_ENABLED',
+        'CKA_TERMINAL_SANDBOX_MODE=host',
+        'CKA_PREVIEW_TUNNEL_PASSPHRASE_HASH',
+      ]) {
+        assert.equal(tunnelFiltered.includes(forbidden), false, `Expected '${forbidden}' stripped when tunnelEnabled=true`);
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -592,6 +630,8 @@ async function runTests() {
         sha: SHA_PR,
         localWebUrl: 'http://localhost:5173',
         localApiHealthUrl: 'http://localhost:5174/api/health',
+        tunnelStatus: 'skipped',
+        tunnelUrl: null,
       });
 
       // stopExistingPreview MUST run before backupPrimarySqliteDb

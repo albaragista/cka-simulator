@@ -8,6 +8,7 @@ bash -n ci/vercel-ignore-build.sh
 test -x ci/vercel-ignore-build.sh
 ./ci/test-deploy-policy.sh
 node ./ci/test-local-preview-daemon.mjs
+node ./ci/test-preview-tunnel-proxy.mjs
 node ./ci/test-telegram-jenkins-bridge.mjs
 node ./infra/grafana/validate-grafana.mjs
 node ./infra/ec2-ssm/test-ec2-ssm-tmpfs.mjs
