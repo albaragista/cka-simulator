@@ -24,6 +24,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   chmodSync,
+  chownSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -37,7 +38,14 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 
-import { examShellBootstrap } from './examEnv.ts';
+import {
+  NODE_POLICY_BASHRC,
+  NODE_POLICY_BIN_DIR,
+  NODE_POLICY_DIR,
+  buildNodeDenyShimScript,
+  buildNodePolicyBashrc,
+  examShellBootstrap,
+} from './examEnv.ts';
 import { createProcessRunner, type CommandRunner } from './shell.ts';
 import {
   TERMINAL_POLICY_DENY_BINARIES,
@@ -356,7 +364,8 @@ export interface SandboxDockerRunArgsOptions {
   sandboxKubeconfigPath: string;
   rcFilePath: string;
   denyShimDir: string;
-  brokerSocketDir: string;
+  /** Single `0600` Unix domain socket file path (`SEC-40-02`: bind-mount file ONLY, never parent dir!). */
+  hostBrokerSocket: string;
   uid: number;
   gid: number;
   controlPlaneAddHost?: string;
@@ -364,6 +373,11 @@ export interface SandboxDockerRunArgsOptions {
 
 /**
  * Pure builder for the exact hardened `docker run` argv array (`shell: false`).
+ *
+ * Security (`SEC-40-02`): bind-mounts ONLY the single `broker.sock` socket file
+ * (`-v ${hostBrokerSocket}:/run/cka-ssh/broker.sock`, without `:ro` so Linux
+ * `AF_UNIX` `connect(2)` succeeds while `/run/cka-ssh` remains on the
+ * `--read-only` rootfs).
  */
 export function buildSandboxDockerRunArgs(opts: SandboxDockerRunArgsOptions): string[] {
   const clusterName = assertValidClusterName(opts.clusterName);
@@ -431,7 +445,7 @@ export function buildSandboxDockerRunArgs(opts: SandboxDockerRunArgsOptions): st
     '-v',
     `${opts.denyShimDir}:${SANDBOX_CONTAINER_BIN_DIR}:ro`,
     '-v',
-    `${opts.brokerSocketDir}:${SANDBOX_CONTAINER_BROKER_DIR}`,
+    `${opts.hostBrokerSocket}:${SANDBOX_CONTAINER_BROKER_SOCKET}`,
     opts.image,
     '--rcfile',
     SANDBOX_CONTAINER_BASHRC,
@@ -439,6 +453,64 @@ export function buildSandboxDockerRunArgs(opts: SandboxDockerRunArgsOptions): st
   );
 
   return args;
+}
+
+/**
+ * Provision immutable root-owned (`0:0`) `/etc/cka-node-policy/{bashrc,bin}`
+ * inside a `kind` node container via argv-only `docker exec` (`shell: false`)
+ * before launching an interactive `ssh <node>` shell (`SEC-40-01 (b)`).
+ */
+export async function provisionNodePolicyInContainer(
+  containerName: string,
+  runner: CommandRunner = createProcessRunner(),
+): Promise<void> {
+  if (!/^[a-z0-9][a-z0-9-]{0,62}-(control-plane|worker[0-9]*)$/.test(containerName)) {
+    throw new SandboxUnavailableError(`Invalid kind node container name: ${containerName}`);
+  }
+
+  const bashrcB64 = Buffer.from(buildNodePolicyBashrc(), 'utf8').toString('base64');
+  const lines: string[] = [
+    'set -eu',
+    `mkdir -p ${NODE_POLICY_BIN_DIR}`,
+    `chown 0:0 ${NODE_POLICY_DIR} ${NODE_POLICY_BIN_DIR}`,
+    `chmod 0755 ${NODE_POLICY_DIR} ${NODE_POLICY_BIN_DIR}`,
+    `printf '%s' '${bashrcB64}' | base64 -d > ${NODE_POLICY_BASHRC}`,
+    `chown 0:0 ${NODE_POLICY_BASHRC}`,
+    `chmod 0644 ${NODE_POLICY_BASHRC}`,
+  ];
+  for (const bin of TERMINAL_POLICY_DENY_BINARIES) {
+    const shimB64 = Buffer.from(buildNodeDenyShimScript(bin), 'utf8').toString('base64');
+    const target = `${NODE_POLICY_BIN_DIR}/${bin}`;
+    lines.push(
+      `printf '%s' '${shimB64}' | base64 -d > ${target}`,
+      `chown 0:0 ${target}`,
+      `chmod 0555 ${target}`,
+    );
+  }
+
+  const res = await runner.run(
+    'docker',
+    ['exec', '-u', '0:0', containerName, '/bin/sh', '-c', lines.join('\n')],
+    { timeoutMs: 10_000 },
+  );
+  if (res.code !== 0) {
+    throw new SandboxUnavailableError(
+      `Failed to provision node policy inside ${containerName}: ${res.stderr.trim() || `exit ${res.code}`}`,
+    );
+  }
+}
+
+/**
+ * Build the argv array for interactive `ssh <node>` (`docker exec -it ... /bin/bash --rcfile /etc/cka-node-policy/bashrc -i`).
+ */
+export function buildInteractiveNodeExecArgs(containerName: string): string[] {
+  const nodeEnv = buildSanitizedNodeExecEnv();
+  const dockerExecArgs = ['exec', '-it'];
+  for (const [k, v] of Object.entries(nodeEnv)) {
+    dockerExecArgs.push('-e', `${k}=${v}`);
+  }
+  dockerExecArgs.push(containerName, '/bin/bash', '--rcfile', NODE_POLICY_BASHRC, '-i');
+  return dockerExecArgs;
 }
 
 // ---------------------------------------------------------------------------
@@ -907,6 +979,12 @@ export interface TerminalSandboxManagerOptions {
   tempBaseDir?: string;
   /** When true, run global labeled Docker orphan sweep on `close()`. */
   sweepOnClose?: boolean;
+  /** Injectable `process.getuid` override for root fallback (`uid === 0`) tests (`SRE P1-3`). */
+  getuid?: () => number;
+  /** Injectable `process.getgid` override for root fallback (`uid === 0`) tests (`SRE P1-3`). */
+  getgid?: () => number;
+  /** Injectable `fs.chownSync` override for root fallback (`uid === 0`) tests (`SRE P1-3`). */
+  chownSyncFn?: (path: string, uid: number, gid: number) => void;
 }
 
 export interface PreparedSandboxLaunch {
@@ -917,6 +995,8 @@ export interface PreparedSandboxLaunch {
   cwd: string;
   containerName?: string;
   networkName?: string;
+  /** Monotonic per-session generation token so stale WS cleanups never reap newer launches (`SRE P0-3`). */
+  launchGeneration: number;
   broker: TerminalSessionBroker;
   artifactDir: string;
   cleanupContainerOnly: () => Promise<void>;
@@ -928,6 +1008,9 @@ interface SessionSandboxState {
   containerName: string;
   networkName: string | null;
   networkConnectedControlPlane: boolean;
+  cachedImage: string | null;
+  cachedControlPlaneIp: string | null | undefined;
+  launchGeneration: number;
   active: boolean;
   broker: TerminalSessionBroker | null;
   artifactDir: string | null;
@@ -944,7 +1027,14 @@ export class TerminalSandboxManager {
   readonly idleTtlMs: number;
   private readonly tempBaseDir: string;
   private readonly sweepOnClose: boolean;
+  private readonly getuidFn?: () => number;
+  private readonly getgidFn?: () => number;
+  private readonly chownSyncFn: (path: string, uid: number, gid: number) => void;
   private readonly sessions = new Map<string, SessionSandboxState>();
+  /** Synchronously reserved container slots (eliminates async `maxSandboxes` TOCTOU — `SRE P0-3`). */
+  private readonly reservedContainerSlots = new Set<string>();
+  /** Per-session promise mutex serializing overlapping reconnects (`SRE P0-3`). */
+  private readonly sessionLaunchChains = new Map<string, Promise<unknown>>();
 
   constructor(options: TerminalSandboxManagerOptions = {}) {
     this.runner = options.runner ?? createProcessRunner();
@@ -960,18 +1050,62 @@ export class TerminalSandboxManager {
     this.idleTtlMs = parseSandboxIdleTtlMs(this.env);
     this.tempBaseDir = options.tempBaseDir ?? tmpdir();
     this.sweepOnClose = Boolean(options.sweepOnClose);
+    this.getuidFn =
+      options.getuid ?? (typeof process.getuid === 'function' ? () => process.getuid!() : undefined);
+    this.getgidFn =
+      options.getgid ?? (typeof process.getgid === 'function' ? () => process.getgid!() : undefined);
+    this.chownSyncFn = options.chownSyncFn ?? chownSync;
   }
 
   activeContainerCount(): number {
-    let count = 0;
-    for (const s of this.sessions.values()) {
-      if (s.active) count += 1;
-    }
-    return count;
+    return this.reservedContainerSlots.size;
   }
 
   hasActiveContainer(sessionId: string): boolean {
     return this.sessions.get(sessionId)?.active === true;
+  }
+
+  /**
+   * Invalidate cached warm-reconnect discovery metadata (`image`, `controlPlaneIp`,
+   * and network-attached state) for a session if `docker run` fails or cluster state changes (`SRE P2-1`).
+   */
+  invalidateSessionCache(sessionId: string): void {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    state.cachedImage = null;
+    state.cachedControlPlaneIp = undefined;
+    state.networkConnectedControlPlane = false;
+  }
+
+  async provisionNodePolicy(containerName: string): Promise<void> {
+    await provisionNodePolicyInContainer(containerName, this.runner);
+  }
+
+  private runSerializedForSession<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.sessionLaunchChains.get(sessionId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sessionLaunchChains.set(sessionId, tail);
+    void tail.finally(() => {
+      if (this.sessionLaunchChains.get(sessionId) === tail) {
+        this.sessionLaunchChains.delete(sessionId);
+      }
+    });
+    return next;
+  }
+
+  private chownForRootFallbackIfNeeded(
+    uid: number,
+    gid: number,
+    paths: readonly string[],
+  ): void {
+    if (typeof this.getuidFn !== 'function' || this.getuidFn() !== 0) return;
+    for (const target of paths) {
+      this.chownSyncFn(target, uid, gid);
+    }
   }
 
   /**
@@ -1037,6 +1171,16 @@ export class TerminalSandboxManager {
   ): Promise<{ networkName: string; controlPlaneIp?: string }> {
     const netName = state.networkName ?? sandboxNetworkNameFor(state.sessionId);
     state.networkName = netName;
+
+    // SRE P2-1 warm reconnect fast path: when this session already created its
+    // `--internal` network, connected its control-plane container, and cached
+    // its IP, skip redundant sequential Docker CLI forks (<500 ms p95 SLO).
+    if (state.networkConnectedControlPlane && state.cachedControlPlaneIp !== undefined) {
+      return {
+        networkName: netName,
+        controlPlaneIp: state.cachedControlPlaneIp ?? undefined,
+      };
+    }
 
     // Reuse existing per-session `--internal` network across WS reconnects.
     const inspectNet = await this.runner
@@ -1109,6 +1253,7 @@ export class TerminalSandboxManager {
         controlPlaneIp = ip;
       }
     }
+    state.cachedControlPlaneIp = controlPlaneIp ?? null;
 
     return { networkName: netName, controlPlaneIp };
   }
@@ -1123,10 +1268,12 @@ export class TerminalSandboxManager {
   touchActivity(sessionId: string): void {
     const state = this.sessions.get(sessionId);
     if (!state || !state.active) return;
+    const generation = state.launchGeneration;
     this.clearIdleTimer(state);
     state.idleTimer = setTimeout(() => {
       state.idleTimer = null;
-      void this.reapSessionContainer(sessionId);
+      if (state.launchGeneration !== generation) return;
+      void this.reapSessionContainer(sessionId, generation);
       try {
         state.onForceClose?.();
       } catch {
@@ -1152,9 +1299,11 @@ export class TerminalSandboxManager {
   /**
    * Prepare a hardened terminal launch for `sessionId`.
    *
-   * - Enforces 1 active sandbox container per `sessionId` (reaping any prior
-   *   container for the same session before spawning the replacement).
-   * - Enforces global `CKA_TERMINAL_MAX_SANDBOXES` cap (`SandboxCapacityError`).
+   * - Synchronously reserves a `maxSandboxes` capacity slot BEFORE the first
+   *   `await` to prevent concurrent-upgrade TOCTOU over-allocation (`SRE P0-3`).
+   * - Serializes overlapping reconnects per `sessionId` and assigns a monotonic
+   *   `launchGeneration` so stale WS `close` / `cleanupPty` callbacks never reap
+   *   a newly spawned replacement container, broker, or `artifactDir` (`SRE P0-3`).
    * - Fails closed in `publicMode` / `productionBoundary` if Docker, cached
    *   `kindest/node` image, kubeconfig, or `--internal` network setup fails.
    */
@@ -1171,220 +1320,288 @@ export class TerminalSandboxManager {
   }): Promise<PreparedSandboxLaunch> {
     const clusterName = assertValidClusterName(params.clusterName);
     const requestedMode = resolveSandboxMode(this.env, this.mandatoryContainer);
+    const mayUseContainer = this.mandatoryContainer || requestedMode !== 'host';
 
-    let useContainer: boolean;
-    if (this.mandatoryContainer || requestedMode === 'container') {
-      useContainer = true;
-    } else if (requestedMode === 'host') {
-      useContainer = false;
-    } else {
-      // Local `auto`: enable Docker container sandbox whenever the session's
-      // real `kind` control-plane container is running on the Docker host.
-      useContainer = await this.isKindControlPlaneRunning(clusterName);
+    // SRE P0-3: Reserve capacity slot SYNCHRONOUSLY before the very first `await`!
+    // Reconnecting an already-reserved/active session reuses its own slot.
+    let reservedHere = false;
+    if (mayUseContainer && !this.reservedContainerSlots.has(params.sessionId)) {
+      if (this.reservedContainerSlots.size >= this.maxSandboxes) {
+        throw new SandboxCapacityError(this.maxSandboxes);
+      }
+      this.reservedContainerSlots.add(params.sessionId);
+      reservedHere = true;
     }
-
-    const existing = this.sessions.get(params.sessionId);
-    const alreadyHoldsSlot = existing?.active === true;
-
-    if (useContainer && !alreadyHoldsSlot && this.activeContainerCount() >= this.maxSandboxes) {
-      throw new SandboxCapacityError(this.maxSandboxes);
-    }
-
-    // 1-container-per-session replacement: reap prior container & broker cleanly
-    if (existing) {
-      await this.reapSessionContainer(params.sessionId);
-    }
-
-    const state: SessionSandboxState = existing ?? {
-      sessionId: params.sessionId,
-      clusterName,
-      containerName: sandboxContainerNameFor(params.sessionId),
-      networkName: null,
-      networkConnectedControlPlane: false,
-      active: false,
-      broker: null,
-      artifactDir: null,
-      idleTimer: null,
-    };
-    state.clusterName = clusterName;
-    state.onForceClose = params.onForceClose;
-    this.sessions.set(params.sessionId, state);
-
-    const artifactDir = mkdtempSync(join(this.tempBaseDir, 'cka-sbx-'));
-    chmodSync(artifactDir, 0o700);
-    const brokerDir = join(artifactDir, 'broker');
-    mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
-    chmodSync(brokerDir, 0o700);
-    const hostBrokerSocket = join(brokerDir, 'broker.sock');
-    const brokerToken = randomBytes(32).toString('hex');
-
-    const broker = new TerminalSessionBroker({
-      sessionId: params.sessionId,
-      clusterName,
-      socketPath: hostBrokerSocket,
-      token: brokerToken,
-      runner: this.runner,
-      isAdminOverrideActive: params.isAdminOverrideActive,
-      onPolicyEvent: params.onPolicyEvent,
-      onInteractiveSsh: params.onInteractiveSsh,
-    });
 
     try {
-      await broker.start();
-
-      if (useContainer) {
-        if (!existsSync(params.kubeconfig)) {
-          throw new SandboxUnavailableError(
-            `Session kubeconfig not found for container sandbox: ${params.kubeconfig}`,
-          );
+      return await this.runSerializedForSession(params.sessionId, async () => {
+        let useContainer: boolean;
+        if (this.mandatoryContainer || requestedMode === 'container') {
+          useContainer = true;
+        } else if (requestedMode === 'host') {
+          useContainer = false;
+        } else {
+          // Local `auto`: enable Docker container sandbox whenever the session's
+          // real `kind` control-plane container is running on the Docker host.
+          useContainer = await this.isKindControlPlaneRunning(clusterName);
         }
-        const image = await this.resolveSandboxImage(clusterName);
-        const { networkName, controlPlaneIp } = await this.ensureSessionInternalNetwork(state);
 
-        // TSB-EDGE-01: write a SEPARATE 0600 sandbox kubeconfig (never mutate host grader kubeconfig)
-        const sandboxKubeconfigPath = join(artifactDir, 'kubeconfig');
-        createSandboxKubeconfig(params.kubeconfig, clusterName, sandboxKubeconfigPath);
+        if (!useContainer && reservedHere) {
+          this.reservedContainerSlots.delete(params.sessionId);
+          reservedHere = false;
+        }
 
-        const denyShimDir = join(artifactDir, 'bin');
-        writeDenyShims(denyShimDir, SANDBOX_CONTAINER_BROKER_SOCKET, brokerToken);
+        const existing = this.sessions.get(params.sessionId);
+        // 1-container-per-session replacement: reap prior container & broker cleanly
+        // while preserving this session's reserved capacity slot!
+        if (existing) {
+          await this.reapSessionContainerInternal(params.sessionId, undefined, useContainer);
+        }
 
-        const rcFilePath = join(artifactDir, 'bashrc');
-        const rcContent = examShellBootstrap({
-          clusterName,
-          kubeconfig: SANDBOX_CONTAINER_KUBECONFIG,
-          sandboxBroker: {
-            socketPath: SANDBOX_CONTAINER_BROKER_SOCKET,
-            token: brokerToken,
-            denyShimDir: SANDBOX_CONTAINER_BIN_DIR,
-            context: 'workstation',
-          },
-        });
-        writeFileSync(rcFilePath, `${rcContent}\n`, { encoding: 'utf8', mode: 0o600 });
-        chmodSync(rcFilePath, 0o600);
-
-        const { uid, gid } = computeSandboxUidGid();
-        const dockerArgs = buildSandboxDockerRunArgs({
+        const state: SessionSandboxState = existing ?? {
           sessionId: params.sessionId,
           clusterName,
-          image,
-          networkName,
-          sandboxKubeconfigPath,
-          rcFilePath,
-          denyShimDir,
-          brokerSocketDir: brokerDir,
-          uid,
-          gid,
-          controlPlaneAddHost: controlPlaneIp,
-        });
-
-        // Pre-reap any stale container with the deterministic name before spawn
-        await this.runner
-          .run('docker', ['rm', '-f', state.containerName], { timeoutMs: 5_000 })
-          .catch(() => {});
-
-        state.active = true;
-        state.broker = broker;
-        state.artifactDir = artifactDir;
-        this.touchActivity(params.sessionId);
-
-        const hostMinimalEnv: Record<string, string> = {
-          PATH: SANDBOX_STD_PATH,
-          HOME: artifactDir,
-          TERM: 'xterm-256color',
-          LANG: 'C.UTF-8',
+          containerName: sandboxContainerNameFor(params.sessionId),
+          networkName: null,
+          networkConnectedControlPlane: false,
+          cachedImage: null,
+          cachedControlPlaneIp: undefined,
+          launchGeneration: 0,
+          active: false,
+          broker: null,
+          artifactDir: null,
+          idleTimer: null,
         };
-        if (this.env.DOCKER_HOST) {
-          hostMinimalEnv.DOCKER_HOST = this.env.DOCKER_HOST;
+        if (state.clusterName !== clusterName) {
+          state.clusterName = clusterName;
+          state.cachedImage = null;
+          state.cachedControlPlaneIp = undefined;
+          state.networkConnectedControlPlane = false;
         }
+        state.launchGeneration += 1;
+        const launchGeneration = state.launchGeneration;
+        state.onForceClose = params.onForceClose;
+        this.sessions.set(params.sessionId, state);
 
-        return {
-          mode: 'container',
-          shell: 'docker',
-          args: dockerArgs,
-          env: hostMinimalEnv,
-          cwd: artifactDir,
-          containerName: state.containerName,
-          networkName,
-          broker,
-          artifactDir,
-          cleanupContainerOnly: () => this.reapSessionContainer(params.sessionId),
-        };
-      }
+        const artifactDir = mkdtempSync(join(this.tempBaseDir, 'cka-sbx-'));
+        chmodSync(artifactDir, 0o700);
+        const brokerDir = join(artifactDir, 'broker');
+        mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+        chmodSync(brokerDir, 0o700);
+        const hostBrokerSocket = join(brokerDir, 'broker.sock');
+        const brokerToken = randomBytes(32).toString('hex');
 
-      // Local non-Docker host fallback (hermetic unit/E2E tests & local dev
-      // without live kind container): strictly scrubbed env, isolated temp
-      // $HOME (never host user's $HOME), `0555` deny-shims, `DEBUG` trap +
-      // out-of-band Unix socket broker!
-      const isolatedHome = join(artifactDir, 'home');
-      mkdirSync(isolatedHome, { recursive: true, mode: 0o700 });
-      const denyShimDir = join(artifactDir, 'bin');
-      writeDenyShims(denyShimDir, hostBrokerSocket, brokerToken);
-
-      const rcFilePath = join(artifactDir, 'bashrc');
-      const rcContent = examShellBootstrap({
-        clusterName,
-        kubeconfig: params.kubeconfig,
-        kubectlBinary: params.kubectlBinary,
-        sandboxBroker: {
+        const broker = new TerminalSessionBroker({
+          sessionId: params.sessionId,
+          clusterName,
           socketPath: hostBrokerSocket,
           token: brokerToken,
-          denyShimDir,
-          context: 'workstation',
-        },
+          runner: this.runner,
+          isAdminOverrideActive: params.isAdminOverrideActive,
+          onPolicyEvent: params.onPolicyEvent,
+          onInteractiveSsh: params.onInteractiveSsh,
+        });
+
+        try {
+          await broker.start();
+
+          if (useContainer) {
+            if (!existsSync(params.kubeconfig)) {
+              throw new SandboxUnavailableError(
+                `Session kubeconfig not found for container sandbox: ${params.kubeconfig}`,
+              );
+            }
+            // SRE P2-1: Reuse cached image across warm WS reconnects
+            const image = state.cachedImage ?? (await this.resolveSandboxImage(clusterName));
+            state.cachedImage = image;
+            const { networkName, controlPlaneIp } = await this.ensureSessionInternalNetwork(state);
+
+            // TSB-EDGE-01: write a SEPARATE 0600 sandbox kubeconfig (never mutate host grader kubeconfig)
+            const sandboxKubeconfigPath = join(artifactDir, 'kubeconfig');
+            createSandboxKubeconfig(params.kubeconfig, clusterName, sandboxKubeconfigPath);
+
+            const denyShimDir = join(artifactDir, 'bin');
+            writeDenyShims(denyShimDir, SANDBOX_CONTAINER_BROKER_SOCKET, brokerToken);
+
+            const rcFilePath = join(artifactDir, 'bashrc');
+            const rcContent = examShellBootstrap({
+              clusterName,
+              kubeconfig: SANDBOX_CONTAINER_KUBECONFIG,
+              sandboxBroker: {
+                socketPath: SANDBOX_CONTAINER_BROKER_SOCKET,
+                token: brokerToken,
+                denyShimDir: SANDBOX_CONTAINER_BIN_DIR,
+                context: 'workstation',
+              },
+            });
+            writeFileSync(rcFilePath, `${rcContent}\n`, { encoding: 'utf8', mode: 0o600 });
+            chmodSync(rcFilePath, 0o600);
+
+            const { uid, gid } = computeSandboxUidGid(this.getuidFn, this.getgidFn);
+
+            // SRE P1-3: When backend runs as uid=0 (root) falling back to container
+            // uid/gid 1000:1000, chown all 0600/0700 bind-mounted artifacts so the
+            // unprivileged container user can read kubeconfig/bashrc and connect to broker.sock.
+            const shimFilePaths = TERMINAL_POLICY_DENY_BINARIES.map((bin) => join(denyShimDir, bin));
+            this.chownForRootFallbackIfNeeded(uid, gid, [
+              artifactDir,
+              sandboxKubeconfigPath,
+              rcFilePath,
+              denyShimDir,
+              ...shimFilePaths,
+              brokerDir,
+              hostBrokerSocket,
+            ]);
+
+            const dockerArgs = buildSandboxDockerRunArgs({
+              sessionId: params.sessionId,
+              clusterName,
+              image,
+              networkName,
+              sandboxKubeconfigPath,
+              rcFilePath,
+              denyShimDir,
+              hostBrokerSocket,
+              uid,
+              gid,
+              controlPlaneAddHost: controlPlaneIp,
+            });
+
+            // Pre-reap any stale container with the deterministic name before spawn
+            await this.runner
+              .run('docker', ['rm', '-f', state.containerName], { timeoutMs: 5_000 })
+              .catch(() => {});
+
+            this.reservedContainerSlots.add(params.sessionId);
+            state.active = true;
+            state.broker = broker;
+            state.artifactDir = artifactDir;
+            this.touchActivity(params.sessionId);
+
+            const hostMinimalEnv: Record<string, string> = {
+              PATH: SANDBOX_STD_PATH,
+              HOME: artifactDir,
+              TERM: 'xterm-256color',
+              LANG: 'C.UTF-8',
+            };
+            if (this.env.DOCKER_HOST) {
+              hostMinimalEnv.DOCKER_HOST = this.env.DOCKER_HOST;
+            }
+
+            return {
+              mode: 'container',
+              shell: 'docker',
+              args: dockerArgs,
+              env: hostMinimalEnv,
+              cwd: artifactDir,
+              containerName: state.containerName,
+              networkName,
+              launchGeneration,
+              broker,
+              artifactDir,
+              cleanupContainerOnly: () =>
+                this.reapSessionContainer(params.sessionId, launchGeneration),
+            };
+          }
+
+          // Local non-Docker host fallback (hermetic unit/E2E tests & local dev
+          // without live kind container): strictly scrubbed env, isolated temp
+          // $HOME (never host user's $HOME), `0555` deny-shims, `DEBUG` trap +
+          // out-of-band Unix socket broker!
+          const isolatedHome = join(artifactDir, 'home');
+          mkdirSync(isolatedHome, { recursive: true, mode: 0o700 });
+          const denyShimDir = join(artifactDir, 'bin');
+          writeDenyShims(denyShimDir, hostBrokerSocket, brokerToken);
+
+          const rcFilePath = join(artifactDir, 'bashrc');
+          const rcContent = examShellBootstrap({
+            clusterName,
+            kubeconfig: params.kubeconfig,
+            kubectlBinary: params.kubectlBinary,
+            sandboxBroker: {
+              socketPath: hostBrokerSocket,
+              token: brokerToken,
+              denyShimDir,
+              context: 'workstation',
+            },
+          });
+          writeFileSync(rcFilePath, `${rcContent}\n`, { encoding: 'utf8', mode: 0o600 });
+          chmodSync(rcFilePath, 0o600);
+
+          const extraBinDirs: string[] = [];
+          if (params.kubectlBinary && params.kubectlBinary.includes('/')) {
+            extraBinDirs.push(dirname(params.kubectlBinary));
+          }
+          const env = buildSanitizedTerminalEnv({
+            clusterName,
+            kubeconfig: params.kubeconfig,
+            home: isolatedHome,
+            denyShimDir,
+            extraBinDirs,
+          });
+
+          const confinedWorkspace = confineHostWorkspacePath(params.hostWorkspaceDir);
+          state.active = false;
+          state.broker = broker;
+          state.artifactDir = artifactDir;
+
+          return {
+            mode: 'host',
+            shell: '/bin/bash',
+            args: ['--rcfile', rcFilePath, '-i'],
+            env,
+            cwd: confinedWorkspace ?? isolatedHome,
+            launchGeneration,
+            broker,
+            artifactDir,
+            cleanupContainerOnly: () =>
+              this.reapSessionContainer(params.sessionId, launchGeneration),
+          };
+        } catch (err) {
+          if (state.launchGeneration === launchGeneration && !state.active) {
+            this.reservedContainerSlots.delete(params.sessionId);
+          }
+          state.cachedImage = null;
+          state.cachedControlPlaneIp = undefined;
+          state.networkConnectedControlPlane = false;
+          await broker.close().catch(() => {});
+          this.cleanupArtifactDir(artifactDir);
+          if (err instanceof SandboxCapacityError || err instanceof SandboxUnavailableError) {
+            throw err;
+          }
+          throw new SandboxUnavailableError(err instanceof Error ? err.message : String(err));
+        }
       });
-      writeFileSync(rcFilePath, `${rcContent}\n`, { encoding: 'utf8', mode: 0o600 });
-      chmodSync(rcFilePath, 0o600);
-
-      const extraBinDirs: string[] = [];
-      if (params.kubectlBinary && params.kubectlBinary.includes('/')) {
-        extraBinDirs.push(dirname(params.kubectlBinary));
-      }
-      const env = buildSanitizedTerminalEnv({
-        clusterName,
-        kubeconfig: params.kubeconfig,
-        home: isolatedHome,
-        denyShimDir,
-        extraBinDirs,
-      });
-
-      const confinedWorkspace = confineHostWorkspacePath(params.hostWorkspaceDir);
-      state.active = false;
-      state.broker = broker;
-      state.artifactDir = artifactDir;
-
-      return {
-        mode: 'host',
-        shell: '/bin/bash',
-        args: ['--rcfile', rcFilePath, '-i'],
-        env,
-        cwd: confinedWorkspace ?? isolatedHome,
-        broker,
-        artifactDir,
-        cleanupContainerOnly: () => this.reapSessionContainer(params.sessionId),
-      };
     } catch (err) {
-      await broker.close().catch(() => {});
-      this.cleanupArtifactDir(artifactDir);
-      if (err instanceof SandboxCapacityError || err instanceof SandboxUnavailableError) {
-        throw err;
+      if (reservedHere && !this.sessions.get(params.sessionId)?.active) {
+        this.reservedContainerSlots.delete(params.sessionId);
       }
-      throw new SandboxUnavailableError(err instanceof Error ? err.message : String(err));
+      throw err;
     }
   }
 
-  /**
-   * Force-reap a session's active sandbox container & broker (called on WS
-   * close, `1008` policy/lockout disconnect, idle TTL expiry, and session
-   * pause). Keeps the per-session `--internal` network alive for fast
-   * reconnects until `teardownSessionSandbox` runs.
-   */
-  async reapSessionContainer(sessionId: string): Promise<void> {
+  private async reapSessionContainerInternal(
+    sessionId: string,
+    expectedGeneration: number | undefined,
+    preserveSlot: boolean,
+  ): Promise<void> {
     const state = this.sessions.get(sessionId);
-    if (!state) return;
+    if (!state) {
+      if (!preserveSlot) this.reservedContainerSlots.delete(sessionId);
+      return;
+    }
+    // SRE P0-3: Ignore stale cleanup callbacks from superseded WS/PTY generations!
+    if (expectedGeneration !== undefined && state.launchGeneration !== expectedGeneration) {
+      return;
+    }
+
     this.clearIdleTimer(state);
 
     const wasActive = state.active;
     state.active = false;
+    if (!preserveSlot) {
+      this.reservedContainerSlots.delete(sessionId);
+    }
 
     const broker = state.broker;
     state.broker = null;
@@ -1404,6 +1621,24 @@ export class TerminalSandboxManager {
   }
 
   /**
+   * Force-reap a session's active sandbox container & broker (called on WS
+   * close, `1008` policy/lockout disconnect, idle TTL expiry, and session
+   * pause). When `expectedGeneration` is provided, no-ops if a newer launch
+   * generation has already superseded that connection (`SRE P0-3`).
+   */
+  async reapSessionContainer(sessionId: string, expectedGeneration?: number): Promise<void> {
+    const state = this.sessions.get(sessionId);
+    if (
+      state &&
+      expectedGeneration !== undefined &&
+      state.launchGeneration !== expectedGeneration
+    ) {
+      return;
+    }
+    await this.reapSessionContainerInternal(sessionId, expectedGeneration, false);
+  }
+
+  /**
    * Full session teardown (called on session destroy/delete/cluster removal):
    * 1. Force-reap container (`docker rm -f`) & close broker.
    * 2. Disconnect `${clusterName}-control-plane` (`docker network disconnect -f`)
@@ -1411,13 +1646,20 @@ export class TerminalSandboxManager {
    */
   async teardownSessionSandbox(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
-    if (!state) return;
+    if (!state) {
+      this.reservedContainerSlots.delete(sessionId);
+      return;
+    }
 
     await this.reapSessionContainer(sessionId);
 
     const netName = state.networkName;
     state.networkName = null;
+    state.cachedImage = null;
+    state.cachedControlPlaneIp = undefined;
+    state.networkConnectedControlPlane = false;
     this.sessions.delete(sessionId);
+    this.reservedContainerSlots.delete(sessionId);
 
     if (netName) {
       const cpContainer = `${state.clusterName}-control-plane`;

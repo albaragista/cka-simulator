@@ -85,6 +85,7 @@ export interface CliServeOptions extends MainServerOptions {
  */
 export async function createCliServer(options: CliServeOptions = {}) {
   const runtimeEnv = options.env ?? process.env;
+  const hadInjectedRunner = options.runner !== undefined;
   const runner = options.runner ?? createProcessRunner();
   const previewMockRunner =
     runtimeEnv.CKA_ENVIRONMENT === 'preview' &&
@@ -110,6 +111,8 @@ export async function createCliServer(options: CliServeOptions = {}) {
     kubectlBinary: kubectl,
     workDir,
     logger: options.logger ?? false,
+    sweepOrphanSandboxesOnStartup:
+      options.sweepOrphanSandboxesOnStartup ?? (!previewMockRunner && !hadInjectedRunner),
   });
 }
 

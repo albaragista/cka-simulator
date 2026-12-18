@@ -31,10 +31,12 @@ export {
   TERMINAL_POLICY_MAX_STRIKES,
   TERMINAL_COMMAND_PREVIEW_MAX_LEN,
   TERMINAL_RESOURCE_MAX_BYTES,
+  TERMINAL_INPUT_MAX_LINE_LENGTH,
   TERMINAL_POLICY_DENY_BINARIES,
   TerminalInputLineTracker,
   classifyTerminalCommand,
   sanitizeCommandPreview,
+  tokenizeShellLine,
   parseByteSize,
   serializeServerTerminalFrame,
   makeTerminalOutputFrame,
@@ -67,6 +69,8 @@ export {
   createSandboxKubeconfig,
   parseAndPinSshArgs,
   buildSandboxDockerRunArgs,
+  provisionNodePolicyInContainer,
+  buildInteractiveNodeExecArgs,
   writeDenyShims,
   parseMaxSandboxes,
   parseSandboxIdleTtlMs,
@@ -96,7 +100,16 @@ export { gradeCheckSet, evaluateExpectation, describeExpectation, commandOf } fr
 export { checkSetFor, deriveChecks, authoredCheckSet } from './grader/registry.ts';
 export type { Check, CheckSet, CheckResult, ClusterClient, Expectation, GradeReport } from './grader/types.ts';
 
-export { examShellBootstrap, EXAM_ALIASES, EXAM_VARS } from './examEnv.ts';
+export {
+  examShellBootstrap,
+  EXAM_ALIASES,
+  EXAM_VARS,
+  NODE_POLICY_DIR,
+  NODE_POLICY_BIN_DIR,
+  NODE_POLICY_BASHRC,
+  buildNodeDenyShimScript,
+  buildNodePolicyBashrc,
+} from './examEnv.ts';
 export { createProcessRunner, createRecordedRunner, CommandFailed, type CommandRunner, type CommandResult } from './shell.ts';
 
 export { parseEncryptionKey, encryptToken, decryptToken, randomToken, sha256Hex, sha256Base64Url } from './crypto.ts';

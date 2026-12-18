@@ -138,18 +138,40 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       '      http://localhost/ssh/interactive >/dev/null 2>&1',
       '    return $?',
       '  fi',
-      '  local resp',
-      '  resp=$(curl -sS --max-time 60 --unix-socket "$__CKA_BROKER_SOCK" \\',
+      '  local resp_file rc',
+      '  resp_file=$(umask 077 && mktemp /tmp/.cka-ssh.XXXXXX) || { printf "ssh: failed to allocate temp file\\n" >&2; return 255; }',
+      '  if ! curl -sS --max-time 60 --unix-socket "$__CKA_BROKER_SOCK" \\',
       '    -H "X-CKA-Broker-Token: $__CKA_BROKER_TOK" \\',
       '    -H "Content-Type: application/json" \\',
       '    --data-binary "$json" \\',
-      '    http://localhost/ssh/exec 2>/dev/null) || { printf "ssh: broker request failed\\n" >&2; return 255; }',
-      '  if command -v python3 >/dev/null 2>&1; then',
-      '    printf "%s" "$resp" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.stdout.write(d.get(\'stdout\',\'\')); sys.stderr.write(d.get(\'stderr\',\'\')); sys.exit(int(d.get(\'exitCode\',255)))"',
-      '    return $?',
+      '    -o "$resp_file" \\',
+      '    http://localhost/ssh/exec 2>/dev/null; then',
+      '    rm -f "$resp_file"',
+      '    printf "ssh: broker request failed\\n" >&2',
+      '    return 255',
       '  fi',
-      '  printf "%s\\n" "$resp"',
-      '  return 0',
+      '  if command -v jq >/dev/null 2>&1; then',
+      '    jq -j \'.stdout // ""\' "$resp_file"',
+      '    jq -j \'.stderr // ""\' "$resp_file" >&2',
+      '    rc=$(jq -r \'if (.exitCode | type) == "number" then .exitCode else 255 end\' "$resp_file" 2>/dev/null || echo 255)',
+      '    rm -f "$resp_file"',
+      '    return "$rc"',
+      '  fi',
+      '  if command -v python3 >/dev/null 2>&1; then',
+      '    python3 -c \'import json,sys; d=json.load(open(sys.argv[1],"r",encoding="utf-8")); sys.stdout.write(d.get("stdout","")); sys.stderr.write(d.get("stderr","")); rc=d.get("exitCode",255); sys.exit(int(rc) if isinstance(rc,int) else 255)\' "$resp_file"',
+      '    rc=$?',
+      '    rm -f "$resp_file"',
+      '    return "$rc"',
+      '  fi',
+      '  if command -v node >/dev/null 2>&1; then',
+      '    node -e \'const fs=require("node:fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(typeof d.stdout==="string") process.stdout.write(d.stdout); if(typeof d.stderr==="string") process.stderr.write(d.stderr); process.exit(typeof d.exitCode==="number" ? d.exitCode : 255);\' "$resp_file"',
+      '    rc=$?',
+      '    rm -f "$resp_file"',
+      '    return "$rc"',
+      '  fi',
+      '  rm -f "$resp_file"',
+      '  printf "ssh: unable to parse broker response (jq/python3/node unavailable)\\n" >&2',
+      '  return 255',
       '}',
     );
 
@@ -218,4 +240,120 @@ function kubectlDir(binary: string): string {
 /** POSIX single-quote a value so it survives being embedded in a shell string. */
 export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export const NODE_POLICY_DIR = '/etc/cka-node-policy';
+export const NODE_POLICY_BIN_DIR = '/etc/cka-node-policy/bin';
+export const NODE_POLICY_BASHRC = '/etc/cka-node-policy/bashrc';
+
+/**
+ * Generate a root-owned `0555` deny-shim script for `/etc/cka-node-policy/bin/<bin>`
+ * inside an interactive `ssh <node>` kind container (`SEC-40-01 (b)`).
+ */
+export function buildNodeDenyShimScript(bin: string): string {
+  return [
+    '#!/bin/sh',
+    `printf 'cka-policy: command "%s" is restricted inside CKA cluster nodes.\\n' ${shellQuote(bin)} >&2`,
+    'exit 126',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Generate `/etc/cka-node-policy/bashrc` for interactive `ssh <node>` sessions
+ * inside `--privileged` `kind` node containers (`SEC-40-01 (b)`).
+ *
+ * - Prepends `/etc/cka-node-policy/bin` to `PATH` and locks `readonly PATH`.
+ * - Enables `shopt -s extdebug` and installs a `DEBUG` trap blocking restricted
+ *   commands (host escapes, power control, IMDS/firewall/reverse shells,
+ *   fork bombs, `rm -rf /`, raw block devices, `/proc/sysrq-trigger`,
+ *   `/proc/kcore`, `/proc/kallsyms`, `/dev/mem|kmem|port`) BEFORE `execve`
+ *   (`return 1`), even on Tab-completion, Up-arrow history recall, or Ctrl+R.
+ * - Permits legitimate CKA node admin commands (`systemctl` non-power
+ *   subcommands, `journalctl`, `crictl`, `kubeadm`, `etcdctl`, editing
+ *   `/etc/kubernetes/manifests`, etc.).
+ */
+export function buildNodePolicyBashrc(): string {
+  return [
+    '# --- CKA Node Policy Bootstrap (generated, immutable) ---',
+    `export PATH="${NODE_POLICY_BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"`,
+    'readonly PATH',
+    'export KUBECONFIG=/etc/kubernetes/admin.conf',
+    'export ETCDCTL_API=3',
+    'export TERM=xterm-256color',
+    'export LANG=C.UTF-8',
+    'export CKA_POLICY_CONTEXT=node',
+    '__CKA_IN_NODE_TRAP=0',
+    '__cka_node_policy_debug() {',
+    '  [ "$__CKA_IN_NODE_TRAP" = "1" ] && return 0',
+    '  local cmd="$1"',
+    '  case "$cmd" in',
+    '    ""|__cka_*|local\\ *|return\\ *|readonly\\ *|export\\ *) return 0 ;;',
+    '  esac',
+    '  __CKA_IN_NODE_TRAP=1',
+    '  local lower',
+    '  lower=$(printf "%s" "$cmd" | tr "[:upper:]" "[:lower:]")',
+    '  # Global raw block devices & sensitive kernel interfaces',
+    '  case "$lower" in',
+    '    *"/proc/sysrq-trigger"*|*"/proc/kcore"*|*"/proc/kallsyms"*|*"/dev/mem"*|*"/dev/kmem"*|*"/dev/port"*)',
+    '      printf "cka-policy: kernel interface access is blocked inside CKA cluster nodes.\\n" >&2',
+    '      __CKA_IN_NODE_TRAP=0; return 1 ;;',
+    '    *"/dev/sd"*|*"/dev/nvme"*|*"/dev/vd"*|*"/dev/xvd"*|*"/dev/hd"*|*"/dev/loop"*|*"/dev/dm-"*|*"/dev/md"*|*"/dev/mmcblk"*)',
+    '      printf "cka-policy: raw block device access is blocked inside CKA cluster nodes.\\n" >&2',
+    '      __CKA_IN_NODE_TRAP=0; return 1 ;;',
+    '    *"169.254.169.254"*|*"169.254.170.2"*|*"fd00:ec2::254"*|*"metadata.google.internal"*|*"0xa9fea9fe"*|*"2852039166"*|*"ffff:a9fe:a9fe"*|*"/dev/tcp/"*|*"/dev/udp/"*)',
+    '      printf "cka-policy: cloud metadata or reverse-shell network abuse is blocked.\\n" >&2',
+    '      __CKA_IN_NODE_TRAP=0; return 1 ;;',
+    '    *":(){"*|*"--no-preserve-root"*)',
+    '      printf "cka-policy: destructive or resource-bomb command is blocked.\\n" >&2',
+    '      __CKA_IN_NODE_TRAP=0; return 1 ;;',
+    '  esac',
+    '  # Inspect first non-assignment, non-wrapper command token',
+    '  local tok="" first="" second=""',
+    '  for tok in $lower; do',
+    '    tok=${tok//\\"/}',
+    '    tok=${tok//\\\'/}',
+    '    tok=${tok#\\\\}',
+    '    case "$tok" in',
+    '      *=*) continue ;;',
+    '      sudo|command|builtin|env|nohup|time|nice|exec) continue ;;',
+    '    esac',
+    '    if [ -z "$first" ]; then',
+    '      first=${tok##*/}',
+    '    elif [ -z "$second" ]; then',
+    '      second="$tok"',
+    '      break',
+    '    fi',
+    '  done',
+    '  case "$first" in',
+    '    reboot|shutdown|poweroff|halt|telinit|docker|podman|nerdctl|kind|nsenter|unshare|chroot|mount|umount|insmod|rmmod|modprobe|pivot_root|losetup|mknod|debugfs|iptables|ip6tables|nft|ufw|nmap|masscan|killall|mkfs|mkfs.*|fdisk|parted|sfdisk|wipefs)',
+    '      printf "cka-policy: command \\"%s\\" is blocked inside CKA cluster nodes.\\n" "$first" >&2',
+    '      __CKA_IN_NODE_TRAP=0; return 1 ;;',
+    '    init)',
+    '      case "$second" in ""|0|6) printf "cka-policy: host power control is blocked.\\n" >&2; __CKA_IN_NODE_TRAP=0; return 1 ;; esac ;;',
+    '    systemctl)',
+    '      case "$second" in reboot|poweroff|halt|suspend|hibernate|kexec|hybrid-sleep|suspend-then-hibernate|soft-reboot)',
+    '        printf "cka-policy: systemctl %s is blocked inside CKA cluster nodes.\\n" "$second" >&2',
+    '        __CKA_IN_NODE_TRAP=0; return 1 ;; esac ;;',
+    '    sysctl)',
+    '      case "$lower" in *" -w"*|*"--write"*|*"="*) printf "cka-policy: sysctl write is blocked.\\n" >&2; __CKA_IN_NODE_TRAP=0; return 1 ;; esac ;;',
+    '    rm)',
+    '      case " $lower " in *" / "*|*" /* "*) printf "cka-policy: destructive root wipe is blocked.\\n" >&2; __CKA_IN_NODE_TRAP=0; return 1 ;; esac ;;',
+    '    pkill)',
+    '      case "$lower" in *"-9"*|*"-kill"*|*"-sigkill"*) printf "cka-policy: pkill -9 is blocked.\\n" >&2; __CKA_IN_NODE_TRAP=0; return 1 ;; esac ;;',
+    '    kill)',
+    '      case "$lower" in *"-1"*) case "$lower" in *"-9"*|*"kill"*) printf "cka-policy: global kill -9 -1 is blocked.\\n" >&2; __CKA_IN_NODE_TRAP=0; return 1 ;; esac ;; esac ;;',
+    '    nc|ncat|netcat)',
+    '      case "$lower" in *" -e"*|*" -c"*|*"--exec"*) printf "cka-policy: reverse shell is blocked.\\n" >&2; __CKA_IN_NODE_TRAP=0; return 1 ;; esac ;;',
+    '    socat)',
+    '      case "$lower" in *"exec:"*|*"system:"*) printf "cka-policy: reverse shell is blocked.\\n" >&2; __CKA_IN_NODE_TRAP=0; return 1 ;; esac ;;',
+    '  esac',
+    '  __CKA_IN_NODE_TRAP=0',
+    '  return 0',
+    '}',
+    'readonly -f __cka_node_policy_debug',
+    'shopt -s extdebug',
+    "trap '__cka_node_policy_debug \"$BASH_COMMAND\"' DEBUG",
+    '',
+  ].join('\n');
 }

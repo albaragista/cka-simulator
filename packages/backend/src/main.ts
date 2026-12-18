@@ -117,6 +117,8 @@ export interface MainServerOptions {
   terminalSandboxRunner?: CommandRunner;
   /** Optional structured redacted terminal policy audit log callback for tests. */
   terminalPolicyAuditLog?: ServerDeps['terminalPolicyAuditLog'];
+  /** Optional stdout writer for Production journald audit fallback (`SRE P1-2`). */
+  terminalAuditStdout?: ServerDeps['terminalAuditStdout'];
   /** Optional startup orphan sandbox sweep toggle (defaults to true in real non-preview server). */
   sweepOrphanSandboxesOnStartup?: boolean;
 }
@@ -425,6 +427,7 @@ export function createMainServer(options: MainServerOptions = {}) {
     terminalSandboxManager,
     terminalSandboxRunner: options.terminalSandboxRunner,
     terminalPolicyAuditLog: options.terminalPolicyAuditLog,
+    terminalAuditStdout: options.terminalAuditStdout,
   });
 
   app.addHook('onClose', async () => {

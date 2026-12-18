@@ -38,6 +38,7 @@ import {
   makeTerminalOutputFrame,
   makeTerminalPolicyNoticeFrame,
   sanitizeCommandPreview,
+  tokenizeShellLine,
   type TerminalPolicyContext,
   type TerminalPolicyDecision,
 } from './terminalPolicy.ts';
@@ -45,6 +46,7 @@ import {
   SandboxCapacityError,
   SandboxUnavailableError,
   TerminalSandboxManager,
+  buildInteractiveNodeExecArgs,
   buildSanitizedNodeExecEnv,
   parseAndPinSshArgs,
 } from './terminalSandbox.ts';
@@ -143,6 +145,7 @@ import {
   evaluateMetricsAccess,
   isSkippedLogPath,
   normalizeHttpMethod,
+  redactForLoki,
   resolveLokiShipperConfigSafe,
   resolveMetricsConfigSafe,
   type MetricsConfig,
@@ -226,6 +229,8 @@ export interface ServerDeps {
   terminalSandboxRunner?: CommandRunner;
   /** Optional structured redacted terminal policy audit log callback for tests. */
   terminalPolicyAuditLog?: (entry: Record<string, unknown>) => void;
+  /** Optional stdout line writer when `lokiShipper === null` in Production/journald mode (`SRE P1-2`). */
+  terminalAuditStdout?: (line: string) => void;
 }
 
 export const TERMINAL_MAX_CONNECTIONS_PER_SESSION = 4;
@@ -3189,8 +3194,38 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   const activeTerminalSockets = new Map<string, Set<TrackedTerminalSocket>>();
 
   const emitTerminalAudit = (record: Record<string, unknown>): void => {
-    deps.terminalPolicyAuditLog?.(record);
-    emitLokiAudit({ level: 'warn', ...record });
+    const rawPayload: Record<string, unknown> = {
+      env: metricsConfig.environment,
+      level: 'warn',
+      ...record,
+    };
+    const redacted = redactForLoki(rawPayload, extraRedactionSecrets) as Record<string, unknown>;
+    deps.terminalPolicyAuditLog?.(redacted);
+    if (lokiShipper) {
+      lokiShipper.enqueue(redacted);
+      lokiShipper.triggerAsyncFlush();
+      return;
+    }
+    // SRE P1-2: On EC2 Production (`lokiShipper === null`, where Grafana Alloy
+    // tails systemd `journald` stdout/stderr), emit the redacted JSON audit
+    // record so Production terminal policy & admin override events are never dropped.
+    if (deps.logger) {
+      app.log.info(redacted, String(redacted.event ?? 'terminal_audit'));
+      return;
+    }
+    if (
+      deps.terminalAuditStdout ||
+      publicBind ||
+      Boolean(boundary) ||
+      metricsConfig.environment === 'production'
+    ) {
+      const writeLine = deps.terminalAuditStdout ?? ((line: string) => process.stdout.write(line));
+      try {
+        writeLine(`${JSON.stringify(redacted)}\n`);
+      } catch {
+        // Never fail terminal handling on audit sink write error.
+      }
+    }
   };
 
   const broadcastAdminOverride = (sessionId: string): void => {
@@ -3236,11 +3271,17 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     session: Session,
     initialMessages = 0,
     authInfo: ReturnType<typeof resolveAuthenticatedAccount> = null,
+    resolvedOwnerAccountId: string | null = null,
   ): Promise<void> => {
     const untrack = deps.sessions.attachSocket(session.id, socket);
     socket.on('close', untrack);
 
-    const ownerAccountId = deps.store?.getSession(session.id)?.accountId ?? null;
+    // QA P1-1: Use `resolvedOwnerAccountId` captured inside `neonStoreSync.runWithRequest(...)`
+    // during upgrade auth so Production/Preview Neon mode does NOT lose ownership outside
+    // the AsyncLocalStorage request context.
+    const ownerAccountId =
+      resolvedOwnerAccountId ??
+      (deps.neonStoreSync ? null : deps.store?.getSession(session.id)?.accountId ?? null);
     const callerAccountId = authInfo?.account.id ?? null;
     const callerEmail = authInfo?.account.email ?? null;
     const ownsSessionForOverride =
@@ -3352,7 +3393,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         event: 'terminal_policy_event',
         sessionId: session.id,
         severity: decision.severity,
-        code: decision.code,
         policyCode: decision.code,
         commandPreview,
         strikes,
@@ -3368,7 +3408,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
           socket.close(1008, 'POLICY_VIOLATION');
         }
-        void terminalSandboxManager.reapSessionContainer(session.id);
+        void terminalSandboxManager.reapSessionContainer(session.id, activeLaunchGeneration);
       }
     };
 
@@ -3377,8 +3417,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       (!deps.createPty ||
         Boolean(deps.terminalSandboxManager) ||
         Boolean(deps.terminalSandboxRunner) ||
-        terminalRuntimeEnv.CKA_TERMINAL_SANDBOX_MODE === 'container');
+        Boolean(deps.terminalEnv) ||
+        ((publicBind || Boolean(deps.productionBoundary)) && existsSync(session.cluster.kubeconfig)));
 
+    let activeLaunchGeneration: number | undefined;
     try {
       let currentContext: TerminalPolicyContext = 'workstation';
       let activeChildNodePty: PtyProcessLike | null = null;
@@ -3393,12 +3435,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       const attachInteractiveNodePty = async (containerName: string): Promise<void> => {
         if (activeChildNodePty) return;
+        // SEC-40-01 (b): Provision immutable root-owned `/etc/cka-node-policy/{bashrc,bin}`
+        // before spawning interactive `docker exec -it <node> /bin/bash --rcfile /etc/cka-node-policy/bashrc -i`.
+        await terminalSandboxManager.provisionNodePolicy(containerName);
         const nodeEnv = buildSanitizedNodeExecEnv();
-        const dockerExecArgs = ['exec', '-it'];
-        for (const [k, v] of Object.entries(nodeEnv)) {
-          dockerExecArgs.push('-e', `${k}=${v}`);
-        }
-        dockerExecArgs.push(containerName, '/bin/bash', '-i');
+        const dockerExecArgs = buildInteractiveNodeExecArgs(containerName);
         const childPty = await createPty({
           shell: 'docker',
           args: dockerExecArgs,
@@ -3471,13 +3512,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           },
         });
         launchedSandboxCleanup = launch.cleanupContainerOnly;
+        activeLaunchGeneration = launch.launchGeneration;
         activeBroker = launch.broker;
-        workstationPty = await createPty({
-          shell: launch.shell,
-          args: launch.args,
-          env: launch.env,
-          cwd: launch.cwd,
-        });
+        try {
+          workstationPty = await createPty({
+            shell: launch.shell,
+            args: launch.args,
+            env: launch.env,
+            cwd: launch.cwd,
+          });
+        } catch (ptyErr) {
+          terminalSandboxManager.invalidateSessionCache(session.id);
+          await launch.cleanupContainerOnly().catch(() => {});
+          throw ptyErr;
+        }
       } else {
         const shell = prepareTerminalShell({
           clusterName: session.cluster.name,
@@ -3560,6 +3608,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       // macOS Docker Desktop compatibility: VirtioFS does not forward host
       // AF_UNIX sockets into Linux containers, so intercept top-level
       // `ssh <node> [cmd...]` directly on the host broker when needed.
+      // SEC-40-03: Use proper shell quote-aware tokenization (`tokenizeShellLine`)
+      // so quoted remote commands like `ssh control-plane "systemctl status kubelet"`
+      // or `ssh control-plane 'crictl ps -a'` execute cleanly on macOS.
       const onDirectSshLine =
         activeBroker && process.platform === 'darwin'
           ? (line: string): boolean => {
@@ -3567,7 +3618,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               const trimmed = line.trim();
               if (!/^(?:ssh|cka_ssh)(?:\s|$)/.test(trimmed)) return false;
               if (/[|;&$`<>]/.test(trimmed)) return false;
-              const parts = trimmed.split(/\s+/).slice(1);
+              const parts = tokenizeShellLine(trimmed).slice(1);
               const pinned = parseAndPinSshArgs(parts, session.cluster.name);
               if (!pinned.ok) {
                 ptyDataSink?.(`\r\n${pinned.error}\r\n`);
@@ -3726,6 +3777,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const verifyUpgradeAuth = async (): Promise<{
         auth: ReturnType<typeof resolveAuthenticatedAccount>;
         authOk: boolean;
+        ownerAccountId: string | null;
       }> => {
         if (deps.neonStoreSync) {
           try {
@@ -3734,12 +3786,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             recordStorageError('neon', 'hydrate');
             throw err;
           }
-          if (socket.destroyed) return { auth: null, authOk: false };
+          if (socket.destroyed) return { auth: null, authOk: false, ownerAccountId: null };
         }
         const resolvedAuth = deps.store && rawToken
           ? resolveAuthenticatedAccount({ headers: request.headers } as import('fastify').FastifyRequest, deps.store, nowMs)
           : null;
-        const owner = deps.store ? deps.store.getSession(session.id)?.accountId : null;
+        const owner = deps.store ? (deps.store.getSession(session.id)?.accountId ?? null) : null;
         const ok =
           !requireAuth ||
           (Boolean(resolvedAuth) &&
@@ -3753,10 +3805,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             throw err;
           }
         }
-        return { auth: resolvedAuth, authOk: ok };
+        return { auth: resolvedAuth, authOk: ok, ownerAccountId: owner };
       };
 
-      let upgradeAuth: { auth: ReturnType<typeof resolveAuthenticatedAccount>; authOk: boolean };
+      let upgradeAuth: {
+        auth: ReturnType<typeof resolveAuthenticatedAccount>;
+        authOk: boolean;
+        ownerAccountId: string | null;
+      };
       try {
         upgradeAuth = deps.neonStoreSync
           ? await deps.neonStoreSync.runWithRequest(verifyUpgradeAuth)
@@ -3775,6 +3831,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         return;
       }
       const auth = upgradeAuth.auth;
+      const upgradeOwnerAccountId = upgradeAuth.ownerAccountId;
 
       // Re-check connection cap synchronously right before claiming the slot.
       const currentCount = activeTerminalConnections.get(session.id) ?? 0;
@@ -3882,7 +3939,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               clearHandshakeTimer();
               ws.off('message', onMessage);
               // Count the ticket frame toward the per-connection message cap.
-              void openTerminal(ws, session, 1, auth);
+              void openTerminal(ws, session, 1, auth, upgradeOwnerAccountId);
             })();
           };
           ws.on('message', onMessage);
@@ -3892,7 +3949,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       wss.handleUpgrade(request, socket, head, (ws) => {
         ws.once('close', releaseConnectionSlot);
-        void openTerminal(ws, session, 0, auth);
+        void openTerminal(ws, session, 0, auth, upgradeOwnerAccountId);
       });
     })();
   });

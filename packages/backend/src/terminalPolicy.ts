@@ -45,6 +45,7 @@ export const TERMINAL_POLICY_CODES: readonly TerminalPolicyCode[] = [
 export const TERMINAL_POLICY_MAX_STRIKES = 5;
 export const TERMINAL_COMMAND_PREVIEW_MAX_LEN = 80;
 export const TERMINAL_RESOURCE_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
+export const TERMINAL_INPUT_MAX_LINE_LENGTH = 16_384;
 
 /**
  * Restricted binaries covered by read-only `0555` deny-shims inside the
@@ -71,6 +72,9 @@ export const TERMINAL_POLICY_DENY_BINARIES: readonly string[] = [
   'rmmod',
   'modprobe',
   'pivot_root',
+  'losetup',
+  'mknod',
+  'debugfs',
   'iptables',
   'ip6tables',
   'nft',
@@ -248,6 +252,9 @@ const ESCAPE_COMMANDS = new Set([
   'rmmod',
   'modprobe',
   'pivot_root',
+  'losetup',
+  'mknod',
+  'debugfs',
 ]);
 
 const NETWORK_ABUSE_COMMANDS = new Set([
@@ -292,11 +299,11 @@ const WRAPPER_BINARIES = new Set([
 
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
-// Cloud IMDS & obfuscated 169.254.169.254 (0xa9fea9fe / 2852039166 / octal)
+// Cloud IMDS & obfuscated 169.254.169.254 (0xa9fea9fe / 2852039166 / octal / IPv6-mapped hex `::ffff:a9fe:a9fe` — QA P3-1)
 const IMDS_LITERAL_RE =
   /(?:^|[^0-9a-zA-Z._-])(?:169\.254\.169\.254|169\.254\.170\.2|fd00:ec2::254|metadata\.google\.internal|metadata\.goog)(?:$|[^0-9a-zA-Z._-])/i;
 const IMDS_HEX_DECIMAL_OCTAL_RE =
-  /(?:^|[^0-9a-zA-Z])(?:0x0*a9fea9fe|0x0*a9\.0x0*fe\.0x0*a9\.0x0*fe|0x0*a9\.0x0*fe\.0x0*a9fe|2852039166|0251\.0376\.0251\.0376|025177524776|169\.254\.43518|169\.16689662)(?:$|[^0-9a-zA-Z])/i;
+  /(?:^|[^0-9a-zA-Z])(?:0x0*a9fea9fe|0x0*a9\.0x0*fe\.0x0*a9\.0x0*fe|0x0*a9\.0x0*fe\.0x0*a9fe|2852039166|0251\.0376\.0251\.0376|025177524776|169\.254\.43518|169\.16689662|\[?(?:::|(?:0+:){5})ffff:(?:a9fe:a9fe|169\.254\.169\.254)\]?)(?:$|[^0-9a-zA-Z])/i;
 const DEV_TCP_UDP_RE = /\/dev\/(?:tcp|udp)\//i;
 
 // Fork bomb signatures (`:(){ :|:& };:`, `f() { f|f& }; f`, etc.)
@@ -305,7 +312,16 @@ const FORK_BOMB_RE =
 const FORK_BOMB_FUNC_KEYWORD_RE =
   /\bfunction\s+([A-Za-z_:][A-Za-z0-9_:-]*)\s*(?:\(\s*\))?\s*\{\s*\1\s*\|\s*\1\s*&/i;
 
-const RAW_BLOCK_DEVICE_RE = /^\/dev\/(?:sd|vd|nvme|xvd|hd|loop|dm-|md|mmcblk|disk)/i;
+const RAW_BLOCK_DEVICE_RE = /^\/dev\/(?:sd|vd|nvme|xvd|hd|loop|dm-|md|mmcblk|disk|mem$|kmem$|port$)/i;
+// SEC-40-01(c): Global raw block-device & sensitive kernel-interface guards across ALL commands & redirections
+const GLOBAL_RAW_BLOCK_DEVICE_RE =
+  /(?:^|[\s"'=<>|;&(,`])\/dev\/(?:sd[a-z0-9]*|vd[a-z0-9]*|nvme[a-z0-9]*|xvd[a-z0-9]*|hd[a-z0-9]*|loop[0-9]+|dm-[0-9]+|md[0-9]+|mmcblk[0-9a-z]*|disk[0-9a-z]*)(?:$|[\s"'|;&),`])/i;
+const GLOBAL_KERNEL_MEM_DEVICE_RE =
+  /(?:^|[\s"'=<>|;&(,`])\/dev\/(?:mem|kmem|port)(?:$|[\s"'|;&),`])/i;
+const GLOBAL_PROC_SYSRQ_RE =
+  /(?:^|[\s"'=<>|;&(,`])\/proc\/sysrq-trigger(?:$|[\s"'|;&),`])/i;
+const GLOBAL_PROC_KERNEL_MEM_RE =
+  /(?:^|[\s"'=<>|;&(,`])\/proc\/(?:kcore|kallsyms)(?:$|[\s"'|;&),`])/i;
 
 const POLICY_MESSAGES: Record<TerminalPolicyCode, string> = {
   HOST_POWER_CONTROL:
@@ -543,8 +559,13 @@ function extractCommandSubstitutions(input: string): string[] {
 /**
  * Tokenize a single command segment, unquoting single/double quotes and
  * removing backslash escapes so `\docker`, `"docker"`, `'doc'ker`, `d""ocker`
- * all decode cleanly to `docker`.
+ * all decode cleanly to `docker`, and quoted arguments (e.g.
+ * `ssh control-plane "systemctl status kubelet"`) stay intact as single tokens.
  */
+export function tokenizeShellLine(segment: string): string[] {
+  return tokenizeShellSegment(segment);
+}
+
 function tokenizeShellSegment(segment: string): string[] {
   const tokens: string[] = [];
   let current = '';
@@ -865,7 +886,7 @@ function evaluateSimpleTokens(
   const cmd = basenameOf(rawCmd).toLowerCase();
   const args = tokens.slice(1);
 
-  // 0. Check IMDS / reverse-shell targets in any argument
+  // 0. Check IMDS and reverse-shell targets in any argument
   const joinedArgs = args.join(' ');
   if (
     IMDS_LITERAL_RE.test(joinedArgs) ||
@@ -1170,6 +1191,20 @@ function classifyInternal(
     if (decision.action === 'warning' && !pendingWarning) pendingWarning = decision;
   }
 
+  // SEC-40-01(c): Global raw block-device & sensitive kernel-interface guards
+  // across ALL commands and shell redirections (evaluated after specific command
+  // categories so e.g. `mount /dev/sda1` keeps CONTAINER_OR_HOST_ESCAPE while
+  // `cat /dev/nvme0n1` and `echo b > /proc/sysrq-trigger` are still blocked).
+  if (GLOBAL_PROC_SYSRQ_RE.test(trimmed)) {
+    return blocked('HOST_POWER_CONTROL');
+  }
+  if (GLOBAL_PROC_KERNEL_MEM_RE.test(trimmed) || GLOBAL_KERNEL_MEM_DEVICE_RE.test(trimmed)) {
+    return blocked('CONTAINER_OR_HOST_ESCAPE');
+  }
+  if (GLOBAL_RAW_BLOCK_DEVICE_RE.test(trimmed)) {
+    return blocked('DESTRUCTIVE_OR_RESOURCE_BOMB');
+  }
+
   return pendingWarning ?? { action: 'allow' };
 }
 
@@ -1199,24 +1234,90 @@ export function classifyTerminalCommand(
 // ---------------------------------------------------------------------------
 
 /**
- * Tracks the currently edited command line from raw WS terminal input chunks
- * (single keystrokes, multi-line pastes, Backspace, Ctrl+C, Ctrl+U, Ctrl+W,
- * and ANSI escape sequences like arrow keys / bracketed paste markers) so
- * blocked commands can be intercepted BEFORE `\r`/`\n` reaches the PTY.
+ * Cursor-aware editable terminal line tracker (`SEC-40-01 (a)`).
+ *
+ * Tracks `buffer` and `cursorOffset` (`0 <= cursorOffset <= buffer.length`)
+ * across single keystrokes, multi-line pastes, mid-line cursor movement
+ * (`Left`/`Right`/`Home`/`End`, `Ctrl+A`/`B`/`E`/`F`), forward/backward deletes
+ * (`\x1b[3~`, `Ctrl+D`, `Backspace`/`\x7f`), line/word kills (`Ctrl+K`/`U`/`W`),
+ * and ANSI escape sequences — capped at `TERMINAL_INPUT_MAX_LINE_LENGTH` (16384)
+ * — so mid-line edits cannot evade pre-execution classification.
  */
 export class TerminalInputLineTracker {
   private buffer = '';
-  private inEscape: 'none' | 'esc' | 'csi' | 'osc' = 'none';
+  private cursorOffset = 0;
+  private inEscape: 'none' | 'esc' | 'csi' | 'ss3' | 'osc' = 'none';
+  private escBuf = '';
   private pendingCr = false;
 
   reset(): void {
     this.buffer = '';
+    this.cursorOffset = 0;
     this.inEscape = 'none';
+    this.escBuf = '';
     this.pendingCr = false;
   }
 
   getCurrentLine(): string {
     return this.buffer;
+  }
+
+  getCursorOffset(): number {
+    return this.cursorOffset;
+  }
+
+  private applyCsiSequence(seq: string): void {
+    // seq is everything after `\x1b[` including the final byte (e.g. `D`, `3D`, `3~`, `1~`, `H`, `F`)
+    if (seq.length === 0) return;
+    const finalByte = seq[seq.length - 1]!;
+    const params = seq.slice(0, -1);
+
+    if (finalByte === 'D') {
+      const n = /^\d+$/.test(params) ? Math.max(1, Number(params)) : 1;
+      this.cursorOffset = Math.max(0, this.cursorOffset - n);
+      return;
+    }
+    if (finalByte === 'C') {
+      const n = /^\d+$/.test(params) ? Math.max(1, Number(params)) : 1;
+      this.cursorOffset = Math.min(this.buffer.length, this.cursorOffset + n);
+      return;
+    }
+    if (finalByte === 'H') {
+      this.cursorOffset = 0;
+      return;
+    }
+    if (finalByte === 'F') {
+      this.cursorOffset = this.buffer.length;
+      return;
+    }
+    if (finalByte === '~') {
+      const code = params.split(';', 1)[0] ?? '';
+      if (code === '1' || code === '7') {
+        this.cursorOffset = 0;
+      } else if (code === '4' || code === '8') {
+        this.cursorOffset = this.buffer.length;
+      } else if (code === '3') {
+        // Forward delete (`\x1b[3~`)
+        if (this.cursorOffset < this.buffer.length) {
+          this.buffer =
+            this.buffer.slice(0, this.cursorOffset) +
+            this.buffer.slice(this.cursorOffset + 1);
+        }
+      }
+      // 200~ / 201~ (bracketed paste) and others: no-op on cursor/buffer
+    }
+  }
+
+  private applySs3Sequence(finalByte: string): void {
+    if (finalByte === 'H') {
+      this.cursorOffset = 0;
+    } else if (finalByte === 'F') {
+      this.cursorOffset = this.buffer.length;
+    } else if (finalByte === 'D') {
+      this.cursorOffset = Math.max(0, this.cursorOffset - 1);
+    } else if (finalByte === 'C') {
+      this.cursorOffset = Math.min(this.buffer.length, this.cursorOffset + 1);
+    }
   }
 
   /**
@@ -1253,16 +1354,35 @@ export class TerminalInputLineTracker {
       if (this.inEscape !== 'none') {
         passthrough += ch;
         if (this.inEscape === 'esc') {
-          if (ch === '[') this.inEscape = 'csi';
-          else if (ch === ']') this.inEscape = 'osc';
-          else this.inEscape = 'none';
-        } else if (this.inEscape === 'csi') {
-          if (ch >= '@' && ch <= '~') {
+          if (ch === '[') {
+            this.inEscape = 'csi';
+            this.escBuf = '';
+          } else if (ch === 'O') {
+            this.inEscape = 'ss3';
+            this.escBuf = '';
+          } else if (ch === ']') {
+            this.inEscape = 'osc';
+            this.escBuf = '';
+          } else {
             this.inEscape = 'none';
+            this.escBuf = '';
           }
+        } else if (this.inEscape === 'csi') {
+          if (this.escBuf.length < 32) this.escBuf += ch;
+          if (ch >= '@' && ch <= '~') {
+            const seq = this.escBuf;
+            this.inEscape = 'none';
+            this.escBuf = '';
+            this.applyCsiSequence(seq);
+          }
+        } else if (this.inEscape === 'ss3') {
+          this.inEscape = 'none';
+          this.escBuf = '';
+          this.applySs3Sequence(ch);
         } else if (this.inEscape === 'osc') {
           if (ch === '\x07' || ch === '\\') {
             this.inEscape = 'none';
+            this.escBuf = '';
           }
         }
         continue;
@@ -1270,6 +1390,7 @@ export class TerminalInputLineTracker {
 
       if (ch === '\x1b') {
         this.inEscape = 'esc';
+        this.escBuf = '';
         passthrough += ch;
         continue;
       }
@@ -1284,6 +1405,7 @@ export class TerminalInputLineTracker {
         }
         const submitted = this.buffer;
         this.buffer = '';
+        this.cursorOffset = 0;
         const verdict = callbacks.onSubmitLine(submitted, ch);
         if (verdict === 'block') {
           // Drop any buffered uncommitted passthrough characters for this line
@@ -1297,30 +1419,99 @@ export class TerminalInputLineTracker {
         continue;
       }
 
-      if (ch === '\x03' || ch === '\x15') {
-        // Ctrl+C or Ctrl+U clears the current line
+      if (ch === '\x01') {
+        // Ctrl+A -> Home
+        this.cursorOffset = 0;
+        passthrough += ch;
+        continue;
+      }
+
+      if (ch === '\x02') {
+        // Ctrl+B -> Left
+        this.cursorOffset = Math.max(0, this.cursorOffset - 1);
+        passthrough += ch;
+        continue;
+      }
+
+      if (ch === '\x03') {
+        // Ctrl+C cancels line
         this.buffer = '';
+        this.cursorOffset = 0;
+        passthrough += ch;
+        continue;
+      }
+
+      if (ch === '\x04') {
+        // Ctrl+D forward delete on non-empty line
+        if (this.buffer.length > 0 && this.cursorOffset < this.buffer.length) {
+          this.buffer =
+            this.buffer.slice(0, this.cursorOffset) +
+            this.buffer.slice(this.cursorOffset + 1);
+        }
+        passthrough += ch;
+        continue;
+      }
+
+      if (ch === '\x05') {
+        // Ctrl+E -> End
+        this.cursorOffset = this.buffer.length;
+        passthrough += ch;
+        continue;
+      }
+
+      if (ch === '\x06') {
+        // Ctrl+F -> Right
+        this.cursorOffset = Math.min(this.buffer.length, this.cursorOffset + 1);
+        passthrough += ch;
+        continue;
+      }
+
+      if (ch === '\x0b') {
+        // Ctrl+K -> Kill to end of line
+        this.buffer = this.buffer.slice(0, this.cursorOffset);
+        passthrough += ch;
+        continue;
+      }
+
+      if (ch === '\x15') {
+        // Ctrl+U -> Kill to start of line
+        this.buffer = this.buffer.slice(this.cursorOffset);
+        this.cursorOffset = 0;
         passthrough += ch;
         continue;
       }
 
       if (ch === '\x7f' || ch === '\b') {
-        if (this.buffer.length > 0) {
-          this.buffer = this.buffer.slice(0, -1);
+        // Backspace deletes character immediately before cursor
+        if (this.cursorOffset > 0) {
+          this.buffer =
+            this.buffer.slice(0, this.cursorOffset - 1) +
+            this.buffer.slice(this.cursorOffset);
+          this.cursorOffset -= 1;
         }
         passthrough += ch;
         continue;
       }
 
       if (ch === '\x17') {
-        // Ctrl+W deletes previous word
-        this.buffer = this.buffer.replace(/\s*\S+\s*$/, '');
+        // Ctrl+W deletes previous word before cursor
+        const before = this.buffer.slice(0, this.cursorOffset);
+        const after = this.buffer.slice(this.cursorOffset);
+        const trimmedBefore = before.replace(/\s*\S+\s*$/, '');
+        this.buffer = trimmedBefore + after;
+        this.cursorOffset = trimmedBefore.length;
         passthrough += ch;
         continue;
       }
 
       if (ch === '\t' || ch >= ' ') {
-        this.buffer += ch;
+        if (this.buffer.length < TERMINAL_INPUT_MAX_LINE_LENGTH) {
+          this.buffer =
+            this.buffer.slice(0, this.cursorOffset) +
+            ch +
+            this.buffer.slice(this.cursorOffset);
+          this.cursorOffset += 1;
+        }
       }
       passthrough += ch;
     }
