@@ -1,3 +1,4 @@
 {
-  "installCommand": "git submodule update --init --recursive && npm ci"
+  "installCommand": "git submodule update --init --recursive && npm ci",
+  "ignoreCommand": "bash ./ci/vercel-ignore-build.sh"
 }
