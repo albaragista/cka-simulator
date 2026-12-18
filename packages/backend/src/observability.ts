@@ -88,7 +88,20 @@ export type WsRejectionReason =
   | 'invalid_ticket'
   | 'ticket_timeout'
   | 'message_limit'
-  | 'payload_too_large';
+  | 'payload_too_large'
+  | 'policy_violation'
+  | 'admin_lockout'
+  | 'sandbox_capacity_exceeded'
+  | 'sandbox_unavailable';
+
+export type TerminalPolicySeverityLabel = 'warning' | 'blocked';
+
+export type TerminalPolicyCodeLabel =
+  | 'HOST_POWER_CONTROL'
+  | 'CONTAINER_OR_HOST_ESCAPE'
+  | 'NETWORK_OR_IMDS_ABUSE'
+  | 'DESTRUCTIVE_OR_RESOURCE_BOMB'
+  | 'NODE_TOOL_ON_WORKSTATION';
 
 export type LabProvisionResult = 'success' | 'error';
 
@@ -717,6 +730,7 @@ export class MetricsRegistry {
   private readonly lockscreenUnlocks = new BoundedCounter();
   private readonly authLogins = new BoundedCounter();
   private readonly storageErrors = new BoundedCounter();
+  private readonly terminalPolicyEvents = new BoundedCounter();
 
   constructor(options: MetricsRegistryOptions) {
     this.environment = options.environment;
@@ -826,6 +840,17 @@ export class MetricsRegistry {
     this.storageErrors.inc(`${adapter}|${operation}`, [
       ['adapter', adapter],
       ['operation', operation],
+    ]);
+  }
+
+  recordTerminalPolicyEvent(
+    severity: TerminalPolicySeverityLabel,
+    code: TerminalPolicyCodeLabel,
+  ): void {
+    this.terminalPolicyEvents.inc(`${this.environment}|${severity}|${code}`, [
+      ['environment', this.environment],
+      ['severity', severity],
+      ['code', code],
     ]);
   }
 
@@ -972,6 +997,12 @@ export class MetricsRegistry {
       'counter',
       'cka_storage_errors_total',
       this.storageErrors.renderLines('cka_storage_errors_total'),
+    );
+    pushFamily(
+      'Total learner terminal command policy events by environment, severity, and code.',
+      'counter',
+      'cka_terminal_policy_events_total',
+      this.terminalPolicyEvents.renderLines('cka_terminal_policy_events_total'),
     );
 
     return `${out.join('\n')}\n`;
@@ -1162,6 +1193,7 @@ export function resolveLokiShipperConfig(
     'CKA_PREVIEW_CALLBACK_SIGNING_SECRET',
     'CKA_LOCKSCREEN_SIGNING_SECRET',
     'CKA_LOCKSCREEN_PASSPHRASE_HASH',
+    'CKA_TERMINAL_ADMIN_PASSPHRASE_HASH',
     'CKA_TOKEN_ENCRYPTION_KEY',
     'CKA_AUTH_SIGNING_SECRET',
     'GOOGLE_CLIENT_SECRET',

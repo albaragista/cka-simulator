@@ -479,7 +479,9 @@ test('Fix 5: Preview mock runner serves ready prerequisites, full session/gradin
         ws.send(JSON.stringify({ type: 'ticket', ticket }));
       });
       ws.on('message', (raw) => {
-        const text = raw.toString();
+        const frame = JSON.parse(raw.toString()) as { type: string; data?: string };
+        if (frame.type !== 'output' || typeof frame.data !== 'string') return;
+        const text = frame.data;
         chunks.push(text);
         const joined = chunks.join('');
         if (stage === 0 && joined.includes('preview@cka:~$ ')) {

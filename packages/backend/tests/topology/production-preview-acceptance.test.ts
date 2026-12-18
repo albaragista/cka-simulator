@@ -921,10 +921,12 @@ test('terminal tickets store only SHA-256 hash, enforce atomic single-use concur
         const ws = new WebSocket(wsUrl, { headers: validHeaders });
         let settled = false;
         ws.once('open', () => ws.send(JSON.stringify({ type: 'ticket', ticket: racedTicket })));
-        ws.once('message', (raw) => {
+        ws.on('message', (raw) => {
           if (settled) return;
+          const frame = JSON.parse(raw.toString()) as { type: string; data?: string };
+          if (frame.type !== 'output') return;
           settled = true;
-          assert.equal(raw.toString(), 'root@controlplane:~# ');
+          assert.equal(frame.data, 'root@controlplane:~# ');
           resolveAttempt({ attached: true, ws });
         });
         ws.once('close', (code) => {
