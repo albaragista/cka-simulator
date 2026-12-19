@@ -75,6 +75,8 @@ pipeline {
           env.FLOW_MODE = resolved.get('FLOW_MODE') ?: ''
           env.PR_NUMBER = resolved.get('PR_NUMBER') ?: ''
           env.PR_URL = resolved.get('PR_URL') ?: ''
+          env.PR_TITLE = resolved.get('PR_TITLE') ?: ''
+          env.PR_TLDR_B64 = resolved.get('PR_TLDR_B64') ?: ''
           env.HEAD_BRANCH = resolved.get('HEAD_BRANCH') ?: ''
           env.BASE_BRANCH = resolved.get('BASE_BRANCH') ?: ''
           env.HEAD_SHA = resolved.get('HEAD_SHA') ?: ''
@@ -229,6 +231,33 @@ pipeline {
           if (fileExists('.ci/github-checks-summary.txt')) {
             summaryText = readFile('.ci/github-checks-summary.txt').trim()
           }
+          def prTldrText = ''
+          if (fileExists('.ci/pr-tldr.txt')) {
+            try {
+              def tldrSafe = sh(
+                script: '''
+                  set -eu
+                  test ! -L .ci
+                  test -d .ci
+                  test ! -L .ci/pr-tldr.txt
+                  test -f .ci/pr-tldr.txt
+                  bytes=$(wc -c < .ci/pr-tldr.txt | tr -d "[:space:]")
+                  test "$bytes" -le 8192
+                ''',
+                returnStatus: true
+              ) == 0
+              if (tldrSafe) {
+                prTldrText = readFile('.ci/pr-tldr.txt').trim()
+              } else {
+                echo 'WARNING: Ignoring unsafe .ci/pr-tldr.txt (symlink, non-regular, or > 8 KiB).'
+              }
+            } catch (Throwable tldrErr) {
+              echo "WARNING: Unable to read .ci/pr-tldr.txt (${tldrErr.message ?: tldrErr}); continuing with fallback."
+            }
+          }
+          if (!prTldrText && env.PR_TITLE) {
+            prTldrText = "- ${env.PR_TITLE}"
+          }
           def localPreviewLine = env.LOCAL_PREVIEW_WEB_URL
             ? "Localhost Preview (./run.sh): ${env.LOCAL_PREVIEW_WEB_URL} (Backend Health 200 OK: http://localhost:5174/api/health)"
             : (env.BASE_BRANCH == 'main'
@@ -238,12 +267,34 @@ pipeline {
             ? "Vercel Cloud Preview: ${env.PREVIEW_URL}"
             : 'Vercel Cloud Preview: (see Vercel inspect link in summary)'
           def deployModeLine = "Target Env: ${env.EFFECTIVE_DEPLOY_ENV ?: 'staging'} | AWS SSM Deploy: ${env.EFFECTIVE_ENABLE_SSM_DEPLOY ?: 'false'} | Post-Deploy Smoke: ${env.EFFECTIVE_POST_DEPLOY_SMOKE ?: 'false'}"
-          def gateMessage = "Owner Preview Approval Gate for PR #${env.PR_NUMBER}\n${deployModeLine}\n${localPreviewLine}\n${previewLine}\n\n${summaryText}\n\nReview the checks and preview links above, then choose Approve & Merge or Cancel Merge."
+          def tldrBlock = prTldrText ? "\n\nTL;DR Overview:\n${prTldrText}" : ''
+          def gateMessage = "Owner Preview Approval Gate for PR #${env.PR_NUMBER}\n${deployModeLine}\n${localPreviewLine}\n${previewLine}${tldrBlock}\n\n${summaryText}\n\nReview the checks and preview links above, then choose Approve & Merge or Cancel Merge."
 
           def contextMd = ''
           if (fileExists('.ci/interactive-context.md')) {
-            contextMd = readFile('.ci/interactive-context.md').trim()
-          } else {
+            try {
+              def contextSafe = sh(
+                script: '''
+                  set -eu
+                  test ! -L .ci
+                  test -d .ci
+                  test ! -L .ci/interactive-context.md
+                  test -f .ci/interactive-context.md
+                  bytes=$(wc -c < .ci/interactive-context.md | tr -d "[:space:]")
+                  test "$bytes" -le 8192
+                ''',
+                returnStatus: true
+              ) == 0
+              if (contextSafe) {
+                contextMd = readFile('.ci/interactive-context.md').trim()
+              } else {
+                echo 'WARNING: Ignoring unsafe .ci/interactive-context.md (symlink, non-regular, or > 8 KiB).'
+              }
+            } catch (Throwable ctxErr) {
+              echo "WARNING: Unable to read .ci/interactive-context.md (${ctxErr.message ?: ctxErr}); continuing with fallback."
+            }
+          }
+          if (!contextMd) {
             def mdLines = [
               '### Owner Preview Approval Summary',
               '',
@@ -255,7 +306,13 @@ pipeline {
               mdLines.add("- **Vercel Cloud Preview:** [${env.PREVIEW_URL}](${env.PREVIEW_URL})")
             }
             def prMd = env.PR_URL ? "[PR #${env.PR_NUMBER}](${env.PR_URL})" : "PR #${env.PR_NUMBER}"
-            mdLines.add("- **Pull Request:** ${prMd} (`${env.HEAD_BRANCH}` -> `${env.BASE_BRANCH}`, pinned SHA `${env.HEAD_SHA}`)")
+            def prTitleSuffix = env.PR_TITLE ? " — ${env.PR_TITLE}" : ''
+            mdLines.add("- **Pull Request:** ${prMd}${prTitleSuffix} (`${env.HEAD_BRANCH}` -> `${env.BASE_BRANCH}`, pinned SHA `${env.HEAD_SHA}`)")
+            if (prTldrText) {
+              mdLines.add('')
+              mdLines.add('#### TL;DR Overview')
+              mdLines.add(prTldrText)
+            }
             mdLines.add('')
             mdLines.add('```text')
             mdLines.add(summaryText)
