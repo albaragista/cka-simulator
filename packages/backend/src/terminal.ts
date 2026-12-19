@@ -105,7 +105,11 @@ export function prepareTerminalShell(options: TerminalShellOptions): TerminalShe
   const isolatedHome = join(dir, 'home');
   mkdirSync(isolatedHome, { recursive: true, mode: 0o700 });
   const rcFile = join(dir, 'rc');
-  writeFileSync(rcFile, `${examShellBootstrap(options)}\n`, { encoding: 'utf8', mode: 0o600 });
+  writeFileSync(
+    rcFile,
+    `${examShellBootstrap({ ...options, interactivePrompt: true, rcFilePath: rcFile })}\n`,
+    { encoding: 'utf8', mode: 0o600 },
+  );
 
   const extraBinDirs: string[] = [];
   if (options.kubectlBinary && options.kubectlBinary.includes('/')) {

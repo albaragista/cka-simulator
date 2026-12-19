@@ -30,6 +30,12 @@ export const EXAM_VARS: Record<string, string> = {
   now: '--force --grace-period=0',
 };
 
+export const SANDBOX_LEARNER_USER = 'learner';
+export const SANDBOX_LEARNER_HOSTNAME = 'cka-sandbox';
+export const SANDBOX_LEARNER_PS1 =
+  '\\[\\033[01;32m\\]learner@cka-sandbox\\[\\033[00m\\]:\\[\\033[01;34m\\]\\w\\[\\033[00m\\]\\$ ';
+export const SANDBOX_LEARNER_PS2 = '> ';
+
 export interface SandboxBrokerShellOptions {
   /** Path to the session's `0600` Unix domain broker socket inside the shell's namespace. */
   socketPath: string;
@@ -50,6 +56,16 @@ export interface ShellBootstrapOptions {
   kubectlBinary?: string;
   /** Present for interactive learner shells: wires zero-Docker-socket broker & `DEBUG` trap. */
   sandboxBroker?: SandboxBrokerShellOptions;
+  /**
+   * Enable the static `learner@cka-sandbox` prompt and `$HOME/.bashrc` subshell
+   * seeding. Defaults to `true` when `sandboxBroker` is set for `'workstation'`.
+   */
+  interactivePrompt?: boolean;
+  /**
+   * Active rcfile path inside the shell's mount namespace used when seeding
+   * `$HOME/.bashrc` for nested `bash -i` subshells. Defaults to `/etc/cka-sandbox/bashrc`.
+   */
+  rcFilePath?: string;
 }
 
 function func(name: string, body: string): string {
@@ -72,7 +88,20 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
   if (opts.kubeconfig) lines.push(`export KUBECONFIG=${shellQuote(opts.kubeconfig)}`);
   if (opts.kubectlBinary) {
     const dir = kubectlDir(opts.kubectlBinary);
-    if (dir) lines.push(`export PATH=${shellQuote(dir)}:"$PATH"`);
+    if (dir) {
+      const quotedDir = shellQuote(dir);
+      if (opts.sandboxBroker) {
+        lines.push(
+          'if [ -z "${__CKA_SANDBOX_RC_LOADED:-}" ]; then',
+          `  case ":$PATH:" in *:${quotedDir}:*) ;; *) export PATH=${quotedDir}:"$PATH" ;; esac`,
+          'fi',
+        );
+      } else {
+        lines.push(
+          `case ":$PATH:" in *:${quotedDir}:*) ;; *) export PATH=${quotedDir}:"$PATH" ;; esac`,
+        );
+      }
+    }
   }
   lines.push('export ETCDCTL_API=3');
   if (opts.clusterName) lines.push(`export CKA_CLUSTER=${shellQuote(opts.clusterName)}`);
@@ -87,22 +116,62 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
 
   lines.push(func('ssh', 'cka_ssh "$@"'));
 
+  // SBXPROMPT-02 & SBXPROMPT-03: Configure static, subshell-free workstation
+  // prompt and `$HOME/.bashrc` subshell seeding BEFORE `shopt -s extdebug` and
+  // `trap ... DEBUG` so startup and prompt redraws make 0 broker calls and
+  // never read host `process.env.USER`/`LOGNAME` or trigger `getpwuid()` `\u`.
+  const isWorkstationInteractive =
+    opts.interactivePrompt ??
+    (Boolean(opts.sandboxBroker) && (opts.sandboxBroker?.context ?? 'workstation') === 'workstation');
+
+  if (isWorkstationInteractive) {
+    const activeRcPath = opts.rcFilePath ?? '/etc/cka-sandbox/bashrc';
+    const bashrcSeedLine = `[ -f ${shellQuote(activeRcPath)} ] && . ${shellQuote(activeRcPath)}`;
+    lines.push(
+      'unset PROMPT_COMMAND',
+      `export USER=${shellQuote(SANDBOX_LEARNER_USER)}`,
+      `export LOGNAME=${shellQuote(SANDBOX_LEARNER_USER)}`,
+      `export PS1=${shellQuote(SANDBOX_LEARNER_PS1)}`,
+      `export PS2=${shellQuote(SANDBOX_LEARNER_PS2)}`,
+      'if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ] && [ ! -e "$HOME/.bashrc" ] && [ ! -L "$HOME/.bashrc" ]; then',
+      `  printf '%s\\n' ${shellQuote(bashrcSeedLine)} > "$HOME/.bashrc" 2>/dev/null || true`,
+      'fi',
+    );
+  }
+
   if (opts.sandboxBroker) {
     const sock = shellQuote(opts.sandboxBroker.socketPath);
     const tok = shellQuote(opts.sandboxBroker.token);
     const ctx = shellQuote(opts.sandboxBroker.context ?? 'workstation');
 
+    // Idempotent one-time per-shell initialization: guards `readonly` exports
+    // so re-sourcing `. ~/.bashrc` in the same shell emits zero `readonly`
+    // errors and never duplicates `denyShimDir`, while nested `bash -i`
+    // subshells (which do not inherit non-exported `__CKA_SANDBOX_RC_LOADED`)
+    // still re-lock `readonly PATH` and broker variables cleanly.
+    const initLines: string[] = [];
     if (opts.sandboxBroker.denyShimDir) {
-      lines.push(`export PATH=${shellQuote(opts.sandboxBroker.denyShimDir)}:"$PATH"`);
+      const quotedShim = shellQuote(opts.sandboxBroker.denyShimDir);
+      initLines.push(
+        '  case "$PATH" in',
+        `    ${quotedShim}|${quotedShim}:*) ;;`,
+        `    *) export PATH=${quotedShim}:"$PATH" ;;`,
+        '  esac',
+      );
     }
-    lines.push('readonly PATH');
+    initLines.push(
+      '  readonly PATH',
+      `  __CKA_BROKER_SOCK=${sock}`,
+      `  __CKA_BROKER_TOK=${tok}`,
+      '  readonly __CKA_BROKER_SOCK __CKA_BROKER_TOK',
+      '  __CKA_SANDBOX_RC_LOADED=1',
+      '  readonly __CKA_SANDBOX_RC_LOADED',
+    );
+    lines.push('if [ -z "${__CKA_SANDBOX_RC_LOADED:-}" ]; then', ...initLines, 'fi');
     lines.push(`export CKA_POLICY_CONTEXT=${ctx}`);
 
     // Host-mediated zero-Docker-socket `cka_ssh` over the session's 0600 Unix socket.
     lines.push(
-      `__CKA_BROKER_SOCK=${sock}`,
-      `__CKA_BROKER_TOK=${tok}`,
-      'readonly __CKA_BROKER_SOCK __CKA_BROKER_TOK',
       '__cka_json_escape() {',
       '  local s="$1"',
       '  s=${s//\\\\/\\\\\\\\}',
@@ -183,7 +252,13 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       '  [ "$__CKA_IN_POLICY_TRAP" = "1" ] && return 0',
       '  local cmd="$1"',
       '  case "$cmd" in',
-      '    ""|__cka_*|cka_ssh*|local\\ *|return\\ *|readonly\\ *|export\\ CKA_*) return 0 ;;',
+      '    ""|__cka_*|cka_ssh*|local\\ *|return\\ *|readonly\\ *|export\\ CKA_*|unset\\ PROMPT_COMMAND) return 0 ;;',
+      '    export\\ PS1=*|export\\ PS2=*|export\\ USER=*|export\\ LOGNAME=*)',
+      '      case "$cmd" in',
+      "        *'$('*|*'`'*) ;;",
+      '        *) return 0 ;;',
+      '      esac',
+      '      ;;',
       '  esac',
       '  [ ! -S "$__CKA_BROKER_SOCK" ] && return 0',
       '  command -v curl >/dev/null 2>&1 || return 0',
