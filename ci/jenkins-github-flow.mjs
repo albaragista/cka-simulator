@@ -64,7 +64,9 @@ export const PR_REQUIRED_CHECK_RUNS = Object.freeze([
   'Dependency & Security Patch Audit',
 ]);
 
-export const PR_REQUIRED_STATUS_CONTEXTS = Object.freeze([
+export const PR_REQUIRED_STATUS_CONTEXTS = Object.freeze([]);
+
+export const PR_OPTIONAL_STATUS_CONTEXTS = Object.freeze([
   'Vercel',
   'Vercel CI',
 ]);
@@ -93,6 +95,7 @@ const FAIL_STATUS_STATES = new Set(['failure', 'error']);
 
 export const VERCEL_QUOTA_PAUSED_REASON = 'VERCEL_QUOTA_PAUSED';
 export const VERCEL_IGNORED_BUILD_REASON = 'VERCEL_IGNORED_BUILD';
+export const VERCEL_REMOVED_REASON = 'VERCEL_REMOVED';
 
 const VERCEL_QUOTA_BLOCKED_HOSTNAME = 'vercel.com';
 const VERCEL_QUOTA_BLOCKED_PATH = '/knowledge/why-is-my-account-deployment-blocked';
@@ -769,11 +772,28 @@ function evaluateCheckRun(name, required, run) {
   };
 }
 
-function resolveSkippedVercelCi(entry, vercelEntry) {
-  if (entry.name !== 'Vercel CI' || entry.status !== 'missing' || !vercelEntry) {
+function resolveSkippedVercel(entry) {
+  if (entry.name !== 'Vercel' || entry.status !== 'missing') {
     return entry;
   }
-  if (vercelEntry.outcome === 'warning' && vercelEntry.reason === VERCEL_QUOTA_PAUSED_REASON) {
+  return {
+    name: 'Vercel',
+    source: 'status',
+    required: entry.required,
+    outcome: 'skipped',
+    reason: VERCEL_REMOVED_REASON,
+    status: 'skipped',
+    conclusion: 'skipped',
+    url: '',
+    description: 'Skipped because Vercel GitHub App integration is optional/disconnected.',
+  };
+}
+
+function resolveSkippedVercelCi(entry, vercelEntry, { allowRemoved = false } = {}) {
+  if (entry.name !== 'Vercel CI' || entry.status !== 'missing') {
+    return entry;
+  }
+  if (vercelEntry?.outcome === 'warning' && vercelEntry.reason === VERCEL_QUOTA_PAUSED_REASON) {
     return {
       name: 'Vercel CI',
       source: 'status',
@@ -786,7 +806,7 @@ function resolveSkippedVercelCi(entry, vercelEntry) {
       description: 'Skipped because Vercel account deployment is quota-paused.',
     };
   }
-  if (vercelEntry.outcome === 'passed' && vercelEntry.reason === VERCEL_IGNORED_BUILD_REASON) {
+  if (vercelEntry?.outcome === 'passed' && vercelEntry.reason === VERCEL_IGNORED_BUILD_REASON) {
     return {
       name: 'Vercel CI',
       source: 'status',
@@ -797,6 +817,19 @@ function resolveSkippedVercelCi(entry, vercelEntry) {
       conclusion: 'skipped',
       url: '',
       description: 'Skipped because Vercel ignored build step skipped deployment.',
+    };
+  }
+  if (allowRemoved) {
+    return {
+      name: 'Vercel CI',
+      source: 'status',
+      required: entry.required,
+      outcome: 'skipped',
+      reason: VERCEL_REMOVED_REASON,
+      status: 'skipped',
+      conclusion: 'skipped',
+      url: '',
+      description: 'Skipped because Vercel CI status is optional/not reported.',
     };
   }
   return entry;
@@ -811,13 +844,17 @@ export function evaluateCommitChecks({ mode, checkRuns = [], statuses = [] }) {
     for (const name of PR_REQUIRED_CHECK_RUNS) {
       evaluated.push(evaluateSingleCheck({ name, preferredSource: 'check_run', required: true, checkRunsByName, statusesByContext }));
     }
-    let vercelEntry = null;
     for (const name of PR_REQUIRED_STATUS_CONTEXTS) {
-      let entry = evaluateSingleCheck({ name, preferredSource: 'status', required: true, checkRunsByName, statusesByContext });
+      evaluated.push(evaluateSingleCheck({ name, preferredSource: 'status', required: true, checkRunsByName, statusesByContext }));
+    }
+    let vercelEntry = null;
+    for (const name of PR_OPTIONAL_STATUS_CONTEXTS) {
+      let entry = evaluateSingleCheck({ name, preferredSource: 'status', required: false, checkRunsByName, statusesByContext });
       if (name === 'Vercel') {
+        entry = resolveSkippedVercel(entry);
         vercelEntry = entry;
       } else if (name === 'Vercel CI') {
-        entry = resolveSkippedVercelCi(entry, vercelEntry);
+        entry = resolveSkippedVercelCi(entry, vercelEntry, { allowRemoved: true });
       }
       evaluated.push(entry);
     }
@@ -858,8 +895,10 @@ function extractVercelAppUrl(text) {
 async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetchImpl }) {
   const vercelCheck = checks.find((c) => c.name === 'Vercel');
   if (
-    vercelCheck?.reason === VERCEL_QUOTA_PAUSED_REASON ||
-    vercelCheck?.reason === VERCEL_IGNORED_BUILD_REASON
+    !vercelCheck ||
+    vercelCheck.reason === VERCEL_QUOTA_PAUSED_REASON ||
+    vercelCheck.reason === VERCEL_IGNORED_BUILD_REASON ||
+    vercelCheck.reason === VERCEL_REMOVED_REASON
   ) {
     return {
       previewUrl: '',
@@ -1241,6 +1280,7 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
         overallStatus: 'failed',
         checks: evaluation.checks,
         warnings: evaluation.warnings,
+        skipped: evaluation.skipped,
         ...urls,
         localPreviewUrl,
         localApiHealthUrl,
@@ -1266,6 +1306,7 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
         overallStatus: 'passed',
         checks: evaluation.checks,
         warnings: evaluation.warnings,
+        skipped: evaluation.skipped,
         ...urls,
         localPreviewUrl,
         localApiHealthUrl,
@@ -1290,6 +1331,7 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
         overallStatus: 'timed_out',
         checks: evaluation.checks,
         warnings: evaluation.warnings,
+        skipped: evaluation.skipped,
         ...urls,
         localPreviewUrl,
         localApiHealthUrl,
