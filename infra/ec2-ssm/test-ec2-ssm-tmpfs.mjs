@@ -789,14 +789,84 @@ function readText(relPath) {
     'Requires=cka-ssm-secrets.service cka-imds-isolation.service',
     'After=cka-ssm-secrets.service cka-imds-isolation.service',
     'PartOf=cka-ssm-secrets.service',
+    'User=cka',
+    'Group=cka',
+    'WorkingDirectory=/opt/cka-simulator',
     'EnvironmentFile=/run/cka-simulator/cka.env',
+    'NoNewPrivileges=true',
+    'PrivateTmp=yes',
+    'ProtectSystem=strict',
+    'ProtectHome=no',
+    'RuntimeDirectory=cka-sandbox',
+    'RuntimeDirectoryMode=0700',
+    'RuntimeDirectoryPreserve=no',
+    'Environment=CKA_SANDBOX_RUNTIME_DIR=/run/cka-sandbox',
   ]) {
-    assert.ok(simDropIn.includes(line), `cka-simulator-ssm-tmpfs.conf missing: ${line}`);
+    assert.ok(
+      new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm').test(simDropIn),
+      `cka-simulator-ssm-tmpfs.conf missing exact directive: ${line}`,
+    );
   }
   assert.match(simDropIn, /^EnvironmentFile=$/m, 'Drop-in must clear inherited EnvironmentFile=');
   assert.doesNotMatch(simDropIn, /^Before=.*cka-ssm-secrets\.service/m, 'Drop-in must not create ordering cycle');
-  assert.doesNotMatch(simDropIn, /^ProtectHome=/m, 'Drop-in must preserve kind.conf ProtectHome setting');
-  assert.doesNotMatch(simDropIn, /^ReadWritePaths=/m, 'Drop-in must preserve kind.conf ReadWritePaths');
+  assert.doesNotMatch(
+    simDropIn,
+    /^ProtectHome=(?:yes|true|read-only|tmpfs)$/im,
+    'Drop-in must keep ProtectHome=no for kind.conf home access',
+  );
+  assert.doesNotMatch(
+    simDropIn,
+    /^PrivateTmp=(?:no|false)$/im,
+    'Drop-in must never disable PrivateTmp=yes',
+  );
+  assert.doesNotMatch(
+    simDropIn,
+    /^ReadWritePaths=\s*$/m,
+    'Drop-in must not clear inherited kind.conf ReadWritePaths',
+  );
+
+  const readWriteLines = simDropIn
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => /^ReadWritePaths=/.test(l));
+  assert.ok(readWriteLines.length >= 1, 'cka-simulator-ssm-tmpfs.conf must define ReadWritePaths=');
+  const readWriteTokens = new Set(
+    readWriteLines.flatMap((l) => l.slice('ReadWritePaths='.length).trim().split(/\s+/).filter(Boolean)),
+  );
+  for (const requiredPath of [
+    '/var/lib/cka-simulator',
+    '/home/cka/.cka-simulator',
+    '/opt/cka-simulator/lab-workspace',
+    '/run/cka-sandbox',
+  ]) {
+    assert.ok(
+      readWriteTokens.has(requiredPath),
+      `cka-simulator-ssm-tmpfs.conf ReadWritePaths= missing required path: ${requiredPath}`,
+    );
+  }
+
+  // SBXSTAGE-01: /run/cka-simulator (0700 root:root) MUST NEVER be added to RuntimeDirectory=
+  const runtimeDirLines = simDropIn
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => /^RuntimeDirectory=/.test(l));
+  assert.deepEqual(
+    runtimeDirLines,
+    ['RuntimeDirectory=cka-sandbox'],
+    'Drop-in must set strictly RuntimeDirectory=cka-sandbox',
+  );
+  for (const line of runtimeDirLines) {
+    assert.doesNotMatch(
+      line,
+      /(?:^|[=\s/])cka-simulator(?:$|\s|\/)/i,
+      `RuntimeDirectory= must NEVER include cka-simulator or /run/cka-simulator: ${line}`,
+    );
+  }
+  assert.doesNotMatch(
+    simDropIn,
+    /^RuntimeDirectory=.*(?:\/run\/)?cka-simulator/im,
+    'Drop-in must NEVER reference cka-simulator in RuntimeDirectory=',
+  );
 
   const alloyUnit = readText('infra/grafana/ec2/cka-alloy.service');
   assert.doesNotMatch(alloyUnit, /^Before=.*cka-alloy-ssm-secrets\.service/m, 'cka-alloy.service must not create ordering cycle');
@@ -841,6 +911,11 @@ function readText(relPath) {
     'secure_purge_file "${ETC_ALLOY_DIR%/}/alloy.env"',
     '"${BACKUPS_DIR%/}"/*.env.bak.*',
     '--mode rollback',
+    'verify_sandbox_runtime_dir',
+    'systemctl show -p RuntimeDirectory --value cka-simulator.service',
+    'systemctl show -p PrivateTmp --value cka-simulator.service',
+    'CKA_SANDBOX_RUNTIME_DIR=/run/cka-sandbox',
+    'cka-sandbox',
   ]) {
     assert.ok(installerRaw.includes(needle), `install-ec2-ssm-tmpfs.sh missing required control: ${needle}`);
   }
@@ -956,8 +1031,19 @@ elif svc == "ec2":
     }
   }
 
-  // 7b. QA-35-03: --mode host-install safe cutover ordering, auto-revert on health fail, and --mode rollback
-  const runHostHarness = ({ ssmRestartFail = false, healthCode = '200', mode = 'host-install', hasLegacyEnv = true, preinstallDropin = false }) => {
+  // 7b. QA-35-03 & SBXSTAGE-01: --mode host-install safe cutover ordering, sandbox RuntimeDirectory verification, auto-revert on failure, and --mode rollback
+  const runHostHarness = ({
+    ssmRestartFail = false,
+    healthCode = '200',
+    mode = 'host-install',
+    hasLegacyEnv = true,
+    preinstallDropin = false,
+    runtimeDirValue = 'cka-sandbox',
+    privateTmpValue = 'yes',
+    environmentValue = 'CKA_SANDBOX_RUNTIME_DIR=/run/cka-sandbox',
+    createSandboxDir = true,
+    sandboxDirMode = 0o700,
+  }) => {
     const { dir, binDir, runRoot } = makeTempWorkspace('cka-installer-host-');
     const sbinDir = path.join(dir, 'sbin');
     const systemdDir = path.join(dir, 'systemd');
@@ -1000,6 +1086,11 @@ run_root = ${JSON.stringify(runRoot)}
 etc_cka_dir = ${JSON.stringify(etcCkaDir)}
 sbin_dir = ${JSON.stringify(sbinDir)}
 ssm_fail = ${ssmRestartFail ? 'True' : 'False'}
+runtime_dir_val = ${JSON.stringify(runtimeDirValue)}
+private_tmp_val = ${JSON.stringify(privateTmpValue)}
+environment_val = ${JSON.stringify(environmentValue)}
+create_sandbox_dir = ${createSandboxDir ? 'True' : 'False'}
+sandbox_dir_mode = ${sandboxDirMode}
 
 args = sys.argv[1:]
 with open(log_path, "a", encoding="utf-8") as fh:
@@ -1013,10 +1104,18 @@ elif args == ["restart", "cka-ssm-secrets.service"]:
         sys.exit(1)
     cka_dir = os.path.join(run_root, "cka-simulator")
     os.makedirs(cka_dir, mode=0o700, exist_ok=True)
+    os.chmod(cka_dir, 0o700)
     env_file = os.path.join(cka_dir, "cka.env")
     with open(env_file, "w", encoding="utf-8") as ef:
         ef.write("HOST=127.0.0.1\\n")
     os.chmod(env_file, 0o400)
+    sys.exit(0)
+elif args == ["restart", "cka-simulator.service"]:
+    dropin = os.path.join(systemd_dir, "cka-simulator.service.d", "ssm-tmpfs.conf")
+    if os.path.exists(dropin) and create_sandbox_dir:
+        sbx_dir = os.path.join(run_root, "cka-sandbox")
+        os.makedirs(sbx_dir, mode=sandbox_dir_mode, exist_ok=True)
+        os.chmod(sbx_dir, sandbox_dir_mode)
     sys.exit(0)
 elif args[:3] == ["show", "-p", "EnvironmentFiles"]:
     dropin = os.path.join(systemd_dir, "cka-simulator.service.d", "ssm-tmpfs.conf")
@@ -1024,6 +1123,15 @@ elif args[:3] == ["show", "-p", "EnvironmentFiles"]:
         print(os.path.join(run_root, "cka-simulator", "cka.env"))
     else:
         print(os.path.join(etc_cka_dir, "cka.env"))
+    sys.exit(0)
+elif args[:3] == ["show", "-p", "RuntimeDirectory"]:
+    print(runtime_dir_val)
+    sys.exit(0)
+elif args[:3] == ["show", "-p", "PrivateTmp"]:
+    print(private_tmp_val)
+    sys.exit(0)
+elif args[:3] == ["show", "-p", "Environment"]:
+    print(environment_val)
     sys.exit(0)
 sys.exit(0)
 `,
@@ -1050,11 +1158,38 @@ sys.exit(0)
     );
     return {
       dir,
+      runRoot,
       res,
       dropinExists: fs.existsSync(path.join(systemdDir, 'cka-simulator.service.d/ssm-tmpfs.conf')),
       sysCalls: fs.existsSync(sysLog) ? fs.readFileSync(sysLog, 'utf8').trim().split('\n') : [],
     };
   };
+
+  // Case 0: Happy-path --mode host-install verifies RuntimeDirectory=cka-sandbox (0700), PrivateTmp=yes, CKA_SANDBOX_RUNTIME_DIR, and untouched /run/cka-simulator
+  {
+    const out = runHostHarness({ healthCode: '200' });
+    try {
+      assert.equal(out.res.status, 0, `Happy-path host-install failed: ${out.res.stderr}`);
+      assert.equal(out.dropinExists, true, 'ssm-tmpfs.conf must remain installed on successful host-install');
+      assert.equal(
+        fs.lstatSync(path.join(out.runRoot, 'cka-sandbox')).mode & 0o777,
+        0o700,
+        '/run/cka-sandbox must be 0700',
+      );
+      assert.equal(
+        fs.lstatSync(path.join(out.runRoot, 'cka-simulator')).mode & 0o777,
+        0o700,
+        '/run/cka-simulator must remain 0700',
+      );
+      assert.equal(
+        fs.lstatSync(path.join(out.runRoot, 'cka-simulator/cka.env')).mode & 0o777,
+        0o400,
+        '/run/cka-simulator/cka.env must remain 0400',
+      );
+    } finally {
+      fs.rmSync(out.dir, { recursive: true, force: true });
+    }
+  }
 
   // Case A: SSM render fails -> ssm-tmpfs.conf MUST NOT be written
   {
@@ -1078,6 +1213,49 @@ sys.exit(0)
         out.sysCalls.filter((c) => c === 'restart cka-simulator.service').length >= 2,
         'Auto-revert must restart cka-simulator.service back onto legacy env file',
       );
+    } finally {
+      fs.rmSync(out.dir, { recursive: true, force: true });
+    }
+  }
+
+  // Case B2: Sandbox RuntimeDirectory / PrivateTmp / Environment / permissions verification fails closed + auto-reverts
+  for (const tc of [
+    {
+      name: 'RuntimeDirectory includes forbidden cka-simulator',
+      opts: { runtimeDirValue: 'cka-sandbox cka-simulator' },
+      errPattern: /RuntimeDirectory mismatch/,
+    },
+    {
+      name: 'RuntimeDirectory missing cka-sandbox',
+      opts: { runtimeDirValue: '' },
+      errPattern: /RuntimeDirectory mismatch/,
+    },
+    {
+      name: 'PrivateTmp disabled',
+      opts: { privateTmpValue: 'no' },
+      errPattern: /PrivateTmp must remain 'yes'/,
+    },
+    {
+      name: 'Environment missing CKA_SANDBOX_RUNTIME_DIR=/run/cka-sandbox',
+      opts: { environmentValue: 'OTHER=1' },
+      errPattern: /missing CKA_SANDBOX_RUNTIME_DIR=\/run\/cka-sandbox/,
+    },
+    {
+      name: '/run/cka-sandbox directory missing',
+      opts: { createSandboxDir: false },
+      errPattern: /cka-sandbox must be a non-symlink tmpfs directory/,
+    },
+    {
+      name: '/run/cka-sandbox loose permissions (0755)',
+      opts: { sandboxDirMode: 0o755 },
+      errPattern: /cka-sandbox must be mode 0700/,
+    },
+  ]) {
+    const out = runHostHarness(tc.opts);
+    try {
+      assert.notEqual(out.res.status, 0, `Case '${tc.name}' must fail closed`);
+      assert.match(out.res.stderr, tc.errPattern, `Case '${tc.name}' unexpected stderr: ${out.res.stderr}`);
+      assert.equal(out.dropinExists, false, `Case '${tc.name}' must auto-revert ssm-tmpfs.conf`);
     } finally {
       fs.rmSync(out.dir, { recursive: true, force: true });
     }
