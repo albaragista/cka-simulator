@@ -42,6 +42,7 @@ import {
   NODE_POLICY_BASHRC,
   NODE_POLICY_BIN_DIR,
   NODE_POLICY_DIR,
+  SANDBOX_LEARNER_HOSTNAME,
   buildNodeDenyShimScript,
   buildNodePolicyBashrc,
   examShellBootstrap,
@@ -66,6 +67,7 @@ export const MAX_MAX_SANDBOXES = 32;
 export const DEFAULT_SANDBOX_IDLE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
 export const SANDBOX_STD_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+export const SANDBOX_CONTAINER_HOSTNAME = SANDBOX_LEARNER_HOSTNAME;
 export const SANDBOX_CONTAINER_BIN_DIR = '/etc/cka-sandbox/bin';
 export const SANDBOX_CONTAINER_KUBECONFIG = '/etc/cka-sandbox/kubeconfig';
 export const SANDBOX_CONTAINER_BASHRC = '/etc/cka-sandbox/bashrc';
@@ -399,6 +401,8 @@ export function buildSandboxDockerRunArgs(opts: SandboxDockerRunArgsOptions): st
     '-it',
     '--name',
     containerName,
+    '--hostname',
+    SANDBOX_CONTAINER_HOSTNAME,
     '--label',
     `${SANDBOX_LABEL_KEY}=${SANDBOX_LABEL_VALUE}`,
     '--label',
@@ -1427,6 +1431,7 @@ export class TerminalSandboxManager {
             const rcContent = examShellBootstrap({
               clusterName,
               kubeconfig: SANDBOX_CONTAINER_KUBECONFIG,
+              rcFilePath: SANDBOX_CONTAINER_BASHRC,
               sandboxBroker: {
                 socketPath: SANDBOX_CONTAINER_BROKER_SOCKET,
                 token: brokerToken,
@@ -1518,6 +1523,7 @@ export class TerminalSandboxManager {
             clusterName,
             kubeconfig: params.kubeconfig,
             kubectlBinary: params.kubectlBinary,
+            rcFilePath,
             sandboxBroker: {
               socketPath: hostBrokerSocket,
               token: brokerToken,
