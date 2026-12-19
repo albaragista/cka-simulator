@@ -13,10 +13,10 @@
   "dependencies": {
     "@cka/content": "*",
     "dockerode": "^4.0.2",
-    "fastify": "^5.2.1",
+    "fastify": "^5.12.10",
     "node-pty": "^1.0.0",
     "pg": "^8.23.1",
-    "ws": "^8.18.0"
+    "ws": "^8.23.3"
   },
   "devDependencies": {
     "@types/dockerode": "^3.3.35",
