@@ -1,5 +1,9 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Store } from './store.ts';
+export {
+  assertValidPreviewAuthBypassConfig,
+  parsePreviewAuthBypassFlag,
+} from './auth/previewBypass.ts';
 
 export type Environment = 'production' | 'preview';
 export type NeonSchema = 'cka_production' | 'cka_preview';

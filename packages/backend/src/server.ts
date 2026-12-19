@@ -58,6 +58,13 @@ import {
 import type { CommandRunner } from './shell.ts';
 import { registerAuthAndSyncRoutes, resolveAuthenticatedAccount } from './auth/routes.ts';
 import {
+  assertValidPreviewAuthBypassConfig,
+  isAllowedPreviewBypassOrigin,
+  isPreviewAuthBypassAvailable,
+  isPreviewBypassAccount,
+  isPreviewProviderAccount,
+} from './auth/previewBypass.ts';
+import {
   isAllowedCsrfOrigin,
   parseCookies,
   resolveAllowedCorsOrigin,
@@ -723,11 +730,16 @@ function requiresSessionCookieBeforeDb(pathname: string): boolean {
 }
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
+  const effectiveAuthEnv = deps.authEnv ?? process.env;
+  assertValidPreviewAuthBypassConfig(effectiveAuthEnv, {
+    boundaryEnvironment: deps.productionBoundary?.environment,
+  });
+
   const app = Fastify({ logger: deps.logger ?? false });
 
   // Public binds require a browser session on every application API. Local
   // loopback development retains the historical unauthenticated behavior.
-  const publicBind = (deps.authEnv ?? process.env).CKA_PUBLIC_MODE === 'true';
+  const publicBind = effectiveAuthEnv.CKA_PUBLIC_MODE === 'true';
   const lockscreenRuntimeEnv: NodeJS.ProcessEnv =
     deps.lockscreenEnv ?? (deps.authEnv as NodeJS.ProcessEnv | undefined) ?? process.env;
   const lockscreenConfig: LockscreenConfig =
@@ -868,6 +880,41 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
     return true;
   };
+  const isPreviewBypassActiveForRequest = (
+    request: { headers: import('node:http').IncomingHttpHeaders },
+  ): boolean =>
+    isPreviewAuthBypassAvailable(request, deps.authEnv ?? process.env, deps.productionBoundary);
+  const isAllowedAuthenticatedAccount = (
+    request: { headers: import('node:http').IncomingHttpHeaders },
+    account: import('./store.ts').AuthAccountRow,
+  ): boolean => {
+    if (isPreviewProviderAccount(account)) {
+      return isPreviewBypassActiveForRequest(request) && isPreviewBypassAccount(account);
+    }
+    return isAllowedAccountEmail(account.email);
+  };
+  const resolveSessionAuth = (
+    request: { headers: import('node:http').IncomingHttpHeaders },
+    nowMs = (deps.authNow ?? (() => new Date()))().getTime(),
+  ) => {
+    if (!deps.store) return null;
+    return resolveAuthenticatedAccount(request, deps.store, nowMs, {
+      allowPreviewBypass: isPreviewBypassActiveForRequest(request),
+    });
+  };
+  const isAllowedRequestCsrf = (
+    request: { headers: import('node:http').IncomingHttpHeaders },
+    allowedOrigins: ReadonlySet<string>,
+  ): boolean => {
+    if (isAllowedCsrfOrigin(request.headers, allowedOrigins)) {
+      return true;
+    }
+    const env = deps.authEnv ?? process.env;
+    return (
+      isPreviewAuthBypassAvailable(request, env, deps.productionBoundary) &&
+      isAllowedPreviewBypassOrigin(request.headers, allowedOrigins, env)
+    );
+  };
 
   const requestStartNs = new WeakMap<object, bigint>();
   const requestCanonicalPaths = new WeakMap<object, string | null>();
@@ -996,7 +1043,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (
         (canonicalPath === '/api/lockscreen/unlock' || canonicalPath === '/api/lockscreen/lock') &&
         request.method === 'POST' &&
-        !isAllowedCsrfOrigin(request.headers, allowedOrigins)
+        !isAllowedRequestCsrf(request, allowedOrigins)
       ) {
         return reply.code(403).send({
           error: 'CSRF_FORBIDDEN',
@@ -1043,7 +1090,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       upperMethod !== 'HEAD' &&
       upperMethod !== 'OPTIONS'
     ) {
-      if (!isAllowedCsrfOrigin(request.headers, allowedOrigins)) {
+      if (!isAllowedRequestCsrf(request, allowedOrigins)) {
         return reply.code(403).send({
           error: 'CSRF_FORBIDDEN',
           message: 'Missing or disallowed Origin/Referer header.',
@@ -1073,10 +1120,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
 
     if (!publicBind) return;
-    const auth = deps.store
-      ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())
-      : null;
-    if (!auth || !isAllowedAccountEmail(auth.account.email)) {
+    const auth = resolveSessionAuth(request);
+    if (!auth || !isAllowedAuthenticatedAccount(request, auth.account)) {
       return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
     }
   });
@@ -1176,8 +1221,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   if (boundary) {
     const account = (request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply) => {
       if (!deps.store) { reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); return null; }
-      const auth = resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime());
-      if (!auth || !isAllowedAccountEmail(auth.account.email)) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+      const auth = resolveSessionAuth(request);
+      if (!auth || !isAllowedAuthenticatedAccount(request, auth.account)) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
       return auth.account.id;
     };
     const boundaryError = (
@@ -1285,8 +1330,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       reply.code(503).send({ error: 'STORE_UNAVAILABLE', message: 'Durable store is required.' });
       return null;
     }
-    const auth = resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime());
-    if (!auth || !isAllowedAccountEmail(auth.account.email)) {
+    const auth = resolveSessionAuth(request);
+    if (!auth || !isAllowedAuthenticatedAccount(request, auth.account)) {
       reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
       return null;
     }
@@ -1299,12 +1344,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   function resolveOptionalStudyAccount(request: import('fastify').FastifyRequest) {
     if (!deps.store) return null;
-    const auth = resolveAuthenticatedAccount(
-      request,
-      deps.store,
-      (deps.authNow ?? (() => new Date()))().getTime(),
-    );
-    if (!auth || !isAllowedAccountEmail(auth.account.email)) return null;
+    const auth = resolveSessionAuth(request);
+    if (!auth || !isAllowedAuthenticatedAccount(request, auth.account)) return null;
     return auth.account;
   }
 
@@ -1394,14 +1435,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (owner === null) return true;
       if (!deps.store || !rawToken) return false;
       const nowMs = (deps.authNow ?? (() => new Date()))().getTime();
-      const resolvedAuth = resolveAuthenticatedAccount(
-        { headers: request.headers } as import('fastify').FastifyRequest,
-        deps.store,
-        nowMs,
-      );
+      const resolvedAuth = resolveSessionAuth(request, nowMs);
       const allowed = Boolean(
         resolvedAuth &&
-          isAllowedAccountEmail(resolvedAuth.account.email) &&
+          isAllowedAuthenticatedAccount(request, resolvedAuth.account) &&
           resolvedAuth.account.id === owner,
       );
       if (deps.neonStoreSync?.isDirty()) {
@@ -1743,6 +1780,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     driveTimeoutMs: deps.driveTimeoutMs,
     now: deps.authNow ?? (() => deps.sessions.now()),
     disableLocalAdoption: Boolean(deps.productionBoundary || deps.previewMockRunner || deps.neonStoreSync),
+    productionBoundary: deps.productionBoundary,
     observability: {
       recordAuthLogin: (result) => metrics.recordAuthLogin(result),
       recordDriveSync: (strategy, result) => metrics.recordDriveSync(strategy, result),
@@ -1979,9 +2017,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/attach', async (request) => {
-    const owner = deps.store
-      ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
-      : undefined;
+    const owner = resolveOptionalStudyAccount(request)?.id;
     const session = await deps.sessions.attachCluster(request.params.name, owner);
     return sessionView(session, deps.sessions.now().getTime());
   });
@@ -2043,9 +2079,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Provision a fresh blank kind cluster with optional custom title. */
   app.post<{ Body?: { title?: string } }>('/api/admin/blank-cluster', async (request, reply) => {
-    const owner = deps.store
-      ? resolveAuthenticatedAccount(request, deps.store, (deps.authNow ?? (() => new Date()))().getTime())?.account.id
-      : undefined;
+    const owner = resolveOptionalStudyAccount(request)?.id;
     const title = typeof request.body?.title === 'string' ? request.body.title : undefined;
     const cluster = await provisionWithMetrics(() => deps.sessions.createBlankCluster(title, owner));
     return reply.code(201).send(cluster);
@@ -2185,7 +2219,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     reply: import('fastify').FastifyReply,
   ): boolean {
     const { allowedOrigins } = resolveAuthConfig(deps.authEnv ?? process.env);
-    if (!isAllowedCsrfOrigin(request.headers, allowedOrigins)) {
+    if (!isAllowedRequestCsrf(request, allowedOrigins)) {
       reply.code(403).send({
         error: 'CSRF_FORBIDDEN',
         message: 'Missing or disallowed Origin/Referer header.',
@@ -3718,10 +3752,18 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       // Zero-DB pre-checks before touching Neon: validate Origin, lockscreen,
       // session readiness, cookie presence, and connection cap so unauthenticated/
       // locked/wrong-Origin upgrades execute 0 SQL/KV queries.
-      const config = resolveAuthConfig(deps.authEnv ?? process.env);
+      const authEnv = deps.authEnv ?? process.env;
+      const config = resolveAuthConfig(authEnv);
       const origin = request.headers.origin;
-      const originAllowed = !publicBind || (typeof origin === 'string' && origin.startsWith('https://') && config.allowedOrigins.has(origin));
-      const boundaryOriginOk = !boundary || isAllowedCsrfOrigin(request.headers, config.allowedOrigins);
+      const previewOriginOk =
+        isPreviewAuthBypassAvailable(request, authEnv, deps.productionBoundary) &&
+        isAllowedPreviewBypassOrigin(request.headers, config.allowedOrigins, authEnv);
+      const originAllowed =
+        !publicBind ||
+        (typeof origin === 'string' && origin.startsWith('https://') && config.allowedOrigins.has(origin)) ||
+        (previewOriginOk && typeof origin === 'string' && origin.startsWith('https://'));
+      const boundaryOriginOk =
+        !boundary || isAllowedCsrfOrigin(request.headers, config.allowedOrigins) || previewOriginOk;
       if (!originAllowed || !boundaryOriginOk) {
         metrics.recordWsRejection('origin_forbidden');
         socket.destroy();
@@ -3795,13 +3837,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           if (socket.destroyed) return { auth: null, authOk: false, ownerAccountId: null };
         }
         const resolvedAuth = deps.store && rawToken
-          ? resolveAuthenticatedAccount({ headers: request.headers } as import('fastify').FastifyRequest, deps.store, nowMs)
+          ? resolveSessionAuth(request, nowMs)
           : null;
         const owner = deps.store ? (deps.store.getSession(session.id)?.accountId ?? null) : null;
         const ok =
           !requireAuth ||
           (Boolean(resolvedAuth) &&
-            isAllowedAccountEmail(resolvedAuth!.account.email) &&
+            isAllowedAuthenticatedAccount(request, resolvedAuth!.account) &&
             isOwnedSession({ accountId: owner }, resolvedAuth!.account.id));
         if (deps.neonStoreSync?.isDirty()) {
           try {

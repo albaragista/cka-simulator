@@ -12,6 +12,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveAuthConfig, type AuthEnvInput, type FetchLike } from './auth/google.ts';
+import { assertValidPreviewAuthBypassConfig } from './auth/previewBypass.ts';
 import {
   NeonLockscreenStore,
   SqliteLockscreenStore,
@@ -126,13 +127,21 @@ export interface MainServerOptions {
 export function createMainServer(options: MainServerOptions = {}) {
   const runtimeEnv = options.env ?? process.env;
   const authEnv = options.authEnv ?? runtimeEnv;
+  const productionEnabled = options.productionBoundary ?? runtimeEnv.CKA_PRODUCTION_BOUNDARY === 'true';
+
+  // Fail closed on invalid CKA_PREVIEW_AUTH_BYPASS or any Production + bypass combination.
+  assertValidPreviewAuthBypassConfig(runtimeEnv, { productionBoundaryEnabled: productionEnabled });
+  assertValidPreviewAuthBypassConfig(
+    { ...runtimeEnv, ...authEnv },
+    { productionBoundaryEnabled: productionEnabled },
+  );
+
   const authConfig = resolveAuthConfig(authEnv);
   const publicMode = authEnv.CKA_PUBLIC_MODE === 'true';
   if (publicMode && authConfig.allowedEmails.size === 0) {
     throw new Error('CKA_AUTH_ALLOWED_EMAILS is required when CKA_PUBLIC_MODE=true');
   }
 
-  const productionEnabled = options.productionBoundary ?? runtimeEnv.CKA_PRODUCTION_BOUNDARY === 'true';
   if (productionEnabled && runtimeEnv.CKA_ENVIRONMENT === 'preview') {
     throw new Error('CKA_PRODUCTION_BOUNDARY=true cannot be combined with CKA_ENVIRONMENT=preview');
   }
