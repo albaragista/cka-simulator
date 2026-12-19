@@ -28,10 +28,22 @@ import { setupExercise } from './tasks/setup.ts';
 import {
   attachTerminal,
   prepareTerminalShell,
+  validateTerminalDimensions,
   type PtyProcessLike,
   type TerminalShell,
   type TerminalSocket,
 } from './terminal.ts';
+import {
+  TERMINAL_WS_BYTE_BURST,
+  TERMINAL_WS_BYTES_PER_SEC,
+  TERMINAL_WS_MESSAGE_BURST,
+  TERMINAL_WS_MESSAGES_PER_SEC,
+  TerminalWsRateLimiter,
+  resolveTerminalWsRateLimitConfig,
+  type TerminalWsRateLimitConfig,
+  type TerminalWsRateLimitDecision,
+  type TerminalWsRateLimitKind,
+} from './terminalRateLimit.ts';
 import {
   TERMINAL_POLICY_MAX_STRIKES,
   evaluateDirectSshLine,
@@ -242,12 +254,39 @@ export interface ServerDeps {
   terminalPolicyAuditLog?: (entry: Record<string, unknown>) => void;
   /** Optional stdout line writer when `lokiShipper === null` in Production/journald mode (`SRE P1-2`). */
   terminalAuditStdout?: (line: string) => void;
+  /** Optional monotonic clock override (ms, defaults to `performance.now()`) for `/ws/terminal` token buckets & resize damping in tests. */
+  monotonicNowMs?: () => number;
+  /** Optional override for `/ws/terminal` dual token-bucket rate limiter limits in tests. */
+  wsRateLimit?: Partial<TerminalWsRateLimitConfig>;
 }
 
 export const TERMINAL_MAX_CONNECTIONS_PER_SESSION = 4;
-export const TERMINAL_MAX_MESSAGES_PER_CONNECTION = 64;
 export const TERMINAL_MAX_PAYLOAD_BYTES = 64 * 1024;
 export const DEFAULT_TERMINAL_TICKET_HANDSHAKE_TIMEOUT_MS = 5_000;
+export const TERMINAL_RESIZE_MIN_INTERVAL_MS = 100;
+export const TERMINAL_RESIZE_COALESCE_MIN_MS = 50;
+
+export {
+  TERMINAL_WS_BYTE_BURST,
+  TERMINAL_WS_BYTES_PER_SEC,
+  TERMINAL_WS_MESSAGE_BURST,
+  TERMINAL_WS_MESSAGES_PER_SEC,
+  TerminalWsRateLimiter,
+  resolveTerminalWsRateLimitConfig,
+  type TerminalWsRateLimitConfig,
+  type TerminalWsRateLimitDecision,
+  type TerminalWsRateLimitKind,
+};
+
+function wsRawDataByteLength(data: import('ws').RawData): number {
+  if (Buffer.isBuffer(data)) return data.byteLength;
+  if (Array.isArray(data)) {
+    let total = 0;
+    for (const chunk of data) total += chunk.byteLength;
+    return total;
+  }
+  return data.byteLength;
+}
 
 function exerciseSummary(exercise: ContentBundle['exercises'][number]) {
   return {
@@ -762,6 +801,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     deps.lockscreenEnv ??
     (deps.authEnv as NodeJS.ProcessEnv | undefined) ??
     process.env;
+  const monotonicNowMs = deps.monotonicNowMs ?? (() => performance.now());
+  const wsRateLimitConfig = resolveTerminalWsRateLimitConfig(terminalRuntimeEnv, deps.wsRateLimit);
   const terminalAdminConfig: TerminalAdminConfig =
     deps.terminalAdminConfig ?? resolveTerminalAdminConfigSafe(terminalRuntimeEnv);
   const terminalAdminNowMs = (): number =>
@@ -3335,7 +3376,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   const openTerminal = async (
     socket: WebSocket,
     session: Session,
-    initialMessages = 0,
     authInfo: ReturnType<typeof resolveAuthenticatedAccount> = null,
     resolvedOwnerAccountId: string | null = null,
   ): Promise<void> => {
@@ -3388,23 +3428,45 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
       },
       onMessage: (handler) => {
-        let messages = initialMessages;
-        socket.on('message', (data) => {
-          messages += 1;
-          if (messages > TERMINAL_MAX_MESSAGES_PER_CONNECTION) {
-            metrics.recordWsRejection('message_limit');
-            socket.close(1008, 'terminal message limit exceeded');
-            return;
-          }
-          const payload = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
-          const bytes = payload.byteLength;
-          if (bytes > TERMINAL_MAX_PAYLOAD_BYTES) {
+        const rateLimiter = new TerminalWsRateLimiter(wsRateLimitConfig, monotonicNowMs);
+        let rateLimitRejected = false;
+        const onWsMessage = (data: import('ws').RawData) => {
+          if (rateLimitRejected) return;
+          const payloadByteLength = wsRawDataByteLength(data);
+          if (payloadByteLength > TERMINAL_MAX_PAYLOAD_BYTES) {
+            rateLimitRejected = true;
+            socket.off('message', onWsMessage);
             metrics.recordWsRejection('payload_too_large');
-            socket.close(1009, 'terminal payload too large');
+            if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
+              socket.close(1009, 'terminal payload too large');
+            }
             return;
           }
+          const decision = rateLimiter.consume(payloadByteLength);
+          if (!decision.allowed) {
+            rateLimitRejected = true;
+            socket.off('message', onWsMessage);
+            metrics.recordWsRejection('message_limit');
+            emitTerminalAudit({
+              event: 'terminal_ws_rate_limited',
+              reason: 'message_limit',
+              limitKind: decision.limitKind,
+              sessionId: session.id,
+              accountId: callerAccountId,
+            });
+            if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
+              socket.close(1008, 'terminal message rate limit exceeded');
+            }
+            return;
+          }
+          const payload = Buffer.isBuffer(data)
+            ? data
+            : Array.isArray(data)
+              ? Buffer.concat(data)
+              : Buffer.from(data);
           handler(payload.toString());
-        });
+        };
+        socket.on('message', onWsMessage);
       },
       onClose: (handler) => socket.on('close', handler),
     };
@@ -3495,8 +3557,25 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       let pendingWorkspaceSwitch: { workspaceSubpath?: string; hostWorkspaceDir?: string } | null = null;
       let currentCols = 80;
       let currentRows = 24;
+      let lastAppliedCols: number | null = null;
+      let lastAppliedRows: number | null = null;
+      let lastChildNodePty: PtyProcessLike | null = null;
+      let lastChildAppliedCols: number | null = null;
+      let lastChildAppliedRows: number | null = null;
+      let lastResizeAt: number | null = null;
+      let pendingResize: { cols: number; rows: number } | null = null;
+      let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+      let cleanedUp = false;
       let launchedSandboxCleanup: (() => Promise<void>) | null = null;
       let activeBroker: import('./terminalSandbox.ts').TerminalSessionBroker | null = null;
+
+      const clearPendingResizeTimer = (): void => {
+        if (resizeTimer !== null) {
+          clearTimeout(resizeTimer);
+          resizeTimer = null;
+        }
+        pendingResize = null;
+      };
 
       let ptyDataSink: ((data: string) => void) | null = null;
       let ptyExitSink: ((event: { exitCode: number }) => void) | null = null;
@@ -3542,12 +3621,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           },
         });
         activeChildNodePty = childPty;
+        lastChildNodePty = childPty;
         currentContext = 'node';
-        childPty.resize(currentCols, currentRows);
+        const initialNodeCols = pendingResize?.cols ?? currentCols;
+        const initialNodeRows = pendingResize?.rows ?? currentRows;
+        childPty.resize(initialNodeCols, initialNodeRows);
+        lastChildAppliedCols = initialNodeCols;
+        lastChildAppliedRows = initialNodeRows;
         childPty.onData((chunk) => ptyDataSink?.(chunk));
         childPty.onExit(() => {
           if (activeChildNodePty === childPty) {
             activeChildNodePty = null;
+            lastChildNodePty = null;
+            lastChildAppliedCols = null;
+            lastChildAppliedRows = null;
             currentContext = 'workstation';
             ptyDataSink?.('\r\nConnection to node closed.\r\n');
             if (pendingWorkspaceSwitch) {
@@ -3639,6 +3726,34 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
 
       const rawWorkstationPty = workstationPty;
+      const applyResizeNow = (cols: number, rows: number, atMs: number): void => {
+        if (cleanedUp) return;
+        currentCols = cols;
+        currentRows = rows;
+        let resized = false;
+        if (lastAppliedCols !== cols || lastAppliedRows !== rows) {
+          lastAppliedCols = cols;
+          lastAppliedRows = rows;
+          rawWorkstationPty.resize(cols, rows);
+          resized = true;
+        }
+        if (
+          activeChildNodePty &&
+          (activeChildNodePty !== lastChildNodePty ||
+            lastChildAppliedCols !== cols ||
+            lastChildAppliedRows !== rows)
+        ) {
+          lastChildNodePty = activeChildNodePty;
+          lastChildAppliedCols = cols;
+          lastChildAppliedRows = rows;
+          activeChildNodePty.resize(cols, rows);
+          resized = true;
+        }
+        if (resized) {
+          lastResizeAt = atMs;
+        }
+      };
+
       const muxPty: PtyProcessLike = {
         onData(handler) {
           ptyDataSink = handler;
@@ -3651,6 +3766,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         onExit(handler) {
           ptyExitSink = handler;
           rawWorkstationPty.onExit((ev) => {
+            clearPendingResizeTimer();
             if (activeChildNodePty) {
               try {
                 activeChildNodePty.kill();
@@ -3658,6 +3774,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
                 // Ignore
               }
               activeChildNodePty = null;
+              lastChildNodePty = null;
+              lastChildAppliedCols = null;
+              lastChildAppliedRows = null;
             }
             handler(ev);
           });
@@ -3670,12 +3789,50 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           }
         },
         resize(cols, rows) {
-          currentCols = cols;
-          currentRows = rows;
-          rawWorkstationPty.resize(cols, rows);
-          activeChildNodePty?.resize(cols, rows);
+          if (cleanedUp) return;
+          const dims = validateTerminalDimensions(cols, rows);
+          if (!dims) return;
+          const childMatches =
+            !activeChildNodePty ||
+            (activeChildNodePty === lastChildNodePty &&
+              lastChildAppliedCols === dims.cols &&
+              lastChildAppliedRows === dims.rows);
+          if (
+            dims.cols === lastAppliedCols &&
+            dims.rows === lastAppliedRows &&
+            childMatches
+          ) {
+            clearPendingResizeTimer();
+            return;
+          }
+          const now = monotonicNowMs();
+          const elapsed =
+            lastResizeAt === null
+              ? TERMINAL_RESIZE_MIN_INTERVAL_MS
+              : Math.max(0, now - lastResizeAt);
+          if (elapsed >= TERMINAL_RESIZE_MIN_INTERVAL_MS) {
+            clearPendingResizeTimer();
+            applyResizeNow(dims.cols, dims.rows, now);
+            return;
+          }
+          pendingResize = dims;
+          if (resizeTimer === null) {
+            const delayMs = Math.max(
+              TERMINAL_RESIZE_COALESCE_MIN_MS,
+              TERMINAL_RESIZE_MIN_INTERVAL_MS - elapsed,
+            );
+            resizeTimer = setTimeout(() => {
+              resizeTimer = null;
+              if (cleanedUp || !pendingResize) return;
+              const next = pendingResize;
+              pendingResize = null;
+              applyResizeNow(next.cols, next.rows, monotonicNowMs());
+            }, delayMs);
+            resizeTimer.unref?.();
+          }
         },
         kill() {
+          clearPendingResizeTimer();
           if (activeChildNodePty) {
             try {
               activeChildNodePty.kill();
@@ -3683,6 +3840,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               // Ignore
             }
             activeChildNodePty = null;
+            lastChildNodePty = null;
+            lastChildAppliedCols = null;
+            lastChildAppliedRows = null;
           }
           rawWorkstationPty.kill();
         },
@@ -3700,10 +3860,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         activePtys.set(session.id, set);
       }
       set.add(activeHandle);
-      let cleanedUp = false;
       const cleanupPty = () => {
         if (cleanedUp) return;
         cleanedUp = true;
+        clearPendingResizeTimer();
         set?.delete(activeHandle);
         if (set?.size === 0) activePtys.delete(session.id);
         if (launchedSandboxCleanup) {
@@ -3975,11 +4135,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       };
       socket.once('close', releaseConnectionSlot);
 
+      const attachWsErrorGuard = (ws: WebSocket): void => {
+        ws.on('error', (err: Error & { code?: string }) => {
+          if (err?.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') {
+            metrics.recordWsRejection('payload_too_large');
+          }
+        });
+      };
+
       if (boundary && auth) {
         const authenticatedAccountId = auth.account.id;
         const handshakeTimeoutMs =
           deps.terminalTicketHandshakeTimeoutMs ?? DEFAULT_TERMINAL_TICKET_HANDSHAKE_TIMEOUT_MS;
         wss.handleUpgrade(request, socket, head, (ws) => {
+          attachWsErrorGuard(ws);
           let closed = false;
           let handshakeStarted = false;
           let handshakeCompleted = false;
@@ -4060,8 +4229,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               handshakeCompleted = true;
               clearHandshakeTimer();
               ws.off('message', onMessage);
-              // Count the ticket frame toward the per-connection message cap.
-              void openTerminal(ws, session, 1, auth, upgradeOwnerAccountId);
+              // Run dual token-bucket rate limiter strictly post-handshake (WSRATE-02).
+              void openTerminal(ws, session, auth, upgradeOwnerAccountId);
             })();
           };
           ws.on('message', onMessage);
@@ -4070,8 +4239,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
 
       wss.handleUpgrade(request, socket, head, (ws) => {
+        attachWsErrorGuard(ws);
         ws.once('close', releaseConnectionSlot);
-        void openTerminal(ws, session, 0, auth, upgradeOwnerAccountId);
+        void openTerminal(ws, session, auth, upgradeOwnerAccountId);
       });
     })();
   });
