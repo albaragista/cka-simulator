@@ -120,7 +120,7 @@ export function LockScreenGate({
               onClick={onRetryStatus}
               disabled={checkingStatus || submitting}
               aria-busy={checkingStatus}
-              className="flex w-full items-center justify-center rounded-lg border border-ink-line bg-ink px-4 py-2 text-[13px] font-medium text-inv transition-colors hover:bg-white/5 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex min-h-[44px] min-w-[44px] w-full items-center justify-center rounded-lg border border-ink-line bg-ink px-4 py-2.5 text-[13px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
             >
               {checkingStatus ? 'Checking status…' : 'Retry status check'}
             </button>
@@ -203,7 +203,7 @@ export function LockScreenGate({
             data-testid="lockscreen-submit-button"
             disabled={!submitAllowed}
             aria-busy={submitting}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-green px-4 py-2.5 text-[14px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
+            className="flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2 rounded-lg bg-green px-4 py-2.5 text-[14px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
           >
             {submitting
               ? 'Unlocking…'
@@ -232,7 +232,7 @@ export function LockButton({ onLock, locking = false, className = '' }: LockButt
       disabled={locking}
       aria-busy={locking}
       title="Lock this environment and require the admin passphrase"
-      className={`inline-flex h-8 items-center gap-1.5 rounded-md border border-ink-line px-3 text-[12.5px] font-medium text-inv-muted transition-colors hover:bg-white/5 hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50 ${className}`.trim()}
+      className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-md border border-ink-line px-2.5 py-2 text-[12.5px] font-medium text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50 ${className}`.trim()}
     >
       <svg
         aria-hidden

@@ -59,6 +59,8 @@ export interface GoogleDriveSyncCardProps {
   initialPreviewOpen?: boolean;
   /** Optional initial overwrite confirmation state for SSR/unit tests. */
   initialConfirmOverwrite?: boolean;
+  /** Optional initial delete backup confirmation state for SSR/unit tests. */
+  initialConfirmDelete?: boolean;
 }
 
 const DEFAULT_RETURN_TO = '/#settings';
@@ -100,6 +102,7 @@ export function GoogleDriveSyncCard({
   onNavigateAuth = startGoogleAuth,
   initialPreviewOpen = false,
   initialConfirmOverwrite = false,
+  initialConfirmDelete = false,
 }: GoogleDriveSyncCardProps) {
   const isControlled = controlledSession !== undefined || controlledLoading !== undefined;
   const [localSession, setLocalSession] = useState<AuthSessionWire | null>(null);
@@ -126,7 +129,7 @@ export function GoogleDriveSyncCard({
   const [initSubmitting, setInitSubmitting] = useState(false);
   const [initError, setInitError] = useState<DriveSyncErrorAction | null>(null);
 
-  const [confirmDeleteBackup, setConfirmDeleteBackup] = useState(false);
+  const [confirmDeleteBackup, setConfirmDeleteBackup] = useState(initialConfirmDelete);
 
   useEffect(() => {
     setAvatarFailed(false);
@@ -480,7 +483,7 @@ export function GoogleDriveSyncCard({
           role={authNotice.tone === 'error' ? 'alert' : 'status'}
           aria-live="polite"
           data-testid="google-auth-notice"
-          className={`mt-3 flex items-start justify-between gap-3 rounded-md border px-3 py-2 text-[12.5px] ${
+          className={`mt-3 flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-[12.5px] ${
             authNotice.tone === 'error'
               ? 'border-critical/40 bg-critical/12 text-critical'
               : authNotice.tone === 'success'
@@ -492,9 +495,10 @@ export function GoogleDriveSyncCard({
           {onDismissAuthNotice ? (
             <button
               type="button"
+              data-testid="google-auth-notice-dismiss"
               onClick={onDismissAuthNotice}
               aria-label="Dismiss notification"
-              className="shrink-0 rounded px-1.5 py-0.5 text-[11.5px] underline underline-offset-2 hover:opacity-80"
+              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md border border-ink-line bg-ink-2 px-3 py-2 text-[12px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
             >
               Dismiss
             </button>
@@ -520,8 +524,9 @@ export function GoogleDriveSyncCard({
           <span>Could not check Google session: {sessionError}</span>
           <button
             type="button"
+            data-testid="google-session-retry-button"
             onClick={() => void refreshSession()}
-            className="h-7 rounded border border-critical/50 px-2.5 text-[11.5px] font-medium text-critical hover:bg-critical/15"
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md border border-critical/50 bg-ink-2 px-3 py-2 text-[12px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
           >
             Retry
           </button>
@@ -553,7 +558,7 @@ export function GoogleDriveSyncCard({
               aria-busy={busyAction === 'logout'}
               data-testid="preview-bypass-logout-button"
               onClick={() => void handleSignOut()}
-              className="inline-flex min-h-[40px] shrink-0 items-center justify-center rounded-md border border-ink-line bg-ink-3 px-3.5 py-2 text-[12.5px] font-semibold text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md border border-ink-line bg-ink-3 px-3.5 py-2 text-[12.5px] font-semibold text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-45"
             >
               {busyAction === 'logout' ? 'Ending Preview Bypass…' : 'End Preview Bypass'}
             </button>
@@ -581,7 +586,7 @@ export function GoogleDriveSyncCard({
             type="button"
             data-testid="google-sign-in-button"
             onClick={() => onNavigateAuth('profile', returnTo)}
-            className="inline-flex h-9 shrink-0 items-center gap-2 rounded-md bg-green px-4 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green"
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-2 rounded-md bg-green px-4 py-2 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green"
           >
             Sign in with Google
           </button>
@@ -625,7 +630,7 @@ export function GoogleDriveSyncCard({
               disabled={busyAction !== null}
               data-testid="google-sign-out-button"
               onClick={() => void handleSignOut()}
-              className="h-8 shrink-0 rounded-md border border-ink-line bg-ink-2 px-3 text-[12px] font-medium text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md border border-ink-line bg-ink-2 px-3.5 py-2 text-[12.5px] font-medium text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
             >
               {busyAction === 'logout' ? 'Signing out…' : 'Sign out'}
             </button>
@@ -648,7 +653,7 @@ export function GoogleDriveSyncCard({
                 disabled={busyAction !== null}
                 data-testid="connect-google-drive-button"
                 onClick={() => onNavigateAuth('drive', returnTo)}
-                className="h-9 shrink-0 rounded-md bg-green px-3.5 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md bg-green px-3.5 py-2 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
               >
                 Connect Google Drive
               </button>
@@ -670,7 +675,7 @@ export function GoogleDriveSyncCard({
                 disabled={busyAction !== null}
                 data-testid="setup-drive-sync-button"
                 onClick={() => void openPreview()}
-                className="h-9 shrink-0 rounded-md bg-green px-3.5 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md bg-green px-3.5 py-2 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
               >
                 Set up Google Drive Sync
               </button>
@@ -691,7 +696,7 @@ export function GoogleDriveSyncCard({
                   disabled={busyAction !== null}
                   data-testid="drive-sync-now-button"
                   onClick={() => void handleSyncNow()}
-                  className="h-8 rounded-md bg-green px-3.5 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md bg-green px-3.5 py-2 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {busyAction === 'sync' ? 'Syncing…' : 'Sync now'}
                 </button>
@@ -716,20 +721,25 @@ export function GoogleDriveSyncCard({
                   disabled={busyAction !== null}
                   data-testid="drive-auto-sync-toggle"
                   onClick={() => void handleToggleAutoSync()}
-                  className={`inline-flex h-6 w-11 shrink-0 items-center rounded-full border p-0.5 transition-colors focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45 ${
-                    session.drive.autoSync
-                      ? 'border-green/50 bg-green/30'
-                      : 'border-ink-line bg-ink-3'
-                  }`}
+                  className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <span
                     aria-hidden
-                    className={`h-4 w-4 rounded-full transition-transform ${
+                    className={`inline-flex h-6 w-11 items-center rounded-full border p-0.5 transition-colors ${
                       session.drive.autoSync
-                        ? 'translate-x-5 bg-green'
-                        : 'translate-x-0 bg-inv-muted'
+                        ? 'border-green/50 bg-green/30'
+                        : 'border-ink-line bg-ink-3'
                     }`}
-                  />
+                  >
+                    <span
+                      aria-hidden
+                      className={`h-4 w-4 rounded-full transition-transform ${
+                        session.drive.autoSync
+                          ? 'translate-x-5 bg-green'
+                          : 'translate-x-0 bg-inv-muted'
+                      }`}
+                    />
+                  </span>
                 </button>
               </div>
 
@@ -740,7 +750,7 @@ export function GoogleDriveSyncCard({
                   disabled={busyAction !== null}
                   data-testid="drive-disable-button"
                   onClick={() => void handleDisableDriveSync()}
-                  className="h-8 rounded-md border border-ink-line bg-ink-2 px-3 text-[12px] font-medium text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-ink-line bg-ink-2 px-3.5 py-2 text-[12.5px] font-medium text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {busyAction === 'disable' ? 'Disabling…' : 'Disable Drive Sync'}
                 </button>
@@ -749,7 +759,7 @@ export function GoogleDriveSyncCard({
                   disabled={busyAction !== null}
                   data-testid="drive-delete-backup-button"
                   onClick={() => setConfirmDeleteBackup((prev) => !prev)}
-                  className="h-8 rounded-md border border-critical/40 bg-critical/10 px-3 text-[12px] font-medium text-critical transition-colors hover:bg-critical/20 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-critical/50 bg-ink px-3.5 py-2 text-[12.5px] font-medium text-critical transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   Delete Drive Backup
                 </button>
@@ -767,13 +777,13 @@ export function GoogleDriveSyncCard({
                   <p className="mt-0.5 text-inv-muted">
                     This removes the backup stored in Google Drive. Your local workspace progress on this machine will stay intact.
                   </p>
-                  <div className="mt-2.5 flex items-center gap-2">
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={busyAction !== null}
                       data-testid="drive-delete-confirm-button"
                       onClick={() => void handleDeleteRemoteBackup()}
-                      className="h-8 rounded-md bg-critical px-3 text-[12px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-45"
+                      className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md bg-red-700 px-3.5 py-2 text-[12.5px] font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       {busyAction === 'delete' ? 'Deleting…' : 'Confirm delete backup'}
                     </button>
@@ -782,7 +792,7 @@ export function GoogleDriveSyncCard({
                       disabled={busyAction !== null}
                       data-testid="drive-delete-cancel-button"
                       onClick={() => setConfirmDeleteBackup(false)}
-                      className="h-8 rounded-md border border-ink-line px-3 text-[12px] text-inv-muted hover:bg-surface-hover hover:text-inv"
+                      className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-ink-line bg-ink-2 px-3.5 py-2 text-[12.5px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       Cancel
                     </button>
@@ -809,7 +819,7 @@ export function GoogleDriveSyncCard({
                 disabled={busyAction !== null}
                 data-testid="drive-error-retry-button"
                 onClick={() => void handleSyncNow()}
-                className="h-8 rounded-md bg-red-700 px-3 text-[12px] font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md bg-red-700 px-3.5 py-2 text-[12.5px] font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
               >
                 Retry
               </button>
@@ -820,7 +830,7 @@ export function GoogleDriveSyncCard({
                 disabled={busyAction !== null}
                 data-testid="drive-error-overwrite-button"
                 onClick={() => setConfirmOverwriteRemote(true)}
-                className="h-8 rounded-md border border-ink-line bg-ink-2 px-3 text-[12px] font-semibold text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-ink-line bg-ink-2 px-3.5 py-2 text-[12.5px] font-semibold text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
               >
                 Overwrite Drive with local data
               </button>
@@ -831,7 +841,7 @@ export function GoogleDriveSyncCard({
                 disabled={busyAction !== null}
                 data-testid="drive-error-reconnect-button"
                 onClick={() => onNavigateAuth('drive', returnTo)}
-                className="h-8 rounded-md bg-green px-3 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md bg-green px-3.5 py-2 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
               >
                 Reconnect Google Drive
               </button>
@@ -841,7 +851,7 @@ export function GoogleDriveSyncCard({
               disabled={busyAction !== null}
               data-testid="drive-error-dismiss-button"
               onClick={handleDismissError}
-              className="h-8 rounded-md border border-critical/40 px-2.5 text-[12px] font-medium text-critical hover:bg-critical/15 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-critical/50 bg-ink-2 px-3.5 py-2 text-[12.5px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
             >
               Dismiss
             </button>
@@ -864,7 +874,7 @@ export function GoogleDriveSyncCard({
                   aria-busy={busyAction === 'overwrite'}
                   data-testid="drive-overwrite-confirm-button"
                   onClick={() => void handleOverwriteRemoteWithLocal()}
-                  className="h-8 rounded-md bg-red-700 px-3 text-[12px] font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md bg-red-700 px-3.5 py-2 text-[12.5px] font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {busyAction === 'overwrite' ? 'Overwriting Drive…' : 'Confirm overwrite Drive'}
                 </button>
@@ -873,7 +883,7 @@ export function GoogleDriveSyncCard({
                   disabled={busyAction !== null}
                   data-testid="drive-overwrite-cancel-button"
                   onClick={() => setConfirmOverwriteRemote(false)}
-                  className="h-8 rounded-md border border-ink-line bg-ink-2 px-3 text-[12px] font-medium text-inv hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-ink-line bg-ink-2 px-3.5 py-2 text-[12.5px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   Cancel
                 </button>
