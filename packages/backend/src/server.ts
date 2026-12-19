@@ -48,8 +48,10 @@ import {
   TerminalSandboxManager,
   buildInteractiveNodeExecArgs,
   buildSanitizedNodeExecEnv,
+  confineHostWorkspacePath,
   parseAndPinSshArgs,
 } from './terminalSandbox.ts';
+import { assertValidWorkspaceSubpath, deriveWorkspaceSubpath } from './workspace.ts';
 import {
   TerminalAdminController,
   resolveTerminalAdminConfigSafe,
@@ -222,6 +224,8 @@ export interface ServerDeps {
   lokiTimeoutMs?: number;
   /** Optional runtime env override for terminal sandbox & break-glass admin override. */
   terminalEnv?: NodeJS.ProcessEnv;
+  /** Optional validated non-tmp runtime directory override for TerminalSandboxManager. */
+  sandboxRuntimeDir?: string;
   /** Optional pre-resolved break-glass terminal admin config (typically from `createMainServer`). */
   terminalAdminConfig?: TerminalAdminConfig;
   /** Optional admin override TTL override (ms) for tests (defaults to 5m / 300000ms). */
@@ -777,6 +781,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       publicMode: publicBind,
       productionBoundary: Boolean(deps.productionBoundary),
       previewMockRunner: Boolean(deps.previewMockRunner),
+      tempBaseDir: deps.sandboxRuntimeDir,
     });
   const extraRedactionSecrets: string[] = [];
   for (const secretKey of [
@@ -2763,13 +2768,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
       const updated = deps.sessions.setExercise(request.params.id, exerciseNumber);
       if (!updated) return reply.code(404).send({ error: 'session not found' });
-      if (updated.workspaceDir) {
-        const ptys = activePtys.get(updated.id);
-        if (ptys) {
-          const escaped = updated.workspaceDir.replace(/'/g, "'\\''");
-          for (const pty of ptys) {
-            pty.write(`cd '${escaped}'\r`);
-          }
+      const subpath = resolveSessionWorkspaceSubpath(updated);
+      const handles = activePtys.get(updated.id);
+      if (handles) {
+        for (const handle of handles) {
+          handle.switchWorkspace({
+            workspaceSubpath: subpath,
+            hostWorkspaceDir: updated.workspaceDir,
+          });
         }
       }
       return sessionView(updated, deps.sessions.now().getTime());
@@ -3214,9 +3220,35 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return payload;
   });
 
+  const resolveSessionWorkspaceSubpath = (session: Session): string | undefined => {
+    if (typeof deps.sessions.resolveWorkspaceSubpath === 'function') {
+      return deps.sessions.resolveWorkspaceSubpath(session);
+    }
+    const ex =
+      session.exerciseNumber !== undefined
+        ? deps.content.exercises.find((e) => e.number === session.exerciseNumber)
+        : undefined;
+    return deriveWorkspaceSubpath({
+      workspaceSubpath: session.workspaceSubpath,
+      workspaceDir: session.workspaceDir,
+      exerciseNumber: session.exerciseNumber ?? null,
+      exerciseTitle: ex?.title ?? null,
+      examId: session.exam?.examId ?? session.pendingExam?.examId ?? null,
+      createdAt: session.createdAt,
+      sessionId: session.id,
+    });
+  };
+
+  interface ActiveTerminalHandle {
+    pty: PtyProcessLike;
+    mode: 'container' | 'host' | 'preview';
+    isInNodeShell: () => boolean;
+    switchWorkspace: (params: { workspaceSubpath?: string; hostWorkspaceDir?: string }) => void;
+  }
+
   // ---- Terminal WebSocket -------------------------------------------------
   const wss = new WebSocketServer({ noServer: true, maxPayload: TERMINAL_MAX_PAYLOAD_BYTES });
-  const activePtys = new Map<string, Set<PtyProcessLike>>();
+  const activePtys = new Map<string, Set<ActiveTerminalHandle>>();
   const activeTerminalConnections = new Map<string, number>();
   const sessionStrikes = new Map<string, number>();
 
@@ -3459,6 +3491,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       let currentContext: TerminalPolicyContext = 'workstation';
       let activeChildNodePty: PtyProcessLike | null = null;
       let workstationPty: PtyProcessLike | null = null;
+      let terminalMode: 'container' | 'host' | 'preview' = 'host';
+      let pendingWorkspaceSwitch: { workspaceSubpath?: string; hostWorkspaceDir?: string } | null = null;
       let currentCols = 80;
       let currentRows = 24;
       let launchedSandboxCleanup: (() => Promise<void>) | null = null;
@@ -3466,6 +3500,28 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       let ptyDataSink: ((data: string) => void) | null = null;
       let ptyExitSink: ((event: { exitCode: number }) => void) | null = null;
+
+      const applyWorkspaceSwitch = (params: {
+        workspaceSubpath?: string;
+        hostWorkspaceDir?: string;
+      }): void => {
+        if (!workstationPty) return;
+        if (activeChildNodePty) {
+          pendingWorkspaceSwitch = params;
+          return;
+        }
+        if (terminalMode === 'container' || terminalMode === 'preview') {
+          if (!params.workspaceSubpath) return;
+          const safeSubpath = assertValidWorkspaceSubpath(params.workspaceSubpath);
+          workstationPty.write(`\x15__cka_switch_lab '${safeSubpath}'\r`);
+          return;
+        }
+        const confined = confineHostWorkspacePath(params.hostWorkspaceDir);
+        if (confined) {
+          const escaped = confined.replace(/'/g, "'\\''");
+          workstationPty.write(`cd '${escaped}'\r`);
+        }
+      };
 
       const attachInteractiveNodePty = async (containerName: string): Promise<void> => {
         if (activeChildNodePty) return;
@@ -3494,12 +3550,21 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             activeChildNodePty = null;
             currentContext = 'workstation';
             ptyDataSink?.('\r\nConnection to node closed.\r\n');
-            workstationPty?.write('\r');
+            if (pendingWorkspaceSwitch) {
+              const pending = pendingWorkspaceSwitch;
+              pendingWorkspaceSwitch = null;
+              applyWorkspaceSwitch(pending);
+            } else {
+              workstationPty?.write('\r');
+            }
           }
         });
       };
 
+      const resolvedWorkspaceSubpath = resolveSessionWorkspaceSubpath(session);
+
       if (deps.previewMockRunner) {
+        terminalMode = 'preview';
         const shell: TerminalShell = {
           shell: 'preview-mock',
           args: [],
@@ -3517,11 +3582,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         workstationPty = await createPty(shell);
       } else if (useManagedSandbox) {
         // 1-container-per-session replacement: close any prior PTY for this session before launching.
-        const priorPtys = activePtys.get(session.id);
-        if (priorPtys) {
-          for (const prior of [...priorPtys]) {
+        const priorHandles = activePtys.get(session.id);
+        if (priorHandles) {
+          for (const prior of [...priorHandles]) {
             try {
-              prior.kill();
+              prior.pty.kill();
             } catch {
               // Ignore kill errors on prior PTY
             }
@@ -3534,6 +3599,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           kubeconfig: session.cluster.kubeconfig,
           kubectlBinary: deps.kubectlBinary,
           hostWorkspaceDir: session.workspaceDir,
+          workspaceSubpath: resolvedWorkspaceSubpath,
           isAdminOverrideActive: () => terminalAdminController.isOverrideActive(session.id),
           onPolicyEvent: (ev) => handlePolicyEvent(ev.command, ev.decision, ev.source),
           onInteractiveSsh: async (containerName) => {
@@ -3545,6 +3611,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             }
           },
         });
+        terminalMode = launch.mode;
         launchedSandboxCleanup = launch.cleanupContainerOnly;
         activeLaunchGeneration = launch.launchGeneration;
         activeBroker = launch.broker;
@@ -3561,6 +3628,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           throw ptyErr;
         }
       } else {
+        terminalMode = 'host';
         const shell = prepareTerminalShell({
           clusterName: session.cluster.name,
           kubeconfig: session.cluster.kubeconfig,
@@ -3620,17 +3688,23 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         },
       };
 
+      const activeHandle: ActiveTerminalHandle = {
+        pty: muxPty,
+        mode: terminalMode,
+        isInNodeShell: () => activeChildNodePty !== null,
+        switchWorkspace: (switchParams) => applyWorkspaceSwitch(switchParams),
+      };
       let set = activePtys.get(session.id);
       if (!set) {
         set = new Set();
         activePtys.set(session.id, set);
       }
-      set.add(muxPty);
+      set.add(activeHandle);
       let cleanedUp = false;
       const cleanupPty = () => {
         if (cleanedUp) return;
         cleanedUp = true;
-        set?.delete(muxPty);
+        set?.delete(activeHandle);
         if (set?.size === 0) activePtys.delete(session.id);
         if (launchedSandboxCleanup) {
           void launchedSandboxCleanup();

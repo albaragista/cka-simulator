@@ -45,6 +45,7 @@ import {
   signEnvelope,
 } from '../src/productionBoundary.ts';
 import { buildServer } from '../src/server.ts';
+import { getSharedTestSandboxRuntimeDir } from './helpers/sandboxRuntimeDir.ts';
 import { openStore } from '../src/store.ts';
 import type { FetchLike } from '../src/auth/google.ts';
 
@@ -748,6 +749,7 @@ test('cka_unlock cookie enforces flags, immediate epoch rotation invalidation, c
       CKA_LOCKSCREEN_ENABLED: 'true',
       CKA_LOCKSCREEN_PASSPHRASE_HASH: PRECOMPUTED_HASH,
       CKA_LOCKSCREEN_SIGNING_SECRET: LOCKSCREEN_SECRET,
+      CKA_SANDBOX_RUNTIME_DIR: getSharedTestSandboxRuntimeDir(),
     },
     neonPoolFactory: () => pool,
     logger: false,

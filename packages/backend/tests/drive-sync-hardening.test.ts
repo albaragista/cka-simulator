@@ -19,6 +19,7 @@ import { join } from 'node:path';
 
 import { loadContent } from '../src/content.ts';
 import { buildServer } from '../src/server.ts';
+import { getSharedTestSandboxRuntimeDir } from './helpers/sandboxRuntimeDir.ts';
 import { SessionManager } from '../src/sessions.ts';
 import { openStore } from '../src/store.ts';
 import {
@@ -308,6 +309,7 @@ function createLocalServer(
     sessions,
     store,
     authEnv,
+    sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
     fetchFn,
     authNow: () => new Date(nowMs),
     webDistDir: null,
@@ -929,6 +931,7 @@ test('1.1 (Neon): OAuth callback clears stale disabled-Drive error and flushes t
     store: neon.store,
     neonStoreSync: neon.sync,
     authEnv: neonAuthEnv,
+    sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
     fetchFn: cloud.makeFetch(() => nowMs),
     authNow: () => new Date(nowMs),
     webDistDir: null,

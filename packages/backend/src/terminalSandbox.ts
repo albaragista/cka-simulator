@@ -23,11 +23,15 @@
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
+  accessSync,
   chmodSync,
   chownSync,
+  constants as fsConstants,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -35,7 +39,7 @@ import {
 } from 'node:fs';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 
 import {
@@ -54,7 +58,7 @@ import {
   type TerminalPolicyContext,
   type TerminalPolicyDecision,
 } from './terminalPolicy.ts';
-import { resolveWorkspaceRoot } from './workspace.ts';
+import { assertValidWorkspaceSubpath, resolveWorkspaceRoot } from './workspace.ts';
 
 export const SANDBOX_LABEL_KEY = 'cka.sandbox';
 export const SANDBOX_LABEL_VALUE = 'terminal';
@@ -73,6 +77,15 @@ export const SANDBOX_CONTAINER_KUBECONFIG = '/etc/cka-sandbox/kubeconfig';
 export const SANDBOX_CONTAINER_BASHRC = '/etc/cka-sandbox/bashrc';
 export const SANDBOX_CONTAINER_BROKER_DIR = '/run/cka-ssh';
 export const SANDBOX_CONTAINER_BROKER_SOCKET = `${SANDBOX_CONTAINER_BROKER_DIR}/broker.sock`;
+
+export const DEFAULT_SANDBOX_RUNTIME_DIR = '/run/cka-sandbox';
+export const FORBIDDEN_CKA_SIMULATOR_RUNTIME_DIR = '/run/cka-simulator';
+export const SANDBOX_MOUNT_INTEGRITY_EXIT_CODE = 78;
+export const SANDBOX_MOUNT_GUARD_SCRIPT =
+  `[ -f ${SANDBOX_CONTAINER_BASHRC} ] && [ -f ${SANDBOX_CONTAINER_KUBECONFIG} ] && ` +
+  `[ -d ${SANDBOX_CONTAINER_BIN_DIR} ] && [ -S ${SANDBOX_CONTAINER_BROKER_SOCKET} ] || ` +
+  `{ printf 'cka-sandbox: mount integrity check failed\\n' >&2; exit ${SANDBOX_MOUNT_INTEGRITY_EXIT_CODE}; }; ` +
+  `exec /bin/bash --rcfile ${SANDBOX_CONTAINER_BASHRC} -i`;
 
 export const VALID_CLUSTER_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export const VALID_NODE_SUFFIX_RE = /^(control-plane|worker[0-9]*)$/;
@@ -355,6 +368,477 @@ export function parseAndPinSshArgs(
 }
 
 // ---------------------------------------------------------------------------
+// SBXSTAGE-01..04: Fail-Closed Runtime Directory, --mount Formatter & lstat Verification
+// ---------------------------------------------------------------------------
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function stripTrailingSlashes(p: string): string {
+  const cleaned = p.replace(/\/+$/, '');
+  return cleaned.length > 0 ? cleaned : '/';
+}
+
+function isPathEqualOrUnder(candidate: string, prefix: string): boolean {
+  const cleanCandidate = stripTrailingSlashes(candidate);
+  const cleanPrefix = stripTrailingSlashes(prefix);
+  if (cleanPrefix === '/') return true;
+  return cleanCandidate === cleanPrefix || cleanCandidate.startsWith(`${cleanPrefix}/`);
+}
+
+function collectForbiddenRuntimePrefixes(
+  mandatoryContainer: boolean,
+  osTmpdirFn: () => string,
+  realpathSyncFn: typeof realpathSync,
+): string[] {
+  const forbidden = new Set<string>([
+    FORBIDDEN_CKA_SIMULATOR_RUNTIME_DIR,
+    `/private${FORBIDDEN_CKA_SIMULATOR_RUNTIME_DIR}`,
+  ]);
+  if (mandatoryContainer) {
+    forbidden.add('/tmp');
+    forbidden.add('/private/tmp');
+    forbidden.add('/var/tmp');
+    forbidden.add('/private/var/tmp');
+    const osTmp = stripTrailingSlashes(normalize(osTmpdirFn()));
+    forbidden.add(osTmp);
+    try {
+      forbidden.add(stripTrailingSlashes(realpathSyncFn(osTmp)));
+    } catch {
+      // Ignore if os.tmpdir() cannot be resolved
+    }
+  }
+  return [...forbidden];
+}
+
+export interface ResolveSandboxRuntimeDirOptions {
+  mandatoryContainer: boolean;
+  /** Optional programmatic base directory (validated identically under mandatoryContainer). */
+  tempBaseDir?: string;
+  /** Injectable filesystem/process hooks for deterministic unit tests. */
+  lstatSyncFn?: typeof lstatSync;
+  realpathSyncFn?: typeof realpathSync;
+  accessSyncFn?: typeof accessSync;
+  getuidFn?: () => number;
+  osTmpdirFn?: () => string;
+}
+
+/**
+ * Resolve and fail-closed validate the host directory used to stage ephemeral
+ * per-session Docker bind-mount artifacts (`SBXSTAGE-01`).
+ *
+ * - Under `mandatoryContainer` (`CKA_PUBLIC_MODE=true` or `CKA_PRODUCTION_BOUNDARY=true`):
+ *   defaults to `/run/cka-sandbox`, rejects `/run/cka-simulator` (+ subpaths),
+ *   rejects `/tmp`, `/var/tmp`, and `os.tmpdir()` (+ subpaths, preventing
+ *   systemd `PrivateTmp=yes` mount-namespace divergence from host `dockerd`),
+ *   and `lstatSync`-verifies non-symlink directory, matching process UID,
+ *   strict `0700` permissions (`(mode & 0o077) === 0`), and `R_OK|W_OK|X_OK`.
+ * - Under local non-mandatory dev mode (`./run.sh`): validates explicitly set
+ *   `CKA_SANDBOX_RUNTIME_DIR` (rejecting symlinks and `/run/cka-simulator`),
+ *   falling back to `options.tempBaseDir ?? os.tmpdir()` when unset.
+ */
+export function resolveSandboxRuntimeDir(
+  env: NodeJS.ProcessEnv,
+  options: ResolveSandboxRuntimeDirOptions,
+): string {
+  const lstatFn = options.lstatSyncFn ?? lstatSync;
+  const realpathFn = options.realpathSyncFn ?? realpathSync;
+  const accessFn = options.accessSyncFn ?? accessSync;
+  const getuidFn =
+    options.getuidFn ??
+    (typeof process.getuid === 'function' ? () => process.getuid!() : undefined);
+  const osTmpdirFn = options.osTmpdirFn ?? tmpdir;
+
+  const envRaw = env.CKA_SANDBOX_RUNTIME_DIR;
+
+  if (!options.mandatoryContainer) {
+    if (envRaw === undefined || envRaw.trim() === '') {
+      return options.tempBaseDir ?? osTmpdirFn();
+    }
+  }
+
+  let rawCandidate: string;
+  if (envRaw !== undefined) {
+    rawCandidate = envRaw.trim();
+    if (!rawCandidate) {
+      throw new SandboxUnavailableError(
+        'CKA_SANDBOX_RUNTIME_DIR must not be empty when configured',
+      );
+    }
+  } else if (options.tempBaseDir !== undefined) {
+    rawCandidate = options.tempBaseDir.trim();
+    if (!rawCandidate) {
+      throw new SandboxUnavailableError('Sandbox runtime directory must not be empty');
+    }
+  } else {
+    rawCandidate = DEFAULT_SANDBOX_RUNTIME_DIR;
+  }
+
+  if (rawCandidate.includes(',') || CONTROL_CHAR_RE.test(rawCandidate)) {
+    throw new SandboxUnavailableError(
+      'CKA_SANDBOX_RUNTIME_DIR contains forbidden characters (comma or control characters)',
+    );
+  }
+  if (!isAbsolute(rawCandidate)) {
+    throw new SandboxUnavailableError(
+      `CKA_SANDBOX_RUNTIME_DIR must be an absolute path: ${rawCandidate}`,
+    );
+  }
+  if (rawCandidate.split('/').includes('..')) {
+    throw new SandboxUnavailableError(
+      `CKA_SANDBOX_RUNTIME_DIR must not contain path traversal segments: ${rawCandidate}`,
+    );
+  }
+
+  const normalized = stripTrailingSlashes(normalize(rawCandidate));
+  const forbiddenPrefixes = collectForbiddenRuntimePrefixes(
+    options.mandatoryContainer,
+    osTmpdirFn,
+    realpathFn,
+  );
+  for (const prefix of forbiddenPrefixes) {
+    if (isPathEqualOrUnder(normalized, prefix)) {
+      throw new SandboxUnavailableError(
+        `CKA_SANDBOX_RUNTIME_DIR (${normalized}) is forbidden under ${prefix}; use a dedicated host-visible tmpfs directory such as ${DEFAULT_SANDBOX_RUNTIME_DIR}`,
+      );
+    }
+  }
+
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatFn(normalized);
+  } catch (err) {
+    throw new SandboxUnavailableError(
+      `CKA_SANDBOX_RUNTIME_DIR (${normalized}) is inaccessible: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (st.isSymbolicLink()) {
+    throw new SandboxUnavailableError(
+      `CKA_SANDBOX_RUNTIME_DIR (${normalized}) must not be a symbolic link`,
+    );
+  }
+  if (!st.isDirectory()) {
+    throw new SandboxUnavailableError(
+      `CKA_SANDBOX_RUNTIME_DIR (${normalized}) must be a directory`,
+    );
+  }
+
+  if (options.mandatoryContainer) {
+    if (typeof getuidFn === 'function' && st.uid !== getuidFn()) {
+      throw new SandboxUnavailableError(
+        `CKA_SANDBOX_RUNTIME_DIR (${normalized}) must be owned by uid ${getuidFn()} (got uid ${st.uid})`,
+      );
+    }
+    if ((st.mode & 0o077) !== 0) {
+      throw new SandboxUnavailableError(
+        `CKA_SANDBOX_RUNTIME_DIR (${normalized}) must have mode 0700 (no group/other permissions; got 0${(st.mode & 0o777).toString(8)})`,
+      );
+    }
+  }
+
+  try {
+    accessFn(normalized, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
+  } catch (err) {
+    throw new SandboxUnavailableError(
+      `CKA_SANDBOX_RUNTIME_DIR (${normalized}) is not readable/writable/traversable: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  let real: string;
+  try {
+    real = stripTrailingSlashes(realpathFn(normalized));
+  } catch (err) {
+    throw new SandboxUnavailableError(
+      `CKA_SANDBOX_RUNTIME_DIR (${normalized}) could not be resolved: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (real.includes(',') || CONTROL_CHAR_RE.test(real)) {
+    throw new SandboxUnavailableError(
+      'Resolved CKA_SANDBOX_RUNTIME_DIR contains forbidden characters',
+    );
+  }
+  for (const prefix of forbiddenPrefixes) {
+    if (isPathEqualOrUnder(real, prefix)) {
+      throw new SandboxUnavailableError(
+        `CKA_SANDBOX_RUNTIME_DIR resolves into forbidden path ${prefix}`,
+      );
+    }
+  }
+
+  return real;
+}
+
+/**
+ * Return `true` only when `runtimeDir` is a dedicated configured sandbox
+ * runtime directory (never shared `/tmp`, `/var/tmp`, `os.tmpdir()`, or
+ * `/run/cka-simulator`) and therefore safe for startup/shutdown stale
+ * `cka-sbx-*` artifact sweeps (`SBXSTAGE-04`).
+ */
+export function isDedicatedSandboxRuntimeDir(
+  runtimeDir: string,
+  env: NodeJS.ProcessEnv,
+  mandatoryContainer: boolean,
+  osTmpdirFn: () => string = tmpdir,
+  realpathSyncFn: typeof realpathSync = realpathSync,
+): boolean {
+  if (!mandatoryContainer && !(env.CKA_SANDBOX_RUNTIME_DIR?.trim())) {
+    return false;
+  }
+  if (!runtimeDir || !isAbsolute(runtimeDir)) return false;
+  const clean = stripTrailingSlashes(normalize(runtimeDir));
+  const forbiddenShared = new Set<string>([
+    '/',
+    '/tmp',
+    '/private/tmp',
+    '/var/tmp',
+    '/private/var/tmp',
+    FORBIDDEN_CKA_SIMULATOR_RUNTIME_DIR,
+    `/private${FORBIDDEN_CKA_SIMULATOR_RUNTIME_DIR}`,
+    stripTrailingSlashes(normalize(osTmpdirFn())),
+  ]);
+  try {
+    forbiddenShared.add(stripTrailingSlashes(realpathSyncFn(osTmpdirFn())));
+  } catch {
+    // Ignore
+  }
+  if (forbiddenShared.has(clean)) return false;
+  if (
+    isPathEqualOrUnder(clean, FORBIDDEN_CKA_SIMULATOR_RUNTIME_DIR) ||
+    isPathEqualOrUnder(clean, `/private${FORBIDDEN_CKA_SIMULATOR_RUNTIME_DIR}`)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Format a Docker `--mount type=bind,...` specification (`SBXSTAGE-03`).
+ * Unlike `-v`, Docker `--mount` fails closed immediately when the source path
+ * does not exist in `dockerd`'s mount namespace instead of silently creating
+ * empty host directories.
+ */
+export function formatDockerBindMount(
+  source: string,
+  target: string,
+  readonly: boolean,
+): string {
+  if (
+    typeof source !== 'string' ||
+    typeof target !== 'string' ||
+    !source ||
+    !target ||
+    !isAbsolute(source) ||
+    !isAbsolute(target) ||
+    source.includes(',') ||
+    target.includes(',') ||
+    CONTROL_CHAR_RE.test(source) ||
+    CONTROL_CHAR_RE.test(target)
+  ) {
+    throw new SandboxUnavailableError(
+      'Invalid Docker bind mount source or target path (must be absolute without commas or control characters)',
+    );
+  }
+  return readonly
+    ? `type=bind,source=${source},target=${target},readonly`
+    : `type=bind,source=${source},target=${target}`;
+}
+
+export interface StagedSandboxArtifactPaths {
+  artifactDir: string;
+  bashrcPath: string;
+  kubeconfigPath: string;
+  denyShimDir: string;
+  brokerDir: string;
+  brokerSocketPath: string;
+}
+
+/**
+ * Pre-`docker run` `lstatSync` artifact verification (`SBXSTAGE-02`): ensures
+ * every staged bind-mount source is the exact expected non-symlink type and
+ * permission mode before spawning the container.
+ */
+export function assertStagedSandboxArtifacts(
+  paths: StagedSandboxArtifactPaths,
+  fns: {
+    lstatSyncFn?: typeof lstatSync;
+    readdirSyncFn?: typeof readdirSync;
+  } = {},
+): void {
+  const lstatFn = fns.lstatSyncFn ?? lstatSync;
+  const readdirFn = fns.readdirSyncFn ?? readdirSync;
+
+  const statOrThrow = (label: string, target: string) => {
+    try {
+      return lstatFn(target);
+    } catch (err) {
+      throw new SandboxUnavailableError(
+        `Staged sandbox ${label} missing or unreadable: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
+  const dirStat = statOrThrow('artifactDir', paths.artifactDir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || (dirStat.mode & 0o077) !== 0) {
+    throw new SandboxUnavailableError(
+      'Staged sandbox artifactDir must be a non-symlink 0700 directory',
+    );
+  }
+
+  for (const [label, filePath] of [
+    ['bashrc', paths.bashrcPath],
+    ['kubeconfig', paths.kubeconfigPath],
+  ] as const) {
+    const st = statOrThrow(label, filePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new SandboxUnavailableError(
+        `Staged sandbox ${label} must be a non-symlink regular file`,
+      );
+    }
+    if ((st.mode & 0o777) !== 0o600) {
+      throw new SandboxUnavailableError(
+        `Staged sandbox ${label} must have mode 0600 (got 0${(st.mode & 0o777).toString(8)})`,
+      );
+    }
+  }
+
+  const binStat = statOrThrow('bin directory', paths.denyShimDir);
+  if (binStat.isSymbolicLink() || !binStat.isDirectory()) {
+    throw new SandboxUnavailableError(
+      'Staged sandbox bin directory must be a non-symlink directory',
+    );
+  }
+  let binEntries: string[];
+  try {
+    binEntries = readdirFn(paths.denyShimDir);
+  } catch (err) {
+    throw new SandboxUnavailableError(
+      `Failed to read staged sandbox bin directory: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  for (const entry of binEntries) {
+    const entryPath = join(paths.denyShimDir, entry);
+    const est = statOrThrow(`deny-shim ${entry}`, entryPath);
+    if (est.isSymbolicLink() || !est.isFile() || (est.mode & 0o222) !== 0) {
+      throw new SandboxUnavailableError(
+        `Staged sandbox deny-shim ${entry} must be a non-symlink read-only regular file`,
+      );
+    }
+  }
+
+  const brokerDirStat = statOrThrow('broker directory', paths.brokerDir);
+  if (brokerDirStat.isSymbolicLink() || !brokerDirStat.isDirectory()) {
+    throw new SandboxUnavailableError(
+      'Staged sandbox broker directory must be a non-symlink directory',
+    );
+  }
+
+  const sockStat = statOrThrow('broker socket', paths.brokerSocketPath);
+  if (sockStat.isSymbolicLink() || !sockStat.isSocket()) {
+    throw new SandboxUnavailableError(
+      'Staged sandbox broker.sock must be a non-symlink Unix domain socket',
+    );
+  }
+}
+
+/**
+ * Sweep leftover `cka-sbx-*` artifact directories strictly inside a dedicated
+ * sandbox runtime directory (`SBXSTAGE-04`). Never sweeps shared `/tmp`,
+ * `/var/tmp`, `os.tmpdir()`, or `/run/cka-simulator`.
+ */
+export function sweepOrphanedSandboxArtifacts(
+  runtimeDir: string,
+  activeArtifactDirs: ReadonlySet<string> = new Set(),
+  fns: {
+    osTmpdirFn?: () => string;
+    realpathSyncFn?: typeof realpathSync;
+  } = {},
+): string[] {
+  const osTmpdirFn = fns.osTmpdirFn ?? tmpdir;
+  const realpathFn = fns.realpathSyncFn ?? realpathSync;
+
+  if (!runtimeDir || !isAbsolute(runtimeDir)) return [];
+  const clean = stripTrailingSlashes(normalize(runtimeDir));
+  const forbiddenShared = new Set<string>([
+    '/',
+    '/tmp',
+    '/private/tmp',
+    '/var/tmp',
+    '/private/var/tmp',
+    FORBIDDEN_CKA_SIMULATOR_RUNTIME_DIR,
+    `/private${FORBIDDEN_CKA_SIMULATOR_RUNTIME_DIR}`,
+    stripTrailingSlashes(normalize(osTmpdirFn())),
+  ]);
+  try {
+    forbiddenShared.add(stripTrailingSlashes(realpathFn(osTmpdirFn())));
+  } catch {
+    // Ignore
+  }
+  if (
+    forbiddenShared.has(clean) ||
+    isPathEqualOrUnder(clean, FORBIDDEN_CKA_SIMULATOR_RUNTIME_DIR) ||
+    isPathEqualOrUnder(clean, `/private${FORBIDDEN_CKA_SIMULATOR_RUNTIME_DIR}`)
+  ) {
+    return [];
+  }
+
+  let rootStat: ReturnType<typeof lstatSync>;
+  try {
+    rootStat = lstatSync(clean);
+  } catch {
+    return [];
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
+
+  const activeNormalized = new Set<string>();
+  for (const active of activeArtifactDirs) {
+    activeNormalized.add(stripTrailingSlashes(normalize(active)));
+    try {
+      activeNormalized.add(stripTrailingSlashes(realpathFn(active)));
+    } catch {
+      // Ignore unresolvable active path
+    }
+  }
+
+  const removed: string[] = [];
+  let entries: string[];
+  try {
+    entries = readdirSync(clean);
+  } catch {
+    return [];
+  }
+
+  for (const name of entries) {
+    if (!name.startsWith('cka-sbx-')) continue;
+    const candidate = join(clean, name);
+    const normCandidate = stripTrailingSlashes(normalize(candidate));
+    if (activeNormalized.has(normCandidate)) continue;
+    try {
+      const realCandidate = stripTrailingSlashes(realpathFn(candidate));
+      if (activeNormalized.has(realCandidate)) continue;
+    } catch {
+      // Proceed to lstat check
+    }
+    try {
+      const st = lstatSync(candidate);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      const binDir = join(candidate, 'bin');
+      if (existsSync(binDir)) {
+        try {
+          chmodSync(binDir, 0o700);
+        } catch {
+          // Best-effort
+        }
+      }
+      rmSync(candidate, { recursive: true, force: true });
+      removed.push(candidate);
+    } catch {
+      // Best-effort sweep
+    }
+  }
+
+  return removed;
+}
+
+// ---------------------------------------------------------------------------
 // `docker run` Argv Builder (SRE `t3.small` Hardened Flags)
 // ---------------------------------------------------------------------------
 
@@ -442,18 +926,17 @@ export function buildSandboxDockerRunArgs(opts: SandboxDockerRunArgsOptions): st
   }
 
   args.push(
-    '-v',
-    `${opts.sandboxKubeconfigPath}:${SANDBOX_CONTAINER_KUBECONFIG}:ro`,
-    '-v',
-    `${opts.rcFilePath}:${SANDBOX_CONTAINER_BASHRC}:ro`,
-    '-v',
-    `${opts.denyShimDir}:${SANDBOX_CONTAINER_BIN_DIR}:ro`,
-    '-v',
-    `${opts.hostBrokerSocket}:${SANDBOX_CONTAINER_BROKER_SOCKET}`,
+    '--mount',
+    formatDockerBindMount(opts.sandboxKubeconfigPath, SANDBOX_CONTAINER_KUBECONFIG, true),
+    '--mount',
+    formatDockerBindMount(opts.rcFilePath, SANDBOX_CONTAINER_BASHRC, true),
+    '--mount',
+    formatDockerBindMount(opts.denyShimDir, SANDBOX_CONTAINER_BIN_DIR, true),
+    '--mount',
+    formatDockerBindMount(opts.hostBrokerSocket, SANDBOX_CONTAINER_BROKER_SOCKET, false),
     opts.image,
-    '--rcfile',
-    SANDBOX_CONTAINER_BASHRC,
-    '-i',
+    '-c',
+    SANDBOX_MOUNT_GUARD_SCRIPT,
   );
 
   return args;
@@ -1029,7 +1512,8 @@ export class TerminalSandboxManager {
   private readonly previewMockRunner: boolean;
   readonly maxSandboxes: number;
   readonly idleTtlMs: number;
-  private readonly tempBaseDir: string;
+  private readonly configuredTempBaseDir?: string;
+  private resolvedRuntimeDir: string | null = null;
   private readonly sweepOnClose: boolean;
   private readonly getuidFn?: () => number;
   private readonly getgidFn?: () => number;
@@ -1052,13 +1536,24 @@ export class TerminalSandboxManager {
         this.env.CKA_PRODUCTION_BOUNDARY === 'true');
     this.maxSandboxes = parseMaxSandboxes(this.env, this.mandatoryContainer);
     this.idleTtlMs = parseSandboxIdleTtlMs(this.env);
-    this.tempBaseDir = options.tempBaseDir ?? tmpdir();
-    this.sweepOnClose = Boolean(options.sweepOnClose);
     this.getuidFn =
       options.getuid ?? (typeof process.getuid === 'function' ? () => process.getuid!() : undefined);
     this.getgidFn =
       options.getgid ?? (typeof process.getgid === 'function' ? () => process.getgid!() : undefined);
+    this.configuredTempBaseDir = options.tempBaseDir;
+    this.sweepOnClose = Boolean(options.sweepOnClose);
     this.chownSyncFn = options.chownSyncFn ?? chownSync;
+  }
+
+  /** Validate and return the host runtime directory used for staging sandbox artifacts. */
+  validateRuntimeDir(): string {
+    const dir = resolveSandboxRuntimeDir(this.env, {
+      mandatoryContainer: this.mandatoryContainer,
+      tempBaseDir: this.configuredTempBaseDir,
+      getuidFn: this.getuidFn,
+    });
+    this.resolvedRuntimeDir = dir;
+    return dir;
   }
 
   activeContainerCount(): number {
@@ -1317,6 +1812,7 @@ export class TerminalSandboxManager {
     kubeconfig: string;
     kubectlBinary?: string;
     hostWorkspaceDir?: string;
+    workspaceSubpath?: string;
     isAdminOverrideActive: () => boolean;
     onPolicyEvent: (event: BrokerPolicyEvent) => void;
     onInteractiveSsh?: (containerName: string, nodeSuffix: string) => Promise<void> | void;
@@ -1387,7 +1883,8 @@ export class TerminalSandboxManager {
         state.onForceClose = params.onForceClose;
         this.sessions.set(params.sessionId, state);
 
-        const artifactDir = mkdtempSync(join(this.tempBaseDir, 'cka-sbx-'));
+        const validatedRuntimeDir = this.validateRuntimeDir();
+        const artifactDir = mkdtempSync(join(validatedRuntimeDir, 'cka-sbx-'));
         chmodSync(artifactDir, 0o700);
         const brokerDir = join(artifactDir, 'broker');
         mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
@@ -1427,11 +1924,16 @@ export class TerminalSandboxManager {
             const denyShimDir = join(artifactDir, 'bin');
             writeDenyShims(denyShimDir, SANDBOX_CONTAINER_BROKER_SOCKET, brokerToken);
 
+            const validatedWorkspaceSubpath =
+              params.workspaceSubpath !== undefined
+                ? assertValidWorkspaceSubpath(params.workspaceSubpath)
+                : undefined;
             const rcFilePath = join(artifactDir, 'bashrc');
             const rcContent = examShellBootstrap({
               clusterName,
               kubeconfig: SANDBOX_CONTAINER_KUBECONFIG,
               rcFilePath: SANDBOX_CONTAINER_BASHRC,
+              initialWorkspaceSubpath: validatedWorkspaceSubpath,
               sandboxBroker: {
                 socketPath: SANDBOX_CONTAINER_BROKER_SOCKET,
                 token: brokerToken,
@@ -1457,6 +1959,17 @@ export class TerminalSandboxManager {
               brokerDir,
               hostBrokerSocket,
             ]);
+
+            // SBXSTAGE-02: Verify every staged bind-mount source type & permissions via lstatSync
+            // immediately before constructing the `--mount type=bind` docker run invocation.
+            assertStagedSandboxArtifacts({
+              artifactDir,
+              bashrcPath: rcFilePath,
+              kubeconfigPath: sandboxKubeconfigPath,
+              denyShimDir,
+              brokerDir,
+              brokerSocketPath: hostBrokerSocket,
+            });
 
             const dockerArgs = buildSandboxDockerRunArgs({
               sessionId: params.sessionId,
@@ -1689,6 +2202,13 @@ export class TerminalSandboxManager {
     }
     if (this.sweepOnClose && !this.previewMockRunner) {
       await sweepOrphanedTerminalSandboxes(this.runner).catch(() => {});
+    }
+    if (
+      this.resolvedRuntimeDir &&
+      !this.previewMockRunner &&
+      isDedicatedSandboxRuntimeDir(this.resolvedRuntimeDir, this.env, this.mandatoryContainer)
+    ) {
+      sweepOrphanedSandboxArtifacts(this.resolvedRuntimeDir);
     }
   }
 }
