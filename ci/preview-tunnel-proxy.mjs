@@ -21,6 +21,7 @@ export const TUNNEL_STARTUP_TIMEOUT_MS = 20_000;
 export const TUNNEL_STOP_GRACE_MS = 2_000;
 export const TUNNEL_UNLOCK_PATH = '/__cka_tunnel_unlock';
 export const TUNNEL_UNLOCK_MAX_BODY_BYTES = 4096;
+export const TUNNEL_UNLOCK_CSRF_TTL_MS = 15 * 60 * 1000; // 15 minutes (900_000ms)
 export const TUNNEL_PASSPHRASE_MIN_BYTES = 1;
 export const TUNNEL_PASSPHRASE_MAX_BYTES = 256;
 export const TUNNEL_LOCKOUT_MAX_FAILURES = 5;
@@ -48,7 +49,7 @@ export const TUNNEL_SECURITY_HEADERS = Object.freeze({
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
   'content-security-policy': "frame-ancestors 'none'",
-  'referrer-policy': 'no-referrer',
+  'referrer-policy': 'same-origin',
   'x-robots-tag': 'noindex, nofollow',
 });
 
@@ -714,6 +715,45 @@ function isCrossSiteForbidden(headers, activeTunnelOrigin, requireOrigin) {
   return false;
 }
 
+function isFormUrlEncodedContentType(headers) {
+  const raw = getSingleHeader(headers, 'content-type').toLowerCase();
+  if (!raw) return false;
+  const mediaType = raw.split(';', 1)[0].trim();
+  return mediaType === 'application/x-www-form-urlencoded';
+}
+
+function classifyUnlockPostOrigin(headers, activeTunnelOrigin) {
+  if (!activeTunnelOrigin) return { allowed: false, requireCsrf: false };
+  const origin = getSingleHeader(headers, 'origin');
+  const secFetchSite = getSingleHeader(headers, 'sec-fetch-site').toLowerCase();
+
+  // Always reject cross-site and sibling-subdomain same-site (*.trycloudflare.com shares eTLD+1).
+  if (secFetchSite === 'cross-site' || secFetchSite === 'same-site') {
+    return { allowed: false, requireCsrf: false };
+  }
+
+  // Explicit non-null Origin header must strictly match activeTunnelOrigin.
+  if (origin !== '' && origin.toLowerCase() !== 'null') {
+    if (origin !== activeTunnelOrigin) {
+      return { allowed: false, requireCsrf: false };
+    }
+    if (secFetchSite !== '' && secFetchSite !== 'same-origin') {
+      return { allowed: false, requireCsrf: false };
+    }
+    return { allowed: true, requireCsrf: false };
+  }
+
+  // Origin: null or omitted Origin (WebKit / iOS WebView fallback):
+  // Require Sec-Fetch-Site: same-origin, application/x-www-form-urlencoded, and valid HMAC CSRF token.
+  if (secFetchSite !== 'same-origin') {
+    return { allowed: false, requireCsrf: false };
+  }
+  if (!isFormUrlEncodedContentType(headers)) {
+    return { allowed: false, requireCsrf: false };
+  }
+  return { allowed: true, requireCsrf: true };
+}
+
 function hasViteHmrProtocol(headers) {
   const raw = getSingleHeader(headers, 'sec-websocket-protocol');
   if (!raw) return false;
@@ -765,9 +805,12 @@ export function mergeProxyResponseHeaders(upstreamHeaders = {}) {
   return out;
 }
 
-function renderUnlockHtml({ errorMessage = '' } = {}) {
+function renderUnlockHtml({ errorMessage = '', csrfToken = '' } = {}) {
   const safeError = errorMessage
     ? `<p class="err" role="alert">${errorMessage.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`
+    : '';
+  const safeCsrfInput = csrfToken
+    ? `<input type="hidden" name="csrf" value="${csrfToken.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}" />\n      `
     : '';
   return `<!doctype html>
 <html lang="en">
@@ -794,7 +837,7 @@ function renderUnlockHtml({ errorMessage = '' } = {}) {
     <p>Enter the preview passphrase to unlock this ephemeral HTTPS tunnel.</p>
     ${safeError}
     <form method="POST" action="${TUNNEL_UNLOCK_PATH}" autocomplete="off">
-      <label for="passphrase">Passphrase</label>
+      ${safeCsrfInput}<label for="passphrase">Passphrase</label>
       <input id="passphrase" name="passphrase" type="password" required minlength="1" maxlength="256" autofocus />
       <button type="submit">Unlock Preview</button>
     </form>
@@ -890,6 +933,7 @@ export function createPreviewTunnelProxy(options = {}) {
   const maxTotalTunnelFailures = options.maxTotalTunnelFailures ?? TUNNEL_CIRCUIT_BREAKER_FAILURES;
   const maxConcurrentScrypt = options.maxConcurrentScrypt ?? TUNNEL_MAX_CONCURRENT_SCRYPT;
   const cookieMaxAgeSeconds = options.cookieMaxAgeSeconds ?? TUNNEL_COOKIE_MAX_AGE_SECONDS;
+  const unlockCsrfTtlMs = options.unlockCsrfTtlMs ?? TUNNEL_UNLOCK_CSRF_TTL_MS;
   const scryptDeriveFn = options.scryptDeriveFn || defaultScryptDerive;
   const now = options.now || (() => Date.now());
   const onCircuitBreaker = typeof options.onCircuitBreaker === 'function' ? options.onCircuitBreaker : null;
@@ -982,6 +1026,50 @@ export function createPreviewTunnelProxy(options = {}) {
     return true;
   }
 
+  function issueUnlockCsrfToken(nowMs) {
+    if (!ephemeralTunnelSecret || !activeTunnelOrigin) return '';
+    const issuedAtMs = Math.floor(nowMs);
+    if (!Number.isSafeInteger(issuedAtMs) || issuedAtMs < 0) return '';
+    const sig = crypto
+      .createHmac('sha256', ephemeralTunnelSecret)
+      .update(`unlock-csrf|${activeTunnelOrigin}|${issuedAtMs}`, 'utf8')
+      .digest('base64url');
+    return `${issuedAtMs}.${sig}`;
+  }
+
+  function verifyUnlockCsrfToken(rawToken, nowMs) {
+    if (!ephemeralTunnelSecret || !activeTunnelOrigin) return false;
+    if (typeof rawToken !== 'string' || rawToken.length === 0 || rawToken.length > 128) {
+      return false;
+    }
+    const parts = rawToken.split('.');
+    if (parts.length !== 2) return false;
+    const [issuedAtStr, providedSig] = parts;
+    if (!/^\d+$/.test(issuedAtStr) || !providedSig || !BASE64URL_RE.test(providedSig)) {
+      return false;
+    }
+    const issuedAtMs = Number(issuedAtStr);
+    if (!Number.isSafeInteger(issuedAtMs) || String(issuedAtMs) !== issuedAtStr) {
+      return false;
+    }
+    if (issuedAtMs > nowMs + 5_000 || nowMs - issuedAtMs >= unlockCsrfTtlMs) {
+      return false;
+    }
+    const expectedSigBuf = crypto
+      .createHmac('sha256', ephemeralTunnelSecret)
+      .update(`unlock-csrf|${activeTunnelOrigin}|${issuedAtStr}`, 'utf8')
+      .digest();
+    const providedSigBuf = Buffer.from(providedSig, 'base64url');
+    if (
+      providedSigBuf.toString('base64url') !== providedSig ||
+      providedSigBuf.length !== expectedSigBuf.length ||
+      !crypto.timingSafeEqual(providedSigBuf, expectedSigBuf)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   function sendTextResponse(res, statusCode, contentType, body, extraHeaders = {}, method = 'GET') {
     const headers = {
       ...TUNNEL_SECURITY_HEADERS,
@@ -1004,11 +1092,12 @@ export function createPreviewTunnelProxy(options = {}) {
   }
 
   function sendUnlockForm(res, statusCode, { errorMessage = '', extraHeaders = {}, method = 'GET' } = {}) {
+    const csrfToken = issueUnlockCsrfToken(now());
     sendTextResponse(
       res,
       statusCode,
       'text/html; charset=utf-8',
-      renderUnlockHtml({ errorMessage }),
+      renderUnlockHtml({ errorMessage, csrfToken }),
       {
         'content-security-policy': UNLOCK_PAGE_CSP,
         ...extraHeaders,
@@ -1023,7 +1112,8 @@ export function createPreviewTunnelProxy(options = {}) {
       return;
     }
 
-    if (isCrossSiteForbidden(req.headers, activeTunnelOrigin, true)) {
+    const originCheck = classifyUnlockPostOrigin(req.headers, activeTunnelOrigin);
+    if (!originCheck.allowed) {
       sendJsonResponse(res, 403, { error: 'ORIGIN_FORBIDDEN' });
       return;
     }
@@ -1041,6 +1131,15 @@ export function createPreviewTunnelProxy(options = {}) {
     }
 
     const nowMs = now();
+    const params = new URLSearchParams(rawBody);
+    const csrfValues = params.getAll('csrf');
+    if (originCheck.requireCsrf || csrfValues.length > 0) {
+      if (csrfValues.length !== 1 || !verifyUnlockCsrfToken(csrfValues[0], nowMs)) {
+        sendJsonResponse(res, 403, { error: 'ORIGIN_FORBIDDEN' });
+        return;
+      }
+    }
+
     const ipKey = computeIpKey(req);
     if (!ipKey) {
       sendJsonResponse(res, 403, { error: 'TUNNEL_CLOSED' });
@@ -1072,7 +1171,6 @@ export function createPreviewTunnelProxy(options = {}) {
       return;
     }
 
-    const params = new URLSearchParams(rawBody);
     const candidatePassphrase = params.get('passphrase') ?? '';
     const byteLen = Buffer.byteLength(candidatePassphrase, 'utf8');
     const lengthValid = byteLen >= TUNNEL_PASSPHRASE_MIN_BYTES && byteLen <= TUNNEL_PASSPHRASE_MAX_BYTES;
