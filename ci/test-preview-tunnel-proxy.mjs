@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import vm from 'node:vm';
 
 import {
   TUNNEL_COOKIE_NAME,
@@ -31,7 +32,11 @@ import {
   stripTunnelGateCookie,
   validateTryCloudflareUrl,
 } from './local-preview-daemon.mjs';
-import { TUNNEL_UNLOCK_CSRF_TTL_MS, mergeProxyResponseHeaders } from './preview-tunnel-proxy.mjs';
+import {
+  TUNNEL_UNLOCK_CSRF_TTL_MS,
+  buildUnlockPageCsp,
+  mergeProxyResponseHeaders,
+} from './preview-tunnel-proxy.mjs';
 import {
   formatChecksReport,
   formatInteractiveContextMarkdown,
@@ -265,6 +270,23 @@ function assertMandatorySecurityHeaders(headers, { expectedCsp = TUNNEL_SECURITY
   assert.equal(headers['referrer-policy'], 'same-origin');
   assert.equal(headers['x-robots-tag'], 'noindex, nofollow');
   assert.equal(headers['content-security-policy'], expectedCsp);
+}
+
+function assertUnlockPageCspAndExtractNonce(res) {
+  const csp = String(res.headers['content-security-policy'] || '');
+  const nonceMatch = /script-src 'nonce-([^']+)'/.exec(csp);
+  assert.ok(nonceMatch, `Expected nonced script-src in unlock CSP, got: ${csp}`);
+  const nonce = nonceMatch[1];
+  const decoded = Buffer.from(nonce, 'base64');
+  assert.ok(decoded.length >= 16, `Expected >=128-bit CSP nonce, got ${decoded.length * 8} bits`);
+  assert.equal(decoded.toString('base64'), nonce, 'Expected canonical base64 CSP nonce');
+  assertMandatorySecurityHeaders(res.headers, { expectedCsp: buildUnlockPageCsp(nonce) });
+  if (res.text) {
+    const scriptTags = [...res.text.matchAll(/<script\b([^>]*)>/gi)];
+    assert.equal(scriptTags.length, 1, 'Unlock HTML must contain exactly one nonced inline <script> tag');
+    assert.equal(scriptTags[0][1].trim(), `nonce="${nonce}"`, 'Inline <script> nonce must match CSP header nonce');
+  }
+  return nonce;
 }
 
 async function unlockProxy(port, passphrase = TEST_PASSPHRASE, extraHeaders = {}) {
@@ -683,7 +705,7 @@ test('3. CTG-EDGE-02: CF-Connecting-IP HMAC 5-failure lockout, XFF immunity, con
     const unauthPage = await sendHttp({ port, path: '/' });
     assert.equal(unauthPage.status, 401);
     assert.match(unauthPage.text, /action="\/__cka_tunnel_unlock"/);
-    assertMandatorySecurityHeaders(unauthPage.headers, { expectedCsp: UNLOCK_PAGE_CSP });
+    assertUnlockPageCspAndExtractNonce(unauthPage);
 
     // Oversized unlock body (> 4096 bytes) -> 413
     const bigBodyRes = await sendHttp({
@@ -1850,7 +1872,7 @@ test('9. iOS Safari / WebKit unlock: Referrer-Policy same-origin & ephemeral HMA
     const unlockPage = await sendHttp({ port, method: 'GET', path: '/' });
     assert.equal(unlockPage.status, 401);
     assert.equal(unlockPage.headers['referrer-policy'], 'same-origin');
-    assertMandatorySecurityHeaders(unlockPage.headers, { expectedCsp: UNLOCK_PAGE_CSP });
+    assertUnlockPageCspAndExtractNonce(unlockPage);
     const csrfToken = extractCsrfToken(unlockPage.text);
     assert.match(csrfToken, /^\d+\.[A-Za-z0-9_-]+$/);
     assert.equal(scryptCalls, 0);
@@ -2064,5 +2086,266 @@ test('9. iOS Safari / WebKit unlock: Referrer-Policy same-origin & ephemeral HMA
   } finally {
     await proxy.close();
     await upstreams.close();
+  }
+});
+
+test('10. Passphrase visibility toggle: per-response >=128-bit CSP nonce, exact strict CSP, accessible markup, auto-remask, & upstream CSP invariance', async () => {
+  // 10a. buildUnlockPageCsp enforces canonical >=128-bit base64 nonce and exact strict CSP directives
+  for (const badNonce of ['', 'not-base64!', 'YWJj', Buffer.alloc(15).toString('base64'), '  ', `${Buffer.alloc(16).toString('base64')} `]) {
+    assert.throws(() => buildUnlockPageCsp(badNonce), /nonce/i, `Expected buildUnlockPageCsp rejection for ${JSON.stringify(badNonce)}`);
+  }
+  const sampleNonce = crypto.randomBytes(16).toString('base64');
+  assert.equal(
+    buildUnlockPageCsp(sampleNonce),
+    `default-src 'none'; script-src 'nonce-${sampleNonce}'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
+  );
+  assert.equal(
+    UNLOCK_PAGE_CSP,
+    "default-src 'none'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+  );
+
+  // 10b. Live proxy tests with custom upstream CSP to prove upstream CSP is never mutated with unlock nonces
+  const validHash = await generateTestScryptHash(TEST_PASSPHRASE);
+  const parsedHash = parseScryptPassphraseHash(validHash);
+  const customUpstreamCsp = "default-src 'self'; script-src 'self'";
+  const upstreamWeb = http.createServer((req, res) => {
+    if (req.url === '/with-csp') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': customUpstreamCsp,
+      });
+      res.end('<html><body>With CSP</body></html>');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<html><body>No CSP</body></html>');
+  });
+  const upstreamWebAddr = await new Promise((resolve, reject) => {
+    upstreamWeb.once('error', reject);
+    upstreamWeb.listen(0, '127.0.0.1', () => resolve(upstreamWeb.address()));
+  });
+
+  const proxy = createPreviewTunnelProxy({
+    parsedHash,
+    proxyPort: 0,
+    allowZeroPort: true,
+    webUpstreamPort: upstreamWebAddr.port,
+    apiUpstreamPort: upstreamWebAddr.port,
+    hasTerminalSandboxOnDisk: true,
+    initialTunnelOrigin: TEST_TUNNEL_ORIGIN,
+  });
+
+  const { port } = await proxy.listen();
+  try {
+    // Collect consecutive unlock HTML responses: 2x GET /, 1x GET /__cka_tunnel_unlock, 2x 401 POST retries
+    const get1 = await sendHttp({ port, method: 'GET', path: '/' });
+    const get2 = await sendHttp({ port, method: 'GET', path: '/' });
+    const getUnlock = await sendHttp({ port, method: 'GET', path: '/__cka_tunnel_unlock' });
+
+    const csrfMatch = /<input\s+type="hidden"\s+name="csrf"\s+value="([^"]+)"\s*\/>/.exec(get1.text);
+    assert.ok(csrfMatch, 'Hidden HMAC CSRF token must be preserved on unlock page');
+
+    const retry1 = await sendHttp({
+      port,
+      method: 'POST',
+      path: '/__cka_tunnel_unlock',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: TEST_TUNNEL_ORIGIN,
+        'Sec-Fetch-Site': 'same-origin',
+        'CF-Connecting-IP': '203.0.113.88',
+      },
+      body: `csrf=${encodeURIComponent(csrfMatch[1])}&passphrase=wrong-pass-1`,
+    });
+    const retry2 = await sendHttp({
+      port,
+      method: 'POST',
+      path: '/__cka_tunnel_unlock',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: TEST_TUNNEL_ORIGIN,
+        'Sec-Fetch-Site': 'same-origin',
+        'CF-Connecting-IP': '203.0.113.88',
+      },
+      body: `csrf=${encodeURIComponent(csrfMatch[1])}&passphrase=wrong-pass-2`,
+    });
+
+    const unlockResponses = [
+      ['GET / #1', get1],
+      ['GET / #2', get2],
+      ['GET /__cka_tunnel_unlock', getUnlock],
+      ['POST 401 retry #1', retry1],
+      ['POST 401 retry #2', retry2],
+    ];
+
+    const seenNonces = new Set();
+    for (const [label, res] of unlockResponses) {
+      assert.equal(res.status, 401, `${label} should return 401`);
+      assert.equal(res.headers['content-type'], 'text/html; charset=utf-8');
+      assert.equal(res.headers['referrer-policy'], 'same-origin');
+      assert.equal(res.headers['cache-control'], 'no-store');
+
+      const nonce = assertUnlockPageCspAndExtractNonce(res);
+      assert.equal(seenNonces.has(nonce), false, `CSP nonce must be fresh and unique on ${label}`);
+      seenNonces.add(nonce);
+
+      // Parse script-src directive explicitly: ZERO 'unsafe-inline', ZERO 'unsafe-eval', ZERO external origins
+      const csp = res.headers['content-security-policy'];
+      const directives = Object.fromEntries(
+        csp.split(';').map((part) => {
+          const trimmed = part.trim();
+          const spaceIdx = trimmed.indexOf(' ');
+          return [trimmed.slice(0, spaceIdx), trimmed.slice(spaceIdx + 1)];
+        })
+      );
+      assert.equal(directives['default-src'], "'none'");
+      assert.equal(directives['script-src'], `'nonce-${nonce}'`);
+      assert.equal(directives['style-src'], "'unsafe-inline'");
+      assert.equal(directives['object-src'], "'none'");
+      assert.equal(directives['base-uri'], "'none'");
+      assert.equal(directives['form-action'], "'self'");
+      assert.equal(directives['frame-ancestors'], "'none'");
+      assert.equal(directives['script-src'].includes('unsafe-inline'), false, 'script-src must never allow unsafe-inline');
+      assert.equal(directives['script-src'].includes('unsafe-eval'), false, 'script-src must never allow unsafe-eval');
+
+      // Zero inline event-handler attributes (onclick=, onsubmit=, onload=, etc.) and zero external scripts
+      const htmlWithoutScriptBody = res.text.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+      assert.equal(/\son[a-z]+\s*=/i.test(htmlWithoutScriptBody), false, `${label} must contain zero inline event handlers`);
+      assert.equal(/<script\b[^>]*\bsrc\s*=/i.test(res.text), false, `${label} must contain zero external scripts`);
+
+      // Hidden HMAC CSRF token preserved on every unlock page & 401 retry
+      assert.match(res.text, /<input\s+type="hidden"\s+name="csrf"\s+value="\d+\.[A-Za-z0-9_-]+"\s*\/>/);
+    }
+    assert.equal(seenNonces.size, unlockResponses.length, 'Every unlock HTML response must get a unique CSP nonce');
+
+    // 10c. Accessible passphrase input, Show/Hide button attributes, >=44px tap target, >=16px input font
+    const html = get1.text;
+    assert.match(
+      html,
+      /<input\s+id="passphrase"\s+name="passphrase"\s+type="password"\s+required\s+minlength="1"\s+maxlength="256"\s+autocomplete="current-password"\s+autofocus\s*\/>/
+    );
+    assert.match(
+      html,
+      /<button\s+id="toggle-passphrase"\s+class="toggle-btn"\s+type="button"\s+aria-pressed="false"\s+aria-label="Show passphrase"\s+aria-controls="passphrase">Show<\/button>/
+    );
+    assert.match(html, /\.passphrase-row\s+input\s*\{[^}]*font-size:\s*16px;/);
+    assert.match(html, /\.toggle-btn\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/);
+    assert.match(html, /<button\s+class="submit-btn"\s+type="submit">Unlock Preview<\/button>/);
+
+    // 10d. Verify nonced inline script markup & runtime toggle + form-submit / pageshow auto-remask behavior
+    const scriptBodyMatch = /<script\s+nonce="[^"]+">([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(scriptBodyMatch, 'Expected inline nonced script body');
+    const scriptBody = scriptBodyMatch[1];
+    assert.match(scriptBody, /addEventListener\(\s*'submit'/);
+    assert.match(scriptBody, /addEventListener\(\s*'pageshow'/);
+    assert.match(scriptBody, /Hide passphrase/);
+    assert.match(scriptBody, /Show passphrase/);
+
+    const listeners = { toggle: {}, form: {}, window: {} };
+    const mockForm = {
+      addEventListener: (ev, fn) => {
+        listeners.form[ev] = fn;
+      },
+    };
+    const mockInput = {
+      type: 'password',
+      value: 'my-secret-passphrase',
+      form: mockForm,
+    };
+    const toggleAttrs = {
+      'aria-pressed': 'false',
+      'aria-label': 'Show passphrase',
+    };
+    const mockToggle = {
+      textContent: 'Show',
+      setAttribute: (k, v) => {
+        toggleAttrs[k] = String(v);
+      },
+      addEventListener: (ev, fn) => {
+        listeners.toggle[ev] = fn;
+      },
+    };
+    const mockContext = {
+      document: {
+        getElementById: (id) => {
+          if (id === 'passphrase') return mockInput;
+          if (id === 'toggle-passphrase') return mockToggle;
+          return null;
+        },
+      },
+      window: {
+        addEventListener: (ev, fn) => {
+          listeners.window[ev] = fn;
+        },
+      },
+    };
+    vm.runInNewContext(scriptBody, mockContext);
+
+    assert.equal(typeof listeners.toggle.click, 'function');
+    assert.equal(typeof listeners.form.submit, 'function');
+    assert.equal(typeof listeners.window.pageshow, 'function');
+
+    // Click -> Show passphrase (type="text", aria-pressed="true", aria-label="Hide passphrase", text="Hide")
+    listeners.toggle.click();
+    assert.equal(mockInput.type, 'text');
+    assert.equal(toggleAttrs['aria-pressed'], 'true');
+    assert.equal(toggleAttrs['aria-label'], 'Hide passphrase');
+    assert.equal(mockToggle.textContent, 'Hide');
+
+    // Second click -> Hide passphrase (type="password", aria-pressed="false", aria-label="Show passphrase", text="Show")
+    listeners.toggle.click();
+    assert.equal(mockInput.type, 'password');
+    assert.equal(toggleAttrs['aria-pressed'], 'false');
+    assert.equal(toggleAttrs['aria-label'], 'Show passphrase');
+    assert.equal(mockToggle.textContent, 'Show');
+
+    // Show again, then submit form -> auto-remasks back to password & resets ARIA attributes while preserving value
+    listeners.toggle.click();
+    assert.equal(mockInput.type, 'text');
+    listeners.form.submit();
+    assert.equal(mockInput.type, 'password');
+    assert.equal(mockInput.value, 'my-secret-passphrase');
+    assert.equal(toggleAttrs['aria-pressed'], 'false');
+    assert.equal(toggleAttrs['aria-label'], 'Show passphrase');
+    assert.equal(mockToggle.textContent, 'Show');
+
+    // Show again, then bfcache pageshow -> auto-remasks back to password & resets ARIA attributes
+    listeners.toggle.click();
+    assert.equal(mockInput.type, 'text');
+    listeners.window.pageshow({ persisted: true });
+    assert.equal(mockInput.type, 'password');
+    assert.equal(toggleAttrs['aria-pressed'], 'false');
+    assert.equal(toggleAttrs['aria-label'], 'Show passphrase');
+    assert.equal(mockToggle.textContent, 'Show');
+
+    // 10e. Non-unlock responses (robots.txt, JSON 401, 303 unlock, proxied upstream responses) NEVER receive unlock CSP nonces
+    const robots = await sendHttp({ port, method: 'GET', path: '/robots.txt' });
+    assert.equal(robots.status, 200);
+    assert.equal(robots.headers['content-security-policy'], "frame-ancestors 'none'");
+    assert.equal(robots.headers['content-security-policy'].includes('nonce-'), false);
+
+    const apiUnauth = await sendHttp({ port, method: 'GET', path: '/api/health' });
+    assert.equal(apiUnauth.status, 401);
+    assert.equal(apiUnauth.headers['content-security-policy'], "frame-ancestors 'none'");
+    assert.equal(apiUnauth.headers['content-security-policy'].includes('nonce-'), false);
+
+    const { res: okUnlock, cookiePair } = await unlockProxy(port);
+    assert.equal(okUnlock.status, 303);
+    assert.equal(okUnlock.headers['content-security-policy'], "frame-ancestors 'none'");
+    assert.equal(okUnlock.headers['content-security-policy'].includes('nonce-'), false);
+
+    const proxiedWithCsp = await sendHttp({ port, method: 'GET', path: '/with-csp', headers: { Cookie: cookiePair } });
+    assert.equal(proxiedWithCsp.status, 200);
+    assert.equal(proxiedWithCsp.headers['content-security-policy'], `${customUpstreamCsp}; frame-ancestors 'none'`);
+    assert.equal(proxiedWithCsp.headers['content-security-policy'].includes('nonce-'), false);
+
+    const proxiedNoCsp = await sendHttp({ port, method: 'GET', path: '/no-csp', headers: { Cookie: cookiePair } });
+    assert.equal(proxiedNoCsp.status, 200);
+    assert.equal(proxiedNoCsp.headers['content-security-policy'], "frame-ancestors 'none'");
+    assert.equal(proxiedNoCsp.headers['content-security-policy'].includes('nonce-'), false);
+  } finally {
+    await proxy.close();
+    upstreamWeb.closeAllConnections?.();
+    await new Promise((r) => upstreamWeb.close(r));
   }
 });
