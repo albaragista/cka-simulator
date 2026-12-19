@@ -153,7 +153,7 @@ export function TaskChecklist({
   return (
     <div className="mt-4">
       <div className="mb-2 flex flex-wrap items-center gap-2">
-        <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">Task checklist</p>
+        <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">Actionable checks</p>
         <span data-testid="task-checklist-count" className="font-mono text-[11px] text-fg-muted">
           {passedCount} / {titles.length} passed
         </span>
@@ -165,7 +165,7 @@ export function TaskChecklist({
             All passed
           </span>
         ) : null}
-        <span className="text-[10.5px] text-fg-soft">Checked by the cluster, not by you</span>
+        <span className="text-[10.5px] text-fg-soft">Authored checks; not one checkbox per instruction</span>
       </div>
       <ul className="space-y-2">
         {titles.map((title, index) => {
@@ -355,7 +355,10 @@ export function QuestionPanel({
 
             {question.taskSteps.length > 0 ? (
               <div className="mt-6">
-                <p className="mb-3 text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">Tasks</p>
+                <p className="mb-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">Task instructions</p>
+                <p className="mb-3 text-[12px] leading-5 text-fg-muted">
+                  Follow the authored question instructions below. These prose steps are not individual checkboxes.
+                </p>
                 <StepList steps={question.taskSteps} />
               </div>
             ) : null}

@@ -383,7 +383,8 @@ function LabBody({
 
       {exercise.tasks.length > 0 ? (
         <div className="mt-6">
-          <p className="mb-3 text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">Tasks</p>
+          <p className="mb-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">Task instructions</p>
+          <p className="mb-3 text-[12px] leading-5 text-fg-muted">Follow the authored lab instructions below. These prose steps are not individual checkboxes.</p>
           <StepList steps={exercise.tasks} />
         </div>
       ) : null}
@@ -403,7 +404,8 @@ function LabBody({
 
       {exercise.verifyBlocks.length > 0 ? (
         <div className="mt-6">
-          <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">Verify</p>
+          <p className="mb-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">Verification evidence</p>
+          <p className="mb-2 text-[12px] leading-5 text-fg-muted">Use these commands to inspect your work. Their output is evidence for you, separate from the actionable checks above.</p>
           <pre className="overflow-x-auto rounded-md border border-line bg-panel-2 px-3 py-2 font-mono text-[12px] leading-5 text-fg">
             {exercise.verifyBlocks.map((block) => block.content).join('\n')}
           </pre>
