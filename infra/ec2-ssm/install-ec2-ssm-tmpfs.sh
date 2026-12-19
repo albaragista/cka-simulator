@@ -232,6 +232,73 @@ wait_for_health_200() {
   done
 }
 
+verify_sandbox_runtime_dir() {
+  local runtime_dir_prop private_tmp_prop env_prop
+  runtime_dir_prop="$(systemctl show -p RuntimeDirectory --value cka-simulator.service)" || return 1
+  if [[ " ${runtime_dir_prop} " != *" cka-sandbox "* || "$runtime_dir_prop" == *"cka-simulator"* ]]; then
+    echo "ERROR: cka-simulator.service RuntimeDirectory mismatch: ${runtime_dir_prop}" >&2
+    return 1
+  fi
+
+  private_tmp_prop="$(systemctl show -p PrivateTmp --value cka-simulator.service)" || return 1
+  if [[ "$private_tmp_prop" != "yes" ]]; then
+    echo "ERROR: cka-simulator.service PrivateTmp must remain 'yes' (got: ${private_tmp_prop})" >&2
+    return 1
+  fi
+
+  env_prop="$(systemctl show -p Environment --value cka-simulator.service)" || return 1
+  if [[ " ${env_prop} " != *" CKA_SANDBOX_RUNTIME_DIR=/run/cka-sandbox "* ]]; then
+    echo "ERROR: cka-simulator.service missing CKA_SANDBOX_RUNTIME_DIR=/run/cka-sandbox in Environment" >&2
+    return 1
+  fi
+
+  local sandbox_dir="${RUN_ROOT%/}/cka-sandbox"
+  if [[ ! -d "$sandbox_dir" || -L "$sandbox_dir" || "$(detect_fstype "$sandbox_dir")" != "tmpfs" ]]; then
+    echo "ERROR: ${sandbox_dir} must be a non-symlink tmpfs directory managed by RuntimeDirectory=cka-sandbox" >&2
+    return 1
+  fi
+
+  local mode_uid_gid
+  mode_uid_gid="$(python3 -c 'import os, stat, sys; st = os.lstat(sys.argv[1]); print(f"{stat.S_IMODE(st.st_mode):o}:{st.st_uid}:{st.st_gid}")' "$sandbox_dir")"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    local cka_uid cka_gid
+    cka_uid="$(id -u cka)" || return 1
+    cka_gid="$(id -g cka)" || return 1
+    if [[ "$mode_uid_gid" != "700:${cka_uid}:${cka_gid}" ]]; then
+      echo "ERROR: ${sandbox_dir} must be 0700 cka:cka (got ${mode_uid_gid})" >&2
+      return 1
+    fi
+  else
+    if [[ "$mode_uid_gid" != 700:* ]]; then
+      echo "ERROR: ${sandbox_dir} must be mode 0700 (got ${mode_uid_gid})" >&2
+      return 1
+    fi
+  fi
+
+  local secrets_dir="${RUN_ROOT%/}/cka-simulator"
+  if [[ ! -d "$secrets_dir" || -L "$secrets_dir" ]]; then
+    echo "ERROR: ${secrets_dir} must remain a non-symlink directory" >&2
+    return 1
+  fi
+  local secrets_dir_meta
+  secrets_dir_meta="$(python3 -c 'import os, stat, sys; st = os.lstat(sys.argv[1]); print(f"{stat.S_IMODE(st.st_mode):o}:{st.st_uid}:{st.st_gid}")' "$secrets_dir")"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if [[ "$secrets_dir_meta" != "700:0:0" ]]; then
+      echo "ERROR: ${secrets_dir} must remain 0700 root:root (got ${secrets_dir_meta})" >&2
+      return 1
+    fi
+  else
+    if [[ "$secrets_dir_meta" != 700:* ]]; then
+      echo "ERROR: ${secrets_dir} must remain mode 0700 (got ${secrets_dir_meta})" >&2
+      return 1
+    fi
+  fi
+  verify_tmpfs_env_file "${secrets_dir}/cka.env" || {
+    echo "ERROR: ${secrets_dir}/cka.env failed 0400 root:root tmpfs verification after restart" >&2
+    return 1
+  }
+}
+
 verify_cka_simulator_tmpfs_live() {
   systemctl restart cka-simulator.service || return 1
   systemctl is-active --quiet cka-simulator.service || return 1
@@ -242,6 +309,8 @@ verify_cka_simulator_tmpfs_live() {
     echo "ERROR: cka-simulator.service EnvironmentFiles mismatch: ${env_files_prop}" >&2
     return 1
   fi
+
+  verify_sandbox_runtime_dir || return 1
 
   echo "Waiting for health check ${HEALTH_URL} (200 OK)..."
   wait_for_health_200 "$HEALTH_URL" "$HEALTH_TIMEOUT"
