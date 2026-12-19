@@ -238,6 +238,26 @@ const STATIC_PREVIEW_ORIGINS = [
   'https://v0-cka-simulator.vercel.app',
 ] as const;
 
+export const TRYCLOUDFLARE_PREVIEW_ORIGIN_RE =
+  /^https:\/\/(?!api\.trycloudflare\.com$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$/;
+
+/**
+ * Strict single-label `https://<subdomain>.trycloudflare.com` preview origin
+ * validator (PBG-EDGE-05): requires exact HTTPS origin without explicit port,
+ * uppercase, whitespace, credentials, path, query, or fragment, and rejects
+ * `https://api.trycloudflare.com`.
+ */
+export function isTryCloudflarePreviewOrigin(rawOrigin: string): boolean {
+  if (typeof rawOrigin !== 'string') return false;
+  if (!TRYCLOUDFLARE_PREVIEW_ORIGIN_RE.test(rawOrigin)) return false;
+  if (rawOrigin === 'https://api.trycloudflare.com') return false;
+  try {
+    return new URL(rawOrigin).origin === rawOrigin;
+  } catch {
+    return false;
+  }
+}
+
 function isLocalHostname(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
 }
@@ -450,7 +470,7 @@ function resolveRuntime(currentOrigin: string, env: RuntimeEnv): ResolvedRuntime
   if (normalized === PRODUCTION_ORIGIN) {
     return { origin: PRODUCTION_ORIGIN, environment: 'production', previewOrigins };
   }
-  if (previewOrigins.has(normalized)) {
+  if (previewOrigins.has(normalized) || isTryCloudflarePreviewOrigin(currentOrigin)) {
     return { origin: normalized, environment: 'preview', previewOrigins };
   }
   if (isLocalOriginUrl(url)) {
@@ -466,6 +486,29 @@ export function runtimeOrigin(currentOrigin = browserOrigin(), env: RuntimeEnv =
 
 export function runtimeEnvironment(currentOrigin = browserOrigin(), env: RuntimeEnv = runtimeEnv()): WebRuntime {
   return resolveRuntime(currentOrigin, env).environment;
+}
+
+/**
+ * Stage 4 Cloudflare Quick Tunnel preview proxies `./run.sh` (where the
+ * production boundary ticket route is not mounted) on the same
+ * `https://<subdomain>.trycloudflare.com` origin. Returns `true` only for
+ * valid single-label `*.trycloudflare.com` preview origins with neither
+ * `VITE_PREVIEW_API_BASE_URL` nor `VITE_PREVIEW_WS_BASE_URL` configured.
+ */
+export function isDirectTryCloudflarePreviewTerminal(
+  currentOrigin = browserOrigin(),
+  env: RuntimeEnv = runtimeEnv(),
+): boolean {
+  try {
+    const resolved = resolveRuntime(currentOrigin, env);
+    if (resolved.environment !== 'preview') return false;
+    if (!isTryCloudflarePreviewOrigin(currentOrigin)) return false;
+    const previewApiBase = env.VITE_PREVIEW_API_BASE_URL?.trim();
+    const previewWsBase = env.VITE_PREVIEW_WS_BASE_URL?.trim();
+    return !previewApiBase && !previewWsBase;
+  } catch {
+    return false;
+  }
 }
 
 function validateApiPath(path: string): string {
@@ -506,6 +549,7 @@ function resolveApiBase(resolved: ResolvedRuntime, env: RuntimeEnv): string {
   if (
     isLocalBaseUrl(prodApiBase) ||
     resolved.previewOrigins.has(prodApiBase) ||
+    isTryCloudflarePreviewOrigin(prodApiBase) ||
     (previewApiBase && prodApiBase === previewApiBase) ||
     (previewWsBase && prodApiBase === wsToHttpsOrigin(previewWsBase))
   ) {
@@ -544,6 +588,7 @@ function resolveWsBase(resolved: ResolvedRuntime, env: RuntimeEnv): string {
   if (
     isLocalBaseUrl(prodWsBase) ||
     resolved.previewOrigins.has(prodAsHttps) ||
+    isTryCloudflarePreviewOrigin(prodAsHttps) ||
     (previewWsBase && prodWsBase === previewWsBase) ||
     (previewApiBase && prodAsHttps === previewApiBase)
   ) {
@@ -1088,6 +1133,22 @@ export function startGoogleAuth(scope: GoogleAuthScope, returnTo?: string): void
 
 export function getAuthSession(): Promise<AuthSessionWire> {
   return request<AuthSessionWire>('/api/auth/session');
+}
+
+/**
+ * Establish a Preview-only bypass session without Google OAuth.
+ * Defense-in-depth client guard refuses any network call outside `'preview'`.
+ */
+export async function bypassPreviewGoogleAuth(
+  currentOrigin = browserOrigin(),
+  env: RuntimeEnv = runtimeEnv(),
+): Promise<AuthSessionWire> {
+  if (runtimeEnvironment(currentOrigin, env) !== 'preview') {
+    throw new Error('Preview Google sign-in bypass is only available in preview mode.');
+  }
+  // Omit `body` so `request()` does not attach `content-type: application/json`
+  // on a body-less POST (avoids Fastify FST_ERR_CTP_EMPTY_JSON_BODY).
+  return request<AuthSessionWire>('/api/auth/preview-bypass', { method: 'POST' }, currentOrigin, env);
 }
 
 export function logoutAuth(): Promise<{ ok: true }> {
