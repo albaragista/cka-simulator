@@ -23,6 +23,8 @@ import {
   formatBuildVerdictMessage,
   formatFetchErrorDetail,
   isActiveQuestionStatus,
+  isIndeterminatePostConnectError,
+  isProvablyPreWriteConnectError,
   isPublicHttpsButtonUrl,
   loadBridgeConfigFromEnv,
   questionMatchesTarget,
@@ -1354,9 +1356,10 @@ test('8. SEC-34-02(a): All outbound Telegram and Jenkins fetch calls enforce red
 });
 
 test('9. SRE P1-1, P2-1, P2-3, P3-1: clean-env setup URL check, <=5s timeouts, transient Jenkins 503 retry, and 0600 secret mode enforcement', async () => {
-  // SRE P2-1: Dispatch timeout budgets strictly <= 5000ms
+  // SRE P2-1: Loopback Jenkins timeout stays <= 5000ms; Telegram API timeout is 30000ms to
+  // give 4-8s TCP+TLS handshakes ample headroom so non-idempotent sendMessage receives 200 OK on attempt 1.
   assert.ok(DEFAULT_JENKINS_REQUEST_TIMEOUT_MS <= 5000, `Expected Jenkins timeout <= 5000ms, got ${DEFAULT_JENKINS_REQUEST_TIMEOUT_MS}`);
-  assert.ok(DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS <= 5000, `Expected Telegram timeout <= 5000ms, got ${DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS}`);
+  assert.equal(DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS, 30_000, `Expected Telegram timeout === 30000ms, got ${DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS}`);
 
   // SRE P1-1: setup-telegram-jenkins.sh URL validation succeeds in clean `env -i` shell
   const setupScriptPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), 'setup-telegram-jenkins.sh');
@@ -2682,18 +2685,18 @@ test('15c. Fix #2 (IPv4-first DNS, transient callMethod retries & ForceReply fal
     },
   });
 
-  // sendMessage: 2 transient connect-timeout / AbortError failures, then 3rd attempt succeeds
+  // sendMessage: 2 provably pre-write connect/DNS/TLS failures, then 3rd attempt succeeds
   const connectTimeoutErr = Object.assign(new TypeError(`fetch failed for bot${secrets.botToken}`), {
     cause: { code: 'UND_ERR_CONNECT_TIMEOUT', message: 'Connect Timeout Error' },
   });
-  const abortTimeoutErr = Object.assign(new Error('The operation was aborted due to timeout'), {
-    name: 'TimeoutError',
+  const connRefusedErr = Object.assign(new TypeError('fetch failed'), {
+    cause: { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 149.154.166.110:443' },
   });
   fetchAttempts = 0;
   retryDelays.length = 0;
   fetchScript = [
     { throwError: connectTimeoutErr },
-    { throwError: abortTimeoutErr },
+    { throwError: connRefusedErr },
     { status: 200, body: { ok: true, result: { message_id: 4001 } } },
   ];
   const sentOk = await apiClient.sendMessage({ chatId: OWNER_ID, text: 'hello' });
@@ -3805,4 +3808,539 @@ test('17. QA P2-1: missing cloudflareTunnelUrl with null or hanging /healthz pro
     await jk.close();
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+test('18. Build #36 duplicate-card regression (a): sendMessage executes strictly ONCE on TimeoutError/ECONNRESET/502 across callMethod, concurrent handleEvent & pollForInteractiveQuestion', async () => {
+  const secrets = makeValidSecrets();
+
+  // 18a. Error classifier distinguishes provably pre-write connect/DNS/TLS errors from indeterminate post-connect errors
+  const preWriteSamples = [
+    Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT', message: 'Connect Timeout Error' } }),
+    Object.assign(new Error('Connect Timeout Error')),
+    Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 149.154.166.110:443' } }),
+    Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND', message: 'getaddrinfo ENOTFOUND api.telegram.org' } }),
+    Object.assign(new TypeError('fetch failed'), { cause: { code: 'EAI_AGAIN', message: 'getaddrinfo EAI_AGAIN api.telegram.org' } }),
+    Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENETUNREACH', message: 'connect ENETUNREACH' } }),
+    Object.assign(new TypeError('fetch failed'), { cause: { code: 'EHOSTUNREACH', message: 'connect EHOSTUNREACH' } }),
+    Object.assign(new TypeError('fetch failed'), {
+      cause: new Error('Client network socket disconnected before secure TLS connection was established'),
+    }),
+    Object.assign(new TypeError('fetch failed'), {
+      cause: new AggregateError([
+        Object.assign(new Error('connect ECONNREFUSED ::1:443'), { code: 'ECONNREFUSED' }),
+        Object.assign(new Error('connect ECONNREFUSED 149.154.166.110:443'), { code: 'ECONNREFUSED' }),
+      ]),
+    }),
+  ];
+  for (const err of preWriteSamples) {
+    assert.equal(isProvablyPreWriteConnectError(err), true, `Expected pre-write classification for ${err.message} / ${err.cause?.code || err.cause?.message}`);
+    assert.equal(isIndeterminatePostConnectError(err), false, `Expected non-indeterminate classification for ${err.message}`);
+  }
+
+  const indeterminateSamples = [
+    Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }),
+    Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }),
+    new Error('The operation was aborted due to timeout'),
+    Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET', message: 'read ECONNRESET' } }),
+    Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET', message: 'other side closed' } }),
+    Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_HEADERS_TIMEOUT', message: 'Headers Timeout Error' } }),
+    Object.assign(new Error('Telegram sendMessage failed (HTTP 502): Bad Gateway'), { statusCode: 502 }),
+    Object.assign(new Error('Telegram sendMessage failed (HTTP 503): Service Unavailable'), { statusCode: 503 }),
+    Object.assign(new Error('Telegram sendMessage failed (HTTP 504): Gateway Timeout'), { statusCode: 504 }),
+    new TypeError('fetch failed'),
+  ];
+  for (const err of indeterminateSamples) {
+    assert.equal(isProvablyPreWriteConnectError(err), false, `Expected NOT pre-write for ${err.name || ''} ${err.message} / ${err.cause?.code || err.statusCode}`);
+    assert.equal(isIndeterminatePostConnectError(err), true, `Expected indeterminate classification for ${err.name || ''} ${err.message}`);
+  }
+
+  // 18b. callMethod('sendMessage') NEVER retries any indeterminate post-connect error (1 attempt, 0 retries)
+  let fetchAttempts = 0;
+  let retryDelays = [];
+  let nextStep = null;
+  const apiClient = createTelegramApiClient({
+    botToken: secrets.botToken,
+    telegramApiBase: 'https://api.telegram.org',
+    fetchImpl: async () => {
+      fetchAttempts += 1;
+      if (nextStep.throwError) throw nextStep.throwError;
+      return {
+        ok: nextStep.status >= 200 && nextStep.status < 300,
+        status: nextStep.status,
+        text: async () => JSON.stringify(nextStep.body),
+      };
+    },
+    secretsToRedact: [secrets.botToken],
+    retryBaseDelayMs: 25,
+    retryDelay: async (ms) => { retryDelays.push(ms); },
+  });
+
+  const nonRetryableSendSteps = [
+    { label: 'TimeoutError', throwError: Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }) },
+    { label: 'AbortError', throwError: Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }) },
+    { label: 'ECONNRESET', throwError: Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET', message: 'read ECONNRESET' } }) },
+    { label: 'UND_ERR_SOCKET', throwError: Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET', message: 'other side closed' } }) },
+    { label: 'UND_ERR_HEADERS_TIMEOUT', throwError: Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_HEADERS_TIMEOUT', message: 'Headers Timeout Error' } }) },
+    { label: 'HTTP 502', status: 502, body: { ok: false, description: 'Bad Gateway' } },
+    { label: 'HTTP 503', status: 503, body: { ok: false, description: 'Service Unavailable' } },
+    { label: 'HTTP 504', status: 504, body: { ok: false, description: 'Gateway Timeout' } },
+  ];
+  for (const step of nonRetryableSendSteps) {
+    fetchAttempts = 0;
+    retryDelays = [];
+    nextStep = step;
+    await assert.rejects(
+      () => apiClient.sendMessage({ chatId: OWNER_ID, text: `test-${step.label}` }),
+      (err) => {
+        assert.equal(err.isPreWriteConnectError, false, `${step.label} must not be marked pre-write`);
+        assert.equal(err.isIndeterminateDeliveryError, true, `${step.label} must be marked indeterminate`);
+        return true;
+      }
+    );
+    assert.equal(fetchAttempts, 1, `sendMessage must execute strictly ONCE on ${step.label}, got ${fetchAttempts}`);
+    assert.equal(retryDelays.length, 0, `sendMessage must have 0 retry delays on ${step.label}`);
+  }
+
+  // 18c. Real AbortSignal.timeout via configurable requestTimeoutMs fires real TimeoutError on hanging server -> 1 attempt
+  const openSockets = new Set();
+  let slowServerHits = 0;
+  const hangingTgServer = http.createServer((req, res) => {
+    slowServerHits += 1;
+    // Intentionally hold connection open past the 60ms requestTimeoutMs
+  });
+  hangingTgServer.on('connection', (socket) => {
+    openSockets.add(socket);
+    socket.on('close', () => openSockets.delete(socket));
+  });
+  const hangingAddr = await new Promise((resolve, reject) => {
+    hangingTgServer.once('error', reject);
+    hangingTgServer.listen(0, '127.0.0.1', () => resolve(hangingTgServer.address()));
+  });
+  try {
+    const fastTimeoutClient = createTelegramApiClient({
+      botToken: secrets.botToken,
+      telegramApiBase: `http://127.0.0.1:${hangingAddr.port}`,
+      requestTimeoutMs: 60,
+      retryBaseDelayMs: 5,
+      retryDelay: async () => {},
+    });
+    slowServerHits = 0;
+    await assert.rejects(
+      () => fastTimeoutClient.sendMessage({ chatId: OWNER_ID, text: 'slow-send' }),
+      /aborted due to timeout/i
+    );
+    assert.equal(slowServerHits, 1, `Real TimeoutError on sendMessage must execute strictly ONCE, got ${slowServerHits}`);
+  } finally {
+    for (const socket of openSockets) socket.destroy();
+    await new Promise((r) => hangingTgServer.close(r));
+  }
+
+  // 18d. End-to-end single-flight lock + gate.cardSendIndeterminate across concurrent handleEvent AND pollForInteractiveQuestion
+  // for TimeoutError, ECONNRESET, and HTTP 502: strictly 1 sendMessage call total per build, 0 duplicates, 0 unhandled rejections!
+  const unhandledRejections = [];
+  const onUnhandled = (reason) => unhandledRejections.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
+  const scenarios = [
+    {
+      buildNumber: 361,
+      label: 'TimeoutError',
+      failSend: () => Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }),
+    },
+    {
+      buildNumber: 362,
+      label: 'ECONNRESET',
+      failSend: () => Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET', message: 'read ECONNRESET' } }),
+    },
+    {
+      buildNumber: 363,
+      label: 'HTTP 502',
+      httpFailure: { status: 502, body: { ok: false, description: 'Bad Gateway' } },
+    },
+  ];
+
+  const stateDir = makeTempDir();
+  const jk = await startMockJenkinsServer();
+  const sendCountsByBuild = new Map();
+  let activeScenario = null;
+  let sendEnteredResolve = null;
+  let sendEntered = null;
+  let releaseSend = null;
+  let sendGate = null;
+
+  const armSendBlocker = () => {
+    sendEntered = new Promise((r) => { sendEnteredResolve = r; });
+    sendGate = new Promise((r) => { releaseSend = r; });
+  };
+
+  const scenarioFetch = async (url, init = {}) => {
+    const urlStr = String(url);
+    if (urlStr.endsWith('/sendMessage')) {
+      const buildKey = activeScenario.buildNumber;
+      sendCountsByBuild.set(buildKey, (sendCountsByBuild.get(buildKey) || 0) + 1);
+      if (sendEnteredResolve) {
+        const resolveNow = sendEnteredResolve;
+        sendEnteredResolve = null;
+        resolveNow();
+      }
+      if (sendGate) {
+        await sendGate;
+      }
+      if (activeScenario.failSend) {
+        throw activeScenario.failSend();
+      }
+      if (activeScenario.httpFailure) {
+        return {
+          ok: false,
+          status: activeScenario.httpFailure.status,
+          text: async () => JSON.stringify(activeScenario.httpFailure.body),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, result: { message_id: 700 + buildKey } }),
+      };
+    }
+    return fetch(url, init);
+  };
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: 'https://api.telegram.org',
+    localPreviewHealthzUrl: null,
+    pollEnabled: false,
+    fetchImpl: scenarioFetch,
+    telegramRetryBaseDelayMs: 0,
+    telegramRetryDelay: async () => {},
+    questionPollIntervalsMs: [10, 10, 10, 10],
+    questionPollTimeoutMs: 120,
+  });
+
+  try {
+    const addr = await bridge.start();
+
+    for (const sc of scenarios) {
+      activeScenario = sc;
+      sendCountsByBuild.set(sc.buildNumber, 0);
+      armSendBlocker();
+
+      // Queue approval_requested (question not yet in Jenkins -> starts pollForInteractiveQuestion)
+      jk.setQuestionsListSequence([
+        [],
+        [{ id: `q-${sc.buildNumber}`, jobFullName: 'sample', buildNumber: sc.buildNumber, status: 'WAITING' }],
+        [{ id: `q-${sc.buildNumber}`, jobFullName: 'sample', buildNumber: sc.buildNumber, status: 'WAITING' }],
+        [{ id: `q-${sc.buildNumber}`, jobFullName: 'sample', buildNumber: sc.buildNumber, status: 'WAITING' }],
+      ]);
+
+      const firstEv = await postEvent(addr.port, secrets.hookToken, {
+        event: 'approval_requested',
+        job: 'sample',
+        buildNumber: sc.buildNumber,
+        prNumber: sc.buildNumber,
+        headBranch: `feat/dedupe-${sc.buildNumber}`,
+        baseBranch: 'development',
+        headSha: SHA_A,
+      });
+      assert.equal(firstEv.status, 200);
+      assert.equal(firstEv.json.queued, true);
+
+      // Wait until pollForInteractiveQuestion has entered the single in-flight sendMessage
+      await sendEntered;
+      assert.equal(sendCountsByBuild.get(sc.buildNumber), 1);
+
+      // While pollForInteractiveQuestion's sendMessage is IN FLIGHT, fire 2 concurrent /v1/telegram-event requests!
+      const concurrentEv1 = postEvent(addr.port, secrets.hookToken, {
+        event: 'approval_requested',
+        job: 'sample',
+        buildNumber: sc.buildNumber,
+        prNumber: sc.buildNumber,
+        headBranch: `feat/dedupe-${sc.buildNumber}`,
+        baseBranch: 'development',
+        headSha: SHA_A,
+      });
+      const concurrentEv2 = postEvent(addr.port, secrets.hookToken, {
+        event: 'approval_requested',
+        job: 'sample',
+        buildNumber: sc.buildNumber,
+        prNumber: sc.buildNumber,
+        headBranch: `feat/dedupe-${sc.buildNumber}`,
+        baseBranch: 'development',
+        headSha: SHA_A,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(
+        sendCountsByBuild.get(sc.buildNumber),
+        1,
+        `Concurrent handleEvent during in-flight poll send (${sc.label}) must NOT start a parallel sendMessage`
+      );
+
+      // Release in-flight sendMessage so it fails with the indeterminate error
+      releaseSend();
+      await Promise.all([concurrentEv1, concurrentEv2]);
+
+      // Wait well past questionPollTimeoutMs (120ms) so multiple poll ticks & deadline fallback would have fired if buggy
+      await new Promise((r) => setTimeout(r, 180));
+
+      assert.equal(
+        sendCountsByBuild.get(sc.buildNumber),
+        1,
+        `${sc.label}: expected strictly 1 sendMessage across callMethod + concurrent handleEvent + pollForInteractiveQuestion, got ${sendCountsByBuild.get(sc.buildNumber)}`
+      );
+      const gateState = bridge.getState().gates[String(sc.buildNumber)];
+      assert.equal(gateState.cardSendIndeterminate, true, `${sc.label}: gate.cardSendIndeterminate must be persisted true`);
+      assert.equal(gateState.messageId, null, `${sc.label}: gate.messageId stays null`);
+
+      // A follow-up duplicate /v1/telegram-event after settlement must ALSO be suppressed (0 extra sendMessage)
+      const afterEv = await postEvent(addr.port, secrets.hookToken, {
+        event: 'approval_requested',
+        job: 'sample',
+        buildNumber: sc.buildNumber,
+        prNumber: sc.buildNumber,
+        headBranch: `feat/dedupe-${sc.buildNumber}`,
+        baseBranch: 'development',
+        headSha: SHA_A,
+      });
+      assert.equal(afterEv.status, 200);
+      assert.equal(afterEv.json.deduplicated, true);
+      assert.equal(afterEv.json.indeterminate, true);
+      assert.equal(sendCountsByBuild.get(sc.buildNumber), 1);
+    }
+
+    // 18e. Direct concurrent fast-path handleEvent calls racing on a slow successful sendMessage -> strictly 1 card sent
+    activeScenario = { buildNumber: 364, label: 'concurrent-success' };
+    sendCountsByBuild.set(364, 0);
+    armSendBlocker();
+    jk.setQuestionsListSequence([]);
+    jk.setQuestion({ id: 'q-364', jobFullName: 'sample', buildNumber: 364, status: 'WAITING' });
+    const fast1 = postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 364,
+      prNumber: 364,
+      headBranch: 'feat/concurrent-ok',
+      baseBranch: 'development',
+      headSha: SHA_B,
+    });
+    const fast2 = postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 364,
+      prNumber: 364,
+      headBranch: 'feat/concurrent-ok',
+      baseBranch: 'development',
+      headSha: SHA_B,
+    });
+    await sendEntered;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sendCountsByBuild.get(364), 1);
+    releaseSend();
+    const [res1, res2] = await Promise.all([fast1, fast2]);
+    assert.equal(res1.status, 200);
+    assert.equal(res2.status, 200);
+    assert.equal(res1.json.messageId, 1064);
+    assert.equal(res2.json.messageId, 1064);
+    assert.equal(sendCountsByBuild.get(364), 1, 'Concurrent fast-path handleEvent must deliver strictly 1 approval card');
+    assert.equal(bridge.getState().gates['364'].cardSendIndeterminate, false);
+    assert.equal(unhandledRejections.length, 0, 'Must never emit UnhandledPromiseRejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    if (releaseSend) releaseSend();
+    await bridge.stop();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('19. Build #36 duplicate-card regression (b & c): sendMessage retries provably pre-write Connect Timeout Error (and poll retries after pre-write exhaustion); editMessageText & answerCallbackQuery retry TimeoutError/502 and handle "message is not modified" idempotently', async () => {
+  const secrets = makeValidSecrets();
+
+  // 19a. sendMessage retries provably pre-write UND_ERR_CONNECT_TIMEOUT (Connect Timeout Error) and succeeds
+  let attempts = 0;
+  let delays = [];
+  let script = [];
+  const apiClient = createTelegramApiClient({
+    botToken: secrets.botToken,
+    telegramApiBase: 'https://api.telegram.org',
+    fetchImpl: async () => {
+      attempts += 1;
+      const step = script.shift();
+      if (!step) throw new Error('Unexpected fetch step');
+      if (step.throwError) throw step.throwError;
+      return {
+        ok: step.status >= 200 && step.status < 300,
+        status: step.status,
+        text: async () => JSON.stringify(step.body),
+      };
+    },
+    secretsToRedact: [secrets.botToken],
+    retryBaseDelayMs: 30,
+    retryDelay: async (ms) => { delays.push(ms); },
+  });
+
+  const preWriteConnectTimeout = Object.assign(new TypeError('fetch failed'), {
+    cause: { code: 'UND_ERR_CONNECT_TIMEOUT', message: 'Connect Timeout Error' },
+  });
+  const preWriteTlsDrop = Object.assign(new TypeError('fetch failed'), {
+    cause: new Error('Client network socket disconnected before secure TLS connection was established'),
+  });
+  const timeoutErr = Object.assign(new Error('The operation was aborted due to timeout'), {
+    name: 'TimeoutError',
+  });
+
+  attempts = 0;
+  delays = [];
+  script = [
+    { throwError: preWriteConnectTimeout },
+    { throwError: preWriteTlsDrop },
+    { status: 200, body: { ok: true, result: { message_id: 8801 } } },
+  ];
+  const sentRes = await apiClient.sendMessage({ chatId: OWNER_ID, text: 'pre-write-retry-ok' });
+  assert.equal(sentRes.message_id, 8801);
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [30, 60]);
+
+  // 19b. End-to-end pollForInteractiveQuestion DOES retry when poll tick 1 fails all 3 callMethod attempts with UND_ERR_CONNECT_TIMEOUT
+  const stateDir = makeTempDir();
+  const jk = await startMockJenkinsServer();
+  jk.setQuestionsListSequence([
+    [],
+    [{ id: 'q-365', jobFullName: 'sample', buildNumber: 365, status: 'WAITING' }],
+    [{ id: 'q-365', jobFullName: 'sample', buildNumber: 365, status: 'WAITING' }],
+  ]);
+
+  let pollSendAttempts = 0;
+  const preWritePollFetch = async (url, init = {}) => {
+    if (String(url).endsWith('/sendMessage')) {
+      pollSendAttempts += 1;
+      // Fail all 3 attempts of poll tick 1 (1 initial + 2 retries) with UND_ERR_CONNECT_TIMEOUT,
+      // then succeed on poll tick 2 (attempt 4)!
+      if (pollSendAttempts <= 3) {
+        throw Object.assign(new TypeError('fetch failed'), {
+          cause: { code: 'UND_ERR_CONNECT_TIMEOUT', message: 'Connect Timeout Error' },
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, result: { message_id: 8865 } }),
+      };
+    }
+    return fetch(url, init);
+  };
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: 'https://api.telegram.org',
+    localPreviewHealthzUrl: null,
+    pollEnabled: false,
+    fetchImpl: preWritePollFetch,
+    telegramRetryBaseDelayMs: 0,
+    telegramRetryDelay: async () => {},
+    questionPollIntervalsMs: [10, 10, 10],
+    questionPollTimeoutMs: 500,
+  });
+
+  try {
+    const addr = await bridge.start();
+    const ev = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 365,
+      prNumber: 365,
+      headBranch: 'feat/prewrite-poll-retry',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(ev.status, 200);
+    assert.equal(ev.json.queued, true);
+
+    for (let i = 0; i < 40; i += 1) {
+      if (bridge.getState().gates['365']?.messageId) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const gate365 = bridge.getState().gates['365'];
+    assert.equal(gate365.messageId, 8865, 'Poll tick 2 must retry and deliver card after pre-write Connect Timeout Error');
+    assert.equal(gate365.cardSendIndeterminate, false);
+    assert.equal(pollSendAttempts, 4, 'Expected 3 pre-write attempts on tick 1 + 1 successful attempt on tick 2');
+  } finally {
+    await bridge.stop();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+
+  // 19c. editMessageText still retries TimeoutError + HTTP 502 and treats Telegram 400 "message is not modified" as idempotent success
+  attempts = 0;
+  delays = [];
+  script = [
+    { throwError: timeoutErr },
+    { status: 502, body: { ok: false, description: 'Bad Gateway' } },
+    { status: 200, body: { ok: true, result: { message_id: 8801, text: 'locked' } } },
+  ];
+  const editRetryOk = await apiClient.editMessageText({ chatId: OWNER_ID, messageId: 8801, text: 'locked' });
+  assert.equal(editRetryOk.message_id, 8801);
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [30, 60]);
+
+  // TimeoutError on attempt 1 (Telegram actually applied edit) -> retry attempt 2 returns HTTP 400 "message is not modified" -> idempotent success!
+  attempts = 0;
+  delays = [];
+  script = [
+    { throwError: timeoutErr },
+    {
+      status: 400,
+      body: {
+        ok: false,
+        error_code: 400,
+        description: 'Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message',
+      },
+    },
+  ];
+  const editNotModifiedAfterTimeout = await apiClient.editMessageText({
+    chatId: OWNER_ID,
+    messageId: 8801,
+    text: 'locked',
+    replyMarkup: { inline_keyboard: [] },
+  });
+  assert.deepEqual(editNotModifiedAfterTimeout, { message_id: 8801, notModified: true });
+  assert.equal(attempts, 2);
+  assert.deepEqual(delays, [30]);
+
+  // Direct HTTP 400 "message is not modified" -> 1 attempt, 0 retries, idempotent success
+  attempts = 0;
+  delays = [];
+  script = [
+    { status: 400, body: { ok: false, error_code: 400, description: 'Bad Request: message is not modified' } },
+  ];
+  const editNotModifiedDirect = await apiClient.editMessageText({ chatId: OWNER_ID, messageId: 8801, text: 'locked' });
+  assert.deepEqual(editNotModifiedDirect, { message_id: 8801, notModified: true });
+  assert.equal(attempts, 1);
+  assert.equal(delays.length, 0);
+
+  // 19d. answerCallbackQuery still retries TimeoutError + HTTP 502 and succeeds on attempt 3
+  attempts = 0;
+  delays = [];
+  script = [
+    { throwError: timeoutErr },
+    { status: 502, body: { ok: false, description: 'Bad Gateway' } },
+    { status: 200, body: { ok: true, result: true } },
+  ];
+  const answerRetryOk = await apiClient.answerCallbackQuery({ callbackQueryId: 'cb-retry-36', text: 'Approved' });
+  assert.equal(answerRetryOk, true);
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [30, 60]);
 });
