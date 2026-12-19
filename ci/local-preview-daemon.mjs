@@ -74,7 +74,7 @@ export const VALID_MODES = new Set(['pr-preview', 'post-merge', 'rollback-develo
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const STRIPPED_PREVIEW_ENV_LINE_PATTERN =
-  /^\s*(?:export\s+)?(?:CKA_DB_PATH|CKA_PUBLIC_MODE|LOCAL_PREVIEW_HOOK_TOKEN[A-Za-z0-9_]*|CKA_PREVIEW_TUNNEL_[A-Za-z0-9_]*)\s*=/;
+  /^\s*(?:export\s+)?(?:CKA_DB_PATH|CKA_PUBLIC_MODE|CKA_PREVIEW_AUTH_BYPASS|LOCAL_PREVIEW_HOOK_TOKEN[A-Za-z0-9_]*|CKA_PREVIEW_TUNNEL_[A-Za-z0-9_]*)\s*=/;
 const STRIPPED_TUNNEL_SANDBOX_ENV_LINE_PATTERN =
   /^\s*(?:export\s+)?(?:CKA_LOCKSCREEN_[A-Za-z0-9_]*|CKA_TERMINAL_ADMIN_[A-Za-z0-9_]*|CKA_TERMINAL_SANDBOX_MODE)\s*=/;
 const PREVIEW_TUNNEL_ENV_KEY_PATTERN = /^CKA_PREVIEW_TUNNEL_[A-Za-z0-9_]*$/;
@@ -393,11 +393,12 @@ export function prepareDatabaseEnvironment({
   tunnelEnabled = false,
 }) {
   const childEnv = { ...baseEnv };
-  // Never expose hook token, tunnel credentials, or public-mode override to previewed application code.
+  // Never expose hook token, tunnel credentials, public-mode override, or inherited preview auth bypass to child code.
   stripTunnelSecretsFromEnv(childEnv, {
     stripLockscreenAndSandbox: mode === 'pr-preview' && Boolean(tunnelEnabled),
   });
   delete childEnv.CKA_PUBLIC_MODE;
+  delete childEnv.CKA_PREVIEW_AUTH_BYPASS;
 
   const primaryDbPath = path.join(primaryRepoDir, '.cka', 'simulator.db');
   const worktreeCkaDir = path.join(worktreeDir, '.cka');
@@ -420,6 +421,7 @@ export function prepareDatabaseEnvironment({
       }
     }
     childEnv.CKA_DB_PATH = isolatedDbPath;
+    childEnv.CKA_PREVIEW_AUTH_BYPASS = 'true';
     if (tunnelEnabled) {
       childEnv.CKA_TERMINAL_SANDBOX_MODE = 'container';
     }
