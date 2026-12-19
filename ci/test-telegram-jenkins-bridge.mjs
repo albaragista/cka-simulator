@@ -7,17 +7,23 @@ import path from 'node:path';
 import { test } from 'node:test';
 import {
   DEFAULT_JENKINS_REQUEST_TIMEOUT_MS,
+  DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS,
   DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS,
+  classifyInactiveGateState,
   createJenkinsInteractiveClient,
   createTelegramJenkinsBridge,
   escapeTelegramHtml,
   escapeTelegramHtmlBounded,
+  fetchActivePreviewTunnelUrl,
+  findQuestionForBuild,
   formatApprovalCardMessage,
   formatBuildStartedMessage,
   formatBuildVerdictMessage,
   formatFetchErrorDetail,
+  isActiveQuestionStatus,
   isPublicHttpsButtonUrl,
   loadBridgeConfigFromEnv,
+  questionMatchesTarget,
   redactBridgeSecrets,
   sanitizeCancelReason,
   sanitizeChecksSummary,
@@ -127,6 +133,7 @@ async function startMockJenkinsServer() {
   let answerConflict = false;
   let answerOverrideStatus = null;
   const questions = new Map();
+  const buildStatuses = new Map();
   let questionsListSequence = null;
   let forceQuestionsRedirectLocation = null;
 
@@ -136,6 +143,7 @@ async function startMockJenkinsServer() {
     calls.push({
       method: req.method,
       pathname: parsedUrl.pathname,
+      search: parsedUrl.search,
       headers: req.headers,
       body,
     });
@@ -214,13 +222,46 @@ async function startMockJenkinsServer() {
         sendJson(res, 404, { error: 'not found' });
         return;
       }
-      if (answerConflict || q.status !== 'PENDING') {
+      if (answerConflict || !['WAITING', 'PENDING'].includes(String(q.status || '').toUpperCase())) {
         sendJson(res, 409, { error: 'Already answered' });
         return;
       }
       q.status = 'ANSWERED';
       q.answer = body;
       sendJson(res, 200, { ok: true, id, status: 'ANSWERED' });
+      return;
+    }
+
+    const buildApiMatch = /^\/job\/([^/]+)\/([1-9][0-9]*)\/api\/json$/.exec(parsedUrl.pathname);
+    if (req.method === 'GET' && buildApiMatch) {
+      const key = `${decodeURIComponent(buildApiMatch[1])}#${buildApiMatch[2]}`;
+      const info = buildStatuses.get(key);
+      if (!info) {
+        sendJson(res, 404, { error: 'build not found' });
+        return;
+      }
+      sendJson(res, 200, {
+        number: Number(buildApiMatch[2]),
+        building: info.building,
+        result: info.result ?? null,
+        url: `http://localhost:8080/job/${buildApiMatch[1]}/${buildApiMatch[2]}/`,
+      });
+      return;
+    }
+
+    const wfApiMatch = /^\/job\/([^/]+)\/([1-9][0-9]*)\/wfapi\/describe$/.exec(parsedUrl.pathname);
+    if (req.method === 'GET' && wfApiMatch) {
+      const key = `${decodeURIComponent(wfApiMatch[1])}#${wfApiMatch[2]}`;
+      const info = buildStatuses.get(key);
+      if (!info) {
+        sendJson(res, 404, { error: 'wfapi not found' });
+        return;
+      }
+      sendJson(res, 200, {
+        id: wfApiMatch[2],
+        status: info.workflowStatus ?? (info.building ? 'IN_PROGRESS' : (info.result || 'SUCCESS')),
+        stages: info.stages ?? [],
+      });
       return;
     }
 
@@ -240,6 +281,8 @@ async function startMockJenkinsServer() {
     setAnswerConflict: (v) => { answerConflict = v; },
     setAnswerOverrideStatus: (s) => { answerOverrideStatus = s; },
     setQuestion: (q) => questions.set(q.id, q),
+    deleteQuestion: (id) => questions.delete(id),
+    setBuildStatus: (job, buildNumber, info) => buildStatuses.set(`${job}#${buildNumber}`, info),
     setQuestionsListSequence: (seq) => { questionsListSequence = [...seq]; },
     setForceQuestionsRedirectLocation: (loc) => { forceQuestionsRedirectLocation = loc; },
     close: () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
@@ -1786,6 +1829,1235 @@ test('11. Stapler canonical trailing-slash paths, strict redirect: error SSRF gu
     assert.ok(jk.calls.some((c) => c.method === 'POST' && c.pathname === '/interactive-input/api/v1/questions/q-113/answer'));
   } finally {
     await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('12. Build #28 regression: real interactive-ci WAITING schema matching, zero cross-build/job false positives & 100ms delayed askInteractive registration', async () => {
+  // 12a. Direct unit checks against exact interactive-ci@11 Question.toJson() schema (status: WAITING, jobFullName, buildNumber)
+  assert.equal(isActiveQuestionStatus('WAITING'), true);
+  assert.equal(isActiveQuestionStatus('waiting'), true);
+  assert.equal(isActiveQuestionStatus('PENDING'), true);
+  assert.equal(isActiveQuestionStatus('ANSWERED'), false);
+  assert.equal(isActiveQuestionStatus('ABORTED'), false);
+  assert.equal(isActiveQuestionStatus('EXPIRED'), false);
+
+  const realBuild28Question = {
+    id: '80fc58b1-c7a6-49c0-af05-3033853fed9d',
+    prompt: 'Approve & Merge PR #44 (feat/ci-cloudflare-stage4-preview-tunnel -> development)?',
+    choices: [],
+    allowFreeText: false,
+    contextMd: '### Owner Preview Approval Summary',
+    jobFullName: 'sample',
+    buildNumber: 28,
+    startedBy: 'orca',
+    createdTs: 1797631248236,
+    status: 'WAITING',
+    slaMs: 3600000,
+    expiresAt: 1797634848236,
+    remainingMs: 3599000,
+    bridged: false,
+    canAnswer: true,
+    canAbort: true,
+    parameters: [
+      { name: 'DECISION', choices: ['Approve & Merge', 'Cancel Merge'], type: 'choice', default: 'Approve & Merge' },
+      { name: 'CANCEL_REASON', type: 'string', default: '' },
+    ],
+  };
+
+  const decoyWrongBuild = { ...realBuild28Question, id: 'decoy-build-27', buildNumber: 27 };
+  const decoyWrongJob = { ...realBuild28Question, id: 'decoy-other-job', jobFullName: 'other-job' };
+  const decoyNestedJob = { ...realBuild28Question, id: 'decoy-nested-job', jobFullName: 'folder/sample' };
+  const answeredSameBuild = { ...realBuild28Question, id: 'old-answered-28', createdTs: 1797631240000, status: 'ANSWERED' };
+
+  assert.equal(questionMatchesTarget(realBuild28Question, 'sample', 28), true);
+  assert.equal(questionMatchesTarget(decoyWrongBuild, 'sample', 28), false);
+  assert.equal(questionMatchesTarget(decoyWrongJob, 'sample', 28), false);
+  assert.equal(questionMatchesTarget(decoyNestedJob, 'sample', 28), false);
+
+  const matched = findQuestionForBuild(
+    { count: 5, questions: [decoyWrongBuild, decoyWrongJob, decoyNestedJob, answeredSameBuild, realBuild28Question] },
+    'sample',
+    28
+  );
+  assert.equal(matched?.id, '80fc58b1-c7a6-49c0-af05-3033853fed9d');
+  assert.equal(findQuestionForBuild({ count: 3, questions: [decoyWrongBuild, decoyWrongJob, answeredSameBuild] }, 'sample', 28), null);
+  assert.equal(
+    findQuestionForBuild({ count: 3, questions: [decoyWrongBuild, decoyWrongJob, answeredSameBuild] }, 'sample', 28, { activeOnly: false })?.id,
+    'old-answered-28'
+  );
+
+  // 12b. End-to-end: approval_requested arrives 100ms BEFORE askInteractive registers real WAITING question
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  // Seed decoys that must NEVER match sample#28
+  jk.setQuestion(decoyWrongBuild);
+  jk.setQuestion(decoyWrongJob);
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    localPreviewHealthzUrl: null,
+    pollEnabled: false,
+    questionPollIntervalsMs: [40, 40, 60],
+    questionPollTimeoutMs: 2000,
+  });
+
+  try {
+    const addr = await bridge.start();
+    const ev = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 28,
+      prNumber: 44,
+      headBranch: 'feat/ci-cloudflare-stage4-preview-tunnel',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(ev.status, 200);
+    assert.equal(ev.json.queued, true);
+
+    // Simulate Jenkins Stage 5 entering askInteractive ~100ms after approval_requested
+    setTimeout(() => {
+      jk.setQuestion({ ...realBuild28Question });
+    }, 100);
+
+    for (let i = 0; i < 60; i += 1) {
+      if (bridge.getState().gates['28']?.messageId && bridge.getState().gates['28']?.questionId) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    const gate28 = bridge.getState().gates['28'];
+    assert.equal(gate28.questionId, '80fc58b1-c7a6-49c0-af05-3033853fed9d');
+    assert.ok(Number.isInteger(gate28.messageId));
+
+    // Card must NOT display the "still initializing" warning because watcher bound the WAITING question
+    const cardMsg = tg.calls.find((c) => c.method === 'sendMessage');
+    assert.ok(cardMsg);
+    assert.equal(cardMsg.body.text.includes('still initializing'), false);
+    const approveCb = cardMsg.body.reply_markup.inline_keyboard[0][0].callback_data;
+
+    // Query string must scope to ?job=sample&build=28 on canonical trailing-slash /questions/
+    assert.ok(
+      jk.calls.some((c) => c.method === 'GET' && c.pathname === '/interactive-input/api/v1/questions/' && c.search === '?job=sample&build=28')
+    );
+
+    // Owner taps Approve & Merge -> GET /questions/<id>/ accepts WAITING -> POST /answer succeeds!
+    await bridge.processUpdate({
+      update_id: 1201,
+      callback_query: {
+        id: 'cb-28-approve',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: gate28.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approveCb,
+      },
+    });
+
+    const answerCalls = jk.calls.filter((c) => c.pathname === '/interactive-input/api/v1/questions/80fc58b1-c7a6-49c0-af05-3033853fed9d/answer');
+    assert.equal(answerCalls.length, 1);
+    assert.deepEqual(answerCalls[0].body, {
+      parameters: { DECISION: 'Approve & Merge', CANCEL_REASON: '' },
+    });
+    const cbAck = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-28-approve');
+    assert.equal(cbAck.body.text, 'Approved! Merging PR...');
+    assert.equal(bridge.getState().gates['28'].consumed, true);
+    assert.equal(bridge.getState().gates['28'].buttonsLocked, true);
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('13. Early callback tap during Stage 4 -> Stage 5 polls until askInteractive registers within 4s and slow sendMessage clears initializing banner', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  const observedFetches = [];
+  const spyFetch = async (url, init = {}) => {
+    observedFetches.push({ url: String(url), redirect: init.redirect });
+    return fetch(url, init);
+  };
+
+  // Build 120 is actively building, Stage 5 has NOT finished yet (still initializing askInteractive)
+  jk.setBuildStatus('sample', 120, {
+    building: true,
+    result: null,
+    workflowStatus: 'IN_PROGRESS',
+    stages: [
+      { id: '90', name: 'Deploy Localhost Preview & Health Check', status: 'SUCCESS' },
+      { id: '111', name: 'Owner Preview Approval Gate', status: 'IN_PROGRESS' },
+    ],
+  });
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    localPreviewHealthzUrl: null,
+    pollEnabled: false,
+    questionPollIntervalsMs: [15],
+    questionPollTimeoutMs: 35,
+    callbackQuestionWaitMs: 1500,
+    callbackQuestionPollIntervalMs: 40,
+    fetchImpl: spyFetch,
+  });
+
+  try {
+    const addr = await bridge.start();
+    const ev = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 120,
+      prNumber: 120,
+      headBranch: 'feat/early-tap',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(ev.status, 200);
+    assert.equal(ev.json.queued, true);
+
+    // Wait until fallback card ("still initializing") is sent with questionId === ''
+    for (let i = 0; i < 40; i += 1) {
+      if (bridge.getState().gates['120']?.messageId) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const gate120 = bridge.getState().gates['120'];
+    assert.equal(gate120.questionId, '');
+    assert.ok(Number.isInteger(gate120.messageId));
+    const initCard = tg.calls.find((c) => c.method === 'sendMessage');
+    assert.ok(initCard.body.text.includes('still initializing'));
+    const approveCb = initCard.body.reply_markup.inline_keyboard[0][0].callback_data;
+
+    // Register askInteractive WAITING question 120ms AFTER owner taps Approve & Merge!
+    setTimeout(() => {
+      jk.setQuestion({
+        id: 'q-120-late',
+        jobFullName: 'sample',
+        buildNumber: 120,
+        status: 'WAITING',
+      });
+    }, 120);
+
+    await bridge.processUpdate({
+      update_id: 1301,
+      callback_query: {
+        id: 'cb-120-early-tap',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: gate120.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approveCb,
+      },
+    });
+
+    const cbAck = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-120-early-tap');
+    assert.equal(cbAck.body.text, 'Approved! Merging PR...');
+    assert.equal(bridge.getState().gates['120'].questionId, 'q-120-late');
+    assert.equal(bridge.getState().gates['120'].consumed, true);
+    assert.equal(bridge.getState().gates['120'].buttonsLocked, true);
+
+    // Verify build/wfapi inspection calls happened AND all outbound fetches enforced redirect: 'error'
+    assert.ok(jk.calls.some((c) => c.pathname === '/job/sample/120/api/json'));
+    assert.ok(jk.calls.some((c) => c.pathname === '/job/sample/120/wfapi/describe'));
+    assert.ok(jk.calls.some((c) => c.method === 'POST' && c.pathname === '/interactive-input/api/v1/questions/q-120-late/answer'));
+    for (const f of observedFetches) {
+      assert.equal(f.redirect, 'error', `Expected redirect: error on ${f.url}`);
+    }
+
+    // 13b. Slow sendMessage race: fallback card sendMessage is in flight while syncPendingGates discovers questionId ->
+    // once sendMessage resolves, bridge immediately edits out "still initializing" and persists questionId!
+    let releaseSlowSend;
+    const slowSendGate = new Promise((r) => { releaseSlowSend = r; });
+    const slowTgCalls = [];
+    const slowTgClient = {
+      sendMessage: async (args) => {
+        slowTgCalls.push({ method: 'sendMessage', args });
+        await slowSendGate;
+        return { message_id: 921 };
+      },
+      editMessageText: async (args) => {
+        slowTgCalls.push({ method: 'editMessageText', args });
+        return { message_id: args.messageId };
+      },
+      answerCallbackQuery: async () => true,
+      getUpdates: async () => [],
+    };
+    const stateDir2 = makeTempDir();
+    const bridgeSlow = createTelegramJenkinsBridge({
+      host: '127.0.0.1',
+      port: 0,
+      allowZeroPort: true,
+      stateDir: stateDir2,
+      telegramChatId: OWNER_ID,
+      telegramAllowedUserId: OWNER_ID,
+      ...secrets,
+      jenkinsBaseUrl: jk.baseUrl,
+      telegramApiBase: tg.baseUrl,
+      localPreviewHealthzUrl: null,
+      pollEnabled: false,
+      questionPollIntervalsMs: [10],
+      questionPollTimeoutMs: 25,
+      telegramClient: slowTgClient,
+    });
+    try {
+      await bridgeSlow.handleEvent({
+        event: 'approval_requested',
+        job: 'sample',
+        buildNumber: 121,
+        prNumber: 121,
+        headBranch: 'feat/slow-send',
+        baseBranch: 'development',
+        headSha: SHA_B,
+        slaMinutes: 60,
+      });
+
+      // Wait until slow sendMessage has been invoked with the initializing banner
+      for (let i = 0; i < 40; i += 1) {
+        if (slowTgCalls.some((c) => c.method === 'sendMessage')) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(slowTgCalls.length, 1);
+      assert.ok(slowTgCalls[0].args.text.includes('still initializing'));
+
+      // Now Jenkins registers q-121 BEFORE sendMessage finishes, and syncPendingGates discovers it!
+      jk.setQuestion({ id: 'q-121-ready', jobFullName: 'sample', buildNumber: 121, status: 'WAITING' });
+      await bridgeSlow.syncPendingGates();
+      assert.equal(bridgeSlow.getState().gates['121'].questionId, 'q-121-ready');
+
+      // Release slow sendMessage -> bridge saves messageId=921, preserves questionId, and edits out "still initializing"!
+      releaseSlowSend();
+      for (let i = 0; i < 40; i += 1) {
+        if (slowTgCalls.some((c) => c.method === 'editMessageText')) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(bridgeSlow.getState().gates['121'].messageId, 921);
+      assert.equal(bridgeSlow.getState().gates['121'].questionId, 'q-121-ready');
+      const editCall = slowTgCalls.find((c) => c.method === 'editMessageText');
+      assert.ok(editCall, 'Expected editMessageText to clear initializing banner after slow sendMessage');
+      assert.equal(editCall.args.text.includes('still initializing'), false);
+      assert.ok(editCall.args.replyMarkup.inline_keyboard.length >= 2);
+    } finally {
+      releaseSlowSend();
+      await bridgeSlow.stop();
+      fs.rmSync(stateDir2, { recursive: true, force: true });
+    }
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('14. Stage 6 tap (building: true, Stage 5 SUCCESS), already-finished build tap, and automatic syncPendingGates lock before build_verdict', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    localPreviewHealthzUrl: null,
+    pollEnabled: false,
+    questionPollIntervalsMs: [15],
+    questionPollTimeoutMs: 35,
+    callbackQuestionWaitMs: 4000,
+    callbackQuestionPollIntervalMs: 450,
+  });
+
+  try {
+    const addr = await bridge.start();
+
+    // 14a. User taps during Stage 6 (building: true, Stage 5 SUCCESS, question already ANSWERED in Web UI):
+    // must NOT wait 4s and must NOT say "Approval gate not active in Jenkins"!
+    const ev128 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 128,
+      prNumber: 44,
+      headBranch: 'feat/stage6-tap',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(ev128.status, 200);
+    for (let i = 0; i < 40; i += 1) {
+      if (bridge.getState().gates['128']?.messageId) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const gate128 = bridge.getState().gates['128'];
+    assert.equal(gate128.questionId, '');
+    const send128 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const approve128Cb = send128.body.reply_markup.inline_keyboard[0][0].callback_data;
+
+    // Owner approved in Jenkins Web UI -> Stage 5 SUCCESS, Stage 6 SHA-Locked PR Merge IN_PROGRESS
+    jk.setQuestion({
+      id: 'q-128-answered',
+      jobFullName: 'sample',
+      buildNumber: 128,
+      status: 'ANSWERED',
+      answer: { parameters: { DECISION: 'Approve & Merge', CANCEL_REASON: '' }, answeredBy: 'admin' },
+    });
+    jk.setBuildStatus('sample', 128, {
+      building: true,
+      result: null,
+      workflowStatus: 'IN_PROGRESS',
+      stages: [
+        { id: '111', name: 'Owner Preview Approval Gate', status: 'SUCCESS' },
+        { id: '140', name: 'SHA-Locked PR Merge', status: 'IN_PROGRESS' },
+      ],
+    });
+
+    const tapStartMs = Date.now();
+    await bridge.processUpdate({
+      update_id: 1401,
+      callback_query: {
+        id: 'cb-128-stage6',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: gate128.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approve128Cb,
+      },
+    });
+    const tapElapsedMs = Date.now() - tapStartMs;
+    assert.ok(tapElapsedMs < 1500, `Stage 6 tap must resolve immediately without 4s wait (took ${tapElapsedMs}ms)`);
+
+    const cb128Ack = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-128-stage6');
+    assert.equal(cb128Ack.body.text, 'Build #128 (PR #44) is already approved — merge in progress');
+    assert.equal(bridge.getState().gates['128'].consumed, true);
+    assert.equal(bridge.getState().gates['128'].buttonsLocked, true);
+    const edit128 = tg.calls.filter((c) => c.method === 'editMessageText' && c.body.message_id === gate128.messageId).at(-1);
+    assert.deepEqual(edit128.body.reply_markup, { inline_keyboard: [] });
+    assert.match(edit128.body.text, /already approved/i);
+
+    // Also verify classifyInactiveGateState works purely from Stage 5 SUCCESS even when question is absent
+    const stageOnly = classifyInactiveGateState({
+      gate: { buildNumber: 28, prNumber: 44 },
+      latestQuestion: null,
+      buildStatus: {
+        available: true,
+        building: true,
+        result: null,
+        approvalStage: { name: 'Owner Preview Approval Gate', status: 'SUCCESS' },
+      },
+    });
+    assert.equal(stageOnly.state, 'already_approved');
+    assert.equal(stageOnly.callbackText, 'Build #28 (PR #44) is already approved — merge in progress');
+
+    // 14b. User taps when build already finished (building: false, result: SUCCESS, no question stored)
+    const ev129 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 129,
+      prNumber: 45,
+      headBranch: 'feat/finished-tap',
+      baseBranch: 'development',
+      headSha: SHA_B,
+    });
+    assert.equal(ev129.status, 200);
+    for (let i = 0; i < 40; i += 1) {
+      if (bridge.getState().gates['129']?.messageId) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const gate129 = bridge.getState().gates['129'];
+    const send129 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const approve129Cb = send129.body.reply_markup.inline_keyboard[0][0].callback_data;
+
+    jk.setBuildStatus('sample', 129, {
+      building: false,
+      result: 'SUCCESS',
+      workflowStatus: 'SUCCESS',
+      stages: [{ id: '111', name: 'Owner Preview Approval Gate', status: 'SUCCESS' }],
+    });
+
+    await bridge.processUpdate({
+      update_id: 1402,
+      callback_query: {
+        id: 'cb-129-finished',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: gate129.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: approve129Cb,
+      },
+    });
+    const cb129Ack = tg.calls.find((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-129-finished');
+    assert.equal(cb129Ack.body.text, 'Build #129 (PR #45) already finished (SUCCESS)');
+    assert.equal(bridge.getState().gates['129'].consumed, true);
+    assert.equal(bridge.getState().gates['129'].buttonsLocked, true);
+
+    // 14c. Automatic syncPendingGates locks an open card BEFORE build_verdict arrives when approved in Jenkins Web UI
+    jk.setQuestion({
+      id: 'q-130',
+      jobFullName: 'sample',
+      buildNumber: 130,
+      status: 'WAITING',
+    });
+    jk.setBuildStatus('sample', 130, {
+      building: true,
+      result: null,
+      workflowStatus: 'PAUSED_PENDING_INPUT',
+      stages: [{ id: '111', name: 'Owner Preview Approval Gate', status: 'PAUSED_PENDING_INPUT' }],
+    });
+    const ev130 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 130,
+      prNumber: 46,
+      headBranch: 'feat/auto-sync',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(ev130.status, 200);
+    assert.equal(ev130.json.questionId, 'q-130');
+    assert.equal(bridge.getState().gates['130'].consumed, false);
+    assert.equal(bridge.getState().gates['130'].buttonsLocked, false);
+
+    // Approve in Jenkins Web UI while Stage 6 runs (before build_verdict)
+    jk.setQuestion({
+      id: 'q-130',
+      jobFullName: 'sample',
+      buildNumber: 130,
+      status: 'ANSWERED',
+      answer: { parameters: { DECISION: 'Approve & Merge', CANCEL_REASON: '' }, answeredBy: 'admin' },
+    });
+    jk.setBuildStatus('sample', 130, {
+      building: true,
+      result: null,
+      workflowStatus: 'IN_PROGRESS',
+      stages: [
+        { id: '111', name: 'Owner Preview Approval Gate', status: 'SUCCESS' },
+        { id: '140', name: 'SHA-Locked PR Merge', status: 'IN_PROGRESS' },
+      ],
+    });
+
+    const syncRes = await bridge.syncPendingGates();
+    assert.equal(syncRes.locked, 1);
+    assert.equal(bridge.getState().gates['130'].consumed, true);
+    assert.equal(bridge.getState().gates['130'].buttonsLocked, true);
+    const edit130 = tg.calls.filter((c) => c.method === 'editMessageText' && c.body.message_id === ev130.json.messageId).at(-1);
+    assert.deepEqual(edit130.body.reply_markup, { inline_keyboard: [] });
+    assert.match(edit130.body.text, /already approved/i);
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('15. Pre-PR-44 approval_requested fallback discovers cloudflareTunnelUrl from 127.0.0.1:15175/healthz (1500ms, redirect: error, tunnelStatus === active)', async () => {
+  assert.ok(
+    DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS <= 1500,
+    `Expected healthz timeout <= 1500ms, got ${DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS}`
+  );
+
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  jk.setQuestion({ id: 'q-29', jobFullName: 'sample', buildNumber: 29, status: 'WAITING' });
+  jk.setQuestion({ id: 'q-30', jobFullName: 'sample', buildNumber: 30, status: 'WAITING' });
+
+  let healthzPayload = {
+    ok: true,
+    activeMode: 'pr-preview',
+    activeSha: SHA_A,
+    busy: false,
+    tunnelStatus: 'active',
+    tunnelUrl: 'https://pre-pr44-branch-preview.trycloudflare.com',
+  };
+  const healthzCalls = [];
+  const healthzServer = http.createServer((req, res) => {
+    healthzCalls.push({ method: req.method, url: req.url });
+    sendJson(res, 200, healthzPayload);
+  });
+  const healthzAddr = await new Promise((resolve, reject) => {
+    healthzServer.once('error', reject);
+    healthzServer.listen(0, '127.0.0.1', () => resolve(healthzServer.address()));
+  });
+  const healthzUrl = `http://127.0.0.1:${healthzAddr.port}/healthz`;
+
+  const observedHealthzFetches = [];
+  const spyFetch = async (url, init = {}) => {
+    if (String(url) === healthzUrl) {
+      observedHealthzFetches.push({ url: String(url), redirect: init.redirect });
+    }
+    return fetch(url, init);
+  };
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    localPreviewHealthzUrl: healthzUrl,
+    pollEnabled: false,
+    fetchImpl: spyFetch,
+  });
+
+  try {
+    const addr = await bridge.start();
+
+    // 15a. Pre-PR-44 payload omits cloudflareTunnelUrl -> falls back to /healthz and renders Open HTTPS Preview button
+    const ev29 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 29,
+      prNumber: 46,
+      headBranch: 'feat/unrebased-pre-pr44',
+      baseBranch: 'development',
+      headSha: SHA_A,
+      localPreviewUrl: 'http://localhost:5173',
+    });
+    assert.equal(ev29.status, 200);
+    assert.equal(bridge.getState().gates['29'].cloudflareTunnelUrl, 'https://pre-pr44-branch-preview.trycloudflare.com');
+    assert.equal(observedHealthzFetches.length, 1);
+    assert.equal(observedHealthzFetches[0].redirect, 'error');
+
+    const card29 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    assert.ok(card29.body.text.includes('https://pre-pr44-branch-preview.trycloudflare.com'));
+    const topBtn = card29.body.reply_markup.inline_keyboard[0][0];
+    assert.equal(topBtn.text, '🌐 Open HTTPS Preview');
+    assert.equal(topBtn.url, 'https://pre-pr44-branch-preview.trycloudflare.com');
+
+    // 15b. Fail-closed checks: tunnelStatus !== 'active', ok !== true, or non-trycloudflare URL must NOT populate button
+    healthzPayload = {
+      ok: true,
+      activeMode: 'pr-preview',
+      activeSha: SHA_B,
+      busy: false,
+      tunnelStatus: 'inactive',
+      tunnelUrl: 'https://stale-inactive-preview.trycloudflare.com',
+    };
+    assert.equal(
+      await fetchActivePreviewTunnelUrl({ healthzUrl, expectedHeadSha: SHA_B }),
+      null,
+      'tunnelStatus !== active must fail closed'
+    );
+
+    healthzPayload = {
+      ok: false,
+      activeMode: 'pr-preview',
+      activeSha: SHA_B,
+      busy: false,
+      tunnelStatus: 'active',
+      tunnelUrl: 'https://not-ok-preview.trycloudflare.com',
+    };
+    assert.equal(
+      await fetchActivePreviewTunnelUrl({ healthzUrl, expectedHeadSha: SHA_B }),
+      null,
+      'ok !== true must fail closed'
+    );
+
+    const ev30 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 30,
+      prNumber: 47,
+      headBranch: 'feat/inactive-tunnel',
+      baseBranch: 'development',
+      headSha: SHA_B,
+    });
+    assert.equal(ev30.status, 200);
+    assert.equal(bridge.getState().gates['30'].cloudflareTunnelUrl, '');
+    const card30 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const buttons30 = card30.body.reply_markup.inline_keyboard.flat();
+    assert.equal(buttons30.some((b) => b.text === '🌐 Open HTTPS Preview'), false);
+  } finally {
+    await bridge.stop();
+    await new Promise((r) => healthzServer.close(r));
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('16. QA P1-1: serialized m/b/r callback edits racing with build_verdict/lockApprovalCard never resurrect buttons or arm ForceReply on a locked gate', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const jk = await startMockJenkinsServer();
+  jk.setQuestion({ id: 'q-140', jobFullName: 'sample', buildNumber: 140, status: 'WAITING' });
+  jk.setQuestion({ id: 'q-141', jobFullName: 'sample', buildNumber: 141, status: 'WAITING' });
+  jk.setQuestion({ id: 'q-142', jobFullName: 'sample', buildNumber: 142, status: 'WAITING' });
+  jk.setQuestion({ id: 'q-143', jobFullName: 'sample', buildNumber: 143, status: 'WAITING' });
+  jk.setQuestion({ id: 'q-144', jobFullName: 'sample', buildNumber: 144, status: 'WAITING' });
+
+  let nextMessageId = 5000;
+  const tgCalls = [];
+  let pauseNextEdit = null;
+  let pauseNextSend = null;
+
+  const customTgClient = {
+    sendMessage: async (args) => {
+      const call = { method: 'sendMessage', args };
+      tgCalls.push(call);
+      if (pauseNextSend) {
+        const blocker = pauseNextSend;
+        pauseNextSend = null;
+        blocker.onEntered(call);
+        await blocker.promise;
+      }
+      nextMessageId += 1;
+      return { message_id: nextMessageId };
+    },
+    editMessageText: async (args) => {
+      const call = { method: 'editMessageText', args };
+      tgCalls.push(call);
+      if (pauseNextEdit) {
+        const blocker = pauseNextEdit;
+        pauseNextEdit = null;
+        blocker.onEntered(call);
+        await blocker.promise;
+      }
+      return { message_id: args.messageId };
+    },
+    answerCallbackQuery: async (args) => {
+      tgCalls.push({ method: 'answerCallbackQuery', args });
+      return true;
+    },
+    getUpdates: async () => [],
+  };
+
+  function makeBlocker() {
+    let release;
+    let enteredResolve;
+    const entered = new Promise((r) => { enteredResolve = r; });
+    const promise = new Promise((r) => { release = r; });
+    return { promise, release, entered, onEntered: (call) => enteredResolve(call) };
+  }
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: 'https://api.telegram.org',
+    localPreviewHealthzUrl: null,
+    pollEnabled: false,
+    telegramClient: customTgClient,
+  });
+
+  try {
+    // 16a. 'm' (PROD Step 1/2) in-flight editMessageText races with concurrent build_verdict -> lockApprovalCard runs strictly after 'm'
+    const ev140 = await bridge.handleEvent({
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 140,
+      prNumber: 140,
+      headBranch: 'development',
+      baseBranch: 'main',
+      headSha: SHA_A,
+      slaMinutes: 60,
+    });
+    const card140 = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+    const step1Cb140 = card140.args.replyMarkup.inline_keyboard[0][0].callback_data;
+    assert.ok(step1Cb140.startsWith('cka:m:140:'));
+
+    const editBlocker140 = makeBlocker();
+    pauseNextEdit = editBlocker140;
+
+    const mPromise140 = bridge.processUpdate({
+      update_id: 1601,
+      callback_query: {
+        id: 'cb-140-m-race',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev140.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: step1Cb140,
+      },
+    });
+    await editBlocker140.entered;
+
+    const editsBeforeVerdict140 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev140.messageId).length;
+    const verdictPromise140 = bridge.handleEvent({
+      event: 'build_verdict',
+      job: 'sample',
+      buildNumber: 140,
+      prNumber: 140,
+      headBranch: 'development',
+      baseBranch: 'main',
+      headSha: SHA_A,
+      result: 'SUCCESS',
+      merged: true,
+    });
+    // Give microtasks a chance to run: lockApprovalCard MUST wait behind 'm' in enqueueGateCardUpdate
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev140.messageId).length,
+      editsBeforeVerdict140,
+      'lockApprovalCard must serialize behind in-flight m editMessageText'
+    );
+
+    editBlocker140.release();
+    await Promise.all([mPromise140, verdictPromise140]);
+
+    const finalEdit140 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev140.messageId).at(-1);
+    assert.deepEqual(finalEdit140.args.replyMarkup, { inline_keyboard: [] });
+    assert.equal(bridge.getState().gates['140'].consumed, true);
+    assert.equal(bridge.getState().gates['140'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['140'].mainConfirmArmed, false);
+    const ack140 = tgCalls.find((c) => c.method === 'answerCallbackQuery' && c.args.callbackQueryId === 'cb-140-m-race');
+    assert.equal(ack140.args.text, 'This approval gate was already resolved');
+
+    // 16b. 'b' (Back) in-flight editMessageText races with concurrent build_verdict -> final card stays locked
+    const ev141 = await bridge.handleEvent({
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 141,
+      prNumber: 141,
+      headBranch: 'development',
+      baseBranch: 'main',
+      headSha: SHA_A,
+      slaMinutes: 60,
+    });
+    const card141 = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+    const step1Cb141 = card141.args.replyMarkup.inline_keyboard[0][0].callback_data;
+    await bridge.processUpdate({
+      update_id: 1602,
+      callback_query: {
+        id: 'cb-141-arm',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev141.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: step1Cb141,
+      },
+    });
+    const armedEdit141 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev141.messageId).at(-1);
+    const backCb141 = armedEdit141.args.replyMarkup.inline_keyboard[0][1].callback_data;
+    assert.ok(backCb141.startsWith('cka:b:141:'));
+
+    const editBlocker141 = makeBlocker();
+    pauseNextEdit = editBlocker141;
+    const bPromise141 = bridge.processUpdate({
+      update_id: 1603,
+      callback_query: {
+        id: 'cb-141-b-race',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev141.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: backCb141,
+      },
+    });
+    await editBlocker141.entered;
+
+    const verdictPromise141 = bridge.handleEvent({
+      event: 'build_verdict',
+      job: 'sample',
+      buildNumber: 141,
+      prNumber: 141,
+      headBranch: 'development',
+      baseBranch: 'main',
+      headSha: SHA_A,
+      result: 'ABORTED',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    editBlocker141.release();
+    await Promise.all([bPromise141, verdictPromise141]);
+
+    const finalEdit141 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev141.messageId).at(-1);
+    assert.deepEqual(finalEdit141.args.replyMarkup, { inline_keyboard: [] });
+    assert.equal(bridge.getState().gates['141'].consumed, true);
+    assert.equal(bridge.getState().gates['141'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['141'].mainConfirmArmed, false);
+    const ack141 = tgCalls.find((c) => c.method === 'answerCallbackQuery' && c.args.callbackQueryId === 'cb-141-b-race');
+    assert.equal(ack141.args.text, 'This approval gate was already resolved');
+
+    // 16c. 'r' (Cancel Add Reason) in-flight ForceReply sendMessage races with build_verdict ->
+    // must NOT persist pendingForceReplyMessageId or call active-button editMessageText; card ends locked!
+    const ev142 = await bridge.handleEvent({
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 142,
+      prNumber: 142,
+      headBranch: 'feat/r-send-race',
+      baseBranch: 'development',
+      headSha: SHA_B,
+      slaMinutes: 60,
+    });
+    const card142 = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+    const reasonCb142 = card142.args.replyMarkup.inline_keyboard[1][0].callback_data;
+    assert.ok(reasonCb142.startsWith('cka:r:142:'));
+
+    const sendBlocker142 = makeBlocker();
+    pauseNextSend = sendBlocker142;
+    const rPromise142 = bridge.processUpdate({
+      update_id: 1604,
+      callback_query: {
+        id: 'cb-142-r-send-race',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev142.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: reasonCb142,
+      },
+    });
+    await sendBlocker142.entered;
+
+    const verdictPromise142 = bridge.handleEvent({
+      event: 'build_verdict',
+      job: 'sample',
+      buildNumber: 142,
+      prNumber: 142,
+      headBranch: 'feat/r-send-race',
+      baseBranch: 'development',
+      headSha: SHA_B,
+      result: 'SUCCESS',
+      merged: true,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    sendBlocker142.release();
+    await Promise.all([rPromise142, verdictPromise142]);
+
+    const edits142 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev142.messageId);
+    assert.equal(edits142.length, 1, 'r must not emit an active-button editMessageText after concurrent build_verdict');
+    assert.deepEqual(edits142[0].args.replyMarkup, { inline_keyboard: [] });
+    assert.equal(bridge.getState().gates['142'].consumed, true);
+    assert.equal(bridge.getState().gates['142'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['142'].pendingForceReplyMessageId, null);
+    const ack142 = tgCalls.find((c) => c.method === 'answerCallbackQuery' && c.args.callbackQueryId === 'cb-142-r-send-race');
+    assert.equal(ack142.args.text, 'This approval gate was already resolved');
+
+    // 16d. 'r' in-flight editMessageText races with build_verdict -> lockApprovalCard runs after and leaves card locked
+    const ev143 = await bridge.handleEvent({
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 143,
+      prNumber: 143,
+      headBranch: 'feat/r-edit-race',
+      baseBranch: 'development',
+      headSha: SHA_B,
+      slaMinutes: 60,
+    });
+    const card143 = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+    const reasonCb143 = card143.args.replyMarkup.inline_keyboard[1][0].callback_data;
+
+    const editBlocker143 = makeBlocker();
+    pauseNextEdit = editBlocker143;
+    const rPromise143 = bridge.processUpdate({
+      update_id: 1605,
+      callback_query: {
+        id: 'cb-143-r-edit-race',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev143.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: reasonCb143,
+      },
+    });
+    await editBlocker143.entered;
+
+    const verdictPromise143 = bridge.handleEvent({
+      event: 'build_verdict',
+      job: 'sample',
+      buildNumber: 143,
+      prNumber: 143,
+      headBranch: 'feat/r-edit-race',
+      baseBranch: 'development',
+      headSha: SHA_B,
+      result: 'SUCCESS',
+      merged: true,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    editBlocker143.release();
+    await Promise.all([rPromise143, verdictPromise143]);
+
+    const finalEdit143 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev143.messageId).at(-1);
+    assert.deepEqual(finalEdit143.args.replyMarkup, { inline_keyboard: [] });
+    assert.equal(bridge.getState().gates['143'].consumed, true);
+    assert.equal(bridge.getState().gates['143'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['143'].pendingForceReplyMessageId, null);
+
+    // 16e. Concurrent syncPendingGates (Web UI approval) racing with 'm' -> final card stays locked
+    const ev144 = await bridge.handleEvent({
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 144,
+      prNumber: 144,
+      headBranch: 'development',
+      baseBranch: 'main',
+      headSha: SHA_A,
+      slaMinutes: 60,
+    });
+    const card144 = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+    const step1Cb144 = card144.args.replyMarkup.inline_keyboard[0][0].callback_data;
+    const reasonCb144 = card144.args.replyMarkup.inline_keyboard[1][0].callback_data;
+    const gate144Snapshot = bridge.getState().gates['144'];
+    const backCb144 = signCallbackData({
+      secret: secrets.callbackSigningSecret,
+      job: 'sample',
+      buildNumber: 144,
+      actionCode: 'b',
+      headSha: SHA_A,
+      baseBranch: 'main',
+      expiresAtMs: gate144Snapshot.expiresAtMs,
+      nonce: gate144Snapshot.nonce,
+    });
+
+    const editBlocker144 = makeBlocker();
+    pauseNextEdit = editBlocker144;
+    const mPromise144 = bridge.processUpdate({
+      update_id: 1606,
+      callback_query: {
+        id: 'cb-144-m-sync-race',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev144.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: step1Cb144,
+      },
+    });
+    await editBlocker144.entered;
+
+    jk.setQuestion({
+      id: 'q-144',
+      jobFullName: 'sample',
+      buildNumber: 144,
+      status: 'ANSWERED',
+      answer: { parameters: { DECISION: 'Approve & Merge', CANCEL_REASON: '' }, answeredBy: 'admin' },
+    });
+    jk.setBuildStatus('sample', 144, {
+      building: true,
+      result: null,
+      workflowStatus: 'IN_PROGRESS',
+      stages: [{ id: '111', name: 'Owner Preview Approval Gate', status: 'SUCCESS' }],
+    });
+    const syncPromise144 = bridge.syncPendingGates();
+    await new Promise((r) => setTimeout(r, 20));
+    editBlocker144.release();
+    await Promise.all([mPromise144, syncPromise144]);
+
+    const finalEdit144 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev144.messageId).at(-1);
+    assert.deepEqual(finalEdit144.args.replyMarkup, { inline_keyboard: [] });
+    assert.equal(bridge.getState().gates['144'].consumed, true);
+    assert.equal(bridge.getState().gates['144'].buttonsLocked, true);
+    assert.equal(bridge.getState().gates['144'].mainConfirmArmed, false);
+
+    // 16f. Persisted gate with buttonsLocked === true (even if consumed === false) rejects m, b, and r inside enqueueGateCardUpdate
+    const statePath = path.join(stateDir, 'state.json');
+    const persisted = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    persisted.gates['144'].consumed = false;
+    persisted.gates['144'].buttonsLocked = true;
+    persisted.gates['144'].mainConfirmArmed = false;
+    persisted.gates['144'].pendingForceReplyMessageId = null;
+    persisted.consumedNonces = persisted.consumedNonces.filter((n) => n !== persisted.gates['144'].nonce);
+    fs.writeFileSync(statePath, JSON.stringify(persisted, null, 2), { mode: 0o600 });
+
+    const lockedBridge = createTelegramJenkinsBridge({
+      host: '127.0.0.1',
+      port: 0,
+      allowZeroPort: true,
+      stateDir,
+      telegramChatId: OWNER_ID,
+      telegramAllowedUserId: OWNER_ID,
+      ...secrets,
+      jenkinsBaseUrl: jk.baseUrl,
+      telegramApiBase: 'https://api.telegram.org',
+      localPreviewHealthzUrl: null,
+      pollEnabled: false,
+      telegramClient: customTgClient,
+    });
+    try {
+      const sendsBeforeLocked144 = tgCalls.filter((c) => c.method === 'sendMessage').length;
+      const editsBeforeLocked144 = tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev144.messageId).length;
+
+      await lockedBridge.processUpdate({
+        update_id: 1607,
+        callback_query: {
+          id: 'cb-144-m-locked',
+          from: { id: Number(OWNER_ID), is_bot: false },
+          message: { message_id: ev144.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+          data: step1Cb144,
+        },
+      });
+      await lockedBridge.processUpdate({
+        update_id: 1608,
+        callback_query: {
+          id: 'cb-144-b-locked',
+          from: { id: Number(OWNER_ID), is_bot: false },
+          message: { message_id: ev144.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+          data: backCb144,
+        },
+      });
+      await lockedBridge.processUpdate({
+        update_id: 1609,
+        callback_query: {
+          id: 'cb-144-r-locked',
+          from: { id: Number(OWNER_ID), is_bot: false },
+          message: { message_id: ev144.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+          data: reasonCb144,
+        },
+      });
+
+      assert.equal(
+        tgCalls.filter((c) => c.method === 'editMessageText' && c.args.messageId === ev144.messageId).length,
+        editsBeforeLocked144,
+        'm/b/r must never call editMessageText when gate.buttonsLocked is true'
+      );
+      assert.equal(
+        tgCalls.filter((c) => c.method === 'sendMessage').length,
+        sendsBeforeLocked144,
+        'r must never send a ForceReply message when gate.buttonsLocked is true'
+      );
+      assert.equal(lockedBridge.getState().gates['144'].mainConfirmArmed, false);
+      assert.equal(lockedBridge.getState().gates['144'].pendingForceReplyMessageId, null);
+      for (const cbId of ['cb-144-m-locked', 'cb-144-b-locked', 'cb-144-r-locked']) {
+        const ack = tgCalls.find((c) => c.method === 'answerCallbackQuery' && c.args.callbackQueryId === cbId);
+        assert.equal(ack.args.text, 'This approval gate was already resolved');
+      }
+    } finally {
+      await lockedBridge.stop();
+    }
+  } finally {
+    await bridge.stop();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('17. QA P2-1: missing cloudflareTunnelUrl with null or hanging /healthz probes /healthz at most once (< 2000ms)', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  jk.setQuestion({ id: 'q-150', jobFullName: 'sample', buildNumber: 150, status: 'WAITING' });
+  jk.setQuestion({ id: 'q-152', jobFullName: 'sample', buildNumber: 152, status: 'WAITING' });
+
+  let healthzMode = 'inactive';
+  let healthzHits = 0;
+  const openSockets = new Set();
+  const healthzServer = http.createServer((req, res) => {
+    healthzHits += 1;
+    if (healthzMode === 'hang') {
+      // Intentionally never respond so fetchActivePreviewTunnelUrl hits its 1500ms AbortSignal.timeout
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      activeMode: 'pr-preview',
+      activeSha: SHA_A,
+      busy: false,
+      tunnelStatus: 'inactive',
+      tunnelUrl: '',
+    });
+  });
+  healthzServer.on('connection', (socket) => {
+    openSockets.add(socket);
+    socket.on('close', () => openSockets.delete(socket));
+  });
+  const healthzAddr = await new Promise((resolve, reject) => {
+    healthzServer.once('error', reject);
+    healthzServer.listen(0, '127.0.0.1', () => resolve(healthzServer.address()));
+  });
+  const healthzUrl = `http://127.0.0.1:${healthzAddr.port}/healthz`;
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    localPreviewHealthzUrl: healthzUrl,
+    pollEnabled: false,
+    questionPollIntervalsMs: [15],
+    questionPollTimeoutMs: 35,
+  });
+
+  try {
+    const addr = await bridge.start();
+
+    // 17a. Fast-path approval_requested with null/inactive /healthz invokes /healthz strictly once
+    healthzHits = 0;
+    healthzMode = 'inactive';
+    const ev150 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 150,
+      prNumber: 150,
+      headBranch: 'feat/p2-null-fast',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(ev150.status, 200);
+    assert.equal(ev150.json.queued, false);
+    assert.equal(healthzHits, 1, `Expected exactly 1 /healthz probe on fast-path null result, got ${healthzHits}`);
+    assert.equal(bridge.getState().gates['150'].cloudflareTunnelUrl, '');
+
+    // 17b. Queued approval_requested (watcher later calls sendApprovalCardForGate) still invokes /healthz strictly once
+    healthzHits = 0;
+    healthzMode = 'inactive';
+    const ev151 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 151,
+      prNumber: 151,
+      headBranch: 'feat/p2-null-queued',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(ev151.status, 200);
+    assert.equal(ev151.json.queued, true);
+    for (let i = 0; i < 40; i += 1) {
+      if (bridge.getState().gates['151']?.messageId) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(Number.isInteger(bridge.getState().gates['151'].messageId));
+    assert.equal(healthzHits, 1, `Expected exactly 1 /healthz probe across queued approval_requested lifecycle, got ${healthzHits}`);
+
+    // 17c. Hanging /healthz hits the 1500ms timeout once (NOT twice / ~3000ms) and completes in < 2000ms
+    healthzHits = 0;
+    healthzMode = 'hang';
+    const startMs = Date.now();
+    const ev152 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 152,
+      prNumber: 152,
+      headBranch: 'feat/p2-hang',
+      baseBranch: 'development',
+      headSha: SHA_B,
+    });
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(ev152.status, 200);
+    assert.equal(ev152.json.queued, false);
+    assert.equal(healthzHits, 1, `Expected at most 1 /healthz probe when /healthz hangs, got ${healthzHits}`);
+    assert.ok(elapsedMs < 2000, `Expected hanging /healthz approval_requested to complete in < 2000ms, took ${elapsedMs}ms`);
+    assert.equal(bridge.getState().gates['152'].cloudflareTunnelUrl, '');
+    const card152 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const buttons152 = card152.body.reply_markup.inline_keyboard.flat();
+    assert.equal(buttons152.some((b) => b.text === '🌐 Open HTTPS Preview'), false);
+  } finally {
+    for (const socket of openSockets) {
+      socket.destroy();
+    }
+    await bridge.stop();
+    await new Promise((r) => healthzServer.close(r));
     await tg.close();
     await jk.close();
     fs.rmSync(stateDir, { recursive: true, force: true });

@@ -15,7 +15,7 @@ export const DEFAULT_JENKINS_BASE_URL = 'http://127.0.0.1:8080';
 export const DEFAULT_JENKINS_APPROVAL_USER = 'admin';
 export const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
 export const DEFAULT_LOCAL_PREVIEW_HEALTHZ_URL = 'http://127.0.0.1:15175/healthz';
-export const DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS = 2000;
+export const DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS = 1500;
 export const DEFAULT_BRIDGE_ROOT_DIR = path.join(os.homedir(), '.orca', 'cka-telegram-bridge');
 
 export const ALLOWED_LISTEN_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
@@ -39,6 +39,13 @@ export const MAX_CONSUMED_NONCES = 500;
 export const MAX_LATENCY_SAMPLES = 200;
 export const DEFAULT_JENKINS_REQUEST_TIMEOUT_MS = 4500;
 export const DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS = 4500;
+export const DEFAULT_CALLBACK_QUESTION_WAIT_MS = 4000;
+export const DEFAULT_CALLBACK_QUESTION_POLL_INTERVAL_MS = 450;
+export const DEFAULT_PENDING_GATE_SYNC_INTERVAL_MS = 5000;
+export const APPROVAL_GATE_STAGE_NAME = 'Owner Preview Approval Gate';
+export const ACTIVE_QUESTION_STATUSES = new Set(['WAITING', 'PENDING']);
+export const TERMINAL_QUESTION_STATUSES = new Set(['ANSWERED', 'ABORTED', 'EXPIRED']);
+const IN_PROGRESS_STAGE_STATUSES = new Set(['IN_PROGRESS', 'PAUSED_PENDING_INPUT']);
 
 export const MIN_SIGNING_SECRET_LENGTH = 32;
 export const MIN_HOOK_TOKEN_LENGTH = 32;
@@ -341,9 +348,15 @@ export async function fetchActivePreviewTunnelUrl({
   if (!healthzUrl || !SHA_PATTERN.test(String(expectedHeadSha || ''))) {
     return null;
   }
+  let validatedUrl;
+  try {
+    validatedUrl = validateLocalPreviewHealthzUrl(healthzUrl);
+  } catch {
+    return null;
+  }
   const boundedTimeoutMs = Math.max(1, Math.min(DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS, Number(timeoutMs) || DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS));
   try {
-    const res = await fetchImpl(healthzUrl, {
+    const res = await fetchImpl(validatedUrl, {
       method: 'GET',
       headers: { Accept: 'application/json' },
       redirect: 'error',
@@ -354,8 +367,10 @@ export async function fetchActivePreviewTunnelUrl({
     if (!rawText) return null;
     const json = JSON.parse(rawText);
     if (!json || typeof json !== 'object') return null;
+    if (json.ok !== true) return null;
     if (json.activeMode !== 'pr-preview') return null;
     if (typeof json.activeSha !== 'string' || json.activeSha !== expectedHeadSha) return null;
+    if (json.tunnelStatus !== 'active') return null;
     return validateTryCloudflareUrl(json.tunnelUrl);
   } catch {
     return null;
@@ -593,6 +608,7 @@ export function validateEventPayload(body) {
     headSha: rawHeadSha,
     vercelPreviewUrl: parseOptionalString(body.vercelPreviewUrl ?? body.previewUrl, 500),
     localPreviewUrl: parseOptionalString(body.localPreviewUrl, 500),
+    cloudflareTunnelUrl: validateTryCloudflareUrl(parseOptionalString(body.cloudflareTunnelUrl, 500)) || '',
     checksSummary: parseOptionalString(body.checksSummary, 1600),
     enableSsmDeploy: body.enableSsmDeploy === true || body.enableSsmDeploy === 'true',
     slaMinutes,
@@ -922,15 +938,199 @@ function extractQuestionsList(json) {
   return [];
 }
 
-function questionMatchesTarget(question, job, buildNumber) {
+function parseQuestionBuildNumber(question) {
+  const raw = question?.buildNumber ?? question?.runNumber;
+  if (raw === undefined || raw === null || raw === '') return NaN;
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw > 0 ? raw : NaN;
+  }
+  if (typeof raw === 'string' && /^[1-9][0-9]*$/.test(raw.trim())) {
+    return Number(raw.trim());
+  }
+  return NaN;
+}
+
+export function questionMatchesTarget(question, job, buildNumber) {
   if (!question || typeof question !== 'object') return false;
-  const rawJob = String(question.jobFullName ?? question.jobName ?? question.job ?? '').replace(/^\/+/, '');
-  const runNum = Number(question.runNumber ?? question.buildNumber);
-  return rawJob === job && Number.isInteger(runNum) && runNum === Number(buildNumber);
+  const targetJob = String(job ?? '').trim().replace(/^\/+|\/+$/g, '');
+  const targetBuild = Number(buildNumber);
+  if (!targetJob || !Number.isInteger(targetBuild) || targetBuild < 1) return false;
+
+  const rawJobCandidate = question.jobFullName ?? question.jobName ?? question.job;
+  if (typeof rawJobCandidate !== 'string') return false;
+  const rawJob = rawJobCandidate.trim().replace(/^\/+|\/+$/g, '');
+  if (!rawJob || rawJob !== targetJob) return false;
+
+  const qBuildNum = parseQuestionBuildNumber(question);
+  return Number.isInteger(qBuildNum) && qBuildNum === targetBuild;
+}
+
+export function isActiveQuestionStatus(status) {
+  return ACTIVE_QUESTION_STATUSES.has(String(status || '').trim().toUpperCase());
 }
 
 function isPendingQuestionStatus(status) {
-  return String(status || '').trim().toUpperCase() === 'PENDING';
+  return isActiveQuestionStatus(status);
+}
+
+function selectLatestQuestion(candidates) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  let best = candidates[0];
+  let bestTs = Number.isFinite(Number(best?.createdTs)) ? Number(best.createdTs) : -Infinity;
+  for (let i = 1; i < candidates.length; i += 1) {
+    const item = candidates[i];
+    const ts = Number.isFinite(Number(item?.createdTs)) ? Number(item.createdTs) : -Infinity;
+    if (ts >= bestTs) {
+      best = item;
+      bestTs = ts;
+    }
+  }
+  return best;
+}
+
+export function findQuestionForBuild(questionsOrJson, job, buildNumber, { activeOnly = true } = {}) {
+  const list = extractQuestionsList(questionsOrJson);
+  const matching = list.filter(
+    (q) => questionMatchesTarget(q, job, buildNumber) && typeof q.id === 'string' && q.id.trim().length > 0
+  );
+  if (matching.length === 0) return null;
+  const activeMatches = matching.filter((q) => isActiveQuestionStatus(q.status));
+  if (activeOnly) {
+    return selectLatestQuestion(activeMatches);
+  }
+  return activeMatches.length > 0 ? selectLatestQuestion(activeMatches) : selectLatestQuestion(matching);
+}
+
+function formatBuildPrLabel(gate) {
+  return gate?.prNumber
+    ? `Build #${gate.buildNumber} (PR #${gate.prNumber})`
+    : `Build #${gate?.buildNumber ?? '?'}`;
+}
+
+export function classifyInactiveGateState({ gate, latestQuestion = null, buildStatus = null }) {
+  const label = formatBuildPrLabel(gate);
+  const qStatus = String(latestQuestion?.status || '').trim().toUpperCase();
+  const buildFinished = buildStatus?.building === false;
+  const buildResult = String(buildStatus?.result || buildStatus?.workflowStatus || '').trim().toUpperCase();
+  const stageStatus = String(buildStatus?.approvalStage?.status || '').trim().toUpperCase();
+
+  if (qStatus && !isActiveQuestionStatus(qStatus)) {
+    if (qStatus === 'EXPIRED') {
+      return {
+        state: 'expired',
+        resolvedVia: 'expired',
+        callbackText: `${label} approval gate expired in Jenkins`,
+        cardNote: `<i>⌛ ${escapeTelegramHtml(label)} approval gate expired in Jenkins.</i>`,
+        showAlert: true,
+      };
+    }
+    if (qStatus === 'ABORTED') {
+      return {
+        state: 'already_cancelled',
+        resolvedVia: 'jenkins_web_ui',
+        callbackText: `${label} was already aborted in Jenkins`,
+        cardNote: `<i>🚫 ${escapeTelegramHtml(label)} was already aborted in Jenkins.</i>`,
+        showAlert: false,
+      };
+    }
+    if (qStatus === 'ANSWERED') {
+      const decision = String(latestQuestion?.answer?.parameters?.DECISION || '').trim();
+      if (decision && decision.toLowerCase().includes('cancel')) {
+        if (buildFinished) {
+          const resultLabel = buildResult || 'ABORTED';
+          return {
+            state: 'finished',
+            resolvedVia: 'jenkins_web_ui',
+            callbackText: `${label} already finished (${resultLabel})`,
+            cardNote: `<i>🚫 ${escapeTelegramHtml(label)} was cancelled in Jenkins (${escapeTelegramHtml(resultLabel)}).</i>`,
+            showAlert: false,
+          };
+        }
+        return {
+          state: 'already_cancelled',
+          resolvedVia: 'jenkins_web_ui',
+          callbackText: `${label} was already cancelled in Jenkins`,
+          cardNote: `<i>🚫 ${escapeTelegramHtml(label)} was already cancelled in Jenkins.</i>`,
+          showAlert: false,
+        };
+      }
+      if (buildFinished) {
+        const resultLabel = buildResult || 'SUCCESS';
+        return {
+          state: 'finished',
+          resolvedVia: 'jenkins_web_ui',
+          callbackText: `${label} already finished (${resultLabel})`,
+          cardNote: `<i>ℹ️ ${escapeTelegramHtml(label)} already finished (${escapeTelegramHtml(resultLabel)}).</i>`,
+          showAlert: false,
+        };
+      }
+      return {
+        state: 'already_approved',
+        resolvedVia: 'jenkins_web_ui',
+        callbackText: `${label} is already approved — merge in progress`,
+        cardNote: `<i>ℹ️ ${escapeTelegramHtml(label)} is already approved in Jenkins — merge in progress.</i>`,
+        showAlert: false,
+      };
+    }
+  }
+
+  if (buildFinished) {
+    const resultLabel = buildResult || 'FINISHED';
+    return {
+      state: 'finished',
+      resolvedVia: 'jenkins_build_finished',
+      callbackText: `${label} already finished (${resultLabel})`,
+      cardNote: `<i>ℹ️ ${escapeTelegramHtml(label)} already finished (${escapeTelegramHtml(resultLabel)}).</i>`,
+      showAlert: false,
+    };
+  }
+
+  if (buildStatus?.building === true) {
+    if (stageStatus === 'SUCCESS') {
+      return {
+        state: 'already_approved',
+        resolvedVia: 'jenkins_web_ui',
+        callbackText: `${label} is already approved — merge in progress`,
+        cardNote: `<i>ℹ️ ${escapeTelegramHtml(label)} is already approved in Jenkins — merge in progress.</i>`,
+        showAlert: false,
+      };
+    }
+    if (stageStatus === 'ABORTED') {
+      return {
+        state: 'already_cancelled',
+        resolvedVia: 'jenkins_web_ui',
+        callbackText: `${label} was already cancelled/aborted in Jenkins`,
+        cardNote: `<i>🚫 ${escapeTelegramHtml(label)} approval gate was aborted in Jenkins.</i>`,
+        showAlert: false,
+      };
+    }
+    if (stageStatus === 'FAILED' || stageStatus === 'UNSTABLE') {
+      return {
+        state: 'already_cancelled',
+        resolvedVia: 'jenkins_web_ui',
+        callbackText: `${label} approval gate already ended (${stageStatus})`,
+        cardNote: `<i>❌ ${escapeTelegramHtml(label)} approval gate ended (${escapeTelegramHtml(stageStatus)}).</i>`,
+        showAlert: false,
+      };
+    }
+    if (!stageStatus || IN_PROGRESS_STAGE_STATUSES.has(stageStatus)) {
+      return {
+        state: 'initializing',
+        resolvedVia: null,
+        callbackText: `${label} approval gate is still initializing — tap again shortly`,
+        cardNote: '',
+        showAlert: true,
+      };
+    }
+  }
+
+  return {
+    state: 'not_active',
+    resolvedVia: null,
+    callbackText: 'Approval gate not active in Jenkins',
+    cardNote: '',
+    showAlert: true,
+  };
 }
 
 export function createJenkinsInteractiveClient({
@@ -1027,17 +1227,101 @@ export function createJenkinsInteractiveClient({
     }
   }
 
-  async function findPendingQuestion(job, buildNumber) {
+  async function lookupQuestionsForBuild(job, buildNumber, { timeoutMs = requestTimeoutMs } = {}) {
     // Canonical Stapler doIndex collection route requires trailing slash (bare /questions returns HTTP 302).
-    const res = await requestJson('GET', '/interactive-input/api/v1/questions/');
+    // Passing ?job=<job>&build=<n> hits QuestionStore.listForBuild(job, build) which returns both active
+    // WAITING and terminal (ANSWERED/ABORTED/EXPIRED) questions regardless of userScopedNotifications.
+    const endpoint = `/interactive-input/api/v1/questions/?job=${encodeURIComponent(job)}&build=${encodeURIComponent(String(buildNumber))}`;
+    const res = await requestJson('GET', endpoint, { timeoutMs });
     if (!res.ok) {
       throw new Error(`Fetching Jenkins interactive questions failed with HTTP ${res.status}`);
     }
-    const questions = extractQuestionsList(res.json);
-    const matching = questions.find(
-      (q) => questionMatchesTarget(q, job, buildNumber) && isPendingQuestionStatus(q.status) && typeof q.id === 'string' && q.id.length > 0
+    const active = findQuestionForBuild(res.json, job, buildNumber, { activeOnly: true });
+    const latest = active || findQuestionForBuild(res.json, job, buildNumber, { activeOnly: false });
+    return { active, latest };
+  }
+
+  async function findPendingQuestion(job, buildNumber, opts = {}) {
+    const { active } = await lookupQuestionsForBuild(job, buildNumber, opts);
+    return active || null;
+  }
+
+  async function getBuildStatus(job, buildNumber, { timeoutMs = requestTimeoutMs } = {}) {
+    const encodedJobPath = String(job)
+      .trim()
+      .replace(/^\/+|\/+$/g, '')
+      .split('/')
+      .map(encodeURIComponent)
+      .join('/job/');
+    const buildSegment = encodeURIComponent(String(buildNumber));
+
+    let buildJson = null;
+    let wfJson = null;
+
+    const buildRes = await requestJson(
+      'GET',
+      `/job/${encodedJobPath}/${buildSegment}/api/json?tree=number,building,result,url`,
+      { timeoutMs }
     );
-    return matching || null;
+    if (buildRes.ok && buildRes.json && typeof buildRes.json === 'object') {
+      buildJson = buildRes.json;
+    } else if (buildRes.status !== 404) {
+      throw new Error(`Fetching Jenkins build status for ${job}#${buildNumber} failed with HTTP ${buildRes.status}`);
+    }
+
+    try {
+      const wfRes = await requestJson(
+        'GET',
+        `/job/${encodedJobPath}/${buildSegment}/wfapi/describe`,
+        { timeoutMs }
+      );
+      if (wfRes.ok && wfRes.json && typeof wfRes.json === 'object') {
+        wfJson = wfRes.json;
+      }
+    } catch {
+      // wfapi/describe is best-effort; api/json alone still reports building/result.
+    }
+
+    if (!buildJson && !wfJson) {
+      return {
+        available: false,
+        building: null,
+        result: null,
+        workflowStatus: null,
+        approvalStage: null,
+        stages: [],
+      };
+    }
+
+    const stages = Array.isArray(wfJson?.stages) ? wfJson.stages : [];
+    const matchedStage = stages.find(
+      (s) => s && typeof s.name === 'string' && s.name.trim() === APPROVAL_GATE_STAGE_NAME
+    );
+    const workflowStatus = typeof wfJson?.status === 'string' && wfJson.status.trim()
+      ? wfJson.status.trim().toUpperCase()
+      : null;
+
+    let building = typeof buildJson?.building === 'boolean' ? buildJson.building : null;
+    if (building === null && workflowStatus) {
+      building = workflowStatus === 'IN_PROGRESS' || workflowStatus === 'PAUSED_PENDING_INPUT';
+    }
+    const result = typeof buildJson?.result === 'string' && buildJson.result.trim()
+      ? buildJson.result.trim().toUpperCase()
+      : null;
+
+    return {
+      available: true,
+      building,
+      result,
+      workflowStatus,
+      approvalStage: matchedStage
+        ? {
+            name: matchedStage.name,
+            status: String(matchedStage.status || '').trim().toUpperCase(),
+          }
+        : null,
+      stages,
+    };
   }
 
   async function getQuestion(questionId) {
@@ -1053,19 +1337,26 @@ export function createJenkinsInteractiveClient({
   }
 
   async function answerQuestion({ questionId, job, buildNumber, decision, cancelReason = '' }) {
-    // 1. Verify live question status is still PENDING and belongs to sample#<buildNumber>
+    // 1. Verify live question status is still WAITING/PENDING and belongs to sample#<buildNumber>
     const lookup = await getQuestion(questionId);
     if (!lookup.found) {
-      return { ok: false, conflict: true, reason: 'Question no longer exists' };
+      return { ok: false, conflict: true, reason: 'Question no longer exists', question: null };
     }
     const q = lookup.question;
-    if (q && (q.jobFullName !== undefined || q.jobName !== undefined || q.runNumber !== undefined || q.buildNumber !== undefined)) {
+    if (
+      q &&
+      (q.jobFullName !== undefined ||
+        q.jobName !== undefined ||
+        q.job !== undefined ||
+        q.runNumber !== undefined ||
+        q.buildNumber !== undefined)
+    ) {
       if (!questionMatchesTarget(q, job, buildNumber)) {
         throw new Error(`Question '${questionId}' does not match ${job}#${buildNumber}.`);
       }
     }
     if (q && q.status !== undefined && !isPendingQuestionStatus(q.status)) {
-      return { ok: false, conflict: true, reason: `Question status is '${q.status}'` };
+      return { ok: false, conflict: true, reason: `Question status is '${q.status}'`, question: q };
     }
 
     // 2. Fetch CSRF crumb (gracefully handling 404 when crumb issuer is disabled)
@@ -1087,7 +1378,7 @@ export function createJenkinsInteractiveClient({
     );
 
     if (answerRes.status === 409) {
-      return { ok: false, conflict: true, reason: 'Already answered in Jenkins Web UI (HTTP 409)' };
+      return { ok: false, conflict: true, reason: 'Already answered in Jenkins Web UI (HTTP 409)', question: null };
     }
     if (!answerRes.ok) {
       throw new Error(`Jenkins answer API failed with HTTP ${answerRes.status}: ${answerRes.text.slice(0, 200)}`);
@@ -1097,7 +1388,10 @@ export function createJenkinsInteractiveClient({
 
   return {
     checkHealth,
+    lookupQuestionsForBuild,
     findPendingQuestion,
+    findQuestionForBuild: findPendingQuestion,
+    getBuildStatus,
     getQuestion,
     answerQuestion,
   };
@@ -1302,7 +1596,10 @@ export function createTelegramJenkinsBridge(options = {}) {
   const pollJitterMaxMs = options.pollJitterMaxMs ?? 500;
   const pollStallThresholdMs = options.pollStallThresholdMs ?? POLL_STALL_THRESHOLD_MS;
   const questionPollTimeoutMs = options.questionPollTimeoutMs ?? 15_000;
-  const questionPollIntervalsMs = options.questionPollIntervalsMs || [250, 500, 500, 1000];
+  const questionPollIntervalsMs = options.questionPollIntervalsMs || [150, 250, 500, 500, 1000];
+  const callbackQuestionWaitMs = options.callbackQuestionWaitMs ?? DEFAULT_CALLBACK_QUESTION_WAIT_MS;
+  const callbackQuestionPollIntervalMs = options.callbackQuestionPollIntervalMs ?? DEFAULT_CALLBACK_QUESTION_POLL_INTERVAL_MS;
+  const pendingGateSyncIntervalMs = options.pendingGateSyncIntervalMs ?? DEFAULT_PENDING_GATE_SYNC_INTERVAL_MS;
   const jenkinsHealthCacheMs = options.jenkinsHealthCacheMs ?? 5000;
 
   const allSecrets = [
@@ -1393,7 +1690,10 @@ export function createTelegramJenkinsBridge(options = {}) {
   let lastPollSuccessMs = null;
   let pollAbortController = null;
   let pollLoopPromise = null;
+  let pendingGateSyncPromise = null;
+  let pendingGateSyncInFlight = false;
   const activeQuestionWatchers = new Map();
+  const gateCardUpdateQueues = new Map();
   const latencySamples = [];
 
   let cachedJenkinsHealth = { checkedAtMs: -Infinity, reachable: true };
@@ -1479,44 +1779,197 @@ export function createTelegramJenkinsBridge(options = {}) {
     }
   }
 
-  async function sendApprovalCardForGate(gate, statusNote = '') {
-    if (gate.consumed) return null;
-    if (!gate.cloudflareTunnelUrl && !gate.messageId && localPreviewHealthzUrl) {
-      const discoveredTunnelUrl = await fetchActivePreviewTunnelUrl({
-        healthzUrl: localPreviewHealthzUrl,
-        expectedHeadSha: gate.headSha,
-        fetchImpl,
-        timeoutMs: localPreviewHealthzTimeoutMs,
-      });
-      if (discoveredTunnelUrl) {
-        gate.cloudflareTunnelUrl = discoveredTunnelUrl;
+  function sleepWithSignal(ms, signal) {
+    return new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve();
+        return;
       }
-    }
-    const card = formatApprovalCardMessage(gate, {
-      secret: secrets.callbackSigningSecret,
-      statusNote,
-      // Always render signed action buttons for unconsumed gates: callback handlers
-      // resolve questionId on-demand if Jenkins askInteractive registered late.
-      includeActionButtons: true,
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
-    if (gate.messageId) {
-      await telegramClient.editMessageText({
+  }
+
+  function enqueueGateCardUpdate(gate, fn) {
+    const key = String(gate.buildNumber);
+    const prev = gateCardUpdateQueues.get(key) || Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const tracked = next.finally(() => {
+      if (gateCardUpdateQueues.get(key) === tracked) {
+        gateCardUpdateQueues.delete(key);
+      }
+    });
+    gateCardUpdateQueues.set(key, tracked);
+    return next;
+  }
+
+  async function lookupQuestionsForGate(gate, opts = {}) {
+    if (typeof jenkinsClient.lookupQuestionsForBuild === 'function') {
+      return jenkinsClient.lookupQuestionsForBuild(gate.job, gate.buildNumber, opts);
+    }
+    const active = await jenkinsClient.findPendingQuestion(gate.job, gate.buildNumber, opts);
+    return { active, latest: active };
+  }
+
+  async function safeGetBuildStatusForGate(gate, opts = {}) {
+    if (typeof jenkinsClient.getBuildStatus !== 'function') {
+      return {
+        available: false,
+        building: null,
+        result: null,
+        workflowStatus: null,
+        approvalStage: null,
+        stages: [],
+      };
+    }
+    try {
+      return await jenkinsClient.getBuildStatus(gate.job, gate.buildNumber, opts);
+    } catch (error) {
+      logSafe('warn', `Failed fetching Jenkins build status for ${gate.job}#${gate.buildNumber}: ${error?.message || error}`);
+      return {
+        available: false,
+        building: null,
+        result: null,
+        workflowStatus: null,
+        approvalStage: null,
+        stages: [],
+      };
+    }
+  }
+
+  async function sendApprovalCardForGate(gate, statusNote = '', { isInitializingNote = false } = {}) {
+    return enqueueGateCardUpdate(gate, async () => {
+      if (gate.consumed || gate.buttonsLocked) return null;
+      if (!gate.cloudflareTunnelUrl && !gate.tunnelFallbackAttempted && !gate.messageId && localPreviewHealthzUrl) {
+        gate.tunnelFallbackAttempted = true;
+        const discoveredTunnelUrl = await fetchActivePreviewTunnelUrl({
+          healthzUrl: localPreviewHealthzUrl,
+          expectedHeadSha: gate.headSha,
+          fetchImpl,
+          timeoutMs: localPreviewHealthzTimeoutMs,
+        });
+        if (discoveredTunnelUrl) {
+          gate.cloudflareTunnelUrl = discoveredTunnelUrl;
+        }
+        persistState();
+        if (gate.consumed || gate.buttonsLocked) return null;
+      }
+      // If questionId was already discovered while this card update was queued, clear stale initializing note.
+      const effectiveIsInitNote = isInitializingNote && !gate.questionId;
+      const effectiveStatusNote = effectiveIsInitNote ? statusNote : (isInitializingNote ? '' : statusNote);
+      const card = formatApprovalCardMessage(gate, {
+        secret: secrets.callbackSigningSecret,
+        statusNote: effectiveStatusNote,
+        // Always render signed action buttons for unconsumed gates: callback handlers
+        // resolve questionId on-demand if Jenkins askInteractive registered late.
+        includeActionButtons: true,
+      });
+      if (gate.messageId) {
+        await telegramClient.editMessageText({
+          chatId: telegramChatId,
+          messageId: gate.messageId,
+          text: card.text,
+          replyMarkup: card.replyMarkup,
+        });
+        gate.initializingNoteShown = effectiveIsInitNote;
+        persistState();
+        return gate.messageId;
+      }
+      const sent = await telegramClient.sendMessage({
         chatId: telegramChatId,
-        messageId: gate.messageId,
         text: card.text,
         replyMarkup: card.replyMarkup,
       });
+      gate.messageId = sent?.message_id ?? null;
+      gate.initializingNoteShown = effectiveIsInitNote;
       persistState();
+      // If questionId arrived while sendMessage was in flight, immediately edit out the initializing banner.
+      if (
+        effectiveIsInitNote &&
+        gate.questionId &&
+        gate.messageId &&
+        !gate.consumed &&
+        !gate.buttonsLocked &&
+        !gate.mainConfirmArmed &&
+        !gate.pendingForceReplyMessageId
+      ) {
+        const readyCard = formatApprovalCardMessage(gate, {
+          secret: secrets.callbackSigningSecret,
+          statusNote: '',
+          includeActionButtons: true,
+        });
+        await telegramClient.editMessageText({
+          chatId: telegramChatId,
+          messageId: gate.messageId,
+          text: readyCard.text,
+          replyMarkup: readyCard.replyMarkup,
+        });
+        gate.initializingNoteShown = false;
+        persistState();
+      }
       return gate.messageId;
-    }
-    const sent = await telegramClient.sendMessage({
-      chatId: telegramChatId,
-      text: card.text,
-      replyMarkup: card.replyMarkup,
     });
-    gate.messageId = sent?.message_id ?? null;
-    persistState();
-    return gate.messageId;
+  }
+
+  async function finalizeInactiveGate(gate, inactive) {
+    if (!inactive || !inactive.resolvedVia) return false;
+    markGateConsumed(gate, inactive.resolvedVia);
+    if (gate.messageId) {
+      await lockApprovalCard(gate, inactive.cardNote || '<i>ℹ️ Already resolved in Jenkins.</i>');
+    }
+    return true;
+  }
+
+  async function pollForInteractiveQuestion(gate, controller) {
+    const deadline = now() + questionPollTimeoutMs;
+    let attempt = 0;
+    while (!controller.signal.aborted && !gate.consumed && now() < deadline) {
+      const waitMs = questionPollIntervalsMs[Math.min(attempt, questionPollIntervalsMs.length - 1)];
+      attempt += 1;
+      await sleep(waitMs, controller.signal);
+      if (controller.signal.aborted || gate.consumed) return;
+      try {
+        const { active, latest } = await lookupQuestionsForGate(gate);
+        if (controller.signal.aborted || gate.consumed) return;
+        if (active?.id) {
+          gate.questionId = active.id;
+          gate.initializingNoteShown = false;
+          persistState();
+          await sendApprovalCardForGate(gate);
+          return;
+        }
+        if (latest && !isActiveQuestionStatus(latest.status)) {
+          const buildStatus = await safeGetBuildStatusForGate(gate);
+          const inactive = classifyInactiveGateState({ gate, latestQuestion: latest, buildStatus });
+          if (inactive.resolvedVia) {
+            await finalizeInactiveGate(gate, inactive);
+            return;
+          }
+        }
+      } catch (error) {
+        logSafe('warn', `Question poll attempt ${attempt} for ${gate.job}#${gate.buildNumber} failed: ${error?.message || error}`);
+      }
+    }
+    if (!controller.signal.aborted && !gate.consumed && !gate.messageId) {
+      const buildStatus = await safeGetBuildStatusForGate(gate);
+      const inactive = classifyInactiveGateState({ gate, latestQuestion: null, buildStatus });
+      if (inactive.resolvedVia) {
+        await finalizeInactiveGate(gate, inactive);
+        return;
+      }
+      await sendApprovalCardForGate(
+        gate,
+        '<i>Jenkins interactive question still initializing — tap a button once ready (or approve in Jenkins Web UI).</i>',
+        { isInitializingNote: true }
+      );
+    }
   }
 
   function startQuestionWatcher(gate) {
@@ -1526,32 +1979,8 @@ export function createTelegramJenkinsBridge(options = {}) {
     activeQuestionWatchers.set(key, controller);
 
     const runWatcher = async () => {
-      const deadline = now() + questionPollTimeoutMs;
-      let attempt = 0;
       try {
-        while (!controller.signal.aborted && !gate.consumed && now() < deadline) {
-          const waitMs = questionPollIntervalsMs[Math.min(attempt, questionPollIntervalsMs.length - 1)];
-          attempt += 1;
-          await sleep(waitMs, controller.signal);
-          if (controller.signal.aborted || gate.consumed) return;
-          try {
-            const found = await jenkinsClient.findPendingQuestion(gate.job, gate.buildNumber);
-            if (found?.id) {
-              gate.questionId = found.id;
-              persistState();
-              await sendApprovalCardForGate(gate);
-              return;
-            }
-          } catch (error) {
-            logSafe('warn', `Question poll attempt ${attempt} for ${gate.job}#${gate.buildNumber} failed: ${error?.message || error}`);
-          }
-        }
-        if (!controller.signal.aborted && !gate.consumed && !gate.messageId) {
-          await sendApprovalCardForGate(
-            gate,
-            '<i>Jenkins interactive question still initializing — tap a button once ready (or approve in Jenkins Web UI).</i>'
-          );
-        }
+        await pollForInteractiveQuestion(gate, controller);
       } catch (error) {
         logSafe('error', `Approval card dispatch failed for ${gate.job}#${gate.buildNumber}: ${error?.message || error}`);
       } finally {
@@ -1565,27 +1994,98 @@ export function createTelegramJenkinsBridge(options = {}) {
   }
 
   async function lockApprovalCard(gate, statusNote) {
-    if (!gate.messageId || gate.buttonsLocked) {
-      return null;
-    }
-    const locked = formatApprovalCardMessage(gate, {
-      secret: secrets.callbackSigningSecret,
-      statusNote,
-      includeActionButtons: false,
-    });
-    try {
-      await telegramClient.editMessageText({
-        chatId: telegramChatId,
-        messageId: gate.messageId,
-        text: locked.text,
-        replyMarkup: { inline_keyboard: [] },
+    return enqueueGateCardUpdate(gate, async () => {
+      if (!gate.messageId || gate.buttonsLocked) {
+        return null;
+      }
+      const locked = formatApprovalCardMessage(gate, {
+        secret: secrets.callbackSigningSecret,
+        statusNote,
+        includeActionButtons: false,
       });
-      gate.buttonsLocked = true;
-      persistState();
-      return gate.messageId;
-    } catch (error) {
-      logSafe('warn', `Failed to lock approval card message ${gate.messageId}: ${error?.message || error}`);
-      return null;
+      try {
+        await telegramClient.editMessageText({
+          chatId: telegramChatId,
+          messageId: gate.messageId,
+          text: locked.text,
+          replyMarkup: { inline_keyboard: [] },
+        });
+        gate.buttonsLocked = true;
+        gate.initializingNoteShown = false;
+        persistState();
+        return gate.messageId;
+      } catch (error) {
+        logSafe('warn', `Failed to lock approval card message ${gate.messageId}: ${error?.message || error}`);
+        return null;
+      }
+    });
+  }
+
+  async function syncPendingGates() {
+    if (pendingGateSyncInFlight) return { checked: 0, updated: 0, locked: 0 };
+    pendingGateSyncInFlight = true;
+    let checked = 0;
+    let updated = 0;
+    let locked = 0;
+    try {
+      const gates = Object.values(state.gates);
+      for (const gate of gates) {
+        if (!gate || gate.consumed) continue;
+        checked += 1;
+
+        if (now() >= gate.expiresAtMs) {
+          markGateConsumed(gate, 'expired');
+          await lockApprovalCard(gate, '<i>⌛ Approval gate expired.</i>');
+          locked += 1;
+          continue;
+        }
+
+        let lookup;
+        try {
+          lookup = await lookupQuestionsForGate(gate);
+        } catch (error) {
+          logSafe('warn', `Pending gate sync question lookup failed for ${gate.job}#${gate.buildNumber}: ${error?.message || error}`);
+          continue;
+        }
+
+        if (gate.consumed) continue;
+
+        if (lookup.active?.id) {
+          const wasEmpty = !gate.questionId;
+          if (wasEmpty || gate.questionId !== lookup.active.id) {
+            gate.questionId = lookup.active.id;
+            persistState();
+          }
+          if (
+            gate.initializingNoteShown &&
+            gate.messageId &&
+            !gate.consumed &&
+            !gate.buttonsLocked &&
+            !gate.mainConfirmArmed &&
+            !gate.pendingForceReplyMessageId
+          ) {
+            gate.initializingNoteShown = false;
+            await sendApprovalCardForGate(gate);
+            updated += 1;
+          }
+          continue;
+        }
+
+        const buildStatus = await safeGetBuildStatusForGate(gate);
+        if (gate.consumed) continue;
+        const inactive = classifyInactiveGateState({
+          gate,
+          latestQuestion: lookup.latest,
+          buildStatus,
+        });
+        if (inactive.resolvedVia) {
+          await finalizeInactiveGate(gate, inactive);
+          locked += 1;
+        }
+      }
+      return { checked, updated, locked };
+    } finally {
+      pendingGateSyncInFlight = false;
     }
   }
 
@@ -1606,7 +2106,9 @@ export function createTelegramJenkinsBridge(options = {}) {
       const nonce = crypto.randomBytes(8).toString('hex');
       const createdAtMs = now();
       const expiresAtMs = createdAtMs + Math.min(payload.slaMinutes || MAX_APPROVAL_SLA_MINUTES, MAX_APPROVAL_SLA_MINUTES) * 60_000;
-      const discoveredTunnelUrl = localPreviewHealthzUrl
+      const payloadTunnelUrl = validateTryCloudflareUrl(payload.cloudflareTunnelUrl) || '';
+      const shouldProbeTunnelFallback = !payloadTunnelUrl && Boolean(localPreviewHealthzUrl);
+      const discoveredTunnelUrl = shouldProbeTunnelFallback
         ? await fetchActivePreviewTunnelUrl({
             healthzUrl: localPreviewHealthzUrl,
             expectedHeadSha: payload.headSha,
@@ -1627,7 +2129,8 @@ export function createTelegramJenkinsBridge(options = {}) {
         headSha: payload.headSha,
         vercelPreviewUrl: payload.vercelPreviewUrl,
         localPreviewUrl: payload.localPreviewUrl,
-        cloudflareTunnelUrl: discoveredTunnelUrl || '',
+        cloudflareTunnelUrl: payloadTunnelUrl || discoveredTunnelUrl || '',
+        tunnelFallbackAttempted: shouldProbeTunnelFallback,
         checksSummary: payload.checksSummary,
         enableSsmDeploy: payload.enableSsmDeploy,
         nonce,
@@ -1635,6 +2138,7 @@ export function createTelegramJenkinsBridge(options = {}) {
         expiresAtMs,
         questionId: payload.questionId || '',
         messageId: null,
+        initializingNoteShown: false,
         consumed: false,
         buttonsLocked: false,
         mainConfirmArmed: false,
@@ -1653,12 +2157,20 @@ export function createTelegramJenkinsBridge(options = {}) {
 
       // Fast-path: check if question is already registered in Jenkins QuestionStore
       try {
-        const immediate = await jenkinsClient.findPendingQuestion(gate.job, gate.buildNumber);
-        if (immediate?.id) {
-          gate.questionId = immediate.id;
+        const { active, latest } = await lookupQuestionsForGate(gate);
+        if (active?.id) {
+          gate.questionId = active.id;
           persistState();
           const messageId = await sendApprovalCardForGate(gate);
           return { ok: true, event: 'approval_requested', queued: false, questionId: gate.questionId, messageId };
+        }
+        if (latest && !isActiveQuestionStatus(latest.status)) {
+          const buildStatus = await safeGetBuildStatusForGate(gate);
+          const inactive = classifyInactiveGateState({ gate, latestQuestion: latest, buildStatus });
+          if (inactive.resolvedVia) {
+            await finalizeInactiveGate(gate, inactive);
+            return { ok: true, event: 'approval_requested', queued: false, alreadyResolved: true };
+          }
         }
       } catch (error) {
         logSafe('warn', `Immediate question lookup failed for ${gate.job}#${gate.buildNumber}: ${error?.message || error}`);
@@ -1698,29 +2210,109 @@ export function createTelegramJenkinsBridge(options = {}) {
     throw Object.assign(new Error(`Unsupported event '${payload.event}'.`), { statusCode: 400 });
   }
 
-  async function resolveLiveQuestionIdForGate(gate) {
-    if (gate.questionId) return gate.questionId;
-    const found = await jenkinsClient.findPendingQuestion(gate.job, gate.buildNumber);
-    if (found?.id) {
-      gate.questionId = found.id;
-      persistState();
-      return found.id;
+  async function resolveLiveQuestionOrInactiveForGate(gate) {
+    if (gate.questionId) {
+      return { questionId: gate.questionId, inactive: null };
     }
-    return '';
+
+    const firstLookup = await lookupQuestionsForGate(gate);
+    if (firstLookup.active?.id) {
+      gate.questionId = firstLookup.active.id;
+      gate.initializingNoteShown = false;
+      persistState();
+      return { questionId: firstLookup.active.id, inactive: null };
+    }
+    if (firstLookup.latest && !isActiveQuestionStatus(firstLookup.latest.status)) {
+      const buildStatus = await safeGetBuildStatusForGate(gate);
+      return {
+        questionId: '',
+        inactive: classifyInactiveGateState({ gate, latestQuestion: firstLookup.latest, buildStatus }),
+      };
+    }
+
+    // No question found yet: inspect Jenkins build/stage status to decide whether to wait or lock.
+    let buildStatus = await safeGetBuildStatusForGate(gate);
+    let inactive = classifyInactiveGateState({ gate, latestQuestion: null, buildStatus });
+    if (inactive.state !== 'initializing') {
+      return { questionId: '', inactive };
+    }
+
+    // Build is actively running and Stage 5 has not completed yet (Stage 4 -> Stage 5 transition):
+    // poll findQuestionForBuild every ~450ms for up to 4000ms before giving up.
+    const waitDeadline = now() + callbackQuestionWaitMs;
+    while (!gate.consumed && now() < waitDeadline) {
+      const remainingMs = waitDeadline - now();
+      if (remainingMs <= 0) break;
+      await sleep(Math.min(callbackQuestionPollIntervalMs, remainingMs));
+      if (gate.consumed) {
+        return { questionId: '', inactive: null };
+      }
+
+      const pollTimeoutMs = Math.max(500, Math.min(DEFAULT_JENKINS_REQUEST_TIMEOUT_MS, Math.max(0, waitDeadline - now()) + 500));
+      const lookup = await lookupQuestionsForGate(gate, { timeoutMs: pollTimeoutMs });
+      if (lookup.active?.id) {
+        gate.questionId = lookup.active.id;
+        gate.initializingNoteShown = false;
+        persistState();
+        return { questionId: lookup.active.id, inactive: null };
+      }
+      if (lookup.latest && !isActiveQuestionStatus(lookup.latest.status)) {
+        buildStatus = await safeGetBuildStatusForGate(gate, { timeoutMs: pollTimeoutMs });
+        return {
+          questionId: '',
+          inactive: classifyInactiveGateState({ gate, latestQuestion: lookup.latest, buildStatus }),
+        };
+      }
+
+      buildStatus = await safeGetBuildStatusForGate(gate, { timeoutMs: pollTimeoutMs });
+      inactive = classifyInactiveGateState({ gate, latestQuestion: null, buildStatus });
+      if (inactive.state !== 'initializing') {
+        return { questionId: '', inactive };
+      }
+    }
+
+    return { questionId: '', inactive };
   }
 
   async function submitDecisionToJenkins({ gate, decision, cancelReason, callbackQueryId, resolvedNote }) {
     const startMs = now();
     let questionId;
+    let inactiveState = null;
     let answerResult;
     try {
-      questionId = await resolveLiveQuestionIdForGate(gate);
+      const resolved = await resolveLiveQuestionOrInactiveForGate(gate);
+      questionId = resolved.questionId;
+      inactiveState = resolved.inactive;
+
       if (!questionId) {
+        if (inactiveState?.resolvedVia) {
+          await finalizeInactiveGate(gate, inactiveState);
+          if (callbackQueryId) {
+            await telegramClient.answerCallbackQuery({
+              callbackQueryId,
+              text: inactiveState.callbackText,
+              showAlert: Boolean(inactiveState.showAlert),
+            });
+          } else {
+            await telegramClient.sendMessage({
+              chatId: telegramChatId,
+              text: `ℹ️ ${escapeTelegramHtml(inactiveState.callbackText)}.`,
+            });
+          }
+          return { submitted: false, conflict: true };
+        }
+
+        const fallbackText = inactiveState?.callbackText || 'Approval gate not active in Jenkins';
         if (callbackQueryId) {
           await telegramClient.answerCallbackQuery({
             callbackQueryId,
-            text: 'Approval gate not active in Jenkins',
+            text: fallbackText,
             showAlert: true,
+          });
+        } else {
+          await telegramClient.sendMessage({
+            chatId: telegramChatId,
+            text: `⚠️ ${escapeTelegramHtml(fallbackText)}.`,
           });
         }
         return { submitted: false, conflict: false };
@@ -1763,15 +2355,36 @@ export function createTelegramJenkinsBridge(options = {}) {
     recordLatency(now() - startMs);
 
     if (answerResult.conflict) {
-      markGateConsumed(gate, 'jenkins_web_ui');
+      const buildStatus = await safeGetBuildStatusForGate(gate);
+      const conflictInactive = (answerResult.question || buildStatus.available)
+        ? classifyInactiveGateState({
+            gate,
+            latestQuestion: answerResult.question || null,
+            buildStatus,
+          })
+        : null;
+      const resolvedVia = conflictInactive?.resolvedVia || 'jenkins_web_ui';
+      const callbackText = conflictInactive?.resolvedVia
+        ? conflictInactive.callbackText
+        : 'Already resolved in Jenkins Web UI';
+      const cardNote = conflictInactive?.resolvedVia
+        ? conflictInactive.cardNote
+        : '<i>ℹ️ Already resolved in Jenkins Web UI.</i>';
+
+      markGateConsumed(gate, resolvedVia);
       if (callbackQueryId) {
         await telegramClient.answerCallbackQuery({
           callbackQueryId,
-          text: 'Already resolved in Jenkins Web UI',
-          showAlert: false,
+          text: callbackText,
+          showAlert: Boolean(conflictInactive?.showAlert),
+        });
+      } else {
+        await telegramClient.sendMessage({
+          chatId: telegramChatId,
+          text: `ℹ️ ${escapeTelegramHtml(callbackText)}.`,
         });
       }
-      await lockApprovalCard(gate, '<i>ℹ️ Already resolved in Jenkins Web UI.</i>');
+      await lockApprovalCard(gate, cardNote);
       return { submitted: false, conflict: true };
     }
 
@@ -1905,14 +2518,12 @@ export function createTelegramJenkinsBridge(options = {}) {
         });
         return;
       }
-      gate.mainConfirmArmed = true;
-      persistState();
-      await telegramClient.answerCallbackQuery({
-        callbackQueryId,
-        text: 'Confirm production deploy (Step 2/2)',
-        showAlert: false,
-      });
-      if (gate.messageId) {
+      const armed = await enqueueGateCardUpdate(gate, async () => {
+        if (gate.consumed || gate.buttonsLocked || !gate.messageId) {
+          return false;
+        }
+        gate.mainConfirmArmed = true;
+        persistState();
         const sha8 = String(gate.headSha || '').slice(0, 8);
         const confirmLabel = gate.baseBranch === 'main'
           ? `✅ Confirm main @ ${sha8}`
@@ -1928,19 +2539,23 @@ export function createTelegramJenkinsBridge(options = {}) {
           text: armedCard.text,
           replyMarkup: armedCard.replyMarkup,
         });
-      }
+        return !gate.consumed && !gate.buttonsLocked;
+      });
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: armed ? 'Confirm production deploy (Step 2/2)' : 'This approval gate was already resolved',
+        showAlert: false,
+      });
       return;
     }
 
     if (parsed.actionCode === 'b') {
-      gate.mainConfirmArmed = false;
-      persistState();
-      await telegramClient.answerCallbackQuery({
-        callbackQueryId,
-        text: 'Disarmed production confirmation',
-        showAlert: false,
-      });
-      if (gate.messageId) {
+      const disarmed = await enqueueGateCardUpdate(gate, async () => {
+        if (gate.consumed || gate.buttonsLocked || !gate.messageId) {
+          return false;
+        }
+        gate.mainConfirmArmed = false;
+        persistState();
         const disarmedCard = formatApprovalCardMessage(gate, {
           secret: secrets.callbackSigningSecret,
           includeActionButtons: true,
@@ -1951,7 +2566,13 @@ export function createTelegramJenkinsBridge(options = {}) {
           text: disarmedCard.text,
           replyMarkup: disarmedCard.replyMarkup,
         });
-      }
+        return !gate.consumed && !gate.buttonsLocked;
+      });
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: disarmed ? 'Disarmed production confirmation' : 'This approval gate was already resolved',
+        showAlert: false,
+      });
       return;
     }
 
@@ -1982,31 +2603,31 @@ export function createTelegramJenkinsBridge(options = {}) {
     }
 
     if (parsed.actionCode === 'r') {
-      const prLabel = gate.prNumber ? `PR #${gate.prNumber}` : `Build #${gate.buildNumber}`;
-      const promptText = [
-        `✏️ <b>Cancel ${escapeTelegramHtml(prLabel)} · Jenkins #${gate.buildNumber}</b>`,
-        'Reply to this message with your cancel reason (≤ 500 chars), or tap <b>Cancel Without Reason</b> on the card above.',
-      ].join('\n');
-      const sent = await telegramClient.sendMessage({
-        chatId: telegramChatId,
-        text: promptText,
-        replyMarkup: {
-          force_reply: true,
-          selective: true,
-          input_field_placeholder: 'Reason for cancelling (<= 500 chars)...',
-        },
-      });
-      gate.pendingForceReplyMessageId = sent?.message_id ?? null;
-      gate.forceReplyExpiresAtMs = Math.min(gate.expiresAtMs, now() + FORCE_REPLY_WINDOW_MS);
-      persistState();
+      const forceReplyArmed = await enqueueGateCardUpdate(gate, async () => {
+        if (gate.consumed || gate.buttonsLocked || !gate.messageId) {
+          return false;
+        }
+        const prLabel = gate.prNumber ? `PR #${gate.prNumber}` : `Build #${gate.buildNumber}`;
+        const promptText = [
+          `✏️ <b>Cancel ${escapeTelegramHtml(prLabel)} · Jenkins #${gate.buildNumber}</b>`,
+          'Reply to this message with your cancel reason (≤ 500 chars), or tap <b>Cancel Without Reason</b> on the card above.',
+        ].join('\n');
+        const sent = await telegramClient.sendMessage({
+          chatId: telegramChatId,
+          text: promptText,
+          replyMarkup: {
+            force_reply: true,
+            selective: true,
+            input_field_placeholder: 'Reason for cancelling (<= 500 chars)...',
+          },
+        });
+        if (gate.consumed || gate.buttonsLocked || !gate.messageId) {
+          return false;
+        }
+        gate.pendingForceReplyMessageId = sent?.message_id ?? null;
+        gate.forceReplyExpiresAtMs = Math.min(gate.expiresAtMs, now() + FORCE_REPLY_WINDOW_MS);
+        persistState();
 
-      await telegramClient.answerCallbackQuery({
-        callbackQueryId,
-        text: 'Reply with your cancel reason (5 min window)',
-        showAlert: false,
-      });
-
-      if (gate.messageId) {
         const updatedCard = formatApprovalCardMessage(gate, {
           secret: secrets.callbackSigningSecret,
           statusNote: '✏️ <i>Waiting for cancel reason reply (or tap Cancel Without Reason below)...</i>',
@@ -2019,7 +2640,13 @@ export function createTelegramJenkinsBridge(options = {}) {
           text: updatedCard.text,
           replyMarkup: updatedCard.replyMarkup,
         });
-      }
+        return !gate.consumed && !gate.buttonsLocked;
+      });
+      await telegramClient.answerCallbackQuery({
+        callbackQueryId,
+        text: forceReplyArmed ? 'Reply with your cancel reason (5 min window)' : 'This approval gate was already resolved',
+        showAlert: false,
+      });
       return;
     }
 
@@ -2166,7 +2793,22 @@ export function createTelegramJenkinsBridge(options = {}) {
       }
     };
 
+    const syncLoop = async () => {
+      while (!signal.aborted) {
+        await sleepWithSignal(pendingGateSyncIntervalMs, signal);
+        if (signal.aborted) break;
+        if (countPendingGates() > 0) {
+          try {
+            await syncPendingGates();
+          } catch (error) {
+            logSafe('warn', `Pending gate sync loop error: ${error?.message || error}`);
+          }
+        }
+      }
+    };
+
     pollLoopPromise = loop();
+    pendingGateSyncPromise = syncLoop();
   }
 
   async function handleHttpRequest(req, res) {
@@ -2268,6 +2910,7 @@ export function createTelegramJenkinsBridge(options = {}) {
     getHealthSnapshot,
     processUpdate,
     handleEvent,
+    syncPendingGates,
     start: async () => {
       const address = await new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -2290,6 +2933,10 @@ export function createTelegramJenkinsBridge(options = {}) {
       if (pollLoopPromise) {
         await pollLoopPromise;
         pollLoopPromise = null;
+      }
+      if (pendingGateSyncPromise) {
+        await pendingGateSyncPromise;
+        pendingGateSyncPromise = null;
       }
       if (server.listening) {
         await new Promise((resolve, reject) => {
