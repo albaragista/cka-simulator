@@ -22,6 +22,7 @@ import {
 import {
   canSubmitLockscreenPassphrase,
   createLockscreenController,
+  executePassphraseSubmit,
   formatLockscreenCountdown,
   getPassphraseInputAttributes,
   getPassphraseToggleAttributes,
@@ -780,7 +781,9 @@ test('LockScreenGate Show/Hide passphrase toggle renders accessible SSR markup f
   assert.match(maskedHtml, /autoCapitalize="off"/i);
   assert.match(maskedHtml, /autoCorrect="off"/i);
   assert.match(maskedHtml, /spellCheck="false"/i);
-  assert.match(maskedHtml, /text-base sm:text-\[14px\]/);
+  assert.match(maskedHtml, /min-h-\[52px\]/);
+  assert.match(maskedHtml, /\btext-base\b/);
+  assert.equal(maskedHtml.includes('sm:text-[14px]'), false);
   assert.match(maskedHtml, /pr-24/);
 
   const maskedToggleMatch = maskedHtml.match(/<button[^>]*data-testid="lockscreen-passphrase-toggle"[\s\S]*?<\/button>/);
@@ -791,7 +794,9 @@ test('LockScreenGate Show/Hide passphrase toggle renders accessible SSR markup f
   assert.match(maskedToggleHtml, /aria-pressed="false"/);
   assert.match(maskedToggleHtml, /aria-label="Show passphrase"/);
   assert.match(maskedToggleHtml, /<svg[^>]*aria-hidden="true"/);
-  assert.match(maskedToggleHtml, /min-h-\[36px\]/);
+  assert.match(maskedToggleHtml, /min-h-\[44px\]/);
+  assert.match(maskedToggleHtml, /min-w-\[44px\]/);
+  assert.match(maskedToggleHtml, /right-1\b/);
   assert.match(maskedToggleHtml, /px-2\.5/);
   assert.match(maskedToggleHtml, /focus-visible:outline-2/);
   assert.match(maskedToggleHtml, /focus-visible:outline-green/);
@@ -938,15 +943,155 @@ test('passphrase visibility helpers toggle cleanly and auto-remask on submit com
     controller.dispose();
   }
 
+  // Synchronous pre-await remask while unlock Promise is still in-flight (success & error paths)
+  {
+    const events: string[] = [];
+    let showPassphrase = true;
+    let passphrase = 'in-flight-secret';
+    let resolveUnlock!: (value: { unlocked: boolean; expiresAt?: string }) => void;
+    const inFlightUnlock = new Promise<{ unlocked: boolean; expiresAt?: string }>((resolve) => {
+      resolveUnlock = resolve;
+    });
+
+    const controller = createLockscreenController({
+      getEnvironment: () => 'preview',
+      getStatus: async () => ({ enabled: true, unlocked: false }),
+      unlock: () => {
+        events.push('unlock-invoked');
+        return inFlightUnlock;
+      },
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+    });
+    await controller.checkStatus();
+
+    // Before submit: revealed plaintext state
+    assert.equal(getPassphraseInputAttributes(showPassphrase).type, 'text');
+    assert.equal(getPassphraseToggleAttributes(showPassphrase).ariaPressed, true);
+
+    const submitPromise = executePassphraseSubmit(
+      passphrase,
+      canSubmitLockscreenPassphrase(controller.getState(), passphrase),
+      {
+        onRemaskBeforeSubmit: () => {
+          events.push('remask-before-submit');
+          showPassphrase = false;
+        },
+        onClearPassphrase: () => {
+          events.push('clear-passphrase');
+          passphrase = '';
+          showPassphrase = false;
+        },
+        onUnlock: (value, onCleared) => controller.submitPassphrase(value, onCleared),
+      },
+    );
+
+    // Synchronously before unlock Promise resolves: input MUST already be masked while submitting
+    assert.deepEqual(events, ['remask-before-submit', 'unlock-invoked']);
+    assert.equal(controller.getState().submitting, true);
+    assert.equal(showPassphrase, false);
+    assert.equal(getPassphraseInputAttributes(showPassphrase).type, 'password');
+    assert.equal(getPassphraseToggleAttributes(showPassphrase).ariaPressed, false);
+    assert.equal(getPassphraseToggleAttributes(showPassphrase).label, 'Show');
+
+    const inFlightHtml = renderToStaticMarkup(
+      React.createElement(LockScreenGate, {
+        submitting: controller.getState().submitting,
+        initialShowPassphrase: showPassphrase,
+        onUnlock: async () => false,
+      }),
+    );
+    assert.match(inFlightHtml, /<input[^>]*data-testid="lockscreen-passphrase-input"[^>]*type="password"/);
+    assert.match(inFlightHtml, /<button[^>]*data-testid="lockscreen-passphrase-toggle"[^>]*aria-pressed="false"/);
+    assert.match(inFlightHtml, /<button[^>]*data-testid="lockscreen-passphrase-toggle"[^>]*disabled=""/);
+
+    resolveUnlock({ unlocked: true, expiresAt: '2026-12-19T00:00:00.000Z' });
+    const unlocked = await submitPromise;
+    assert.equal(unlocked, true);
+    assert.equal(passphrase, '');
+    assert.equal(showPassphrase, false);
+    assert.equal(controller.getState().phase, 'unlocked');
+    controller.dispose();
+  }
+
+  // Synchronous pre-await remask also holds when an in-flight unlock rejects with 401
+  {
+    let showPassphrase = true;
+    let passphrase = 'wrong-in-flight-secret';
+    let rejectUnlock!: (reason?: unknown) => void;
+    const inFlightReject = new Promise<{ unlocked: boolean }>((_resolve, reject) => {
+      rejectUnlock = reject;
+    });
+
+    const controller = createLockscreenController({
+      getEnvironment: () => 'preview',
+      getStatus: async () => ({ enabled: true, unlocked: false }),
+      unlock: () => inFlightReject,
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+    });
+    await controller.checkStatus();
+
+    const submitPromise = executePassphraseSubmit(
+      passphrase,
+      canSubmitLockscreenPassphrase(controller.getState(), passphrase),
+      {
+        onRemaskBeforeSubmit: () => {
+          showPassphrase = false;
+        },
+        onClearPassphrase: () => {
+          passphrase = '';
+          showPassphrase = false;
+        },
+        onUnlock: (value, onCleared) => controller.submitPassphrase(value, onCleared),
+      },
+    );
+
+    // Synchronously masked while 401 request is still pending
+    assert.equal(controller.getState().submitting, true);
+    assert.equal(showPassphrase, false);
+    assert.equal(getPassphraseInputAttributes(showPassphrase).type, 'password');
+    assert.equal(getPassphraseToggleAttributes(showPassphrase).ariaPressed, false);
+
+    rejectUnlock(new ApiRequestError('INVALID_PASSPHRASE', 401, 'INVALID_PASSPHRASE'));
+    const unlocked = await submitPromise;
+    assert.equal(unlocked, false);
+    assert.equal(passphrase, '');
+    assert.equal(showPassphrase, false);
+    assert.equal(controller.getState().submitting, false);
+    assert.equal(controller.getState().errorCode, 'INVALID_PASSPHRASE');
+    controller.dispose();
+  }
+
+  // Guard: submitAllowed === false performs no remask, unlock, or clear
+  {
+    let called = 0;
+    const result = await executePassphraseSubmit('', false, {
+      onRemaskBeforeSubmit: () => {
+        called += 1;
+      },
+      onClearPassphrase: () => {
+        called += 1;
+      },
+      onUnlock: async () => {
+        called += 1;
+        return true;
+      },
+    });
+    assert.equal(result, false);
+    assert.equal(called, 0);
+  }
+
   // Verify LockScreenGate preserves mobile focus hygiene, auto-remask wiring, and zero dangerouslySetInnerHTML
   const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const gateSource = readFileSync(path.join(webRoot, 'src/components/LockScreenGate.tsx'), 'utf8');
   assert.match(gateSource, /onPointerDown=\{\(event\) => event\.preventDefault\(\)\}/);
   assert.match(gateSource, /onMouseDown=\{\(event\) => event\.preventDefault\(\)\}/);
   assert.match(gateSource, /registerPassphraseVisibilityRemask\(document/);
-  assert.match(gateSource, /setShowPassphrase\(false\)/);
-  assert.match(gateSource, /await onUnlock\(submittedValue, clearPassphraseState\)/);
-  assert.match(gateSource, /finally\s*\{[\s\S]*clearPassphraseState\(\)/);
+  assert.match(gateSource, /executePassphraseSubmit\(submittedValue, submitAllowed/);
+  assert.match(gateSource, /onRemaskBeforeSubmit:\s*\(\)\s*=>\s*setShowPassphrase\(false\)/);
+  assert.match(gateSource, /onClearPassphrase:\s*clearPassphraseState/);
+  assert.equal(gateSource.includes('sm:text-[14px]'), false);
   assert.equal(gateSource.includes('dangerouslySetInnerHTML'), false);
 });
 

@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   canSubmitLockscreenPassphrase,
+  executePassphraseSubmit,
   formatLockscreenCountdown,
   formatRateLimitMessage,
   getPassphraseInputAttributes,
@@ -66,13 +67,12 @@ export function LockScreenGate({
     event.preventDefault();
     if (!submitAllowed) return;
     const submittedValue = passphrase;
-    try {
-      await onUnlock(submittedValue, clearPassphraseState);
-    } finally {
-      // Defense in depth: guarantee plaintext passphrase never lingers in React state or DOM
-      // and always re-mask the input after every submit attempt.
-      clearPassphraseState();
-    }
+    // Synchronously re-mask before awaiting unlock so plaintext is never exposed while in-flight.
+    await executePassphraseSubmit(submittedValue, submitAllowed, {
+      onRemaskBeforeSubmit: () => setShowPassphrase(false),
+      onClearPassphrase: clearPassphraseState,
+      onUnlock,
+    });
   };
 
   return (
@@ -148,7 +148,7 @@ export function LockScreenGate({
                 aria-invalid={Boolean(activeError)}
                 aria-describedby={activeError ? 'lockscreen-error' : undefined}
                 placeholder="Enter passphrase"
-                className="block w-full rounded-lg border border-ink-line bg-ink py-2.5 pl-3.5 pr-24 text-base sm:text-[14px] text-inv placeholder:text-inv-muted/70 focus:border-green focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-60"
+                className="block min-h-[52px] w-full rounded-lg border border-ink-line bg-ink py-3 pl-3.5 pr-24 text-base sm:text-base text-inv placeholder:text-inv-muted/70 focus:border-green focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-60"
               />
               <button
                 type="button"
@@ -160,7 +160,7 @@ export function LockScreenGate({
                 onPointerDown={(event) => event.preventDefault()}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => setShowPassphrase((current) => togglePassphraseVisibility(current))}
-                className="absolute right-1.5 top-1/2 inline-flex min-h-[36px] -translate-y-1/2 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
+                className="absolute right-1 top-1/2 inline-flex min-h-[44px] min-w-[44px] -translate-y-1/2 items-center justify-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {showPassphrase ? (
                   <svg
