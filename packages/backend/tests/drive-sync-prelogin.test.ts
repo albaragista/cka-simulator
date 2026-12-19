@@ -15,6 +15,7 @@ import Fastify from 'fastify';
 
 import { loadContent } from '../src/content.ts';
 import { buildServer } from '../src/server.ts';
+import { getSharedTestSandboxRuntimeDir } from './helpers/sandboxRuntimeDir.ts';
 import { SessionManager } from '../src/sessions.ts';
 import { openStore } from '../src/store.ts';
 import {
@@ -264,6 +265,7 @@ function createSyncInstance(
       sessions: fakeSessions,
       store,
       authEnv,
+      sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
       fetchFn,
       authNow: () => new Date(nowMs),
     });
@@ -1622,6 +1624,7 @@ function createNeonSyncInstance(
     store: neon.store,
     neonStoreSync: neon.sync,
     authEnv,
+    sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
     fetchFn,
     authNow: () => new Date(nowMs),
     webDistDir: null,
@@ -2406,6 +2409,7 @@ test('(g) P2-1, P2-2, P2-3: NeonBackedStore forces adoptUnownedLocal=false, buil
         CKA_TOKEN_ENCRYPTION_KEY: encKey,
         // Intentionally omit CKA_ENVIRONMENT, CKA_PUBLIC_MODE, CKA_STORAGE_ADAPTER, CKA_PRODUCTION_BOUNDARY!
       },
+      sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
       fetchFn: cloud.makeFetch(() => nowMs),
       authNow: () => new Date(nowMs),
       webDistDir: null,

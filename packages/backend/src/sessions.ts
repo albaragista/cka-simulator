@@ -14,9 +14,13 @@ import { startExam, pauseExam, resumeExam, type ExamState } from './exam.ts';
 import type { ClusterClient } from './grader/types.ts';
 import type { Store } from './store.ts';
 import {
+  blankWorkspaceSubpath,
+  deriveWorkspaceSubpath,
   ensureBlankWorkspace,
   ensureLabWorkspace,
   ensureMockWorkspace,
+  labWorkspaceSubpath,
+  mockWorkspaceSubpath,
   resolveWorkspaceRoot,
 } from './workspace.ts';
 import {
@@ -64,8 +68,10 @@ export interface Session {
   planPath?: number[];
   /** Custom user-assigned title (e.g. for Blank Cluster sessions). */
   title?: string;
-  /** Dedicated lab-workspace directory for this session's terminal. */
+  /** Dedicated lab-workspace directory for this session's terminal (local host PTY only). */
   workspaceDir?: string;
+  /** Strictly validated relative workspace subpath (e.g. `lab-08-node-drain-and-cordon`). */
+  workspaceSubpath?: string;
   /**
    * Lifecycle state mirrored from the durable row. `paused` means the cluster
    * keeps running but the terminal is detached and the session can be resumed
@@ -92,6 +98,8 @@ export interface SessionManagerDeps {
   store?: Store;
   /** When true (Preview mock mode), compute virtual workspace paths without mkdirSync on disk. */
   virtualWorkspace?: boolean;
+  /** When true (mandatory container sandbox mode), never create host lab-workspace dirs on disk. */
+  sandboxWorkspaceOnly?: boolean;
   /**
    * Optional request-store flush hook (Neon mode) invoked before launching background
    * exam prep so the initial `preparing` row is durable before background updates run.
@@ -226,6 +234,7 @@ export class SessionManager {
     };
     if (options.exam) {
       session.pendingExam = { ...options.exam };
+      session.workspaceSubpath = this.subpathForMock(options.exam.examId, startedAt);
       session.workspaceDir = this.workspaceForMock(options.exam.examId, startedAt);
       session.prep = {
         status: 'running',
@@ -241,8 +250,10 @@ export class SessionManager {
     }
     if (options.exerciseNumber !== undefined) {
       session.exerciseNumber = options.exerciseNumber;
+      session.workspaceSubpath = this.subpathForExercise(options.exerciseNumber);
       session.workspaceDir = this.workspaceForExercise(options.exerciseNumber);
     } else if (!options.exam) {
+      session.workspaceSubpath = this.subpathForBlank(id);
       session.workspaceDir = this.workspaceForBlank(id);
     }
     if (options.planPath && options.planPath.length > 0) {
@@ -359,6 +370,12 @@ export class SessionManager {
       context: this.deps.clusters.contextFor(row.clusterName),
       kubeconfig: this.deps.clusters.kubeconfigFor(row.clusterName),
     };
+    const rehydratedSubpath =
+      row.kind === 'exam' && row.examId
+        ? this.subpathForMock(row.examId, new Date(row.createdAt))
+        : row.exerciseNumber !== null
+          ? this.subpathForExercise(row.exerciseNumber)
+          : this.subpathForBlank(row.id);
     const session: Session = {
       id: row.id,
       accountId: row.accountId ?? null,
@@ -367,10 +384,13 @@ export class SessionManager {
       createdAt: row.createdAt,
       title: this.deps.store?.getLearnerState<string>(`session:title:${row.id}`) ?? undefined,
       status: 'paused',
+      workspaceSubpath: rehydratedSubpath,
       workspaceDir:
-        row.exerciseNumber !== null
-          ? this.workspaceForExercise(row.exerciseNumber)
-          : this.workspaceForBlank(row.id),
+        row.kind === 'exam' && row.examId
+          ? this.workspaceForMock(row.examId, new Date(row.createdAt))
+          : row.exerciseNumber !== null
+            ? this.workspaceForExercise(row.exerciseNumber)
+            : this.workspaceForBlank(row.id),
       ...(row.exerciseNumber !== null ? { exerciseNumber: row.exerciseNumber } : {}),
     };
     this.sessions.set(row.id, session);
@@ -383,25 +403,70 @@ export class SessionManager {
    * pausing an already-paused session returns it unchanged. Returns null when
    * the id is unknown.
    */
-  private workspaceForExercise(exerciseNumber: number): string {
+  private subpathForExercise(exerciseNumber: number): string {
+    const ex = this.deps.content?.exercises?.find((e) => e.number === exerciseNumber);
+    return labWorkspaceSubpath(exerciseNumber, ex?.title ?? `lab-${exerciseNumber}`);
+  }
+
+  private subpathForMock(examId: string, startedAt: Date): string {
+    return mockWorkspaceSubpath(examId, startedAt);
+  }
+
+  private subpathForBlank(id: string): string {
+    return blankWorkspaceSubpath(id);
+  }
+
+  /**
+   * Resolve (and backfill) the validated `workspaceSubpath` for a live or
+   * SQLite/Neon-hydrated session.
+   */
+  resolveWorkspaceSubpath(session: Session): string | undefined {
+    const ex =
+      session.exerciseNumber !== undefined
+        ? this.deps.content?.exercises?.find((e) => e.number === session.exerciseNumber)
+        : undefined;
+    const derived = deriveWorkspaceSubpath({
+      workspaceSubpath: session.workspaceSubpath,
+      workspaceDir: session.workspaceDir,
+      exerciseNumber: session.exerciseNumber ?? null,
+      exerciseTitle: ex?.title ?? null,
+      examId: session.exam?.examId ?? session.pendingExam?.examId ?? null,
+      createdAt: session.createdAt,
+      sessionId: session.id,
+    });
+    if (derived) {
+      session.workspaceSubpath = derived;
+    }
+    return derived;
+  }
+
+  private workspaceForExercise(exerciseNumber: number): string | undefined {
+    if (this.deps.sandboxWorkspaceOnly) {
+      return undefined;
+    }
     const ex = this.deps.content?.exercises?.find((e) => e.number === exerciseNumber);
     if (this.deps.virtualWorkspace) {
-      const num = String(exerciseNumber).padStart(2, '0');
-      return `/preview-workspace/lab-${num}`;
+      return `/preview-workspace/${this.subpathForExercise(exerciseNumber)}`;
     }
     return ensureLabWorkspace(resolveWorkspaceRoot(), exerciseNumber, ex?.title ?? `lab-${exerciseNumber}`);
   }
 
-  private workspaceForMock(examId: string, startedAt: Date): string {
+  private workspaceForMock(examId: string, startedAt: Date): string | undefined {
+    if (this.deps.sandboxWorkspaceOnly) {
+      return undefined;
+    }
     if (this.deps.virtualWorkspace) {
-      return `/preview-workspace/mock-exam/${examId}`;
+      return `/preview-workspace/${this.subpathForMock(examId, startedAt)}`;
     }
     return ensureMockWorkspace(resolveWorkspaceRoot(), examId, startedAt);
   }
 
-  private workspaceForBlank(id: string): string {
+  private workspaceForBlank(id: string): string | undefined {
+    if (this.deps.sandboxWorkspaceOnly) {
+      return undefined;
+    }
     if (this.deps.virtualWorkspace) {
-      return `/preview-workspace/blank-${id.slice(0, 8)}`;
+      return `/preview-workspace/${this.subpathForBlank(id)}`;
     }
     return ensureBlankWorkspace(resolveWorkspaceRoot(), id);
   }
@@ -411,6 +476,7 @@ export class SessionManager {
     if (!s) return null;
     if (s.exam || s.pendingExam) return s;
     s.exerciseNumber = exerciseNumber;
+    s.workspaceSubpath = this.subpathForExercise(exerciseNumber);
     s.workspaceDir = this.workspaceForExercise(exerciseNumber);
     try {
       this.deps.store?.updateSessionExercise(id, exerciseNumber);
@@ -581,6 +647,7 @@ export class SessionManager {
       cluster: handle,
       client: this.deps.makeClient(handle),
       title,
+      workspaceSubpath: this.subpathForBlank(id),
       workspaceDir: this.workspaceForBlank(id),
     };
     this.sessions.set(id, session);
@@ -676,6 +743,7 @@ export class SessionManager {
       cluster,
       client: this.deps.makeClient(cluster),
       title,
+      workspaceSubpath: this.subpathForBlank(id),
       workspaceDir: this.workspaceForBlank(id),
     };
     this.sessions.set(id, session);

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { sha256Hex } from '../src/crypto.ts';
 import { loadContent } from '../src/content.ts';
 import { buildServer } from '../src/server.ts';
+import { getSharedTestSandboxRuntimeDir } from './helpers/sandboxRuntimeDir.ts';
 import { openStore } from '../src/store.ts';
 import { EnvelopeVerifier, InMemoryJobStore, TerminalTicketStore, environmentAudience, isOwnedSession, signEnvelope, requireProductionAdapter, requireStrongSecret } from '../src/productionBoundary.ts';
 
@@ -71,6 +72,7 @@ test('terminal ticket routes enforce origin before ownership and ticket issuance
   const app = buildServer({
     content: loadContent(), store,
     sessions: { get: (id: string) => id === 'boundary-session' ? ({ id } as never) : null } as never,
+    sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
     productionBoundary: { jobs: new InMemoryJobStore(), runnerVerifier: new EnvelopeVerifier('runner'), callbackVerifier: new EnvelopeVerifier('callback'), tickets: new TerminalTicketStore() },
   });
   const headers = { cookie: `cka_session=${token}` };

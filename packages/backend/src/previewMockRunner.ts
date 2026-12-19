@@ -9,6 +9,7 @@
 import type { ClusterHandle, ClusterManagerLike } from './cluster/kind.ts';
 import type { ClusterClient, CommandResult } from './grader/types.ts';
 import type { PtyProcessLike, TerminalShell } from './terminal.ts';
+import { assertValidWorkspaceSubpath } from './workspace.ts';
 
 export const PREVIEW_MOCK_NODE_VERSION = 'v1.35.1';
 
@@ -285,6 +286,28 @@ export async function createPreviewMockPty(shell: TerminalShell): Promise<PtyPro
       return;
     }
 
+    if (cmd === '__cka_switch_lab') {
+      const rawArg = trimmed.slice('__cka_switch_lab'.length).trim();
+      let candidate: string | null = null;
+      if (rawArg.startsWith("'")) {
+        if (rawArg.length >= 3 && rawArg.endsWith("'") && !rawArg.slice(1, -1).includes("'")) {
+          candidate = rawArg.slice(1, -1);
+        }
+      } else if (rawArg.length > 0 && !/[\s'"]/.test(rawArg)) {
+        candidate = rawArg;
+      }
+      if (candidate !== null) {
+        try {
+          const safeSubpath = assertValidWorkspaceSubpath(candidate);
+          cwd = `/preview-workspace/${safeSubpath}`;
+        } catch {
+          // Fail closed: keep current cwd unchanged on invalid subpath.
+        }
+      }
+      emit(PREVIEW_PROMPT);
+      return;
+    }
+
     if (cmd === 'cd') {
       const target = trimmed.slice(2).trim().replace(/^['"]|['"]$/g, '');
       if (target) cwd = target;
@@ -330,6 +353,12 @@ export async function createPreviewMockPty(shell: TerminalShell): Promise<PtyPro
           // Ctrl+C
           lineBuffer = '';
           emit(`^C\r\n${PREVIEW_PROMPT}`);
+        } else if (ch === '\x15') {
+          // Ctrl+U: kill current line buffer before server-injected commands
+          if (lineBuffer.length > 0) {
+            emit('\b \b'.repeat(lineBuffer.length));
+            lineBuffer = '';
+          }
         } else if (ch === '\x0c') {
           // Ctrl+L
           emit(`\x1b[2J\x1b[H${PREVIEW_PROMPT}${lineBuffer}`);

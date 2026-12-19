@@ -14,6 +14,7 @@ import {
 } from '../src/auth/google.ts';
 import { REPO_ROOT } from '../src/content.ts';
 import { createMainServer } from '../src/main.ts';
+import { createPreviewMockPty } from '../src/previewMockRunner.ts';
 import type { CommandRunner } from '../src/shell.ts';
 import {
   PREVIEW_ORIGIN,
@@ -964,6 +965,152 @@ test('Blocker 3: POST /api/admin/blank-cluster and /api/admin/clusters/:name/att
     });
     assert.equal(peerAttachTicket.statusCode, 404);
     assert.equal(peerAttachTicket.json().error, 'session_not_found');
+  } finally {
+    await srv.app.close();
+  }
+});
+
+test('QA P1-1: Preview mock PTY handles Ctrl+U and __cka_switch_lab on PATCH /api/sessions/:id and fails closed on invalid subpaths', async () => {
+  // 1. Direct unit check on createPreviewMockPty: Ctrl+U clears partial input, valid subpath updates pwd, invalid subpaths/args fail closed
+  const pty = await createPreviewMockPty({
+    shell: 'preview-mock',
+    args: [],
+    env: { CKA_CLUSTER: 'cka-preview-p11' },
+    cwd: '/preview-workspace/lab-08-node-drain-and-cordon',
+  });
+  const unitChunks: string[] = [];
+  pty.onData((chunk) => unitChunks.push(chunk));
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Partial typed garbage cleared by Ctrl+U before valid __cka_switch_lab
+  pty.write('half-typed-cmd');
+  pty.write("\x15__cka_switch_lab 'lab-07-statefulset-deployment'\r");
+  pty.write('pwd\r');
+  let out = unitChunks.join('');
+  assert.equal(out.includes('command not simulated'), false, 'Preview mock PTY must simulate __cka_switch_lab cleanly');
+  assert.ok(
+    out.includes('/preview-workspace/lab-07-statefulset-deployment\r\n'),
+    `Expected updated preview pwd, got: ${JSON.stringify(out)}`,
+  );
+
+  // Invalid subpaths, traversal, unbalanced quotes, and extra arguments MUST fail closed without changing cwd
+  for (const badSwitch of [
+    "__cka_switch_lab '../etc'\r",
+    "__cka_switch_lab '-bad'\r",
+    "__cka_switch_lab 'lab-01-pod-basics' extra\r",
+    "__cka_switch_lab 'lab-01-pod-basics' 'lab-02'\r",
+    "__cka_switch_lab 'unclosed\r",
+    '__cka_switch_lab lab-01-pod-basics extra\r',
+    '__cka_switch_lab\r',
+  ]) {
+    unitChunks.length = 0;
+    pty.write(badSwitch);
+    pty.write('pwd\r');
+    out = unitChunks.join('');
+    assert.equal(out.includes('command not simulated'), false);
+    assert.ok(
+      out.includes('/preview-workspace/lab-07-statefulset-deployment\r\n'),
+      `Invalid command ${JSON.stringify(badSwitch)} must leave cwd unchanged; got: ${JSON.stringify(out)}`,
+    );
+  }
+  pty.kill();
+
+  // 2. Full Preview Mock Runner HTTP + WS integration: partial input + PATCH /api/sessions/:id -> pwd reflects new lab
+  const pool = new TopologyFakeNeonPgPool('cka_preview');
+  const srv = createMainServer({
+    env: buildBoundaryEnv('preview'),
+    runner: {
+      async run(cmd, args) {
+        throw new Error(`Preview mock runner must never shell out: ${cmd} ${args.join(' ')}`);
+      },
+    },
+    neonPoolFactory: () => pool,
+    webDistDir: null,
+    logger: false,
+  });
+
+  await srv.app.listen({ port: 0, host: '127.0.0.1' });
+  const addr = srv.app.server.address();
+  assert.ok(addr && typeof addr !== 'string');
+
+  try {
+    const owner = seedAccountSession(srv.store, {
+      providerSub: 'sub-prev-lab-switch',
+      email: 'owner@example.com',
+      name: 'Owner',
+      rawToken: `tok-prev-sw-${randomBytes(8).toString('hex')}`,
+    });
+    await srv.neonStoreSync!.flush();
+
+    const createRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { exerciseNumber: 8 },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const sessionId = (createRes.json() as { id: string }).id;
+
+    const ticketRes = await srv.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/terminal-ticket`,
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+    });
+    assert.equal(ticketRes.statusCode, 201);
+    const ticket = (ticketRes.json() as { ticket: string }).ticket;
+
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws/terminal?session=${sessionId}`, {
+      headers: { origin: PREVIEW_ORIGIN, cookie: owner.cookie },
+    });
+    let output = '';
+    ws.on('open', () => ws.send(JSON.stringify({ type: 'ticket', ticket })));
+    ws.on('message', (raw) => {
+      const frame = JSON.parse(raw.toString()) as { type: string; data?: string };
+      if (frame.type === 'output' && typeof frame.data === 'string') {
+        output += frame.data;
+      }
+    });
+
+    const waitUntil = (pred: () => boolean, ms = 4_000) =>
+      new Promise<void>((resolveDone, rejectDone) => {
+        const start = Date.now();
+        const tick = () => {
+          if (pred()) return resolveDone();
+          if (Date.now() - start > ms) return rejectDone(new Error(`Timed out; output=${JSON.stringify(output)}`));
+          setTimeout(tick, 10);
+        };
+        tick();
+      });
+
+    await waitUntil(() => output.includes('preview@cka:~$ '));
+
+    // Type partial characters without Enter before switching labs via PATCH /api/sessions/:id
+    ws.send(JSON.stringify({ type: 'input', data: 'kubectl get po' }));
+    await waitUntil(() => output.includes('kubectl get po'));
+
+    const patchRes = await srv.app.inject({
+      method: 'PATCH',
+      url: `/api/sessions/${sessionId}`,
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { exerciseNumber: 7 },
+    });
+    assert.equal(patchRes.statusCode, 200);
+
+    // Send pwd -> must reflect /preview-workspace/lab-07-statefulset-deployment with zero unsimulated-command error
+    ws.send(JSON.stringify({ type: 'input', data: 'pwd\r' }));
+    await waitUntil(() => output.includes('/preview-workspace/lab-07-statefulset-deployment'));
+    assert.equal(
+      output.includes('[preview-mock] command not simulated: __cka_switch_lab'),
+      false,
+      'Preview mock terminal must not print command not simulated for __cka_switch_lab',
+    );
+    assert.equal(
+      output.includes('/opt/cka-simulator'),
+      false,
+      'Preview mock terminal must never leak host filesystem paths',
+    );
+
+    ws.close();
   } finally {
     await srv.app.close();
   }

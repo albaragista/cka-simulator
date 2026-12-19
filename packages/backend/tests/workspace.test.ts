@@ -6,8 +6,14 @@ import test from 'node:test';
 
 import { prepareTerminalShell } from '../src/terminal.ts';
 import {
+  assertValidWorkspaceSubpath,
+  blankWorkspaceSubpath,
+  deriveWorkspaceSubpath,
   ensureLabWorkspace,
   ensureMockWorkspace,
+  labWorkspaceSubpath,
+  mockWorkspaceSubpath,
+  sandboxWorkspacePath,
   slugifyTitle,
 } from '../src/workspace.ts';
 
@@ -60,4 +66,91 @@ test('prepareTerminalShell uses provided cwd instead of HOME', () => {
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+test('SBXLAB-01: assertValidWorkspaceSubpath & builders accept valid slugs and reject traversal, metacharacters, and >64-char segments', () => {
+  assert.equal(
+    assertValidWorkspaceSubpath('lab-08-node-drain-and-cordon'),
+    'lab-08-node-drain-and-cordon',
+  );
+  assert.equal(assertValidWorkspaceSubpath('blank-a1b2c3d4'), 'blank-a1b2c3d4');
+  assert.equal(
+    assertValidWorkspaceSubpath('mock-exam/cka-mock-1-20261219'),
+    'mock-exam/cka-mock-1-20261219',
+  );
+  assert.equal(
+    sandboxWorkspacePath('lab-08-node-drain-and-cordon'),
+    '/workspace/lab-08-node-drain-and-cordon',
+  );
+
+  // Builders always produce valid <=64-char segments
+  assert.equal(
+    labWorkspaceSubpath(8, 'Node Drain and Cordon'),
+    'lab-08-node-drain-and-cordon',
+  );
+  assert.equal(
+    labWorkspaceSubpath(7, 'StatefulSet Deployment'),
+    'lab-07-statefulset-deployment',
+  );
+  assert.equal(
+    mockWorkspaceSubpath('cka-mock-1', new Date(2026, 11, 19, 20, 30, 0)),
+    'mock-exam/cka-mock-1-20261219-203000',
+  );
+  assert.equal(blankWorkspaceSubpath('a1b2c3d4-9999-0000'), 'blank-a1b2c3d4');
+
+  for (const bad of [
+    '',
+    '../etc',
+    'lab-01/../etc',
+    '/etc/passwd',
+    '/workspace/lab-01',
+    '-leading-dash',
+    'a/b/c',
+    'other-dir/lab-01',
+    'mock-exam/',
+    'mock-exam/-bad',
+    'lab-01;docker ps',
+    "lab-01'$(id)",
+    'lab-01`id`',
+    'lab-01\nid',
+    'LAB-01-UPPER',
+    'a'.repeat(65),
+    `mock-exam/${'a'.repeat(65)}`,
+  ]) {
+    assert.throws(
+      () => assertValidWorkspaceSubpath(bad),
+      /Invalid workspace subpath/,
+      `Must reject invalid subpath: ${JSON.stringify(bad)}`,
+    );
+  }
+});
+
+test('SBXLAB-01: deriveWorkspaceSubpath resolves hydrated SQLite/Neon sessions lacking workspaceSubpath', () => {
+  assert.equal(
+    deriveWorkspaceSubpath({
+      exerciseNumber: 8,
+      exerciseTitle: 'Node Drain and Cordon',
+      sessionId: 'sess-hydrated-1',
+    }),
+    'lab-08-node-drain-and-cordon',
+  );
+  assert.equal(
+    deriveWorkspaceSubpath({
+      workspaceDir: '/opt/cka-simulator/lab-workspace/lab-07-statefulset-deployment',
+      sessionId: 'sess-hydrated-2',
+    }),
+    'lab-07-statefulset-deployment',
+  );
+  assert.equal(
+    deriveWorkspaceSubpath({
+      examId: 'mock-1',
+      createdAt: '2026-12-19T12:00:00.000Z',
+      sessionId: 'sess-hydrated-3',
+    })?.startsWith('mock-exam/mock-1-'),
+    true,
+  );
+  assert.equal(
+    deriveWorkspaceSubpath({ sessionId: 'a1b2c3d4-5555-6666' }),
+    'blank-a1b2c3d4',
+  );
 });
