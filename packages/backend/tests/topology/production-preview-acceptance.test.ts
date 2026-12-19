@@ -9,6 +9,7 @@ import { createCliServer } from '../../src/cli.ts';
 import { loadContent } from '../../src/content.ts';
 import { sha256Hex } from '../../src/crypto.ts';
 import { createMainServer } from '../../src/main.ts';
+import { getSharedTestSandboxRuntimeDir } from '../helpers/sandboxRuntimeDir.ts';
 import { createNeonEnvironmentAdapter } from '../../src/neonBoundary.ts';
 import {
   EnvelopeVerifier,
@@ -478,6 +479,7 @@ test('allowlist, CSRF origin, account/session ownership, and zero-DB pre-checks 
       CKA_AUTH_ALLOWED_EMAILS: 'owner@example.com,peer@example.com',
       CKA_ALLOWED_ORIGINS: PROD_ORIGIN,
     },
+    sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
     authNow: () => new Date('2026-06-01T00:00:00.000Z'),
     productionBoundary: {
       jobs: neon.jobs,
@@ -873,6 +875,7 @@ test('terminal tickets store only SHA-256 hash, enforce atomic single-use concur
       CKA_AUTH_ALLOWED_EMAILS: 'owner@example.com',
       CKA_ALLOWED_ORIGINS: PROD_ORIGIN,
     },
+    sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
     authNow: () => new Date('2026-06-01T00:00:00.000Z'),
     terminalTicketHandshakeTimeoutMs: 120,
     productionBoundary: {

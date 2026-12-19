@@ -5,6 +5,7 @@ import type { PgClientLike, PgPoolLike, PgQueryResult } from '../../src/neonBoun
 import type { Environment, NeonSchema } from '../../src/productionBoundary.ts';
 import type { Store } from '../../src/store.ts';
 import type { PtyProcessLike } from '../../src/terminal.ts';
+import { getSharedTestSandboxRuntimeDir } from '../helpers/sandboxRuntimeDir.ts';
 
 export const PROD_ORIGIN = 'https://cka-simulator.duckdns.org';
 export const PROD_API_BASE = 'https://api.cka-simulator.duckdns.org';
@@ -625,6 +626,7 @@ export function buildBoundaryEnv(environment: Environment): NodeJS.ProcessEnv {
       NEON_DATABASE_URL_PRODUCTION: PROD_NEON_URL,
       CKA_RUNNER_SIGNING_SECRET: PROD_RUNNER_SECRET,
       CKA_CALLBACK_SIGNING_SECRET: PROD_CALLBACK_SECRET,
+      CKA_SANDBOX_RUNTIME_DIR: getSharedTestSandboxRuntimeDir(),
     };
   }
   return {

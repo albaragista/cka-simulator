@@ -376,7 +376,7 @@ export function TerminalAdminOverrideModal({
               aria-invalid={Boolean(activeError)}
               aria-describedby={activeError ? 'terminal-admin-error' : undefined}
               placeholder="Enter admin override passphrase"
-              className="mt-1.5 block w-full rounded-lg border border-ink-line bg-ink px-3 py-2 text-base sm:text-[13.5px] text-inv placeholder:text-inv-muted/75 focus:border-green focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-60"
+              className="mt-1.5 block min-h-[44px] w-full rounded-lg border border-ink-line bg-ink px-3 py-2 text-base sm:text-base text-inv placeholder:text-inv-muted/75 focus:border-green focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-60"
             />
           </div>
 
@@ -386,7 +386,7 @@ export function TerminalAdminOverrideModal({
               data-testid="terminal-admin-cancel"
               onClick={handleCancel}
               disabled={modalState.submitting}
-              className="rounded-md border border-ink-line bg-ink-3 px-3 py-1.5 text-[12.5px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-ink-line bg-ink-3 px-3.5 py-2 text-[12.5px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
             >
               Cancel
             </button>
@@ -395,7 +395,7 @@ export function TerminalAdminOverrideModal({
               data-testid="terminal-admin-submit"
               disabled={!submitAllowed}
               aria-busy={modalState.submitting}
-              className="rounded-md bg-green px-3.5 py-1.5 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md bg-green px-4 py-2 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
             >
               {modalState.submitting
                 ? 'Verifying…'
@@ -698,7 +698,7 @@ export function TerminalPane({
                 onClick={handleRevokeAdminOverride}
                 disabled={adminModalState.revoking}
                 aria-busy={adminModalState.revoking}
-                className="rounded border border-amber-500/60 bg-ink-3 px-2 py-0.5 text-[11px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded border border-amber-500/60 bg-ink-3 px-2.5 py-2 text-[11.5px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {adminModalState.revoking ? 'Revoking…' : 'Revoke'}
               </button>
@@ -724,7 +724,7 @@ export function TerminalPane({
                   type="button"
                   data-testid="terminal-admin-trigger"
                   onClick={handleOpenAdminModal}
-                  className="rounded border border-ink-line bg-ink-3 px-2 py-0.5 text-[11px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded border border-ink-line bg-ink-3 px-2.5 py-2 text-[11.5px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
                 >
                   Admin Override
                 </button>

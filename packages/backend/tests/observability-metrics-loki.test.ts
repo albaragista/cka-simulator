@@ -40,6 +40,7 @@ import {
 } from '../src/observability.ts';
 import { assertDistinctSigningSecrets } from '../src/productionBoundary.ts';
 import { buildServer } from '../src/server.ts';
+import { getSharedTestSandboxRuntimeDir } from './helpers/sandboxRuntimeDir.ts';
 import { SessionManager } from '../src/sessions.ts';
 import { openStore } from '../src/store.ts';
 import type { FetchLike } from '../src/auth/google.ts';
@@ -1295,6 +1296,7 @@ test('Loki shipper activation defaults: auto-enabled on preview, disabled by def
       CKA_CALLBACK_SIGNING_SECRET: PROD_CALLBACK_SECRET,
       CKA_PUBLIC_MODE: 'true',
       CKA_AUTH_ALLOWED_EMAILS: 'learner@example.com',
+      CKA_SANDBOX_RUNTIME_DIR: getSharedTestSandboxRuntimeDir(),
       ...fullLoki,
     },
     neonPoolFactory: () => makeStubPool().pool,
@@ -1963,6 +1965,7 @@ test('SEC-31-02: environment-scoped metrics bearer tokens authenticate per envir
       CKA_PUBLIC_MODE: 'true',
       CKA_AUTH_ALLOWED_EMAILS: 'learner@example.com',
       CKA_PRODUCTION_METRICS_BEARER_TOKEN: prodMetricsToken,
+      CKA_SANDBOX_RUNTIME_DIR: getSharedTestSandboxRuntimeDir(),
     },
     neonPoolFactory: () => makeStubPool().pool,
   });

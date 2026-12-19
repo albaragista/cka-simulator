@@ -11,6 +11,7 @@ import { createCliServer } from '../src/cli.ts';
 import { sha256Hex } from '../src/crypto.ts';
 import { loadContent, REPO_ROOT } from '../src/content.ts';
 import { createMainServer } from '../src/main.ts';
+import { getSharedTestSandboxRuntimeDir } from './helpers/sandboxRuntimeDir.ts';
 import {
   LazyPgPool,
   NeonJobStore,
@@ -1006,6 +1007,7 @@ test('GET /health, /ready, and /api/health return 200 with 0 SQL queries and do 
       CKA_PUBLIC_MODE: 'true',
       CKA_AUTH_ALLOWED_EMAILS: 'allowed@example.com',
       CKA_ALLOWED_ORIGINS: 'https://cka.example.test',
+      CKA_SANDBOX_RUNTIME_DIR: getSharedTestSandboxRuntimeDir(),
     },
     neonPoolFactory: () => {
       poolFactoryCalls += 1;
@@ -1264,6 +1266,7 @@ test('full Neon + PR #13 + PR #21 integration: allowlist, job idempotency/callba
       CKA_AUTH_ALLOWED_EMAILS: 'allowed@example.com',
       CKA_ALLOWED_ORIGINS: 'https://cka.example.test',
     },
+    sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
     authNow: () => new Date('2026-06-01T00:00:00.000Z'),
     productionBoundary: {
       jobs: neon.jobs,
@@ -1668,6 +1671,7 @@ test('SEC-21-01: cli.ts serve boots local SQLite (including Docker NODE_ENV=prod
         NEON_DATABASE_URL_PRODUCTION: PROD_NEON_URL,
         CKA_RUNNER_SIGNING_SECRET: STRONG_PROD_RUNNER_SECRET,
         CKA_CALLBACK_SIGNING_SECRET: STRONG_PROD_CALLBACK_SECRET,
+        CKA_SANDBOX_RUNTIME_DIR: getSharedTestSandboxRuntimeDir(),
       },
       neonPoolFactory: () => {
         prodFactoryCalls += 1;
@@ -2012,6 +2016,7 @@ test('SEC-21-03 & QA #1: two warm instances sharing Neon enforce immediate logou
     GOOGLE_CLIENT_SECRET: 'test-google-client-secret',
     GOOGLE_REDIRECT_URI: 'https://cka.example.test/api/auth/google/callback',
     CKA_TOKEN_ENCRYPTION_KEY: '0'.repeat(64),
+    CKA_SANDBOX_RUNTIME_DIR: getSharedTestSandboxRuntimeDir(),
   };
   const google = makeMockGoogleFetch('allowed@example.com', 'sub-multi-1', clientId, fixedNow.getTime());
 
@@ -2271,6 +2276,7 @@ test('SEC-21-05: unauthenticated HTTP, static, bad-HMAC runner, missing-Origin, 
       GOOGLE_CLIENT_SECRET: 'client-secret',
       GOOGLE_REDIRECT_URI: 'https://cka.example.test/api/auth/google/callback',
       CKA_TOKEN_ENCRYPTION_KEY: '1'.repeat(64),
+      CKA_SANDBOX_RUNTIME_DIR: getSharedTestSandboxRuntimeDir(),
     },
     neonPoolFactory: () => {
       poolFactoryCalls += 1;
@@ -2361,6 +2367,7 @@ test('SEC-21-05: unauthenticated HTTP, static, bad-HMAC runner, missing-Origin, 
         CKA_AUTH_ALLOWED_EMAILS: 'allowed@example.com',
         CKA_ALLOWED_ORIGINS: 'https://cka.example.test',
       },
+      sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
       productionBoundary: {
         jobs: liveNeon.jobs,
         runnerVerifier: new EnvelopeVerifier(STRONG_PROD_RUNNER_SECRET, 60_000, liveNeon.nonces, 'production:runner-nonces', 'cka-runner', 'current', {}, true, 'production'),
@@ -2476,6 +2483,7 @@ test('SEC-21-05: /ws/terminal ticket handshake times out idle sockets with 1008 
       CKA_AUTH_ALLOWED_EMAILS: 'allowed@example.com',
       CKA_ALLOWED_ORIGINS: 'https://cka.example.test',
     },
+    sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
     authNow: () => new Date('2026-06-01T00:00:00.000Z'),
     productionBoundary: {
       jobs: neon.jobs,
@@ -2635,6 +2643,7 @@ test('SEC-21-06: EnvelopeVerifier validates structural fields upfront and bounda
       CKA_AUTH_ALLOWED_EMAILS: 'allowed@example.com',
       CKA_ALLOWED_ORIGINS: 'https://cka.example.test',
     },
+    sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
     authNow: () => new Date('2026-06-01T00:00:00.000Z'),
     productionBoundary: {
       jobs: {

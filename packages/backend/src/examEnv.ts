@@ -12,6 +12,8 @@
  *   stdout magic strings — `TSB-EDGE-03` / `TSB-EDGE-04`).
  */
 
+import { assertValidWorkspaceSubpath, sandboxWorkspacePath } from './workspace.ts';
+
 export const EXAM_ALIASES: Record<string, string> = {
   k: 'kubectl',
   kg: 'kubectl get',
@@ -29,6 +31,12 @@ export const EXAM_VARS: Record<string, string> = {
   do: '--dry-run=client -o yaml',
   now: '--force --grace-period=0',
 };
+
+export const SANDBOX_LEARNER_USER = 'learner';
+export const SANDBOX_LEARNER_HOSTNAME = 'cka-sandbox';
+export const SANDBOX_LEARNER_PS1 =
+  '\\[\\033[01;32m\\]learner@cka-sandbox\\[\\033[00m\\]:\\[\\033[01;34m\\]\\w\\[\\033[00m\\]\\$ ';
+export const SANDBOX_LEARNER_PS2 = '> ';
 
 export interface SandboxBrokerShellOptions {
   /** Path to the session's `0600` Unix domain broker socket inside the shell's namespace. */
@@ -50,6 +58,22 @@ export interface ShellBootstrapOptions {
   kubectlBinary?: string;
   /** Present for interactive learner shells: wires zero-Docker-socket broker & `DEBUG` trap. */
   sandboxBroker?: SandboxBrokerShellOptions;
+  /**
+   * Enable the static `learner@cka-sandbox` prompt and `$HOME/.bashrc` subshell
+   * seeding. Defaults to `true` when `sandboxBroker` is set for `'workstation'`.
+   */
+  interactivePrompt?: boolean;
+  /**
+   * Active rcfile path inside the shell's mount namespace used when seeding
+   * `$HOME/.bashrc` for nested `bash -i` subshells. Defaults to `/etc/cka-sandbox/bashrc`.
+   */
+  rcFilePath?: string;
+  /**
+   * Optional validated relative workspace subpath (e.g. `lab-08-node-drain-and-cordon`
+   * or `mock-exam/mock-1-20261219-120000`) to initialize under `/workspace` on
+   * fresh container terminal startup before `DEBUG` trap activation.
+   */
+  initialWorkspaceSubpath?: string;
 }
 
 function func(name: string, body: string): string {
@@ -67,12 +91,29 @@ function func(name: string, body: string): string {
  *   legitimate CKA aliases (`k`, `kg`, …) and cluster-pinned `cka_ssh`.
  */
 export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
+  const initialWorkdir =
+    opts.initialWorkspaceSubpath !== undefined
+      ? sandboxWorkspacePath(assertValidWorkspaceSubpath(opts.initialWorkspaceSubpath))
+      : undefined;
   const lines: string[] = [];
   lines.push('# --- CKA exam environment (generated) ---');
   if (opts.kubeconfig) lines.push(`export KUBECONFIG=${shellQuote(opts.kubeconfig)}`);
   if (opts.kubectlBinary) {
     const dir = kubectlDir(opts.kubectlBinary);
-    if (dir) lines.push(`export PATH=${shellQuote(dir)}:"$PATH"`);
+    if (dir) {
+      const quotedDir = shellQuote(dir);
+      if (opts.sandboxBroker) {
+        lines.push(
+          'if [ -z "${__CKA_SANDBOX_RC_LOADED:-}" ]; then',
+          `  case ":$PATH:" in *:${quotedDir}:*) ;; *) export PATH=${quotedDir}:"$PATH" ;; esac`,
+          'fi',
+        );
+      } else {
+        lines.push(
+          `case ":$PATH:" in *:${quotedDir}:*) ;; *) export PATH=${quotedDir}:"$PATH" ;; esac`,
+        );
+      }
+    }
   }
   lines.push('export ETCDCTL_API=3');
   if (opts.clusterName) lines.push(`export CKA_CLUSTER=${shellQuote(opts.clusterName)}`);
@@ -87,124 +128,205 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
 
   lines.push(func('ssh', 'cka_ssh "$@"'));
 
+  // SBXPROMPT-02 & SBXPROMPT-03: Configure static, subshell-free workstation
+  // prompt and `$HOME/.bashrc` subshell seeding BEFORE `shopt -s extdebug` and
+  // `trap ... DEBUG` so startup and prompt redraws make 0 broker calls and
+  // never read host `process.env.USER`/`LOGNAME` or trigger `getpwuid()` `\u`.
+  const isWorkstationInteractive =
+    opts.interactivePrompt ??
+    (Boolean(opts.sandboxBroker) && (opts.sandboxBroker?.context ?? 'workstation') === 'workstation');
+
+  if (isWorkstationInteractive) {
+    const activeRcPath = opts.rcFilePath ?? '/etc/cka-sandbox/bashrc';
+    const bashrcSeedLine = `[ -f ${shellQuote(activeRcPath)} ] && . ${shellQuote(activeRcPath)}`;
+    lines.push(
+      'unset PROMPT_COMMAND',
+      `export USER=${shellQuote(SANDBOX_LEARNER_USER)}`,
+      `export LOGNAME=${shellQuote(SANDBOX_LEARNER_USER)}`,
+      `export PS1=${shellQuote(SANDBOX_LEARNER_PS1)}`,
+      `export PS2=${shellQuote(SANDBOX_LEARNER_PS2)}`,
+      'if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ] && [ ! -e "$HOME/.bashrc" ] && [ ! -L "$HOME/.bashrc" ]; then',
+      `  printf '%s\\n' ${shellQuote(bashrcSeedLine)} > "$HOME/.bashrc" 2>/dev/null || true`,
+      'fi',
+    );
+  }
+
   if (opts.sandboxBroker) {
     const sock = shellQuote(opts.sandboxBroker.socketPath);
     const tok = shellQuote(opts.sandboxBroker.token);
     const ctx = shellQuote(opts.sandboxBroker.context ?? 'workstation');
 
+    // Idempotent one-time per-shell initialization: guards `readonly` exports
+    // and `readonly -f` security/workspace helpers so re-sourcing `. ~/.bashrc`
+    // in the same shell emits zero `readonly` errors and never duplicates
+    // `denyShimDir`, while nested `bash -i` subshells (which do not inherit
+    // non-exported `__CKA_SANDBOX_RC_LOADED`) still re-lock `readonly PATH`,
+    // broker variables, and functions cleanly.
+    const initLines: string[] = [];
     if (opts.sandboxBroker.denyShimDir) {
-      lines.push(`export PATH=${shellQuote(opts.sandboxBroker.denyShimDir)}:"$PATH"`);
+      const quotedShim = shellQuote(opts.sandboxBroker.denyShimDir);
+      initLines.push(
+        '  case "$PATH" in',
+        `    ${quotedShim}|${quotedShim}:*) ;;`,
+        `    *) export PATH=${quotedShim}:"$PATH" ;;`,
+        '  esac',
+      );
     }
-    lines.push('readonly PATH');
-    lines.push(`export CKA_POLICY_CONTEXT=${ctx}`);
+    initLines.push(
+      '  readonly PATH',
+      `  __CKA_BROKER_SOCK=${sock}`,
+      `  __CKA_BROKER_TOK=${tok}`,
+      '  readonly __CKA_BROKER_SOCK __CKA_BROKER_TOK',
+    );
+    if (initialWorkdir) {
+      const quotedInitialWorkdir = shellQuote(initialWorkdir);
+      initLines.push(
+        '  if [ -d /workspace ] && [ -w /workspace ] && [ "${PWD:-}" = "/workspace" ]; then',
+        `    command mkdir -p -- ${quotedInitialWorkdir} 2>/dev/null && builtin cd -- ${quotedInitialWorkdir} 2>/dev/null || true`,
+        '  fi',
+      );
+    }
 
-    // Host-mediated zero-Docker-socket `cka_ssh` over the session's 0600 Unix socket.
-    lines.push(
-      `__CKA_BROKER_SOCK=${sock}`,
-      `__CKA_BROKER_TOK=${tok}`,
-      'readonly __CKA_BROKER_SOCK __CKA_BROKER_TOK',
-      '__cka_json_escape() {',
-      '  local s="$1"',
-      '  s=${s//\\\\/\\\\\\\\}',
-      '  s=${s//\\"/\\\\\\"}',
-      "  s=${s//$'\\n'/\\\\n}",
-      "  s=${s//$'\\r'/\\\\r}",
-      "  s=${s//$'\\t'/\\\\t}",
-      '  printf \'"%s"\' "$s"',
-      '}',
-      'cka_ssh() {',
-      '  if [ "$#" -eq 0 ]; then',
-      '    printf "usage: ssh <control-plane|worker> [command...]\\n" >&2',
-      '    return 255',
-      '  fi',
-      '  case "$1" in',
-      '    -*) printf "ssh: option flags are disabled in the CKA lab broker; use ssh control-plane or ssh worker\\n" >&2; return 255 ;;',
-      '  esac',
-      '  if ! command -v curl >/dev/null 2>&1 || [ ! -S "$__CKA_BROKER_SOCK" ]; then',
-      '    printf "ssh: lab node broker unavailable\\n" >&2',
-      '    return 255',
-      '  fi',
-      '  local json="{\\"args\\":[" sep="" arg',
-      '  for arg in "$@"; do',
-      '    json="${json}${sep}$(__cka_json_escape "$arg")"',
-      '    sep=","',
-      '  done',
-      '  json="${json}]}"',
-      '  if [ "$#" -eq 1 ]; then',
-      '    curl -sS --max-time 5 --unix-socket "$__CKA_BROKER_SOCK" \\',
+    // Host-mediated zero-Docker-socket `cka_ssh`, strict workspace switcher
+    // `__cka_switch_lab`, and out-of-band `DEBUG` policy trap (all locked via
+    // `readonly -f` so learner commands cannot redefine them).
+    initLines.push(
+      '  __cka_json_escape() {',
+      '    local s="$1"',
+      '    s=${s//\\\\/\\\\\\\\}',
+      '    s=${s//\\"/\\\\\\"}',
+      "    s=${s//$'\\n'/\\\\n}",
+      "    s=${s//$'\\r'/\\\\r}",
+      "    s=${s//$'\\t'/\\\\t}",
+      '    printf \'"%s"\' "$s"',
+      '  }',
+      '  cka_ssh() {',
+      '    if [ "$#" -eq 0 ]; then',
+      '      printf "usage: ssh <control-plane|worker> [command...]\\n" >&2',
+      '      return 255',
+      '    fi',
+      '    case "$1" in',
+      '      -*) printf "ssh: option flags are disabled in the CKA lab broker; use ssh control-plane or ssh worker\\n" >&2; return 255 ;;',
+      '    esac',
+      '    if ! command -v curl >/dev/null 2>&1 || [ ! -S "$__CKA_BROKER_SOCK" ]; then',
+      '      printf "ssh: lab node broker unavailable\\n" >&2',
+      '      return 255',
+      '    fi',
+      '    local json="{\\"args\\":[" sep="" arg',
+      '    for arg in "$@"; do',
+      '      json="${json}${sep}$(__cka_json_escape "$arg")"',
+      '      sep=","',
+      '    done',
+      '    json="${json}]}"',
+      '    if [ "$#" -eq 1 ]; then',
+      '      curl -sS --max-time 5 --unix-socket "$__CKA_BROKER_SOCK" \\',
+      '        -H "X-CKA-Broker-Token: $__CKA_BROKER_TOK" \\',
+      '        -H "Content-Type: application/json" \\',
+      '        --data-binary "$json" \\',
+      '        http://localhost/ssh/interactive >/dev/null 2>&1',
+      '      return $?',
+      '    fi',
+      '    local resp_file rc',
+      '    resp_file=$(umask 077 && mktemp /tmp/.cka-ssh.XXXXXX) || { printf "ssh: failed to allocate temp file\\n" >&2; return 255; }',
+      '    if ! curl -sS --max-time 60 --unix-socket "$__CKA_BROKER_SOCK" \\',
       '      -H "X-CKA-Broker-Token: $__CKA_BROKER_TOK" \\',
       '      -H "Content-Type: application/json" \\',
       '      --data-binary "$json" \\',
-      '      http://localhost/ssh/interactive >/dev/null 2>&1',
-      '    return $?',
-      '  fi',
-      '  local resp_file rc',
-      '  resp_file=$(umask 077 && mktemp /tmp/.cka-ssh.XXXXXX) || { printf "ssh: failed to allocate temp file\\n" >&2; return 255; }',
-      '  if ! curl -sS --max-time 60 --unix-socket "$__CKA_BROKER_SOCK" \\',
-      '    -H "X-CKA-Broker-Token: $__CKA_BROKER_TOK" \\',
-      '    -H "Content-Type: application/json" \\',
-      '    --data-binary "$json" \\',
-      '    -o "$resp_file" \\',
-      '    http://localhost/ssh/exec 2>/dev/null; then',
+      '      -o "$resp_file" \\',
+      '      http://localhost/ssh/exec 2>/dev/null; then',
+      '      rm -f "$resp_file"',
+      '      printf "ssh: broker request failed\\n" >&2',
+      '      return 255',
+      '    fi',
+      '    if command -v jq >/dev/null 2>&1; then',
+      '      jq -j \'.stdout // ""\' "$resp_file"',
+      '      jq -j \'.stderr // ""\' "$resp_file" >&2',
+      '      rc=$(jq -r \'if (.exitCode | type) == "number" then .exitCode else 255 end\' "$resp_file" 2>/dev/null || echo 255)',
+      '      rm -f "$resp_file"',
+      '      return "$rc"',
+      '    fi',
+      '    if command -v python3 >/dev/null 2>&1; then',
+      '      python3 -c \'import json,sys; d=json.load(open(sys.argv[1],"r",encoding="utf-8")); sys.stdout.write(d.get("stdout","")); sys.stderr.write(d.get("stderr","")); rc=d.get("exitCode",255); sys.exit(int(rc) if isinstance(rc,int) else 255)\' "$resp_file"',
+      '      rc=$?',
+      '      rm -f "$resp_file"',
+      '      return "$rc"',
+      '    fi',
+      '    if command -v node >/dev/null 2>&1; then',
+      '      node -e \'const fs=require("node:fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(typeof d.stdout==="string") process.stdout.write(d.stdout); if(typeof d.stderr==="string") process.stderr.write(d.stderr); process.exit(typeof d.exitCode==="number" ? d.exitCode : 255);\' "$resp_file"',
+      '      rc=$?',
+      '      rm -f "$resp_file"',
+      '      return "$rc"',
+      '    fi',
       '    rm -f "$resp_file"',
-      '    printf "ssh: broker request failed\\n" >&2',
+      '    printf "ssh: unable to parse broker response (jq/python3/node unavailable)\\n" >&2',
       '    return 255',
-      '  fi',
-      '  if command -v jq >/dev/null 2>&1; then',
-      '    jq -j \'.stdout // ""\' "$resp_file"',
-      '    jq -j \'.stderr // ""\' "$resp_file" >&2',
-      '    rc=$(jq -r \'if (.exitCode | type) == "number" then .exitCode else 255 end\' "$resp_file" 2>/dev/null || echo 255)',
-      '    rm -f "$resp_file"',
-      '    return "$rc"',
-      '  fi',
-      '  if command -v python3 >/dev/null 2>&1; then',
-      '    python3 -c \'import json,sys; d=json.load(open(sys.argv[1],"r",encoding="utf-8")); sys.stdout.write(d.get("stdout","")); sys.stderr.write(d.get("stderr","")); rc=d.get("exitCode",255); sys.exit(int(rc) if isinstance(rc,int) else 255)\' "$resp_file"',
-      '    rc=$?',
-      '    rm -f "$resp_file"',
-      '    return "$rc"',
-      '  fi',
-      '  if command -v node >/dev/null 2>&1; then',
-      '    node -e \'const fs=require("node:fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(typeof d.stdout==="string") process.stdout.write(d.stdout); if(typeof d.stderr==="string") process.stderr.write(d.stderr); process.exit(typeof d.exitCode==="number" ? d.exitCode : 255);\' "$resp_file"',
-      '    rc=$?',
-      '    rm -f "$resp_file"',
-      '    return "$rc"',
-      '  fi',
-      '  rm -f "$resp_file"',
-      '  printf "ssh: unable to parse broker response (jq/python3/node unavailable)\\n" >&2',
-      '  return 255',
-      '}',
-    );
-
-    // Out-of-band `shopt -s extdebug` DEBUG trap for history recall / scripted
-    // command defense-in-depth (never emits/parses stdout magic strings).
-    lines.push(
-      '__CKA_IN_POLICY_TRAP=0',
-      '__cka_policy_debug() {',
-      '  [ "$__CKA_IN_POLICY_TRAP" = "1" ] && return 0',
-      '  local cmd="$1"',
-      '  case "$cmd" in',
-      '    ""|__cka_*|cka_ssh*|local\\ *|return\\ *|readonly\\ *|export\\ CKA_*) return 0 ;;',
-      '  esac',
-      '  [ ! -S "$__CKA_BROKER_SOCK" ] && return 0',
-      '  command -v curl >/dev/null 2>&1 || return 0',
-      '  __CKA_IN_POLICY_TRAP=1',
-      '  local verdict',
-      '  verdict=$(curl -sS --max-time 2 --unix-socket "$__CKA_BROKER_SOCK" \\',
-      '    -H "X-CKA-Broker-Token: $__CKA_BROKER_TOK" \\',
-      '    -H "X-CKA-Policy-Source: debug_trap" \\',
-      '    -H "X-CKA-Policy-Context: ${CKA_POLICY_CONTEXT:-workstation}" \\',
-      '    -H "Content-Type: text/plain" \\',
-      '    --data-binary "$cmd" \\',
-      '    http://localhost/policy-check 2>/dev/null || echo "ALLOW")',
-      '  __CKA_IN_POLICY_TRAP=0',
-      '  case "$verdict" in',
-      '    BLOCK:*)',
-      '      printf "cka-policy: command blocked (%s).\\n" "${verdict#BLOCK:}" >&2',
+      '  }',
+      '  __cka_switch_lab() {',
+      '    local __sub="${1:-}"',
+      '    case "$__sub" in',
+      '      ""|-*|*..*|*//*) return 1 ;;',
+      '    esac',
+      "    local __re='^([a-z0-9][a-z0-9-]{0,63}|mock-exam/[a-z0-9][a-z0-9-]{0,63})$'",
+      '    if [[ ! "$__sub" =~ $__re ]]; then',
       '      return 1',
-      '      ;;',
-      '  esac',
-      '  return 0',
-      '}',
+      '    fi',
+      '    command mkdir -p -- "/workspace/$__sub" && builtin cd -- "/workspace/$__sub"',
+      '  }',
+      '  __CKA_IN_POLICY_TRAP=0',
+      '  __cka_policy_debug() {',
+      '    [ "$__CKA_IN_POLICY_TRAP" = "1" ] && return 0',
+      '    local cmd="$1"',
+      '    [ -z "$cmd" ] && return 0',
+      '    if [ "${FUNCNAME[1]:-}" = "__cka_switch_lab" ] || [ "${FUNCNAME[1]:-}" = "cka_ssh" ] || [ "${FUNCNAME[1]:-}" = "__cka_json_escape" ]; then',
+      '      return 0',
+      '    fi',
+      `    local __sq="'"`,
+      '    local __sw_re1="^__cka_switch_lab[[:space:]]+${__sq}([a-z0-9][a-z0-9-]{0,63}|mock-exam/[a-z0-9][a-z0-9-]{0,63})${__sq}$"',
+      '    local __sw_re2="^__cka_switch_lab[[:space:]]+([a-z0-9][a-z0-9-]{0,63}|mock-exam/[a-z0-9][a-z0-9-]{0,63})$"',
+      '    if [[ "$cmd" =~ $__sw_re1 ]] || [[ "$cmd" =~ $__sw_re2 ]]; then',
+      '      return 0',
+      '    fi',
+      '    case "$cmd" in',
+      `      "export PS2='> '"|'export PS2="> "'|"unset PROMPT_COMMAND") return 0 ;;`,
+      '    esac',
+      '    local __unsafe_meta=0',
+      '    case "$cmd" in',
+      "      *'$('*|*'`'*|*'<('*|*'>('*|*'/dev/tcp/'*|*'/dev/udp/'*|*';'*|*'&'*|*'|'*|*'>'*|*'<'*|*$'\\n'*)",
+      '        __unsafe_meta=1 ;;',
+      '    esac',
+      '    if [ "$__unsafe_meta" = "0" ]; then',
+      '      case "$cmd" in',
+      '        cka_ssh\\ *|local\\ *|return\\ *|readonly\\ *|export\\ CKA_*|export\\ PS1=*|export\\ PS2=*|export\\ USER=*|export\\ LOGNAME=*)',
+      '          return 0 ;;',
+      '      esac',
+      '    fi',
+      '    [ ! -S "$__CKA_BROKER_SOCK" ] && return 0',
+      '    command -v curl >/dev/null 2>&1 || return 0',
+      '    __CKA_IN_POLICY_TRAP=1',
+      '    local verdict',
+      '    verdict=$(curl -sS --max-time 2 --unix-socket "$__CKA_BROKER_SOCK" \\',
+      '      -H "X-CKA-Broker-Token: $__CKA_BROKER_TOK" \\',
+      '      -H "X-CKA-Policy-Source: debug_trap" \\',
+      '      -H "X-CKA-Policy-Context: ${CKA_POLICY_CONTEXT:-workstation}" \\',
+      '      -H "Content-Type: text/plain" \\',
+      '      --data-binary "$cmd" \\',
+      '      http://localhost/policy-check 2>/dev/null || echo "ALLOW")',
+      '    __CKA_IN_POLICY_TRAP=0',
+      '    case "$verdict" in',
+      '      BLOCK:*)',
+      '        printf "cka-policy: command blocked (%s).\\n" "${verdict#BLOCK:}" >&2',
+      '        return 1',
+      '        ;;',
+      '    esac',
+      '    return 0',
+      '  }',
+      '  readonly -f __cka_json_escape cka_ssh __cka_switch_lab __cka_policy_debug',
+      '  __CKA_SANDBOX_RC_LOADED=1',
+      '  readonly __CKA_SANDBOX_RC_LOADED',
+    );
+    lines.push('if [ -z "${__CKA_SANDBOX_RC_LOADED:-}" ]; then', ...initLines, 'fi');
+    lines.push(
+      `export CKA_POLICY_CONTEXT=${ctx}`,
       'shopt -s extdebug',
       "trap '__cka_policy_debug \"$BASH_COMMAND\"' DEBUG",
     );

@@ -60,9 +60,12 @@ import { openStore, type Store } from './store.ts';
 import { resolveTerminalAdminConfig } from './terminalAdmin.ts';
 import {
   TerminalSandboxManager,
+  isDedicatedSandboxRuntimeDir,
   parseMaxSandboxes,
   parseSandboxIdleTtlMs,
   resolveSandboxMode,
+  resolveSandboxRuntimeDir,
+  sweepOrphanedSandboxArtifacts,
   sweepOrphanedTerminalSandboxes,
 } from './terminalSandbox.ts';
 
@@ -312,6 +315,12 @@ export function createMainServer(options: MainServerOptions = {}) {
     throw new Error('CKA_STORAGE_ADAPTER=neon requires CKA_PRODUCTION_BOUNDARY=true or CKA_ENVIRONMENT=preview');
   }
 
+  const sandboxRuntimeDir = options.terminalSandboxManager
+    ? options.terminalSandboxManager.validateRuntimeDir()
+    : resolveSandboxRuntimeDir(runtimeEnv, {
+        mandatoryContainer: mandatoryContainerSandbox,
+      });
+
   const content = loadContent(options.contentDir ?? defaultContentDir());
   const runner = options.runner ?? createProcessRunner();
   const workDir = options.workDir ?? runtimeEnv.CKA_WORK_DIR ?? join(REPO_ROOT, '.cka', 'sessions');
@@ -345,6 +354,7 @@ export function createMainServer(options: MainServerOptions = {}) {
           }),
     store,
     virtualWorkspace: previewMockRunner,
+    sandboxWorkspaceOnly: mandatoryContainerSandbox,
     flushStore: neonAdapter
       ? async () => {
           if (neonAdapter!.storeSync.isDirty()) {
@@ -398,8 +408,20 @@ export function createMainServer(options: MainServerOptions = {}) {
       sweepOnClose: shouldSweepOrphans,
     });
   if (shouldSweepOrphans) {
-    // Non-blocking best-effort startup sweep of labeled orphan sandbox containers/networks.
-    void sweepOrphanedTerminalSandboxes(options.terminalSandboxRunner ?? runner).catch(() => {});
+    // Non-blocking best-effort startup sweep of labeled orphan sandbox containers/networks,
+    // followed by sweeping stale `cka-sbx-*` artifact dirs inside dedicated CKA_SANDBOX_RUNTIME_DIR.
+    const shouldSweepArtifacts = isDedicatedSandboxRuntimeDir(
+      sandboxRuntimeDir,
+      runtimeEnv,
+      mandatoryContainerSandbox,
+    );
+    void sweepOrphanedTerminalSandboxes(options.terminalSandboxRunner ?? runner)
+      .then(() => {
+        if (shouldSweepArtifacts) {
+          sweepOrphanedSandboxArtifacts(sandboxRuntimeDir);
+        }
+      })
+      .catch(() => {});
   }
 
   const app = buildServer({

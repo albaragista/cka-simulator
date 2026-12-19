@@ -18,6 +18,8 @@ import {
   shouldShowAuthGate,
 } from './components/AuthGate.tsx';
 import { LockScreenGate } from './components/LockScreenGate.tsx';
+import { LabPrepDialog } from './components/LabPrepDialog.tsx';
+import type { LabPrepPhase } from './lib/labPrepProgress.ts';
 import {
   createInitialLockscreenState,
   createLockscreenController,
@@ -107,6 +109,7 @@ export function App() {
   const [creatingId, setCreatingId] = useState<string | null>(null);
   const [startingLab, setStartingLab] = useState<number | null>(null);
   const [startingPlanPath, setStartingPlanPath] = useState(false);
+  const [labPrepPhase, setLabPrepPhase] = useState<LabPrepPhase>('provisioning');
   const [error, setError] = useState<string | null>(null);
 
   const [session, setSession] = useState<SessionView | null>(null);
@@ -273,6 +276,7 @@ export function App() {
     setCreatingId(null);
     setStartingLab(null);
     setStartingPlanPath(false);
+    setLabPrepPhase('provisioning');
     setPausingSession(false);
     setError(null);
     setOpenPathView(null);
@@ -612,19 +616,23 @@ export function App() {
   /** Start (or resume) a single-lab practice session from the sequence. */
   const startLab = useCallback(async (exerciseNumber: number) => {
     startedRef.current = true;
+    setLabPrepPhase('provisioning');
     setStartingLab(exerciseNumber);
     setError(null);
     setPracticeBanner(null);
     try {
       const created = await createSession({ exerciseNumber });
+      setLabPrepPhase('hydrating');
       setExam(null);
       setSession(created);
       setHistoryDetail(null);
       rememberAttempt(created, null);
+      setLabPrepPhase('ready');
     } catch (cause) {
       setError((cause as Error).message);
     } finally {
       setStartingLab(null);
+      setLabPrepPhase('provisioning');
     }
   }, [rememberAttempt]);
 
@@ -632,6 +640,7 @@ export function App() {
   const startPlanPath = useCallback(async (planPath: number[], initialLab?: number) => {
     if (planPath.length === 0) return;
     startedRef.current = true;
+    setLabPrepPhase('provisioning');
     setStartingPlanPath(true);
     setError(null);
     setPracticeBanner(null);
@@ -640,14 +649,17 @@ export function App() {
         planPath,
         exerciseNumber: initialLab ?? planPath[0],
       });
+      setLabPrepPhase('hydrating');
       setExam(null);
       setSession(created);
       setHistoryDetail(null);
       rememberAttempt(created, null);
+      setLabPrepPhase('ready');
     } catch (cause) {
       setError((cause as Error).message);
     } finally {
       setStartingPlanPath(false);
+      setLabPrepPhase('provisioning');
     }
   }, [rememberAttempt]);
 
@@ -1013,38 +1025,18 @@ export function App() {
       />
 
       {startingLab !== null || startingPlanPath ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-live="polite"
-          data-testid="lab-prep-dialog"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4 backdrop-blur-xs"
-        >
-          <div className="w-full max-w-md rounded-xl border border-ink-line bg-ink-2 p-6 shadow-lift">
-            <div className="flex items-center gap-2">
-              <span aria-hidden className="grid h-6 w-6 place-items-center rounded bg-green text-[11px] font-bold text-ink">
-                K8s
-              </span>
-              <span className="font-mono text-[11px] font-semibold tracking-[0.16em] text-inv">
-                CKA SIMULATOR
-              </span>
-            </div>
-            <h2 className="mt-4 text-[17px] font-semibold text-inv">
-              Preparing your lab environment…
-            </h2>
-            <p className="mt-1.5 text-[13px] text-inv-muted">
-              {startingPlanPath
-                ? 'Provisioning kind cluster & workspace for your Learning Path.'
-                : `Provisioning kind cluster & lab-workspace for Lab ${startingLab}.`}
-            </p>
-            <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-ink-3">
-              <div className="h-full w-2/3 animate-pulse rounded-full bg-green" />
-            </div>
-            <p className="mt-2 font-mono text-[11px] text-ink-soft">
-              This may take a few seconds on first cluster boot…
-            </p>
-          </div>
-        </div>
+        <LabPrepDialog
+          target={
+            startingPlanPath
+              ? { kind: 'plan-path' }
+              : {
+                  kind: 'lab',
+                  labNumber: startingLab!,
+                  title: exercises.find((e) => e.number === startingLab)?.title,
+                }
+          }
+          phase={labPrepPhase}
+        />
       ) : null}
     </>
   );

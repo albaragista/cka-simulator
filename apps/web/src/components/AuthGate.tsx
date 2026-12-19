@@ -187,14 +187,15 @@ export function AuthGate({
           <div
             role="alert"
             data-testid="auth-gate-error"
-            className="mt-4 flex items-start justify-between gap-3 rounded-lg border border-critical/40 bg-critical/12 px-3.5 py-2.5 text-[12px] text-critical"
+            className="mt-4 flex items-center justify-between gap-3 rounded-lg border border-critical/40 bg-critical/12 px-3.5 py-2.5 text-[12px] text-critical"
           >
             <span>{displayError}</span>
             {authNotice && onDismissAuthNotice && !bypassError ? (
               <button
                 type="button"
+                data-testid="auth-gate-error-dismiss"
                 onClick={onDismissAuthNotice}
-                className="shrink-0 font-mono text-[11px] underline hover:opacity-80"
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md border border-critical/50 bg-ink-2 px-3 py-2 text-[12px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
               >
                 Dismiss
               </button>
@@ -229,7 +230,7 @@ export function AuthGate({
             <a
               href={signInHref}
               data-testid="auth-gate-google-signin"
-              className="flex min-h-[44px] w-full items-center justify-center gap-2.5 rounded-lg bg-green px-4 py-2.5 text-[14px] font-semibold text-ink transition-opacity hover:opacity-90"
+              className="flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2.5 rounded-lg bg-green px-4 py-2.5 text-[14px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green"
             >
               Sign in with Google
             </a>
@@ -243,7 +244,7 @@ export function AuthGate({
                 disabled={bypassing}
                 aria-busy={bypassing}
                 onClick={() => void handlePreviewBypassClick()}
-                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-accent bg-ink-3 px-4 py-2.5 text-[14px] font-semibold text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-60"
+                className="flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2 rounded-lg border border-accent bg-ink-3 px-4 py-2.5 text-[14px] font-semibold text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {bypassing ? 'Entering Preview Mode…' : 'Bypass Google Sign-In (Preview Mode)'}
               </button>

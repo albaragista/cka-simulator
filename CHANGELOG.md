@@ -8,9 +8,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 No unreleased changes yet.
 
+## [2026-12-20] — Sandbox Runtime Hardening, SSM Transport Fallback, Approval TL;DR & Mobile/Lab UX Polish
+
+Prepared `development` release refresh ahead of `development` to `main` Production promotion, covering Wave 4 PRs #71–#80 (following PR #49).
+
+### Added
+- **Friendly Non-Root Terminal Sandbox Prompt** (`examEnv.ts`, `terminalSandbox.ts`, `terminal.ts`, `index.ts`, `terminal-sandbox-policy.test.ts`, PR #74): replaced raw numeric UID fallback prompts with a friendly `learner@cka-sandbox` prompt in read-only non-root terminal sandboxes while preserving sandbox isolation and CKA command policy enforcement.
+- **Allowlisted SSM Transport & AWS-StartSSHSession Fallback** (`ci/Jenkinsfile.ssm-refresh`, `ci/deploy-ssm.sh`, `ci/refresh-prod-ssm.sh`, `ci/setup-jenkins-ssm-refresh-job.mjs`, `ci/test-refresh-prod-ssm.mjs`, `docs/jenkins-prod-ssm-refresh.md`, PR #76): added allowlisted `SSM_TRANSPORT` (`auto|send-command|ssh-session`) selection with a hardened `AWS-StartSSHSession` fallback and a production `VITE_API_BASE_URL` / `VITE_WS_BASE_URL` bundle regression guard.
+- **Compact Itemized Lab Preparation Progress Modal** (`App.tsx`, `LabPrepDialog.tsx`, `labPrepProgress.ts`, `prepProgress.ts`, `PrepScreen.tsx`, `lab-prep-progress.test.ts`, PR #79): added a compact itemized lab preparation progress modal displaying per-item and overall completion percentages with WCAG AA step-row contrast.
+- **Secret-Free TL;DR Overview on Approval Gates** (`Jenkinsfile`, `ci/jenkins-github-flow.mjs`, `ci/telegram-jenkins-bridge.mjs`, `ci/test-deploy-policy.sh`, `ci/test-jenkins-github-flow.mjs`, `ci/test-telegram-jenkins-bridge.mjs`, PR #80): added a secret-free, length-bounded TL;DR overview to Jenkins Stage 5 (`Owner Preview Approval Gate`) and Telegram 1-tap approval cards with hardened redaction and POSIX shell guards.
+
+### Changed
+- **Mode-Aware Jenkins Pipeline Parameters & Stage Gating** (`Jenkinsfile`, `ci/jenkins-github-flow.mjs`, `ci/test-deploy-policy.sh`, `ci/test-jenkins-github-flow.mjs`, `docs/jenkins-prod-ssm-refresh.md`, `docs/telegram-jenkins-setup.md`, PR #71): restructured the `/job/sample` Jenkinsfile into 6 parameters (`PR`, `BRANCH_NAME`, `DEPLOY_LOCALHOST_PREVIEW`, `ENABLE_SSM_DEPLOY`, `POST_DEPLOY_SMOKE`, `DEPLOY_ENV`) with `resolve-mode` stage gating.
+- **WCAG AA 44px Tap Targets Across Auth, Lockscreen & Drive Controls** (`AuthGate.tsx`, `LockScreenGate.tsx`, `GoogleDriveSyncCard.tsx`, `DriveSyncPreviewModal.tsx`, `TerminalPane.tsx`, `auth-tap-targets.test.ts`, `preview-auth-bypass.test.ts`, PR #72): upgraded auth, lockscreen, Google Drive sync, and admin override controls to `>= 44px` WCAG AA tap targets.
+- **Task Instructions, Actionable Checks & Verification Evidence Copy** (`ExercisePanel.tsx`, `QuestionPanel.tsx`, `task-checklist-ui.test.ts`, PR #75): clarified `Task instructions`, `Actionable checks`, and `Verification evidence` UI labels and helper copy across practice labs and mock exam panels.
+
+### Fixed
+- **Telegram 1:1 DM Cancel-Reason Bare Command Filtering** (`ci/telegram-jenkins-bridge.mjs`, `ci/test-telegram-jenkins-bridge.mjs`, PR #73): ignored stray bare Telegram `/command` messages in the 1:1 DM cancel-reason reply handler so incidental slash commands are not captured as cancellation reasons.
+
+### Security
+- **Fail-Closed Sandbox Runtime Staging, Mount Integrity & Isolated Lab Switching** (`terminalSandbox.ts`, `examEnv.ts`, `workspace.ts`, `sessions.ts`, `server.ts`, `main.ts`, `previewMockRunner.ts`, `index.ts`, `terminal-sandbox-policy.test.ts`, `workspace.test.ts`, `preview-fixes.test.ts`, PR #78): isolated `/workspace/<subpath>` switching, enforced fail-closed `CKA_SANDBOX_RUNTIME_DIR` staging with a `--mount type=bind` exit-78 mount guard (`SBXSTAGE-01..04`, `SBXLAB-01..04`), and added macOS Docker Desktop `/socket_mnt` single-file `broker.sock` dev compatibility (`SBXSTAGE-MAC-01..03`).
+- **Dedicated Systemd Sandbox RuntimeDirectory Provisioning** (`infra/ec2-ssm/cka-simulator-ssm-tmpfs.conf`, `infra/ec2-ssm/install-ec2-ssm-tmpfs.sh`, `infra/ec2-ssm/test-ec2-ssm-tmpfs.mjs`, PR #77): provisioned dedicated systemd `RuntimeDirectory=cka-sandbox` (`0700` `cka:cka`) so sandbox staging works cleanly while preserving `PrivateTmp=yes` and leaving `/run/cka-simulator` untouched.
+
 ## [2026-12-19] — Terminal Container Sandbox, Responsive Mobile Mode, Cloudflare Preview Tunnel & CI Supply-Chain Gates
 
-Prepared `development` release refresh ahead of `development` to `main` Production promotion, covering Wave 3 PRs #38–#48 and #50–#57 (following PR #37).
+Prepared `development` release refresh ahead of `development` to `main` Production promotion, covering Wave 3 PRs #38–#48 and #50–#58 (following PR #37).
 
 ### Added
 - **Responsive Mobile Mode & CKA Touch Keybar** (`mobileMode.ts`, `useVisualViewport.ts`, `ViewModeToggle.tsx`, `ExamScreen.tsx`, `TerminalPane.tsx`, `useTerminal.ts`, `TopBar.tsx`, `Navigator.tsx`, `StartScreen.tsx`, `UsageSettings.tsx`, `styles.css`, `mobile-mode.test.ts`, PR #46): added browser/WebView mobile auto-detection with an `Auto / Mobile / Desktop` override, fitted `--app-vvh` `visualViewport` layout with persistent-mounted `Task | Terminal | Ref` tabs (zero WebSocket reconnects), `>= 16px` zoom-free inputs, synchronous `Show / Hide Keyboard` toggle, and a 14-key CKA touch shortcut strip.
@@ -21,6 +43,7 @@ Prepared `development` release refresh ahead of `development` to `main` Producti
 
 ### Changed
 - **Vercel Hobby Quota Resilience & Non-Runtime Build Skip** (`ci/jenkins-github-flow.mjs`, `ci/vercel-ignore-build.sh`, `vercel.json`, `ci/test-jenkins-github-flow.mjs`, `ci/validate-shell-config.sh`, PR #41): added narrow fail-closed `VERCEL_QUOTA_PAUSED` Stage 3 handling and a `vercel.json` `ignoreCommand` (`ci/vercel-ignore-build.sh`) skipping non-runtime docs/CI builds while keeping 4/4 GitHub Actions checks and localhost/tunnel preview verification mandatory.
+- **Optional Vercel Status Contexts in Jenkins Stage 3 Check Gate** (`ci/jenkins-github-flow.mjs`, `ci/test-jenkins-github-flow.mjs`, PR #58): moved `Vercel` and `Vercel CI` into `PR_OPTIONAL_STATUS_CONTEXTS` while keeping all 4 GitHub Actions CheckRuns mandatory.
 
 ### Fixed
 - **Telegram and Jenkins Interactive Gate Hardening** (`ci/telegram-jenkins-bridge.mjs`, `ci/test-telegram-jenkins-bridge.mjs`, PR #38, PR #47): switched Jenkins Stapler calls to canonical trailing-slash endpoints preserving `redirect: 'error'` and inline approval buttons (PR #38), and fixed `interactive-ci` `QuestionStatus.WAITING` matching, build-scoped question lookup, serialized card-lock updates, Stage 4->5 early-tap polling, and `127.0.0.1:15175/healthz` tunnel button fallback (PR #47).

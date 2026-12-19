@@ -5,23 +5,43 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  decodePrTldrBase64,
+  ensureSafeStateDir,
   evaluateCommitChecks,
+  extractPrTldrSummary,
   formatChecksReport,
+  formatDiffStatsLine,
   formatInteractiveContextMarkdown,
+  formatPipelineModeSummary,
   isVercelIgnoredBuildStatus,
   isVercelQuotaBlockedUrl,
   isVercelQuotaPausedStatus,
+  MAX_PR_TLDR_B64_CHARS,
+  MAX_PR_TLDR_BULLET_CHARS,
+  MAX_PR_TLDR_BULLETS,
+  MAX_PR_TLDR_CHARS,
+  MAX_RAW_PR_BODY_CHARS,
+  MAX_STATE_FILE_BYTES,
   mergePullRequest,
   notifyTelegramBridge,
+  parseBooleanParam,
   pinShaCheckout,
   PR_OPTIONAL_STATUS_CONTEXTS,
   PR_REQUIRED_CHECK_RUNS,
   PR_REQUIRED_STATUS_CONTEXTS,
+  readStateFileSafe,
+  redactPotentialSecrets,
   redactSecrets,
   reportCancelled,
+  resolvePipelineMode,
   resolveTarget,
+  sanitizePrTitle,
+  shortenLongUrl,
+  sliceUtf16Safe,
+  stripBidiControlChars,
   triggerLocalPreview,
   validateBranchName,
+  validateDeployEnvParam,
   validateLocalPreviewUrl,
   validatePr,
   validateRepoSlug,
@@ -30,6 +50,7 @@ import {
   VERCEL_QUOTA_PAUSED_REASON,
   VERCEL_REMOVED_REASON,
   waitForChecks,
+  writeStateFileSafe,
 } from './jenkins-github-flow.mjs';
 
 const SHA_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -297,6 +318,7 @@ async function runTests() {
         [
           ['git', ['cat-file', '-e', `${SHA_A}^{commit}`]],
           ['git', ['fetch', '--no-tags', 'origin', SHA_A]],
+          ['git', ['ls-tree', '-r', SHA_A, '--', '.ci']],
           ['git', ['checkout', '--detach', SHA_A]],
           ['git', ['submodule', 'update', '--init', '--recursive']],
         ]
@@ -2028,6 +2050,924 @@ async function runTests() {
       }
     } finally {
       fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  }
+
+  // 20. Pipeline mode resolution (dev PR vs dev->main prod PR vs branch) & Jenkinsfile parameter/stage gating
+  {
+    assert.equal(validateDeployEnvParam(''), 'auto');
+    assert.equal(validateDeployEnvParam(undefined), 'auto');
+    assert.equal(validateDeployEnvParam('AUTO'), 'auto');
+    assert.equal(validateDeployEnvParam('staging'), 'staging');
+    assert.equal(validateDeployEnvParam('Production'), 'production');
+    for (const badEnv of ['prod', 'dev', 'development', 'staging;id']) {
+      assert.throws(() => validateDeployEnvParam(badEnv), /Invalid DEPLOY_ENV/);
+    }
+
+    assert.equal(parseBooleanParam('', true, 'TEST_FLAG'), true);
+    assert.equal(parseBooleanParam(undefined, false, 'TEST_FLAG'), false);
+    assert.equal(parseBooleanParam('true', false, 'TEST_FLAG'), true);
+    assert.equal(parseBooleanParam('FALSE', true, 'TEST_FLAG'), false);
+    assert.throws(() => parseBooleanParam('yes', false, 'TEST_FLAG'), /Invalid TEST_FLAG/);
+
+    const stateDir = makeTempStateDir();
+    try {
+      const writeTarget = (target) => {
+        fs.writeFileSync(path.join(stateDir, 'resolved-target.json'), JSON.stringify(target), 'utf8');
+      };
+
+      // 20a. Development PR with defaults: staging, preview on, SSM off, smoke off
+      writeTarget({
+        mode: 'pr',
+        repo: 'albaragista/cka-simulator',
+        prNumber: 60,
+        headBranch: 'feat/ci-jenkinsfile-pipeline-params',
+        baseBranch: 'development',
+        headSha: SHA_A,
+      });
+      const devDefault = resolvePipelineMode({ CI_STATE_DIR: stateDir });
+      assert.equal(devDefault.pipelineWorkflow, 'dev-pr');
+      assert.equal(devDefault.effectiveDeployEnv, 'staging');
+      assert.equal(devDefault.effectiveLocalhostPreview, true);
+      assert.equal(devDefault.effectiveEnableSsmDeploy, false);
+      assert.equal(devDefault.effectivePostDeploySmoke, false);
+      assert.match(devDefault.summary, /Development PR/);
+      assert.match(devDefault.summary, /Effective Env\s+: staging \(derived from DEPLOY_ENV=auto\)/);
+      assert.match(devDefault.summary, /Localhost Preview\s+: on/);
+      assert.match(devDefault.summary, /AWS SSM Deploy\s+: off/);
+      assert.match(devDefault.summary, /Post-Deploy Smoke\s+: off/);
+      const devEnvFile = fs.readFileSync(path.join(stateDir, 'pipeline-mode.env'), 'utf8');
+      assert.match(devEnvFile, /^EFFECTIVE_DEPLOY_ENV=staging$/m);
+      assert.match(devEnvFile, /^EFFECTIVE_LOCALHOST_PREVIEW=true$/m);
+      assert.match(devEnvFile, /^EFFECTIVE_ENABLE_SSM_DEPLOY=false$/m);
+      assert.match(devEnvFile, /^EFFECTIVE_POST_DEPLOY_SMOKE=false$/m);
+
+      // 20b. Development PR with ENABLE_SSM_DEPLOY=true & POST_DEPLOY_SMOKE=true NEVER arms SSM or smoke
+      const devAttemptedSsm = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_DEPLOY_LOCALHOST_PREVIEW: 'false',
+        PARAM_ENABLE_SSM_DEPLOY: 'true',
+        PARAM_POST_DEPLOY_SMOKE: 'true',
+        PARAM_DEPLOY_ENV: 'production',
+      });
+      assert.equal(devAttemptedSsm.effectiveDeployEnv, 'production');
+      assert.equal(devAttemptedSsm.effectiveLocalhostPreview, false);
+      assert.equal(devAttemptedSsm.effectiveEnableSsmDeploy, false);
+      assert.equal(devAttemptedSsm.effectivePostDeploySmoke, false);
+      assert.match(devAttemptedSsm.summary, /AWS SSM Deploy\s+: off \(ignored: target is not main\)/);
+      assert.match(devAttemptedSsm.summary, /Post-Deploy Smoke\s+: off \(ignored: target is not main\)/);
+
+      // 20c. Production release PR (development -> main) with defaults: production, preview ignored, SSM off, smoke off
+      writeTarget({
+        mode: 'pr',
+        repo: 'albaragista/cka-simulator',
+        prNumber: 59,
+        headBranch: 'development',
+        baseBranch: 'main',
+        headSha: SHA_B,
+      });
+      const prodPrDefault = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_DEPLOY_LOCALHOST_PREVIEW: 'true',
+        PARAM_ENABLE_SSM_DEPLOY: 'false',
+        PARAM_POST_DEPLOY_SMOKE: 'false',
+        PARAM_DEPLOY_ENV: 'auto',
+      });
+      assert.equal(prodPrDefault.pipelineWorkflow, 'prod-release-pr');
+      assert.equal(prodPrDefault.effectiveDeployEnv, 'production');
+      assert.equal(prodPrDefault.effectiveLocalhostPreview, false);
+      assert.equal(prodPrDefault.effectiveEnableSsmDeploy, false);
+      assert.equal(prodPrDefault.effectivePostDeploySmoke, false);
+      assert.match(prodPrDefault.summary, /Production Release PR/);
+      assert.match(prodPrDefault.summary, /Effective Env\s+: production \(derived from DEPLOY_ENV=auto\)/);
+      assert.match(prodPrDefault.summary, /Localhost Preview\s+: off \(ignored for base=main\)/);
+
+      // 20d. Production release PR with ENABLE_SSM_DEPLOY=true auto-enables POST_DEPLOY_SMOKE
+      const prodPrSsm = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_DEPLOY_LOCALHOST_PREVIEW: 'true',
+        PARAM_ENABLE_SSM_DEPLOY: 'true',
+        PARAM_POST_DEPLOY_SMOKE: 'false',
+        PARAM_DEPLOY_ENV: 'auto',
+      });
+      assert.equal(prodPrSsm.effectiveDeployEnv, 'production');
+      assert.equal(prodPrSsm.effectiveLocalhostPreview, false);
+      assert.equal(prodPrSsm.effectiveEnableSsmDeploy, true);
+      assert.equal(prodPrSsm.autoSmokeForProdSsm, true);
+      assert.equal(prodPrSsm.effectivePostDeploySmoke, true);
+      assert.match(prodPrSsm.summary, /AWS SSM Deploy\s+: on \(explicit opt-in on main\)/);
+      assert.match(prodPrSsm.summary, /Post-Deploy Smoke\s+: on \(auto-enabled for production SSM deploy\)/);
+
+      // 20e. Main PR with explicit DEPLOY_ENV=staging + ENABLE_SSM_DEPLOY=true does NOT auto-enable smoke unless requested
+      const mainStagingSsm = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_ENABLE_SSM_DEPLOY: 'true',
+        PARAM_POST_DEPLOY_SMOKE: 'false',
+        PARAM_DEPLOY_ENV: 'staging',
+      });
+      assert.equal(mainStagingSsm.effectiveDeployEnv, 'staging');
+      assert.equal(mainStagingSsm.effectiveEnableSsmDeploy, true);
+      assert.equal(mainStagingSsm.autoSmokeForProdSsm, false);
+      assert.equal(mainStagingSsm.effectivePostDeploySmoke, false);
+
+      // 20f. Main PR with explicit POST_DEPLOY_SMOKE=true without SSM deploy
+      const mainSmokeOnly = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_ENABLE_SSM_DEPLOY: 'false',
+        PARAM_POST_DEPLOY_SMOKE: 'true',
+        PARAM_DEPLOY_ENV: 'auto',
+      });
+      assert.equal(mainSmokeOnly.effectiveDeployEnv, 'production');
+      assert.equal(mainSmokeOnly.effectiveEnableSsmDeploy, false);
+      assert.equal(mainSmokeOnly.effectivePostDeploySmoke, true);
+
+      // 20g. Main branch-only check: auto -> production; defaults keep SSM & smoke off; opt-in SSM auto-enables smoke
+      writeTarget({
+        mode: 'branch',
+        repo: 'albaragista/cka-simulator',
+        prNumber: null,
+        headBranch: 'main',
+        baseBranch: '',
+        headSha: SHA_B,
+      });
+      const mainBranchDefault = resolvePipelineMode({ CI_STATE_DIR: stateDir });
+      assert.equal(mainBranchDefault.pipelineWorkflow, 'main-branch');
+      assert.equal(mainBranchDefault.effectiveDeployEnv, 'production');
+      assert.equal(mainBranchDefault.effectiveLocalhostPreview, false);
+      assert.equal(mainBranchDefault.effectiveEnableSsmDeploy, false);
+      assert.equal(mainBranchDefault.effectivePostDeploySmoke, false);
+
+      const mainBranchSsm = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_ENABLE_SSM_DEPLOY: 'true',
+        PARAM_POST_DEPLOY_SMOKE: 'false',
+        PARAM_DEPLOY_ENV: 'auto',
+      });
+      assert.equal(mainBranchSsm.effectiveDeployEnv, 'production');
+      assert.equal(mainBranchSsm.effectiveEnableSsmDeploy, true);
+      assert.equal(mainBranchSsm.effectivePostDeploySmoke, true);
+
+      // 20h. Development branch-only check: auto -> staging, SSM & smoke stay off even if requested
+      writeTarget({
+        mode: 'branch',
+        repo: 'albaragista/cka-simulator',
+        prNumber: null,
+        headBranch: 'development',
+        baseBranch: '',
+        headSha: SHA_A,
+      });
+      const devBranch = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_ENABLE_SSM_DEPLOY: 'true',
+        PARAM_POST_DEPLOY_SMOKE: 'true',
+        PARAM_DEPLOY_ENV: 'auto',
+      });
+      assert.equal(devBranch.pipelineWorkflow, 'branch-check');
+      assert.equal(devBranch.effectiveDeployEnv, 'staging');
+      assert.equal(devBranch.effectiveLocalhostPreview, false);
+      assert.equal(devBranch.effectiveEnableSsmDeploy, false);
+      assert.equal(devBranch.effectivePostDeploySmoke, false);
+
+      // 20i. notifyTelegramBridge prefers EFFECTIVE_ENABLE_SSM_DEPLOY over raw ENABLE_SSM_DEPLOY
+      const hookToken = 'b'.repeat(40);
+      const tgRouter = createRouter({
+        'POST /v1/telegram-event': () => mockResponse(200, { ok: true, event: 'build_started', messageId: 321 }),
+      });
+      await notifyTelegramBridge(
+        {
+          CI_STATE_DIR: stateDir,
+          JOB_NAME: 'sample',
+          TELEGRAM_EVENT: 'build_started',
+          BUILD_NUMBER: '95',
+          ENABLE_SSM_DEPLOY: 'true',
+          EFFECTIVE_ENABLE_SSM_DEPLOY: 'false',
+          TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+          TELEGRAM_BRIDGE_URL: 'http://127.0.0.1:15176/v1/telegram-event',
+        },
+        { fetchImpl: tgRouter.fetchImpl }
+      );
+      assert.equal(tgRouter.calls[0].body.enableSsmDeploy, false);
+
+      // 20j. Static assertions on Jenkinsfile parameters, mode resolution, and stage gating
+      const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+      const jenkinsfile = fs.readFileSync(path.join(repoRoot, 'Jenkinsfile'), 'utf8');
+
+      // Parameter definitions and safe defaults
+      assert.match(jenkinsfile, /string\(\s*name:\s*'PR',\s*defaultValue:\s*''/s);
+      assert.match(jenkinsfile, /string\(\s*name:\s*'BRANCH_NAME',\s*defaultValue:\s*'development'/s);
+      assert.match(jenkinsfile, /booleanParam\(\s*name:\s*'DEPLOY_LOCALHOST_PREVIEW',\s*defaultValue:\s*true/s);
+      assert.match(jenkinsfile, /booleanParam\(\s*name:\s*'ENABLE_SSM_DEPLOY',\s*defaultValue:\s*false/s);
+      assert.match(jenkinsfile, /booleanParam\(\s*name:\s*'POST_DEPLOY_SMOKE',\s*defaultValue:\s*false/s);
+      assert.match(jenkinsfile, /choice\(\s*name:\s*'DEPLOY_ENV',\s*choices:\s*\['auto',\s*'staging',\s*'production'\]/s);
+
+      // Mode resolution wired right after pin-sha in Stage 1
+      const pinShaIdx = jenkinsfile.indexOf('node ./ci/jenkins-github-flow.mjs pin-sha');
+      const resolveModeIdx = jenkinsfile.indexOf('node ./ci/jenkins-github-flow.mjs resolve-mode');
+      const buildStartedIdx = jenkinsfile.indexOf("notifyTelegram('build_started')");
+      assert.ok(pinShaIdx > 0 && resolveModeIdx > pinShaIdx && buildStartedIdx > resolveModeIdx,
+        'Expected resolve-mode to run after pin-sha and before notifyTelegram(build_started)');
+
+      // Stage 4 gated on dev PR + EFFECTIVE_LOCALHOST_PREVIEW
+      assert.match(
+        jenkinsfile,
+        /stage\('Deploy Localhost Preview & Health Check[^']*'\)\s*\{\s*when\s*\{\s*allOf\s*\{[\s\S]*?env\.FLOW_MODE == 'pr'[\s\S]*?env\.BASE_BRANCH == 'development'[\s\S]*?env\.EFFECTIVE_LOCALHOST_PREVIEW == 'true'/
+      );
+
+      // Stage 5 exact name preserved for Telegram bridge
+      assert.match(jenkinsfile, /stage\('Owner Preview Approval Gate'\)/);
+
+      // Stage 7 gated on EFFECTIVE_ENABLE_SSM_DEPLOY == 'true' AND main branch or approved main PR
+      assert.match(
+        jenkinsfile,
+        /stage\('AWS SSM deploy from main \(explicit opt-in\)'\)\s*\{\s*when\s*\{\s*allOf\s*\{[\s\S]*?env\.EFFECTIVE_ENABLE_SSM_DEPLOY == 'true'[\s\S]*?\(env\.FLOW_MODE == 'branch' && env\.HEAD_BRANCH == 'main'\)\s*\|\|\s*\(env\.FLOW_MODE == 'pr' && env\.MERGE_APPROVED == 'true' && env\.BASE_BRANCH == 'main'\)/
+      );
+      assert.match(jenkinsfile, /"DEPLOY_ENV=\$\{env\.EFFECTIVE_DEPLOY_ENV\}"[\s\S]*?sh '\.\/ci\/deploy-ssm\.sh'/);
+
+      // Stage 8 gated on EFFECTIVE_POST_DEPLOY_SMOKE or prod SSM_DEPLOYED, and binds resolved DEPLOY_ENV & POST_DEPLOY_SMOKE
+      assert.match(
+        jenkinsfile,
+        /stage\('Post-deploy smoke gates[^']*'\)\s*\{\s*when\s*\{\s*allOf\s*\{[\s\S]*?env\.EFFECTIVE_POST_DEPLOY_SMOKE == 'true'[\s\S]*?env\.SSM_DEPLOYED == 'true'[\s\S]*?sh '\.\/ci\/post-deploy-smoke\.sh'/
+      );
+      assert.match(
+        jenkinsfile,
+        /"DEPLOY_ENV=\$\{env\.EFFECTIVE_DEPLOY_ENV\}",\s*"POST_DEPLOY_SMOKE=\$\{smokeFlag\}"[\s\S]*?sh '\.\/ci\/post-deploy-smoke\.sh'/
+      );
+
+      // Summary formatter never leaks tokens if present in unrelated env vars
+      assert.equal(formatPipelineModeSummary(prodPrSsm).includes(FAKE_TOKEN), false);
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 21. Owner Preview Approval Gate TL;DR overview extraction, secret redaction, clamping & Stage 5 wiring
+  {
+    // Dynamically constructed test tokens so secret scanners never false-positive on test fixtures.
+    const fakeGhPat = ['ghp', '_', 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'].join('');
+    const fakeAwsKey = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const fakeTgBotToken = `987654321:${['AAH', '_sampleTestTokenValue12345678901234'].join('')}`;
+    const fakeJwt = [
+      'eyJhbGciOiJIUzI1NiJ9',
+      'eyJzdWIiOiJ0ZXN0In0',
+      'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+    ].join('.');
+    const fakePemStart = ['-----BEGIN ', 'RSA PRIVATE KEY-----'].join('');
+    const fakePemEnd = ['-----END ', 'RSA PRIVATE KEY-----'].join('');
+    const fakePemBody = 'MIIEowIBAAKCAQEAtestFakeKeyMaterial1234567890abcdef';
+    const fakeBearer = ['Bearer ', 'superSecretBearerTokenValue123456'].join('');
+    const fakeEnvSecret = ['API_KEY', '=', 'mySuperSecretValue987654'].join('');
+
+    // 21a. Summary / Changes / What changed bullet extraction, boilerplate stripping & file/line counts
+    const structuredPrBody = [
+      '<!-- PR template instructions that must be stripped',
+      '- fake bullet inside comment -->',
+      '[![CI](https://img.shields.io/badge/ci-green)](https://github.com/albaragista/cka-simulator)',
+      '![screenshot](https://example.com/preview.png)',
+      '',
+      '## Summary',
+      '- Add compact **TL;DR** overview extraction for `Owner Preview Approval Gate`',
+      '- Surface TL;DR bullets in Jenkins Stage 5 `askInteractive` and Telegram approval cards',
+      '',
+      '### Fixes',
+      '- Fix multiline `.env` corruption using single-line base64 + `.ci/pr-tldr.txt`',
+      '- Shorten overly long URLs like https://github.com/albaragista/cka-simulator/actions/runs/123456789012/job/987654321098',
+      '- Fifth bullet should be capped at 4 bullets total',
+      '',
+      '## Test plan',
+      '- [x] Ran unit tests',
+      '- [ ] Verified locally',
+      '',
+      '```js',
+      `const leaked = "${fakeGhPat}";`,
+      '```',
+    ].join('\n');
+
+    const extracted = extractPrTldrSummary({
+      prTitle: 'feat(ci): add TL;DR overview on Owner Preview Approval Gate',
+      prBody: structuredPrBody,
+      changedFiles: 6,
+      additions: 120,
+      deletions: 15,
+    });
+    assert.equal(extracted.statsLine, '6 files (+120/-15)');
+    assert.equal(extracted.bullets.length, MAX_PR_TLDR_BULLETS);
+    assert.ok(extracted.text.length <= MAX_PR_TLDR_CHARS);
+    assert.match(extracted.text, /^Changes: 6 files \(\+120\/-15\)/);
+    assert.match(extracted.text, /Add compact TL;DR overview extraction/);
+    assert.match(extracted.text, /Surface TL;DR bullets in Jenkins Stage 5/);
+    assert.match(extracted.text, /Fix multiline \.env corruption/);
+    assert.match(extracted.text, /https:\/\/github\.com\/…/);
+    assert.equal(extracted.text.includes('fake bullet inside comment'), false);
+    assert.equal(extracted.text.includes('img.shields.io'), false);
+    assert.equal(extracted.text.includes('Ran unit tests'), false);
+    assert.equal(extracted.text.includes('Fifth bullet'), false);
+    assert.equal(extracted.text.includes(fakeGhPat), false);
+    for (const line of extracted.text.split('\n')) {
+      assert.ok(line.length <= MAX_PR_TLDR_BULLET_CHARS, `Line exceeded ${MAX_PR_TLDR_BULLET_CHARS} chars: ${line.length}`);
+    }
+
+    // 21b. Secret/token/private-key redaction, HTML tag & control-char stripping
+    const hostileBody = [
+      '## What changed',
+      `- Rotated ${fakeGhPat} and ${fakeAwsKey} plus ${fakeTgBotToken}`,
+      `- Fixed auth leak with ${fakeJwt} and ${fakeBearer} and ${fakeEnvSecret}`,
+      `- Stripped <script>alert(1)</script> and \u001b[31mANSI\u001b[0m\u0000\u0007\r\ncontrol chars`,
+      `- Cleaned key block:\n${fakePemStart}\n${fakePemBody}\n${fakePemEnd}`,
+    ].join('\n');
+    const redactedTldr = extractPrTldrSummary({
+      prTitle: `Fix leak ${fakeGhPat} \x00\x07 <b>title</b>`,
+      prBody: hostileBody,
+      changedFiles: 1,
+      additions: 4,
+      deletions: 2,
+      extraSecrets: [FAKE_TOKEN],
+    });
+    assert.equal(redactedTldr.statsLine, '1 file (+4/-2)');
+    for (const secretVal of [fakeGhPat, fakeAwsKey, fakeTgBotToken, fakeJwt, fakePemBody, 'superSecretBearerTokenValue123456', 'mySuperSecretValue987654']) {
+      assert.equal(redactedTldr.text.includes(secretVal), false, `TL;DR leaked secret: ${secretVal.slice(0, 12)}`);
+      assert.equal(redactedTldr.title.includes(secretVal), false, `Title leaked secret: ${secretVal.slice(0, 12)}`);
+    }
+    assert.equal(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(redactedTldr.text), false);
+    assert.equal(redactedTldr.text.includes('<script>'), false);
+    assert.equal(redactedTldr.title.includes('<b>'), false);
+    assert.match(redactedTldr.text, /\[REDACTED_TOKEN\]/);
+    assert.match(redactedTldr.text, /\[REDACTED_AWS_KEY\]/);
+    assert.match(redactedTldr.text, /\[REDACTED_TELEGRAM_TOKEN\]/);
+    assert.match(redactedTldr.text, /\[REDACTED_JWT\]/);
+    // Also verify unclosed PEM block redaction
+    const unclosedPemRedacted = redactPotentialSecrets(`${fakePemStart}\n${fakePemBody}\nnormal text`);
+    assert.equal(unclosedPemRedacted.includes(fakePemBody), false);
+    assert.match(unclosedPemRedacted, /\[REDACTED_PRIVATE_KEY\]/);
+
+    // 21c. Length clamping on oversized bullets & total 550-char budget
+    const giantWord = 'improvements '.repeat(30);
+    const oversizedBody = [
+      '## Changes',
+      `- First ${giantWord}`,
+      `- Second ${giantWord}`,
+      `- Third ${giantWord}`,
+      `- Fourth ${giantWord}`,
+      `- Fifth ${giantWord}`,
+    ].join('\n');
+    const clamped = extractPrTldrSummary({
+      prTitle: 'Massive refactor',
+      prBody: oversizedBody,
+      changedFiles: 42,
+      additions: 999,
+      deletions: 321,
+    });
+    assert.ok(clamped.text.length <= MAX_PR_TLDR_CHARS, `Expected <= ${MAX_PR_TLDR_CHARS}, got ${clamped.text.length}`);
+    assert.ok(clamped.bullets.length <= MAX_PR_TLDR_BULLETS);
+    for (const line of clamped.text.split('\n')) {
+      assert.ok(line.length <= MAX_PR_TLDR_BULLET_CHARS, `Expected line <= ${MAX_PR_TLDR_BULLET_CHARS}, got ${line.length}`);
+    }
+
+    // 21d. Prose-only body, empty body, malformed markdown, commit subjects fallback & title+stats fallback
+    const proseOnly = extractPrTldrSummary({
+      prTitle: 'Fix terminal reconnect',
+      prBody: 'Fixes a race condition when reconnecting WebSockets after pod reset. Also adds regression test coverage.',
+      changedFiles: 2,
+      additions: 30,
+      deletions: 5,
+    });
+    assert.match(proseOnly.text, /Changes: 2 files \(\+30\/-5\)/);
+    assert.match(proseOnly.text, /Fixes a race condition when reconnecting WebSockets/);
+
+    const emptyBodyWithCommits = extractPrTldrSummary({
+      prTitle: 'Fallback title',
+      prBody: '<!-- only comment -->\n- [x] checkbox only\n```sh\nunclosed code block',
+      changedFiles: 3,
+      additions: 25,
+      deletions: 10,
+      commitSubjects: ['Merge branch development into feat/x', 'fix(ci): handle empty PR body', 'test(ci): cover empty fallback'],
+    });
+    assert.match(emptyBodyWithCommits.text, /Changes: 3 files \(\+25\/-10\)/);
+    assert.match(emptyBodyWithCommits.text, /fix\(ci\): handle empty PR body/);
+    assert.match(emptyBodyWithCommits.text, /test\(ci\): cover empty fallback/);
+    assert.equal(emptyBodyWithCommits.text.includes('Merge branch'), false);
+
+    const emptyBodyTitleFallback = extractPrTldrSummary({
+      prTitle: 'chore(ci): update Stage 5 wording',
+      prBody: null,
+      changedFiles: 1,
+      additions: 5,
+      deletions: 1,
+    });
+    assert.equal(emptyBodyTitleFallback.text, 'Changes: 1 file (+5/-1)\n- chore(ci): update Stage 5 wording');
+    assert.equal(formatDiffStatsLine({ changedFiles: 1, additions: 5, deletions: 1 }), '1 file (+5/-1)');
+    assert.equal(sanitizePrTitle('  fix:\x00 ok  '), 'fix: ok');
+
+    // 21e. End-to-end resolveTarget -> waitForChecks -> triggerLocalPreview -> notifyTelegramBridge
+    const stateDir = makeTempStateDir();
+    try {
+      const hookToken = ['tg', 'tldr', 'hook', 'token', '5'.repeat(28)].join('-');
+      const previewHookToken = ['pv', 'tldr', 'hook', 'token', '6'.repeat(28)].join('-');
+      const router = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/81': mockResponse(200, {
+          number: 81,
+          state: 'open',
+          mergeable: true,
+          title: 'feat(ci): add TL;DR overview to approval gate',
+          body: '## Summary\n- Add secret-free TL;DR summary to Jenkins Stage 5\n- Surface TL;DR bullets in Telegram 1-tap approval card\n',
+          changed_files: 5,
+          additions: 240,
+          deletions: 12,
+          html_url: 'https://github.com/albaragista/cka-simulator/pull/81',
+          head: { ref: 'feat/ci-approval-gate-tldr', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
+          check_runs: [
+            { id: 1, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/1' },
+            { id: 2, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/2' },
+            { id: 3, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/3' },
+            { id: 4, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/4' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, {
+          state: 'pending',
+          statuses: [],
+        }),
+        'POST /v1/preview-deploy': () => mockResponse(200, {
+          ok: true,
+          mode: 'pr-preview',
+          sha: SHA_A,
+          localWebUrl: 'http://localhost:5173',
+          localApiHealthUrl: 'http://localhost:5174/api/health',
+        }),
+        'POST /v1/telegram-event': ({ init }) => {
+          assert.equal(init.redirect, 'error');
+          return mockResponse(200, { ok: true, event: 'approval_requested', queued: true });
+        },
+      });
+
+      const resolved81 = await resolveTarget(
+        {
+          CI_STATE_DIR: stateDir,
+          GITHUB_TOKEN: FAKE_TOKEN,
+          PARAM_PR: '81',
+          PARAM_BRANCH_NAME: 'feat/ci-approval-gate-tldr',
+        },
+        { fetchImpl: router.fetchImpl }
+      );
+      assert.match(resolved81.prTldr, /Changes: 5 files \(\+240\/-12\)/);
+      assert.match(resolved81.prTldr, /Add secret-free TL;DR summary/);
+
+      // .ci/resolved-target.env remains strictly single-line key=value with base64-encoded PR_TLDR_B64
+      const envRaw = fs.readFileSync(path.join(stateDir, 'resolved-target.env'), 'utf8');
+      const envMap = {};
+      for (const line of envRaw.trim().split('\n')) {
+        const idx = line.indexOf('=');
+        assert.ok(idx > 0, `Expected key=value line in resolved-target.env, got: ${line}`);
+        envMap[line.slice(0, idx)] = line.slice(idx + 1);
+      }
+      assert.equal(envMap.PR_TITLE, 'feat(ci): add TL;DR overview to approval gate');
+      assert.equal(decodePrTldrBase64(envMap.PR_TLDR_B64), resolved81.prTldr);
+      assert.equal(fs.readFileSync(path.join(stateDir, 'pr-tldr.txt'), 'utf8').trim(), resolved81.prTldr);
+
+      await waitForChecks(
+        { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+        { fetchImpl: router.fetchImpl, sleep: async () => {} }
+      );
+      const mdAfterChecks = fs.readFileSync(path.join(stateDir, 'interactive-context.md'), 'utf8');
+      assert.match(mdAfterChecks, /#### TL;DR Overview/);
+      assert.match(mdAfterChecks, /`5 files \(\+240\/-12\)`/);
+      assert.match(mdAfterChecks, /- Add secret-free TL;DR summary to Jenkins Stage 5/);
+
+      // Stage 4 local-preview refresh must preserve #### TL;DR Overview in interactive-context.md
+      await triggerLocalPreview(
+        {
+          CI_STATE_DIR: stateDir,
+          LOCAL_PREVIEW_MODE: 'pr-preview',
+          LOCAL_PREVIEW_HOOK_TOKEN: previewHookToken,
+          LOCAL_PREVIEW_HOOK_URL: 'http://127.0.0.1:15175/v1/preview-deploy',
+        },
+        { fetchImpl: router.fetchImpl }
+      );
+      const mdAfterPreview = fs.readFileSync(path.join(stateDir, 'interactive-context.md'), 'utf8');
+      assert.match(mdAfterPreview, /Localhost Preview/);
+      assert.match(mdAfterPreview, /#### TL;DR Overview/);
+      assert.match(mdAfterPreview, /- Surface TL;DR bullets in Telegram 1-tap approval card/);
+
+      // notifyTelegramBridge sends sanitized prTitle & prTldr
+      await notifyTelegramBridge(
+        {
+          CI_STATE_DIR: stateDir,
+          JOB_NAME: 'sample',
+          TELEGRAM_EVENT: 'approval_requested',
+          BUILD_NUMBER: '101',
+          TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+          TELEGRAM_BRIDGE_URL: 'http://127.0.0.1:15176/v1/telegram-event',
+        },
+        { fetchImpl: router.fetchImpl }
+      );
+      const tgCall = router.calls.find((c) => c.pathname === '/v1/telegram-event');
+      assert.ok(tgCall);
+      assert.equal(tgCall.body.prTitle, 'feat(ci): add TL;DR overview to approval gate');
+      assert.equal(tgCall.body.prTldr, resolved81.prTldr);
+
+      // notifyTelegramBridge falls back cleanly to PR_TLDR_B64 when state files are absent
+      const emptyDir = makeTempStateDir();
+      try {
+        await notifyTelegramBridge(
+          {
+            CI_STATE_DIR: emptyDir,
+            JOB_NAME: 'sample',
+            TELEGRAM_EVENT: 'approval_requested',
+            BUILD_NUMBER: '102',
+            PR_NUMBER: '81',
+            PR_TITLE: 'Fallback env title',
+            PR_TLDR_B64: envMap.PR_TLDR_B64,
+            HEAD_BRANCH: 'feat/ci-approval-gate-tldr',
+            BASE_BRANCH: 'development',
+            HEAD_SHA: SHA_A,
+            TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+            TELEGRAM_BRIDGE_URL: 'http://127.0.0.1:15176/v1/telegram-event',
+          },
+          { fetchImpl: router.fetchImpl }
+        );
+        const tgCall2 = router.calls.filter((c) => c.pathname === '/v1/telegram-event').at(-1);
+        assert.equal(tgCall2.body.prTitle, 'Fallback env title');
+        assert.equal(tgCall2.body.prTldr, resolved81.prTldr);
+      } finally {
+        fs.rmSync(emptyDir, { recursive: true, force: true });
+      }
+
+      // 21f. Jenkinsfile static invariants: exact Stage 5 name & TL;DR wiring
+      const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+      const jenkinsfile = fs.readFileSync(path.join(repoRoot, 'Jenkinsfile'), 'utf8');
+      assert.match(jenkinsfile, /stage\('Owner Preview Approval Gate'\)/);
+      assert.match(jenkinsfile, /env\.PR_TITLE = resolved\.get\('PR_TITLE'\)/);
+      assert.match(jenkinsfile, /env\.PR_TLDR_B64 = resolved\.get\('PR_TLDR_B64'\)/);
+      assert.match(jenkinsfile, /fileExists\('\.ci\/pr-tldr\.txt'\)/);
+      assert.match(jenkinsfile, /test ! -L \.ci\s*\n\s*test -d \.ci/);
+      assert.match(jenkinsfile, /test ! -L \.ci\/pr-tldr\.txt\s*\n\s*test -f \.ci\/pr-tldr\.txt/);
+      assert.match(jenkinsfile, /test "\$bytes" -le 8192/);
+      assert.match(jenkinsfile, /TL;DR Overview/);
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 22. SEC-80-01 & SEC-80-02 security hardening regression tests
+  {
+    // Dynamically constructed canary credentials so secret scanners never false-positive.
+    const fakePgUri = ['postgresql://', 'appuser', ':', 'pgSecretPass987', '@db.neon.tech/neondb?sslmode=require'].join('');
+    const fakeRedisUri = ['redis://', 'default', ':', 'redisPass1234', '@cache.internal:6379'].join('');
+    const fakeAmqpUri = ['amqp://', 'mqadmin', ':', 'amqpPass5678', '@broker.local/vhost'].join('');
+    const fakeGoogleSecret = ['GOCSPX', '-', 'AbCdEfGhIjKlMnOpQrStUvWx'].join('');
+    const fakeGrafanaCloud = ['glc', '_', 'eyJvIjoiMTIzIiwidyI6InRlc3QifQ=='].join('');
+    const fakeGrafanaSa = ['glsa', '_', 'AbCdEf1234567890GhIjKlMn'].join('');
+    const fakeNeonToken = ['npg', '_', 'AbCd1234EfGh5678'].join('');
+    const fakeScryptHash = ['scrypt', 'N=16384,r=8,p=1', 'canarysalt11', 'canaryhash22'].join('$');
+    const fakeDollarScryptHash = ['', 'scrypt', 'ln=14,r=8,p=1', 'saltvalue123', 'digestvalue456'].join('$');
+    const fakeEc2Id = 'i-0123456789abcdef0';
+    const fakeLegacyEc2Id = 'i-1a2b3c4d';
+
+    const fakeEnvPassphrase = ['PASSPHRASE', '=', 'superSecretPhrase1'].join('');
+    const fakeEnvHash = ['HASH', '=', 'abcdef01', '23456789'].join('');
+    const fakeEnvCookie = ['COOKIE', '=', 'sid=xyz98765'].join('');
+    const fakeEnvCrumb = ['CRUMB', '=', 'crumbval1234'].join('');
+    const fakeColonCookie = ['cookie', ': ', 'session_val12345'].join('');
+    const fakeColonCrumb = ['crumb', ': ', '9f8e7d6c5b4a'].join('');
+
+    // 22a. SEC-80-01: URI embedded creds across all schemes, cka-simulator providers, new key names, EC2 IDs & host paths
+    const sec80Sample = [
+      `URIs: ${fakePgUri} ${fakeRedisUri} ${fakeAmqpUri}`,
+      `Providers: ${fakeGoogleSecret} ${fakeGrafanaCloud} ${fakeGrafanaSa} ${fakeNeonToken}`,
+      `Hashes: ${fakeScryptHash} ${fakeDollarScryptHash}`,
+      `Assignments: DATABASE_URL=${fakePgUri} DSN="https://dsn.example/123" CONNECTION_STRING=Server=1.2.3.4;Pwd=abc12345`,
+      `More: ${fakeEnvPassphrase} ${fakeEnvHash} ${fakeEnvCookie} ${fakeEnvCrumb}`,
+      `Colon: database_url: ${fakePgUri} ${fakeColonCookie} ${fakeColonCrumb} passphrase: "my phrase"`,
+      `EC2: ${fakeEc2Id} ${fakeLegacyEc2Id}`,
+      'Paths: /private/Users/alice/.ssh/id_ed25519 /Users/alice/work /home/ubuntu/.aws /var/jenkins_home/secrets /opt/cka-simulator/env /run/cka-simulator/app.env /run/cka-alloy/a.env /run/cka-sandbox /run/alloy/x /run/sandbox/y',
+      'Safe URL: https://example.com/home/docs',
+    ].join('\n');
+
+    const redacted = redactPotentialSecrets(sec80Sample);
+    for (const leaked of [
+      'pgSecretPass987',
+      'redisPass1234',
+      'amqpPass5678',
+      fakeGoogleSecret,
+      fakeGrafanaCloud,
+      fakeGrafanaSa,
+      fakeNeonToken,
+      'canarysalt11',
+      'canaryhash22',
+      'digestvalue456',
+      'https://dsn.example/123',
+      'Server=1.2.3.4',
+      'superSecretPhrase1',
+      ['abcdef01', '23456789'].join(''),
+      'xyz98765',
+      'crumbval1234',
+      'session_val12345',
+      '9f8e7d6c5b4a',
+      'my phrase',
+      fakeEc2Id,
+      fakeLegacyEc2Id,
+      '/private/Users/alice',
+      '/Users/alice',
+      '/home/ubuntu',
+      '/var/jenkins_home',
+      '/opt/cka-simulator',
+      '/run/cka-simulator',
+      '/run/cka-alloy',
+      '/run/cka-sandbox',
+      '/run/alloy',
+      '/run/sandbox',
+    ]) {
+      assert.equal(redacted.includes(leaked), false, `SEC-80-01 leak survived redaction: ${leaked}`);
+    }
+    assert.match(redacted, /postgresql:\/\/\[REDACTED\]@db\.neon\.tech/);
+    assert.match(redacted, /redis:\/\/\[REDACTED\]@cache\.internal:6379/);
+    assert.match(redacted, /amqp:\/\/\[REDACTED\]@broker\.local\/vhost/);
+    assert.match(redacted, /\[REDACTED_TOKEN\]/);
+    assert.match(redacted, /\[REDACTED_HASH\]/);
+    assert.match(redacted, /\[REDACTED_INSTANCE_ID\]/);
+    assert.match(redacted, /\[REDACTED_PATH\]/);
+    assert.match(redacted, /https:\/\/example\.com\/home\/docs/, 'Non-host https URL containing /home path must remain intact');
+
+    // 22b. SEC-80-02: pinShaCheckout fails closed BEFORE checkout when commit contains tracked .ci entries
+    {
+      const stateDir = makeTempStateDir();
+      try {
+        writeStateFileSafe(
+          stateDir,
+          'resolved-target.json',
+          JSON.stringify({ mode: 'pr', repo: 'albaragista/cka-simulator', prNumber: 80, headBranch: 'feat/x', baseBranch: 'development', headSha: SHA_A })
+        );
+        const calledArgs = [];
+        const poisonedExecFile = (cmd, args) => {
+          calledArgs.push([cmd, args]);
+          if (args[0] === 'ls-tree') {
+            return '120000 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\t.ci/pr-tldr.txt\n';
+          }
+          return '';
+        };
+        assert.throws(
+          () => pinShaCheckout({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN }, { execFile: poisonedExecFile }),
+          /commit contains tracked '\.ci' path/
+        );
+        assert.equal(
+          calledArgs.some(([, args]) => args[0] === 'checkout'),
+          false,
+          'git checkout must never run when .ci is tracked in headSha'
+        );
+      } finally {
+        fs.rmSync(stateDir, { recursive: true, force: true });
+      }
+    }
+
+    // 22c. SEC-80-02: lstatSync-guarded .ci/* helpers reject symlinked stateDir, symlinked files, > 8 KiB files & unlink symlinks before write
+    {
+      const outerDir = makeTempStateDir();
+      try {
+        const realDir = path.join(outerDir, 'real');
+        fs.mkdirSync(realDir, { recursive: true });
+        const targetVictim = path.join(outerDir, 'victim.txt');
+        fs.writeFileSync(targetVictim, 'ORIGINAL_VICTIM_CONTENT', 'utf8');
+
+        // Symlinked stateDir rejected on ensureSafeStateDir / read / write
+        const symlinkStateDir = path.join(outerDir, 'ci-link');
+        fs.symlinkSync(realDir, symlinkStateDir);
+        assert.throws(() => ensureSafeStateDir(symlinkStateDir), /Refusing symlinked CI state directory/);
+        assert.throws(() => writeStateFileSafe(symlinkStateDir, 'pr-tldr.txt', 'hello'), /Refusing symlinked CI state directory/);
+        assert.throws(() => readStateFileSafe(symlinkStateDir, 'pr-tldr.txt'), /Refusing symlinked CI state directory/);
+
+        // Symlinked file inside real stateDir rejected on read, and unlinked (not followed!) on write
+        const symlinkFile = path.join(realDir, 'pr-tldr.txt');
+        fs.symlinkSync(targetVictim, symlinkFile);
+        assert.throws(() => readStateFileSafe(realDir, 'pr-tldr.txt'), /Refusing symlinked CI state file/);
+
+        writeStateFileSafe(realDir, 'pr-tldr.txt', 'SAFE_NEW_TLDR\n');
+        assert.equal(fs.lstatSync(symlinkFile).isSymbolicLink(), false, 'writeStateFileSafe must replace symlink with regular file');
+        assert.equal(fs.readFileSync(symlinkFile, 'utf8'), 'SAFE_NEW_TLDR\n');
+        assert.equal(fs.readFileSync(targetVictim, 'utf8'), 'ORIGINAL_VICTIM_CONTENT', 'writeStateFileSafe must never write through symlink');
+
+        // Oversized (> 8 KiB) file rejected on read
+        const bigFile = path.join(realDir, 'oversized.txt');
+        fs.writeFileSync(bigFile, 'x'.repeat(MAX_STATE_FILE_BYTES + 1), 'utf8');
+        assert.throws(() => readStateFileSafe(realDir, 'oversized.txt'), /Refusing oversized CI state file/);
+
+        // Path traversal outside stateDir rejected
+        assert.throws(() => readStateFileSafe(realDir, '../victim.txt'), /outside state directory/);
+        assert.throws(() => writeStateFileSafe(realDir, '../victim.txt', 'bad'), /outside state directory/);
+      } finally {
+        fs.rmSync(outerDir, { recursive: true, force: true });
+      }
+    }
+
+    // 22d. SEC-80-02: rawBody clamped upfront to MAX_RAW_PR_BODY_CHARS (32768) & bounded SECRET_*_ASSIGN_REGEX (no ReDoS)
+    {
+      const hugePrefix = `${'a'.repeat(MAX_RAW_PR_BODY_CHARS + 5000)}\n## Summary\n- Hidden after 32KiB limit\n`;
+      const t0 = Date.now();
+      const clampedRes = extractPrTldrSummary({
+        prTitle: 'Huge body fallback',
+        prBody: hugePrefix,
+      });
+      const elapsedMs = Date.now() - t0;
+      assert.ok(elapsedMs < 2000, `Expected fast bounded processing without ReDoS, took ${elapsedMs}ms`);
+      assert.equal(clampedRes.text.includes('Hidden after 32KiB limit'), false, 'Content past MAX_RAW_PR_BODY_CHARS must be truncated upfront');
+
+      // ReDoS probe on bounded identifier prefix/suffix [A-Za-z0-9_-]{0,64}
+      const redosProbe = `${'a'.repeat(20_000)}token${'b'.repeat(20_000)} = `;
+      const t1 = Date.now();
+      redactPotentialSecrets(redosProbe);
+      assert.ok(Date.now() - t1 < 1000, 'SECRET_*_ASSIGN_REGEX must not exhibit quadratic backtracking');
+    }
+
+    // 22e. SEC-80-02: decodePrTldrBase64 enforces MAX_PR_TLDR_B64_CHARS (2048) pre-decode & MAX_PR_TLDR_CHARS (550) post-decode
+    {
+      assert.equal(MAX_PR_TLDR_B64_CHARS, 2048);
+      const validStr = 'Changes: 2 files (+10/-3)\n- Short valid summary';
+      assert.equal(decodePrTldrBase64(Buffer.from(validStr, 'utf8').toString('base64')), validStr);
+
+      // > 2048 base64 chars pre-decode rejected
+      const tooLongB64 = 'A'.repeat(MAX_PR_TLDR_B64_CHARS + 4);
+      assert.equal(decodePrTldrBase64(tooLongB64), '');
+
+      // <= 2048 base64 chars but > 550 decoded chars post-decode rejected
+      const over550 = Buffer.from('x'.repeat(MAX_PR_TLDR_CHARS + 1), 'utf8').toString('base64');
+      assert.ok(over550.length <= MAX_PR_TLDR_B64_CHARS);
+      assert.equal(decodePrTldrBase64(over550), '');
+    }
+
+    // 22f. SEC-80-02: fixed-point nested Markdown link/image stripping & shortenLongUrl scheme rejection
+    {
+      assert.equal(shortenLongUrl('javascript:alert(1)'), '');
+      assert.equal(shortenLongUrl('data:text/html,<script>alert(1)</script>'), '');
+      assert.equal(shortenLongUrl('vbscript:msgbox(1)'), '');
+      assert.equal(shortenLongUrl('file:///etc/passwd'), '');
+      assert.equal(shortenLongUrl('https://localhost:5173/ok'), 'https://localhost:5173/ok');
+      assert.equal(
+        shortenLongUrl('https://github.com/albaragista/cka-simulator/actions/runs/123456789012'),
+        'https://github.com/…'
+      );
+
+      const nestedAttackBody = [
+        '## Summary',
+        '- Click [Approve]([ ](javascript:alert(1))) now',
+        '- Deep [[[Run]([ ](javascript:alert(2)))](data:text/html,evil)](vbscript:bad)',
+        '- Badge [![img](javascript:alert(3))](javascript:alert(4)) safe text',
+      ].join('\n');
+      const cleanedAttack = extractPrTldrSummary({
+        prTitle: '[Approve]([ ](javascript:alert(1)))',
+        prBody: nestedAttackBody,
+      });
+      for (const forbidden of ['javascript:', 'data:', 'vbscript:', '](', 'alert(']) {
+        assert.equal(cleanedAttack.text.toLowerCase().includes(forbidden), false, `Nested markdown attack survived in text: ${forbidden}`);
+        assert.equal(cleanedAttack.title.toLowerCase().includes(forbidden), false, `Nested markdown attack survived in title: ${forbidden}`);
+      }
+      assert.match(cleanedAttack.text, /Click Approve now/);
+
+      // Direct formatInteractiveContextMarkdown defense-in-depth against nested markdown links
+      const mdCtx = formatInteractiveContextMarkdown({
+        target: {
+          mode: 'pr',
+          prNumber: 80,
+          prTitle: '[Approve]([ ](javascript:alert(1)))',
+          prTldr: '- [Approve]([ ](javascript:alert(1)))\n- [x]([y](data:text/html,boom))',
+          prUrl: 'https://github.com/albaragista/cka-simulator/pull/80',
+          headBranch: 'feat/ci-approval-gate-tldr',
+          baseBranch: 'development',
+          headSha: SHA_A,
+        },
+        checks: [],
+      });
+      assert.equal(mdCtx.toLowerCase().includes('javascript:'), false);
+      assert.equal(mdCtx.toLowerCase().includes('data:text/html'), false);
+      assert.equal(mdCtx.includes('[Approve]('), false);
+    }
+
+    // 22g. QA Item 261 (P1-1, P1-2, P2-1..3, P3) regression tests
+    {
+      // P1-1: UTF-16 surrogate-safe slicing never emits lone surrogates on emoji/astral characters
+      const hasLoneSurrogate = (s) => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+      const emojiRun = '🚀'.repeat(100);
+      for (const cutLen of [1, 2, 3, 5, 139, 140, 141]) {
+        const sliced = sliceUtf16Safe(emojiRun, cutLen);
+        assert.equal(hasLoneSurrogate(sliced), false, `sliceUtf16Safe(${cutLen}) emitted lone surrogate`);
+        assert.ok(sliced.length <= cutLen);
+      }
+      const emojiTldr = extractPrTldrSummary({
+        prTitle: `Fix ${'🎉'.repeat(120)}`,
+        prBody: `## Summary\n- ${'🚀'.repeat(90)}\n- ${'🔥'.repeat(90)}`,
+      });
+      assert.equal(hasLoneSurrogate(emojiTldr.title), false, 'Emoji PR title must never contain lone surrogate');
+      assert.equal(hasLoneSurrogate(emojiTldr.text), false, 'Emoji PR TL;DR must never contain lone surrogate');
+
+      // P1-2 & P3: empty-username URIs, REDIS_URL/MONGODB_URI/DATABASE_URL/DSN, unquoted >=4 chars, and Basic Auth Base64 ending in = / ==
+      const emptyUserRedis = ['redis://', ':redisOnlyPass99', '@cache.local:6379'].join('');
+      const mongoSrvUri = ['mongodb+srv://', 'muser', ':', 'mongoPass42', '@cluster0.example.net/db'].join('');
+      const mysqlUri = ['mysql://', 'root', ':', 'mysqlPass88', '@db.local:3306/app'].join('');
+      const basicEqEq = ['Basic ', Buffer.from('admin:supersecret').toString('base64')].join(''); // ends with ==
+      const basicEq = ['Basic ', Buffer.from('admin:supersecr').toString('base64')].join(''); // ends with =
+      const p12Sample = [
+        `${emptyUserRedis} ${mongoSrvUri} ${mysqlUri}`,
+        `Authorization: ${basicEqEq} / ${basicEq}`,
+        'REDIS_URL=redis://:short@cache MONGODB_URI=mongodb+srv://u:p@c/d DATABASE_URL=postgres://u:p@h/d DSN=http://k@s/1',
+        'TOKEN=abcd PASS=1234 PASSWORD=test',
+      ].join('\n');
+      const p12Redacted = redactPotentialSecrets(p12Sample);
+      for (const secretPart of [
+        'redisOnlyPass99',
+        'mongoPass42',
+        'mysqlPass88',
+        Buffer.from('admin:supersecret').toString('base64'),
+        Buffer.from('admin:supersecr').toString('base64'),
+        'abcd',
+        'test',
+      ]) {
+        assert.equal(p12Redacted.includes(secretPart), false, `P1-2/P3 leak survived redaction: ${secretPart}`);
+      }
+      assert.match(p12Redacted, /redis:\/\/\[REDACTED\]@cache\.local:6379/);
+      assert.match(p12Redacted, /mongodb\+srv:\/\/\[REDACTED\]@cluster0\.example\.net\/db/);
+      assert.match(p12Redacted, /mysql:\/\/\[REDACTED\]@db\.local:3306\/app/);
+      assert.match(p12Redacted, /Authorization: Basic \[REDACTED\] \/ Basic \[REDACTED\]/);
+      assert.match(p12Redacted, /REDIS_URL=\[REDACTED\]/);
+      assert.match(p12Redacted, /MONGODB_URI=\[REDACTED\]/);
+      assert.match(p12Redacted, /DATABASE_URL=\[REDACTED\]/);
+      assert.match(p12Redacted, /DSN=\[REDACTED\]/);
+      assert.match(p12Redacted, /TOKEN=\[REDACTED\]/);
+      assert.match(p12Redacted, /PASSWORD=\[REDACTED\]/);
+
+      // P2-1: Non-Latin / CJK bullets and titles are preserved (not dropped) and deduplicated cleanly
+      const cjkTldr = extractPrTldrSummary({
+        prTitle: '修复预览审批门控摘要显示',
+        prBody: [
+          '## Summary',
+          '- 修复终端 WebSocket 重连竞态问题',
+          '- 修复终端 WebSocket 重连竞态问题',
+          '- プレビュー承認ゲートに要約を追加',
+          '- 승인 게이트 요약 기능 추가',
+        ].join('\n'),
+        changedFiles: 3,
+        additions: 45,
+        deletions: 7,
+      });
+      assert.equal(cjkTldr.bullets.length, 3, `Expected 3 unique CJK bullets, got ${cjkTldr.bullets.length}: ${JSON.stringify(cjkTldr.bullets)}`);
+      assert.match(cjkTldr.text, /修复终端 WebSocket 重连竞态问题/);
+      assert.match(cjkTldr.text, /プレビュー承認ゲートに要約を追加/);
+      assert.match(cjkTldr.text, /승인 게이트 요약 기능 추가/);
+      assert.equal(cjkTldr.title, '修复预览审批门控摘要显示');
+
+      // P2-2: Unicode Bidi override characters stripped from prTitle and prTldr
+      const bidiPayload = 'Safe\u202Etxt.exe\u202C \u2066override\u2069 \u200E\u200F\u061Cend';
+      const bidiTldr = extractPrTldrSummary({
+        prTitle: bidiPayload,
+        prBody: `## Summary\n- ${bidiPayload}`,
+      });
+      const bidiRegex = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/;
+      assert.equal(bidiRegex.test(bidiTldr.title), false, 'Bidi control chars must be stripped from prTitle');
+      assert.equal(bidiRegex.test(bidiTldr.text), false, 'Bidi control chars must be stripped from prTldr');
+      assert.equal(bidiRegex.test(stripBidiControlChars(bidiPayload)), false);
+
+      // P2-3: Strict RFC 4648 base64 (length % 4 === 0, canonical padding, no mid-string =) + fatal UTF-8 decoding
+      assert.equal(decodePrTldrBase64('YWJj'), 'abc');
+      assert.equal(decodePrTldrBase64('YWJ='), 'ab');
+      assert.equal(decodePrTldrBase64('YQ=='), 'a');
+      assert.equal(decodePrTldrBase64('abc'), '', 'Non-multiple-of-4 base64 must be rejected');
+      assert.equal(decodePrTldrBase64('YW=jZA=='), '', 'Mid-string = padding must be rejected');
+      assert.equal(decodePrTldrBase64('===='), '', 'All-padding base64 must be rejected');
+      assert.equal(decodePrTldrBase64(Buffer.from([0xff, 0xfe, 0xfd]).toString('base64')), '', 'Invalid UTF-8 bytes must fail closed');
+
+      // P3 (reconciled with SEC-80-02): EACCES on best-effort .ci/pr-tldr.txt degrades gracefully while symlink still fails closed
+      if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+        const permDir = makeTempStateDir();
+        const tldrPath = path.join(permDir, 'pr-tldr.txt');
+        try {
+          fs.writeFileSync(tldrPath, '- Secret-free summary\n', { mode: 0o000 });
+          const hookToken = ['tg', 'perm', 'hook', 'token', '7'.repeat(28)].join('-');
+          const envB64 = Buffer.from('- Fallback from env', 'utf8').toString('base64');
+          const permRouter = createRouter({
+            'POST /v1/telegram-event': () => mockResponse(200, { ok: true, event: 'approval_requested', queued: true }),
+          });
+          const res = await notifyTelegramBridge(
+            {
+              CI_STATE_DIR: permDir,
+              JOB_NAME: 'sample',
+              TELEGRAM_EVENT: 'approval_requested',
+              BUILD_NUMBER: '110',
+              PR_NUMBER: '80',
+              PR_TITLE: 'EACCES fallback title',
+              PR_TLDR_B64: envB64,
+              HEAD_BRANCH: 'feat/ci-approval-gate-tldr',
+              BASE_BRANCH: 'development',
+              HEAD_SHA: SHA_A,
+              TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+              TELEGRAM_BRIDGE_URL: 'http://127.0.0.1:15176/v1/telegram-event',
+            },
+            { fetchImpl: permRouter.fetchImpl }
+          );
+          assert.equal(res.ok, true);
+          assert.equal(permRouter.calls[0].body.prTldr, '- Fallback from env');
+        } finally {
+          try { fs.chmodSync(tldrPath, 0o600); } catch {}
+          fs.rmSync(permDir, { recursive: true, force: true });
+        }
+      }
     }
   }
 
