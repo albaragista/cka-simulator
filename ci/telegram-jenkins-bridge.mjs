@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -8,6 +9,10 @@ import { pathToFileURL } from 'node:url';
 import { validateTryCloudflareUrl } from './preview-tunnel-proxy.mjs';
 
 export { validateTryCloudflareUrl };
+
+if (typeof dns.setDefaultResultOrder === 'function') {
+  dns.setDefaultResultOrder('ipv4first');
+}
 
 export const DEFAULT_LISTEN_HOST = '127.0.0.1';
 export const DEFAULT_LISTEN_PORT = 15176;
@@ -851,9 +856,15 @@ export function formatApprovalCardMessage(gate, { secret, statusNote = '', inclu
       rows.push([makeSignedBtn('✅ Approve & Merge', 'a')]);
     }
 
+    const immediateCancelLabel =
+      forceReplyActive === 'fallback'
+        ? '🚫 Cancel Immediately (Default Reason)'
+        : forceReplyActive
+          ? '🚫 Cancel Without Reason'
+          : '🚫 Cancel Immediately';
     rows.push([
       makeSignedBtn('❌ Cancel (Add Reason)', 'r'),
-      makeSignedBtn(forceReplyActive ? '🚫 Cancel Without Reason' : '🚫 Cancel Immediately', 'x'),
+      makeSignedBtn(immediateCancelLabel, 'x'),
     ]);
 
     const urlRow = buildPublicUrlRow(gate);
@@ -1336,6 +1347,28 @@ export function createJenkinsInteractiveClient({
     return { found: true, status: res.status, question: res.json };
   }
 
+  function resolveDecisionChoiceForQuestion(question, requestedDecision) {
+    const fallback = String(requestedDecision ?? '').trim();
+    const params = Array.isArray(question?.parameters) ? question.parameters : [];
+    const decisionParam = params.find((p) => p && String(p.name || '').trim() === 'DECISION');
+    const choices = Array.isArray(decisionParam?.choices)
+      ? decisionParam.choices.map((c) => String(c ?? '').trim()).filter(Boolean)
+      : [];
+    if (choices.length === 0 || choices.includes(fallback)) {
+      return fallback;
+    }
+    if (/(?:cancel|abort|reject)/i.test(fallback)) {
+      const matchedCancel = choices.find((c) => /(?:cancel|abort|reject)/i.test(c));
+      if (matchedCancel) return matchedCancel;
+    } else {
+      const matchedApprove = choices.find(
+        (c) => /(?:approve|confirm)/i.test(c) && !/(?:cancel|abort|reject)/i.test(c)
+      );
+      if (matchedApprove) return matchedApprove;
+    }
+    return fallback;
+  }
+
   async function answerQuestion({ questionId, job, buildNumber, decision, cancelReason = '' }) {
     // 1. Verify live question status is still WAITING/PENDING and belongs to sample#<buildNumber>
     const lookup = await getQuestion(questionId);
@@ -1359,6 +1392,8 @@ export function createJenkinsInteractiveClient({
       return { ok: false, conflict: true, reason: `Question status is '${q.status}'`, question: q };
     }
 
+    const resolvedDecision = resolveDecisionChoiceForQuestion(q, decision);
+
     // 2. Fetch CSRF crumb (gracefully handling 404 when crumb issuer is disabled)
     const { headers: crumbHeaders } = await fetchCrumb();
 
@@ -1370,8 +1405,8 @@ export function createJenkinsInteractiveClient({
         extraHeaders: crumbHeaders,
         body: {
           parameters: {
-            DECISION: decision,
-            CANCEL_REASON: cancelReason,
+            DECISION: resolvedDecision,
+            CANCEL_REASON: String(cancelReason ?? ''),
           },
         },
       }
@@ -1397,63 +1432,141 @@ export function createJenkinsInteractiveClient({
   };
 }
 
+export const DEFAULT_TELEGRAM_METHOD_MAX_RETRIES = 2;
+export const DEFAULT_TELEGRAM_RETRY_BASE_DELAY_MS = 250;
+const RETRYABLE_TELEGRAM_METHODS = new Set(['answerCallbackQuery', 'sendMessage', 'editMessageText']);
+const RETRYABLE_TELEGRAM_HTTP_STATUSES = new Set([502, 503, 504]);
+
+function defaultTelegramRetryDelay(ms, signal) {
+  return new Promise((resolve) => {
+    if (!Number.isFinite(ms) || ms <= 0 || signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isNonRetryableFetchError(error) {
+  const msg = String(error?.message || '');
+  const causeMsg = String(error?.cause?.message || '');
+  const causeCode = String(error?.cause?.code || '');
+  return (
+    causeCode === 'ERR_UNEXPECTED_REDIRECT' ||
+    /redirect/i.test(msg) ||
+    /redirect/i.test(causeMsg)
+  );
+}
+
 export function createTelegramApiClient({
   botToken,
   telegramApiBase = DEFAULT_TELEGRAM_API_BASE,
   fetchImpl = fetch,
   secretsToRedact = [],
+  maxRetries = DEFAULT_TELEGRAM_METHOD_MAX_RETRIES,
+  retryBaseDelayMs = DEFAULT_TELEGRAM_RETRY_BASE_DELAY_MS,
+  retryDelay = defaultTelegramRetryDelay,
 }) {
   const apiBase = validateTelegramApiBase(telegramApiBase);
   const allSecrets = [...secretsToRedact, botToken];
+  const configuredMaxRetries = Number.isInteger(maxRetries) && maxRetries >= 0
+    ? maxRetries
+    : DEFAULT_TELEGRAM_METHOD_MAX_RETRIES;
+  const configuredRetryBaseDelayMs = Number.isFinite(retryBaseDelayMs) && retryBaseDelayMs >= 0
+    ? retryBaseDelayMs
+    : DEFAULT_TELEGRAM_RETRY_BASE_DELAY_MS;
+  const delayFn = typeof retryDelay === 'function' ? retryDelay : defaultTelegramRetryDelay;
 
-  async function callMethod(method, payload, { timeoutMs = DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS, signal } = {}) {
+  async function callMethod(
+    method,
+    payload,
+    { timeoutMs = DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS, signal, maxRetries: callMaxRetries } = {}
+  ) {
     const url = `${apiBase}/bot${botToken}/${method}`;
-    const combinedSignal = signal
-      ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-      : AbortSignal.timeout(timeoutMs);
+    const bodyStr = JSON.stringify(payload);
+    const effectiveMaxRetries = RETRYABLE_TELEGRAM_METHODS.has(method)
+      ? Math.max(0, Number.isInteger(callMaxRetries) ? callMaxRetries : configuredMaxRetries)
+      : 0;
 
-    let response;
-    try {
-      response = await fetchImpl(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify(payload),
-        redirect: 'error',
-        signal: combinedSignal,
-      });
-    } catch (error) {
-      const safe = formatFetchErrorDetail(error, allSecrets);
-      const wrapped = new Error(`Telegram ${method} network error: ${safe}`);
-      wrapped.cause = error;
-      wrapped.isAbort = error?.name === 'AbortError';
-      throw wrapped;
-    }
+    for (let attempt = 0; attempt <= effectiveMaxRetries; attempt += 1) {
+      const combinedSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs);
 
-    const rawText = await response.text();
-    let json = null;
-    if (rawText) {
+      let response;
+      let rawText;
       try {
-        json = JSON.parse(rawText);
-      } catch {
-        json = null;
+        response = await fetchImpl(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: bodyStr,
+          redirect: 'error',
+          signal: combinedSignal,
+        });
+        rawText = await response.text();
+      } catch (error) {
+        const safe = formatFetchErrorDetail(error, allSecrets);
+        const wrapped = new Error(`Telegram ${method} network error: ${safe}`);
+        wrapped.cause = error;
+        wrapped.isAbort = error?.name === 'AbortError' || error?.name === 'TimeoutError';
+        const canRetry =
+          attempt < effectiveMaxRetries &&
+          !signal?.aborted &&
+          !isNonRetryableFetchError(error);
+        if (canRetry) {
+          await delayFn(configuredRetryBaseDelayMs * Math.pow(2, attempt), signal);
+          if (signal?.aborted) {
+            throw wrapped;
+          }
+          continue;
+        }
+        throw wrapped;
       }
-    }
 
-    if (!response.ok || !json?.ok) {
-      const desc = redactBridgeSecrets(json?.description || rawText || `HTTP ${response.status}`, allSecrets);
-      const err = new Error(`Telegram ${method} failed (HTTP ${response.status}): ${desc}`);
-      err.statusCode = response.status;
-      err.telegramDescription = desc;
-      err.retryAfterSeconds = Number.isFinite(Number(json?.parameters?.retry_after))
-        ? Number(json.parameters.retry_after)
-        : null;
-      throw err;
-    }
+      let json = null;
+      if (rawText) {
+        try {
+          json = JSON.parse(rawText);
+        } catch {
+          json = null;
+        }
+      }
 
-    return json.result;
+      if (!response.ok || !json?.ok) {
+        const desc = redactBridgeSecrets(json?.description || rawText || `HTTP ${response.status}`, allSecrets);
+        const err = new Error(`Telegram ${method} failed (HTTP ${response.status}): ${desc}`);
+        err.statusCode = response.status;
+        err.telegramDescription = desc;
+        err.retryAfterSeconds = Number.isFinite(Number(json?.parameters?.retry_after))
+          ? Number(json.parameters.retry_after)
+          : null;
+        const canRetryStatus =
+          attempt < effectiveMaxRetries &&
+          !signal?.aborted &&
+          RETRYABLE_TELEGRAM_HTTP_STATUSES.has(response.status);
+        if (canRetryStatus) {
+          await delayFn(configuredRetryBaseDelayMs * Math.pow(2, attempt), signal);
+          if (signal?.aborted) {
+            throw err;
+          }
+          continue;
+        }
+        throw err;
+      }
+
+      return json.result;
+    }
   }
 
   async function sendMessage({ chatId, text, replyMarkup }) {
@@ -1615,6 +1728,9 @@ export function createTelegramJenkinsBridge(options = {}) {
     telegramApiBase,
     fetchImpl,
     secretsToRedact: allSecrets,
+    maxRetries: options.telegramMaxRetries,
+    retryBaseDelayMs: options.telegramRetryBaseDelayMs,
+    retryDelay: options.telegramRetryDelay,
   });
 
   const jenkinsClient = options.jenkinsClient || createJenkinsInteractiveClient({
@@ -1801,7 +1917,7 @@ export function createTelegramJenkinsBridge(options = {}) {
     const key = String(gate.buildNumber);
     const prev = gateCardUpdateQueues.get(key) || Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
-    const tracked = next.finally(() => {
+    const tracked = next.catch(() => {}).finally(() => {
       if (gateCardUpdateQueues.get(key) === tracked) {
         gateCardUpdateQueues.delete(key);
       }
@@ -2612,15 +2728,50 @@ export function createTelegramJenkinsBridge(options = {}) {
           `✏️ <b>Cancel ${escapeTelegramHtml(prLabel)} · Jenkins #${gate.buildNumber}</b>`,
           'Reply to this message with your cancel reason (≤ 500 chars), or tap <b>Cancel Without Reason</b> on the card above.',
         ].join('\n');
-        const sent = await telegramClient.sendMessage({
-          chatId: telegramChatId,
-          text: promptText,
-          replyMarkup: {
-            force_reply: true,
-            selective: true,
-            input_field_placeholder: 'Reason for cancelling (<= 500 chars)...',
-          },
-        });
+        let sent;
+        try {
+          sent = await telegramClient.sendMessage({
+            chatId: telegramChatId,
+            text: promptText,
+            replyMarkup: {
+              force_reply: true,
+              selective: true,
+              input_field_placeholder: 'Reason for cancelling (<= 500 chars)...',
+            },
+          });
+        } catch (sendError) {
+          logSafe(
+            'warn',
+            `ForceReply sendMessage failed for ${gate.job}#${gate.buildNumber}: ${sendError?.message || sendError}`
+          );
+          if (gate.consumed || gate.buttonsLocked || !gate.messageId) {
+            return false;
+          }
+          gate.pendingForceReplyMessageId = null;
+          gate.forceReplyExpiresAtMs = null;
+          persistState();
+          const fallbackCard = formatApprovalCardMessage(gate, {
+            secret: secrets.callbackSigningSecret,
+            statusNote:
+              '⚠️ <i>Could not open cancel-reason reply prompt (Telegram network timeout). Tap <b>Cancel (Add Reason)</b> to retry or <b>Cancel Immediately (Default Reason)</b> below.</i>',
+            includeActionButtons: true,
+            forceReplyActive: 'fallback',
+          });
+          try {
+            await telegramClient.editMessageText({
+              chatId: telegramChatId,
+              messageId: gate.messageId,
+              text: fallbackCard.text,
+              replyMarkup: fallbackCard.replyMarkup,
+            });
+          } catch (editError) {
+            logSafe(
+              'warn',
+              `Fallback card editMessageText failed for ${gate.job}#${gate.buildNumber}: ${editError?.message || editError}`
+            );
+          }
+          return 'fallback';
+        }
         if (gate.consumed || gate.buttonsLocked || !gate.messageId) {
           return false;
         }
@@ -2634,19 +2785,38 @@ export function createTelegramJenkinsBridge(options = {}) {
           includeActionButtons: true,
           forceReplyActive: true,
         });
-        await telegramClient.editMessageText({
-          chatId: telegramChatId,
-          messageId: gate.messageId,
-          text: updatedCard.text,
-          replyMarkup: updatedCard.replyMarkup,
-        });
+        try {
+          await telegramClient.editMessageText({
+            chatId: telegramChatId,
+            messageId: gate.messageId,
+            text: updatedCard.text,
+            replyMarkup: updatedCard.replyMarkup,
+          });
+        } catch (editError) {
+          logSafe(
+            'warn',
+            `Cancel-reason card editMessageText failed for ${gate.job}#${gate.buildNumber}: ${editError?.message || editError}`
+          );
+        }
         return !gate.consumed && !gate.buttonsLocked;
       });
-      await telegramClient.answerCallbackQuery({
-        callbackQueryId,
-        text: forceReplyArmed ? 'Reply with your cancel reason (5 min window)' : 'This approval gate was already resolved',
-        showAlert: false,
-      });
+      try {
+        await telegramClient.answerCallbackQuery({
+          callbackQueryId,
+          text:
+            forceReplyArmed === 'fallback'
+              ? 'Could not open reply prompt — retry or tap Cancel Immediately (Default Reason)'
+              : forceReplyArmed
+                ? 'Reply with your cancel reason (5 min window)'
+                : 'This approval gate was already resolved',
+          showAlert: forceReplyArmed === 'fallback',
+        });
+      } catch (cbErr) {
+        logSafe(
+          'warn',
+          `Failed to answer callback query for cancel reason on ${gate.job}#${gate.buildNumber}: ${cbErr?.message || cbErr}`
+        );
+      }
       return;
     }
 
@@ -2678,12 +2848,53 @@ export function createTelegramJenkinsBridge(options = {}) {
       return;
     }
 
-    const replyToId = message?.reply_to_message?.message_id;
-    if (!replyToId) return;
+    const currentMs = now();
+    const isForceReplyArmedAndUnexpired = (g) =>
+      Boolean(
+        g &&
+          !g.consumed &&
+          currentMs < g.expiresAtMs &&
+          Number.isInteger(g.pendingForceReplyMessageId) &&
+          (!g.forceReplyExpiresAtMs || currentMs < g.forceReplyExpiresAtMs)
+      );
 
-    const gate = Object.values(state.gates).find(
-      (g) => g && g.pendingForceReplyMessageId === replyToId
-    );
+    const replyToId = message?.reply_to_message?.message_id;
+    let gate = null;
+
+    if (replyToId !== undefined && replyToId !== null) {
+      gate =
+        Object.values(state.gates).find((g) => g && g.pendingForceReplyMessageId === replyToId) ||
+        Object.values(state.gates).find(
+          (g) => g && g.messageId === replyToId && isForceReplyArmedAndUnexpired(g)
+        ) ||
+        null;
+    } else {
+      const armedGates = Object.values(state.gates).filter((g) => isForceReplyArmedAndUnexpired(g));
+      if (armedGates.length === 0) {
+        return;
+      }
+      const rawCandidate = message.text ?? message.caption;
+      if (typeof rawCandidate !== 'string' || !sanitizeCancelReason(rawCandidate, MAX_CANCEL_REASON_LENGTH)) {
+        return;
+      }
+      if (armedGates.length > 1) {
+        const buildsList = [...armedGates]
+          .sort((a, b) => Number(a.buildNumber) - Number(b.buildNumber))
+          .map((g) => `#${g.buildNumber}`)
+          .join(', ');
+        try {
+          await telegramClient.sendMessage({
+            chatId: telegramChatId,
+            text: `⚠️ Multiple approval gates are waiting for a cancel reason (${escapeTelegramHtml(buildsList)}). Please reply directly to the specific cancel prompt or approval card so I cancel the right build.`,
+          });
+        } catch (notifyErr) {
+          logSafe('warn', `Failed to send cancel-reason disambiguation notice: ${notifyErr?.message || notifyErr}`);
+        }
+        return;
+      }
+      gate = armedGates[0];
+    }
+
     if (!gate) return;
 
     if (gate.consumed || now() >= gate.expiresAtMs) {
@@ -3033,6 +3244,9 @@ export function loadBridgeConfigFromEnv(env = process.env, { fsModule = fs } = {
 }
 
 export async function startFromEnv(env = process.env) {
+  if (typeof dns.setDefaultResultOrder === 'function') {
+    dns.setDefaultResultOrder('ipv4first');
+  }
   const config = loadBridgeConfigFromEnv(env);
   const bridge = createTelegramJenkinsBridge(config);
   const address = await bridge.start();
