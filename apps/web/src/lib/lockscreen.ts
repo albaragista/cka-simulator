@@ -108,6 +108,92 @@ export function canSubmitLockscreenPassphrase(
   return !state.submitting && state.cooldownSeconds <= 0 && passphrase.length > 0;
 }
 
+export interface PassphraseInputAttributes {
+  type: 'password' | 'text';
+  autoComplete: 'current-password' | 'off';
+  autoCapitalize: 'off';
+  autoCorrect: 'off';
+  spellCheck: false;
+}
+
+export interface PassphraseToggleAttributes {
+  ariaPressed: boolean;
+  ariaLabel: 'Show passphrase' | 'Hide passphrase';
+  label: 'Show' | 'Hide';
+}
+
+export function togglePassphraseVisibility(current: boolean): boolean {
+  return !current;
+}
+
+export function resolvePassphraseVisibilityOnVisibilityChange(
+  current: boolean,
+  visibilityState: DocumentVisibilityState | string | undefined,
+): boolean {
+  return visibilityState === 'hidden' ? false : current;
+}
+
+export function getPassphraseInputAttributes(showPassphrase: boolean): PassphraseInputAttributes {
+  return {
+    type: showPassphrase ? 'text' : 'password',
+    autoComplete: showPassphrase ? 'off' : 'current-password',
+    autoCapitalize: 'off',
+    autoCorrect: 'off',
+    spellCheck: false,
+  };
+}
+
+export function getPassphraseToggleAttributes(showPassphrase: boolean): PassphraseToggleAttributes {
+  return {
+    ariaPressed: showPassphrase,
+    ariaLabel: showPassphrase ? 'Hide passphrase' : 'Show passphrase',
+    label: showPassphrase ? 'Hide' : 'Show',
+  };
+}
+
+export function registerPassphraseVisibilityRemask(
+  doc: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>,
+  onRemask: () => void,
+): () => void {
+  const handleVisibilityChange = () => {
+    if (!resolvePassphraseVisibilityOnVisibilityChange(true, doc.visibilityState)) {
+      onRemask();
+    }
+  };
+  doc.addEventListener('visibilitychange', handleVisibilityChange);
+  return () => {
+    doc.removeEventListener('visibilitychange', handleVisibilityChange);
+  };
+}
+
+export interface PassphraseSubmitHandlers {
+  /** Called synchronously before `onUnlock` so plaintext input is masked while unlock is in-flight. */
+  onRemaskBeforeSubmit: () => void;
+  /** Called when unlock settles (and in `finally` as defense-in-depth) to clear passphrase state and re-mask. */
+  onClearPassphrase: () => void;
+  /** Async or sync unlock handler invoked with the submitted passphrase. */
+  onUnlock: (passphrase: string, onPassphraseCleared?: () => void) => Promise<boolean> | boolean;
+}
+
+/**
+ * Coordinates a lockscreen passphrase submission, synchronously re-masking visibility
+ * before `onUnlock` awaits any network/scrypt round-trip and clearing/re-masking again
+ * in `finally` as defense-in-depth.
+ */
+export async function executePassphraseSubmit(
+  passphrase: string,
+  submitAllowed: boolean,
+  handlers: PassphraseSubmitHandlers,
+): Promise<boolean> {
+  if (!submitAllowed) return false;
+  handlers.onRemaskBeforeSubmit();
+  try {
+    return Boolean(await handlers.onUnlock(passphrase, handlers.onClearPassphrase));
+  } finally {
+    handlers.onClearPassphrase();
+  }
+}
+
 /**
  * Only local development falls back to unlocked on HTTP 404 (e.g., older local
  * backend without lockscreen routes). Preview/Production and all 423/503/500/
