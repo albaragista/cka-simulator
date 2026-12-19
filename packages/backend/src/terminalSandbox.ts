@@ -38,7 +38,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 
@@ -80,6 +80,10 @@ export const SANDBOX_CONTAINER_BROKER_SOCKET = `${SANDBOX_CONTAINER_BROKER_DIR}/
 
 export const DEFAULT_SANDBOX_RUNTIME_DIR = '/run/cka-sandbox';
 export const FORBIDDEN_CKA_SIMULATOR_RUNTIME_DIR = '/run/cka-simulator';
+export const MACOS_SANDBOX_RUNTIME_SUBDIR = '.cka-simulator/sandbox';
+/** Strict XNU `sun_path` safety cap for default macOS `~/.cka-simulator/sandbox` broker socket paths (well below 104-byte limit). */
+export const MACOS_SANDBOX_BROKER_SOCKET_MAX_BYTES = 80;
+export const UNIX_SOCKET_PATH_HARD_LIMIT_BYTES = 103;
 export const SANDBOX_MOUNT_INTEGRITY_EXIT_CODE = 78;
 export const SANDBOX_MOUNT_GUARD_SCRIPT =
   `[ -f ${SANDBOX_CONTAINER_BASHRC} ] && [ -f ${SANDBOX_CONTAINER_KUBECONFIG} ] && ` +
@@ -414,32 +418,129 @@ export interface ResolveSandboxRuntimeDirOptions {
   mandatoryContainer: boolean;
   /** Optional programmatic base directory (validated identically under mandatoryContainer). */
   tempBaseDir?: string;
+  /** Target OS platform (`SBXSTAGE-MAC-01..03`, defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
   /** Injectable filesystem/process hooks for deterministic unit tests. */
   lstatSyncFn?: typeof lstatSync;
   realpathSyncFn?: typeof realpathSync;
   accessSyncFn?: typeof accessSync;
   getuidFn?: () => number;
   osTmpdirFn?: () => string;
+  homedirFn?: () => string;
+}
+
+function ensureDefaultDarwinSandboxRuntimeDir(params: {
+  homedirFn: () => string;
+  lstatFn: typeof lstatSync;
+  realpathFn: typeof realpathSync;
+  accessFn: typeof accessSync;
+  getuidFn?: () => number;
+}): string {
+  const home = params.homedirFn();
+  if (!home || !isAbsolute(home)) {
+    throw new SandboxUnavailableError(
+      'Unable to resolve absolute home directory for macOS sandbox runtime staging',
+    );
+  }
+  const parentDir = join(home, '.cka-simulator');
+  const sandboxDir = join(parentDir, 'sandbox');
+
+  // Verify neither `.cka-simulator` nor `.cka-simulator/sandbox` is a symlink; create with 0700 if absent.
+  for (const [label, dirPath, enforceStrictMode] of [
+    ['.cka-simulator parent', parentDir, false],
+    ['macOS sandbox runtime directory', sandboxDir, true],
+  ] as const) {
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = params.lstatFn(dirPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ENOENT') {
+        throw new SandboxUnavailableError(
+          `${label} (${dirPath}) is inaccessible: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    if (st === null) {
+      try {
+        mkdirSync(dirPath, { mode: 0o700 });
+        chmodSync(dirPath, 0o700);
+        st = params.lstatFn(dirPath);
+      } catch (err) {
+        throw new SandboxUnavailableError(
+          `Failed to create ${label} (${dirPath}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    if (st.isSymbolicLink()) {
+      throw new SandboxUnavailableError(`${label} (${dirPath}) must not be a symbolic link`);
+    }
+    if (!st.isDirectory()) {
+      throw new SandboxUnavailableError(`${label} (${dirPath}) must be a directory`);
+    }
+    if (enforceStrictMode) {
+      if (typeof params.getuidFn === 'function' && st.uid !== params.getuidFn()) {
+        throw new SandboxUnavailableError(
+          `macOS sandbox runtime directory (${dirPath}) must be owned by uid ${params.getuidFn()} (got uid ${st.uid})`,
+        );
+      }
+      if ((st.mode & 0o077) !== 0) {
+        throw new SandboxUnavailableError(
+          `macOS sandbox runtime directory (${dirPath}) must have mode 0700 (got 0${(st.mode & 0o777).toString(8)})`,
+        );
+      }
+    }
+  }
+
+  try {
+    params.accessFn(sandboxDir, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
+  } catch (err) {
+    throw new SandboxUnavailableError(
+      `macOS sandbox runtime directory (${sandboxDir}) is not readable/writable/traversable: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  let real: string;
+  try {
+    real = stripTrailingSlashes(params.realpathFn(sandboxDir));
+  } catch (err) {
+    throw new SandboxUnavailableError(
+      `macOS sandbox runtime directory (${sandboxDir}) could not be resolved: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (real.includes(',') || real.includes(':') || CONTROL_CHAR_RE.test(real)) {
+    throw new SandboxUnavailableError(
+      'Resolved macOS sandbox runtime directory contains forbidden characters',
+    );
+  }
+  return real;
 }
 
 /**
  * Resolve and fail-closed validate the host directory used to stage ephemeral
- * per-session Docker bind-mount artifacts (`SBXSTAGE-01`).
+ * per-session Docker bind-mount artifacts (`SBXSTAGE-01`, `SBXSTAGE-MAC-01..03`).
  *
- * - Under `mandatoryContainer` (`CKA_PUBLIC_MODE=true` or `CKA_PRODUCTION_BOUNDARY=true`):
+ * - Under `mandatoryContainer` (`CKA_PUBLIC_MODE=true` or `CKA_PRODUCTION_BOUNDARY=true`),
+ *   regardless of `platform`:
  *   defaults to `/run/cka-sandbox`, rejects `/run/cka-simulator` (+ subpaths),
  *   rejects `/tmp`, `/var/tmp`, and `os.tmpdir()` (+ subpaths, preventing
  *   systemd `PrivateTmp=yes` mount-namespace divergence from host `dockerd`),
  *   and `lstatSync`-verifies non-symlink directory, matching process UID,
  *   strict `0700` permissions (`(mode & 0o077) === 0`), and `R_OK|W_OK|X_OK`.
- * - Under local non-mandatory dev mode (`./run.sh`): validates explicitly set
- *   `CKA_SANDBOX_RUNTIME_DIR` (rejecting symlinks and `/run/cka-simulator`),
- *   falling back to `options.tempBaseDir ?? os.tmpdir()` when unset.
+ * - Under local non-mandatory dev mode (`./run.sh`):
+ *   - Validates explicitly set `CKA_SANDBOX_RUNTIME_DIR` (rejecting symlinks and `/run/cka-simulator`).
+ *   - When unset on macOS (`platform === 'darwin'`): defaults to short `0700`
+ *     user-owned `~/.cka-simulator/sandbox` canonicalized with `realpathSync`
+ *     (staying well below XNU's 104-byte `sun_path` limit and avoiding `/var` -> `/private/var` symlink drift).
+ *   - When unset on Linux/other: falls back cleanly to `options.tempBaseDir ?? os.tmpdir()`.
  */
 export function resolveSandboxRuntimeDir(
   env: NodeJS.ProcessEnv,
   options: ResolveSandboxRuntimeDirOptions,
 ): string {
+  const platform = options.platform ?? process.platform;
   const lstatFn = options.lstatSyncFn ?? lstatSync;
   const realpathFn = options.realpathSyncFn ?? realpathSync;
   const accessFn = options.accessSyncFn ?? accessSync;
@@ -447,12 +548,32 @@ export function resolveSandboxRuntimeDir(
     options.getuidFn ??
     (typeof process.getuid === 'function' ? () => process.getuid!() : undefined);
   const osTmpdirFn = options.osTmpdirFn ?? tmpdir;
+  const homedirFn = options.homedirFn ?? homedir;
 
   const envRaw = env.CKA_SANDBOX_RUNTIME_DIR;
 
   if (!options.mandatoryContainer) {
     if (envRaw === undefined || envRaw.trim() === '') {
-      return options.tempBaseDir ?? osTmpdirFn();
+      if (options.tempBaseDir !== undefined) {
+        if (platform === 'darwin') {
+          try {
+            return stripTrailingSlashes(realpathFn(options.tempBaseDir));
+          } catch {
+            return options.tempBaseDir;
+          }
+        }
+        return options.tempBaseDir;
+      }
+      if (platform === 'darwin') {
+        return ensureDefaultDarwinSandboxRuntimeDir({
+          homedirFn,
+          lstatFn,
+          realpathFn,
+          accessFn,
+          getuidFn,
+        });
+      }
+      return osTmpdirFn();
     }
   }
 
@@ -579,12 +700,25 @@ export function isDedicatedSandboxRuntimeDir(
   mandatoryContainer: boolean,
   osTmpdirFn: () => string = tmpdir,
   realpathSyncFn: typeof realpathSync = realpathSync,
+  platform: NodeJS.Platform = process.platform,
+  homedirFn: () => string = homedir,
 ): boolean {
-  if (!mandatoryContainer && !(env.CKA_SANDBOX_RUNTIME_DIR?.trim())) {
-    return false;
-  }
   if (!runtimeDir || !isAbsolute(runtimeDir)) return false;
   const clean = stripTrailingSlashes(normalize(runtimeDir));
+  const isDefaultDarwinDir = (() => {
+    if (platform !== 'darwin') return false;
+    const rawDefault = stripTrailingSlashes(normalize(join(homedirFn(), '.cka-simulator', 'sandbox')));
+    if (clean === rawDefault) return true;
+    try {
+      return clean === stripTrailingSlashes(realpathSyncFn(rawDefault));
+    } catch {
+      return false;
+    }
+  })();
+
+  if (!mandatoryContainer && !(env.CKA_SANDBOX_RUNTIME_DIR?.trim()) && !isDefaultDarwinDir) {
+    return false;
+  }
   const forbiddenShared = new Set<string>([
     '/',
     '/tmp',
@@ -608,6 +742,33 @@ export function isDedicatedSandboxRuntimeDir(
     return false;
   }
   return true;
+}
+
+/**
+ * Format a macOS Docker Desktop `-v <source>:<target>` bind specification
+ * strictly for the single `broker.sock` file (`SBXSTAGE-MAC-02` / `SBXSTAGE-MAC-03`).
+ * Rejects colons, commas, control characters, and relative paths.
+ */
+export function formatDarwinBrokerSocketBind(source: string, target: string): string {
+  if (
+    typeof source !== 'string' ||
+    typeof target !== 'string' ||
+    !source ||
+    !target ||
+    !isAbsolute(source) ||
+    !isAbsolute(target) ||
+    source.includes(':') ||
+    target.includes(':') ||
+    source.includes(',') ||
+    target.includes(',') ||
+    CONTROL_CHAR_RE.test(source) ||
+    CONTROL_CHAR_RE.test(target)
+  ) {
+    throw new SandboxUnavailableError(
+      'Invalid macOS Docker broker socket bind path (must be absolute without colons, commas, or control characters)',
+    );
+  }
+  return `${source}:${target}`;
 }
 
 /**
@@ -661,10 +822,15 @@ export function assertStagedSandboxArtifacts(
   fns: {
     lstatSyncFn?: typeof lstatSync;
     readdirSyncFn?: typeof readdirSync;
+    getuidFn?: () => number;
+    maxSocketPathBytes?: number;
   } = {},
 ): void {
   const lstatFn = fns.lstatSyncFn ?? lstatSync;
   const readdirFn = fns.readdirSyncFn ?? readdirSync;
+  const getuidFn =
+    fns.getuidFn ??
+    (typeof process.getuid === 'function' ? () => process.getuid!() : undefined);
 
   const statOrThrow = (label: string, target: string) => {
     try {
@@ -680,6 +846,11 @@ export function assertStagedSandboxArtifacts(
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || (dirStat.mode & 0o077) !== 0) {
     throw new SandboxUnavailableError(
       'Staged sandbox artifactDir must be a non-symlink 0700 directory',
+    );
+  }
+  if (typeof getuidFn === 'function' && getuidFn() !== 0 && dirStat.uid !== getuidFn()) {
+    throw new SandboxUnavailableError(
+      `Staged sandbox artifactDir must be owned by uid ${getuidFn()} (got uid ${dirStat.uid})`,
     );
   }
 
@@ -725,9 +896,9 @@ export function assertStagedSandboxArtifacts(
   }
 
   const brokerDirStat = statOrThrow('broker directory', paths.brokerDir);
-  if (brokerDirStat.isSymbolicLink() || !brokerDirStat.isDirectory()) {
+  if (brokerDirStat.isSymbolicLink() || !brokerDirStat.isDirectory() || (brokerDirStat.mode & 0o077) !== 0) {
     throw new SandboxUnavailableError(
-      'Staged sandbox broker directory must be a non-symlink directory',
+      'Staged sandbox broker directory must be a non-symlink 0700 directory',
     );
   }
 
@@ -735,6 +906,15 @@ export function assertStagedSandboxArtifacts(
   if (sockStat.isSymbolicLink() || !sockStat.isSocket()) {
     throw new SandboxUnavailableError(
       'Staged sandbox broker.sock must be a non-symlink Unix domain socket',
+    );
+  }
+
+  if (
+    fns.maxSocketPathBytes !== undefined &&
+    Buffer.byteLength(paths.brokerSocketPath, 'utf8') > fns.maxSocketPathBytes
+  ) {
+    throw new SandboxUnavailableError(
+      `Staged sandbox broker.sock path exceeds ${fns.maxSocketPathBytes}-byte Unix socket limit`,
     );
   }
 }
@@ -855,21 +1035,38 @@ export interface SandboxDockerRunArgsOptions {
   uid: number;
   gid: number;
   controlPlaneAddHost?: string;
+  /** Target OS platform (`SBXSTAGE-MAC-01..03`, defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+  /**
+   * Fail-closed default `true`: Production/Public mode ALWAYS uses `--mount type=bind`
+   * for all 4 mounts regardless of `platform` (`SBXSTAGE-MAC-01`). Only explicit
+   * `mandatoryContainer: false` on `platform === 'darwin'` engages Docker Desktop's
+   * single-file `-v` `/socket_mnt` Unix socket forwarder (`SBXSTAGE-MAC-03`).
+   */
+  mandatoryContainer?: boolean;
 }
 
 /**
  * Pure builder for the exact hardened `docker run` argv array (`shell: false`).
  *
- * Security (`SEC-40-02`): bind-mounts ONLY the single `broker.sock` socket file
- * (`-v ${hostBrokerSocket}:/run/cka-ssh/broker.sock`, without `:ro` so Linux
- * `AF_UNIX` `connect(2)` succeeds while `/run/cka-ssh` remains on the
- * `--read-only` rootfs).
+ * Security (`SEC-40-02`, `SBXSTAGE-03`, `SBXSTAGE-MAC-01..03`):
+ * - Always bind-mounts ONLY the single `broker.sock` socket file (never parent `/run/cka-ssh`).
+ * - Linux & all `mandatoryContainer` runs use `--mount type=bind` for all 4 mounts.
+ * - Non-mandatory macOS dev (`platform === 'darwin' && mandatoryContainer === false`)
+ *   keeps `--mount type=bind,...,readonly` on `kubeconfig`, `bashrc`, and `bin`, and
+ *   uses single-file `-v <sock>:/run/cka-ssh/broker.sock` + `--group-add 0` so Docker
+ *   Desktop's `/socket_mnt` VM proxy (`0660 root:root`) forwards container `AF_UNIX`
+ *   connections to the macOS host broker.
  */
 export function buildSandboxDockerRunArgs(opts: SandboxDockerRunArgsOptions): string[] {
   const clusterName = assertValidClusterName(opts.clusterName);
   if (!VALID_IMAGE_REF_RE.test(opts.image)) {
     throw new SandboxUnavailableError(`Invalid sandbox container image reference: ${opts.image}`);
   }
+  const effectivePlatform = opts.platform ?? process.platform;
+  const effectiveMandatory = opts.mandatoryContainer ?? true;
+  const useDarwinDevSocketBind = effectivePlatform === 'darwin' && !effectiveMandatory;
+
   const containerName = sandboxContainerNameFor(opts.sessionId);
   const env = buildSanitizedTerminalEnv({
     clusterName,
@@ -893,6 +1090,7 @@ export function buildSandboxDockerRunArgs(opts: SandboxDockerRunArgsOptions): st
     `${SANDBOX_SESSION_LABEL_KEY}=${opts.sessionId}`,
     '--user',
     `${opts.uid}:${opts.gid}`,
+    ...(useDarwinDevSocketBind ? ['--group-add', '0'] : []),
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
     '--read-only',
@@ -932,8 +1130,9 @@ export function buildSandboxDockerRunArgs(opts: SandboxDockerRunArgsOptions): st
     formatDockerBindMount(opts.rcFilePath, SANDBOX_CONTAINER_BASHRC, true),
     '--mount',
     formatDockerBindMount(opts.denyShimDir, SANDBOX_CONTAINER_BIN_DIR, true),
-    '--mount',
-    formatDockerBindMount(opts.hostBrokerSocket, SANDBOX_CONTAINER_BROKER_SOCKET, false),
+    ...(useDarwinDevSocketBind
+      ? ['-v', formatDarwinBrokerSocketBind(opts.hostBrokerSocket, SANDBOX_CONTAINER_BROKER_SOCKET)]
+      : ['--mount', formatDockerBindMount(opts.hostBrokerSocket, SANDBOX_CONTAINER_BROKER_SOCKET, false)]),
     opts.image,
     '-c',
     SANDBOX_MOUNT_GUARD_SCRIPT,
@@ -1462,8 +1661,10 @@ export interface TerminalSandboxManagerOptions {
   publicMode?: boolean;
   productionBoundary?: boolean;
   previewMockRunner?: boolean;
-  /** Optional base directory for temp sandbox artifacts (defaults to `os.tmpdir()`). */
+  /** Optional base directory for temp sandbox artifacts (defaults to `~/.cka-simulator/sandbox` on macOS dev or `os.tmpdir()` on Linux dev). */
   tempBaseDir?: string;
+  /** Optional OS platform override for deterministic cross-platform tests (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
   /** When true, run global labeled Docker orphan sweep on `close()`. */
   sweepOnClose?: boolean;
   /** Injectable `process.getuid` override for root fallback (`uid === 0`) tests (`SRE P1-3`). */
@@ -1510,6 +1711,7 @@ export class TerminalSandboxManager {
   private readonly env: NodeJS.ProcessEnv;
   private readonly mandatoryContainer: boolean;
   private readonly previewMockRunner: boolean;
+  private readonly platform: NodeJS.Platform;
   readonly maxSandboxes: number;
   readonly idleTtlMs: number;
   private readonly configuredTempBaseDir?: string;
@@ -1527,6 +1729,7 @@ export class TerminalSandboxManager {
   constructor(options: TerminalSandboxManagerOptions = {}) {
     this.runner = options.runner ?? createProcessRunner();
     this.env = options.env ?? process.env;
+    this.platform = options.platform ?? process.platform;
     this.previewMockRunner = Boolean(options.previewMockRunner);
     this.mandatoryContainer =
       !this.previewMockRunner &&
@@ -1550,6 +1753,7 @@ export class TerminalSandboxManager {
     const dir = resolveSandboxRuntimeDir(this.env, {
       mandatoryContainer: this.mandatoryContainer,
       tempBaseDir: this.configuredTempBaseDir,
+      platform: this.platform,
       getuidFn: this.getuidFn,
     });
     this.resolvedRuntimeDir = dir;
@@ -1884,12 +2088,33 @@ export class TerminalSandboxManager {
         this.sessions.set(params.sessionId, state);
 
         const validatedRuntimeDir = this.validateRuntimeDir();
-        const artifactDir = mkdtempSync(join(validatedRuntimeDir, 'cka-sbx-'));
-        chmodSync(artifactDir, 0o700);
+        const rawArtifactDir = mkdtempSync(join(validatedRuntimeDir, 'cka-sbx-'));
+        chmodSync(rawArtifactDir, 0o700);
+        // Canonicalize staging path on macOS so Docker Desktop's `/socket_mnt`
+        // forwarder never encounters `/var` -> `/private/var` symlink indirection.
+        const artifactDir =
+          this.platform === 'darwin' ? realpathSync(rawArtifactDir) : rawArtifactDir;
         const brokerDir = join(artifactDir, 'broker');
         mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
         chmodSync(brokerDir, 0o700);
         const hostBrokerSocket = join(brokerDir, 'broker.sock');
+        const maxSocketPathBytes =
+          this.platform === 'darwin'
+            ? !this.mandatoryContainer &&
+              !this.configuredTempBaseDir &&
+              !(this.env.CKA_SANDBOX_RUNTIME_DIR?.trim())
+              ? MACOS_SANDBOX_BROKER_SOCKET_MAX_BYTES
+              : UNIX_SOCKET_PATH_HARD_LIMIT_BYTES
+            : undefined;
+        if (
+          maxSocketPathBytes !== undefined &&
+          Buffer.byteLength(hostBrokerSocket, 'utf8') > maxSocketPathBytes
+        ) {
+          this.cleanupArtifactDir(artifactDir);
+          throw new SandboxUnavailableError(
+            `Staged sandbox broker.sock path exceeds ${maxSocketPathBytes}-byte Unix socket limit`,
+          );
+        }
         const brokerToken = randomBytes(32).toString('hex');
 
         const broker = new TerminalSessionBroker({
@@ -1961,15 +2186,21 @@ export class TerminalSandboxManager {
             ]);
 
             // SBXSTAGE-02: Verify every staged bind-mount source type & permissions via lstatSync
-            // immediately before constructing the `--mount type=bind` docker run invocation.
-            assertStagedSandboxArtifacts({
-              artifactDir,
-              bashrcPath: rcFilePath,
-              kubeconfigPath: sandboxKubeconfigPath,
-              denyShimDir,
-              brokerDir,
-              brokerSocketPath: hostBrokerSocket,
-            });
+            // immediately before constructing the docker run invocation.
+            assertStagedSandboxArtifacts(
+              {
+                artifactDir,
+                bashrcPath: rcFilePath,
+                kubeconfigPath: sandboxKubeconfigPath,
+                denyShimDir,
+                brokerDir,
+                brokerSocketPath: hostBrokerSocket,
+              },
+              {
+                getuidFn: this.getuidFn,
+                maxSocketPathBytes,
+              },
+            );
 
             const dockerArgs = buildSandboxDockerRunArgs({
               sessionId: params.sessionId,
@@ -1983,6 +2214,8 @@ export class TerminalSandboxManager {
               uid,
               gid,
               controlPlaneAddHost: controlPlaneIp,
+              platform: this.platform,
+              mandatoryContainer: this.mandatoryContainer,
             });
 
             // Pre-reap any stale container with the deterministic name before spawn
@@ -2206,7 +2439,14 @@ export class TerminalSandboxManager {
     if (
       this.resolvedRuntimeDir &&
       !this.previewMockRunner &&
-      isDedicatedSandboxRuntimeDir(this.resolvedRuntimeDir, this.env, this.mandatoryContainer)
+      isDedicatedSandboxRuntimeDir(
+        this.resolvedRuntimeDir,
+        this.env,
+        this.mandatoryContainer,
+        tmpdir,
+        realpathSync,
+        this.platform,
+      )
     ) {
       sweepOrphanedSandboxArtifacts(this.resolvedRuntimeDir);
     }

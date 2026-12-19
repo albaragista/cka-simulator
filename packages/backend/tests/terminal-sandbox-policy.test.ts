@@ -61,6 +61,7 @@ import {
   DEFAULT_LOCAL_MAX_SANDBOXES,
   DEFAULT_PUBLIC_MAX_SANDBOXES,
   DEFAULT_SANDBOX_RUNTIME_DIR,
+  MACOS_SANDBOX_BROKER_SOCKET_MAX_BYTES,
   SANDBOX_CONTAINER_BASHRC,
   SANDBOX_CONTAINER_BIN_DIR,
   SANDBOX_CONTAINER_BROKER_SOCKET,
@@ -78,7 +79,9 @@ import {
   buildSanitizedTerminalEnv,
   computeSandboxUidGid,
   createSandboxKubeconfig,
+  formatDarwinBrokerSocketBind,
   formatDockerBindMount,
+  isDedicatedSandboxRuntimeDir,
   parseAndPinSshArgs,
   provisionNodePolicyInContainer,
   resolveSandboxRuntimeDir,
@@ -3506,8 +3509,11 @@ test('SBXSTAGE-01: resolveSandboxRuntimeDir defaults to /run/cka-sandbox in mand
       );
     }
 
-    // Local dev (!mandatoryContainer): unset falls back to os.tmpdir(); explicit /run/cka-simulator still rejected
-    assert.equal(resolveSandboxRuntimeDir({}, { mandatoryContainer: false }), tmpdir());
+    // Local dev (!mandatoryContainer): Linux unset falls back to os.tmpdir(); explicit /run/cka-simulator still rejected
+    assert.equal(
+      resolveSandboxRuntimeDir({}, { mandatoryContainer: false, platform: 'linux' }),
+      tmpdir(),
+    );
     assert.throws(
       () =>
         resolveSandboxRuntimeDir(
@@ -3750,7 +3756,16 @@ test('SBXLAB-02..04: initial container open, PATCH /api/sessions/:id lab switch,
     // 1. Hydrated session derived lab-08-node-drain-and-cordon and staged bashrc inside rt.dir
     assert.equal(launchedShells.length, 1);
     assert.equal(launchedShells[0]!.shell, 'docker');
-    assert.equal(launchedShells[0]!.args.includes('-v'), false);
+    if (process.platform === 'darwin') {
+      // SBXSTAGE-MAC-03: non-mandatory macOS dev uses single-file `-v` strictly for broker.sock only
+      const vFlags = launchedShells[0]!.args
+        .map((a, idx) => (a === '-v' ? launchedShells[0]!.args[idx + 1] : null))
+        .filter((v): v is string => typeof v === 'string');
+      assert.equal(vFlags.length, 1);
+      assert.ok(vFlags[0]!.endsWith(`:${SANDBOX_CONTAINER_BROKER_SOCKET}`));
+    } else {
+      assert.equal(launchedShells[0]!.args.includes('-v'), false);
+    }
     const bashrcMount = launchedShells[0]!.args.find((a) =>
       a.includes(`target=${SANDBOX_CONTAINER_BASHRC},readonly`),
     );
@@ -4155,5 +4170,328 @@ test('Live Docker kindest/node smoke (Item 247): --mount bind safety, initial /w
   } finally {
     pty.kill();
     rt.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 11. SBXSTAGE-MAC-01..03: macOS Docker Desktop `/socket_mnt` Broker Mount
+//     & Zero Production/Linux Drift Regression Tests
+// ---------------------------------------------------------------------------
+
+test('SBXSTAGE-MAC-01..03: zero Production/Linux drift, single-file macOS -v broker.sock + ~/.cka-simulator/sandbox 0700 validation & <=80-byte socket cap', () => {
+  const baseOpts = {
+    sessionId: 'sess-mac-01',
+    clusterName: 'cka-mac01',
+    image: 'kindest/node:v1.35.1',
+    networkName: 'cka-sbx-net-sessmac01',
+    sandboxKubeconfigPath: '/Users/dev/.cka-simulator/sandbox/cka-sbx-abc123/kubeconfig',
+    rcFilePath: '/Users/dev/.cka-simulator/sandbox/cka-sbx-abc123/bashrc',
+    denyShimDir: '/Users/dev/.cka-simulator/sandbox/cka-sbx-abc123/bin',
+    hostBrokerSocket: '/Users/dev/.cka-simulator/sandbox/cka-sbx-abc123/broker/broker.sock',
+    uid: 501,
+    gid: 20,
+  };
+
+  // SBXSTAGE-MAC-01: Linux (any mode) AND mandatoryContainer=true (even on darwin!) ALWAYS use --mount for all 4 mounts, ZERO -v, ZERO --group-add
+  for (const combo of [
+    { platform: 'linux' as const, mandatoryContainer: true },
+    { platform: 'linux' as const, mandatoryContainer: false },
+    { platform: 'darwin' as const, mandatoryContainer: true },
+  ]) {
+    const args = buildSandboxDockerRunArgs({ ...baseOpts, ...combo });
+    assert.equal(args.includes('-v'), false, `${JSON.stringify(combo)} must never emit -v`);
+    assert.equal(args.includes('--group-add'), false, `${JSON.stringify(combo)} must never emit --group-add`);
+    const mounts: string[] = [];
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] === '--mount' && typeof args[i + 1] === 'string') mounts.push(args[i + 1]!);
+    }
+    assert.equal(mounts.length, 4, `${JSON.stringify(combo)} must emit all 4 --mount flags`);
+    assert.ok(mounts.includes(`type=bind,source=${baseOpts.hostBrokerSocket},target=${SANDBOX_CONTAINER_BROKER_SOCKET}`));
+  }
+
+  // SBXSTAGE-MAC-02 & MAC-03: darwin + mandatoryContainer=false keeps --mount readonly on kubeconfig/bashrc/bin,
+  // uses single-file -v strictly for broker.sock (NEVER parent brokerDir!) + --group-add 0
+  const macDevArgs = buildSandboxDockerRunArgs({
+    ...baseOpts,
+    platform: 'darwin',
+    mandatoryContainer: false,
+  });
+  const macMounts: string[] = [];
+  const macVolumes: string[] = [];
+  for (let i = 0; i < macDevArgs.length; i += 1) {
+    if (macDevArgs[i] === '--mount' && typeof macDevArgs[i + 1] === 'string') macMounts.push(macDevArgs[i + 1]!);
+    if (macDevArgs[i] === '-v' && typeof macDevArgs[i + 1] === 'string') macVolumes.push(macDevArgs[i + 1]!);
+  }
+  assert.deepEqual(macMounts, [
+    `type=bind,source=${baseOpts.sandboxKubeconfigPath},target=${SANDBOX_CONTAINER_KUBECONFIG},readonly`,
+    `type=bind,source=${baseOpts.rcFilePath},target=${SANDBOX_CONTAINER_BASHRC},readonly`,
+    `type=bind,source=${baseOpts.denyShimDir},target=${SANDBOX_CONTAINER_BIN_DIR},readonly`,
+  ]);
+  assert.deepEqual(macVolumes, [
+    `${baseOpts.hostBrokerSocket}:${SANDBOX_CONTAINER_BROKER_SOCKET}`,
+  ]);
+  assert.equal(
+    macDevArgs.some((a) => a.includes('/broker:/run/cka-ssh') || a.includes('/broker,target=/run/cka-ssh')),
+    false,
+    'SBXSTAGE-MAC-02: must never bind-mount parent brokerDir',
+  );
+  const groupAddIdx = macDevArgs.indexOf('--group-add');
+  assert.ok(groupAddIdx >= 0 && macDevArgs[groupAddIdx + 1] === '0');
+  assert.ok(macDevArgs.includes(SANDBOX_MOUNT_GUARD_SCRIPT), 'In-container exit-78 mount guard must remain active');
+
+  // Reject colons, commas, control chars, relative paths in formatDarwinBrokerSocketBind
+  for (const bad of ['', 'relative/broker.sock', '/Users/dev/a:b/broker.sock', '/Users/dev/a,b/broker.sock', '/Users/dev/a\nb/broker.sock']) {
+    assert.throws(
+      () => formatDarwinBrokerSocketBind(bad, SANDBOX_CONTAINER_BROKER_SOCKET),
+      (err: unknown) => err instanceof SandboxUnavailableError,
+    );
+  }
+
+  // SBXSTAGE-MAC-03: macOS default runtime dir (~/.cka-simulator/sandbox) auto-creates 0700, rejects symlinks & loose modes
+  const fakeHomeRoot = createTestSandboxRuntimeDir('machm-');
+  const fakeHomeSym = createTestSandboxRuntimeDir('macsy-');
+  const fakeHomePerm = createTestSandboxRuntimeDir('macpm-');
+  try {
+    const resolvedDarwin = resolveSandboxRuntimeDir(
+      {},
+      { mandatoryContainer: false, platform: 'darwin', homedirFn: () => fakeHomeRoot.dir },
+    );
+    assert.equal(resolvedDarwin, realpathSync(join(fakeHomeRoot.dir, '.cka-simulator', 'sandbox')));
+    assert.equal(statSync(resolvedDarwin).mode & 0o777, 0o700);
+    assert.equal(
+      isDedicatedSandboxRuntimeDir(
+        resolvedDarwin,
+        {},
+        false,
+        tmpdir,
+        realpathSync,
+        'darwin',
+        () => fakeHomeRoot.dir,
+      ),
+      true,
+      'macOS default ~/.cka-simulator/sandbox must qualify as dedicated runtime dir for orphan sweep',
+    );
+
+    // mandatoryContainer=true on darwin STILL defaults to /run/cka-sandbox (zero Prod drift)
+    assert.throws(
+      () =>
+        resolveSandboxRuntimeDir(
+          {},
+          {
+            mandatoryContainer: true,
+            platform: 'darwin',
+            homedirFn: () => fakeHomeRoot.dir,
+            lstatSyncFn: (p) => {
+              assert.equal(p, DEFAULT_SANDBOX_RUNTIME_DIR);
+              const err = new Error('ENOENT') as NodeJS.ErrnoException;
+              err.code = 'ENOENT';
+              throw err;
+            },
+          },
+        ),
+      /CKA_SANDBOX_RUNTIME_DIR \(\/run\/cka-sandbox\) is inaccessible/,
+    );
+
+    // Reject symlinked .cka-simulator or .cka-simulator/sandbox
+    symlinkSync(fakeHomeRoot.dir, join(fakeHomeSym.dir, '.cka-simulator'));
+    assert.throws(
+      () =>
+        resolveSandboxRuntimeDir(
+          {},
+          { mandatoryContainer: false, platform: 'darwin', homedirFn: () => fakeHomeSym.dir },
+        ),
+      /must not be a symbolic link/,
+    );
+
+    // Reject loose mode (0755) on ~/.cka-simulator/sandbox
+    const looseSandbox = join(fakeHomePerm.dir, '.cka-simulator', 'sandbox');
+    mkdirSync(looseSandbox, { recursive: true, mode: 0o755 });
+    chmodSync(looseSandbox, 0o755);
+    assert.throws(
+      () =>
+        resolveSandboxRuntimeDir(
+          {},
+          { mandatoryContainer: false, platform: 'darwin', homedirFn: () => fakeHomePerm.dir },
+        ),
+      /must have mode 0700/,
+    );
+
+    // Reject broker.sock path exceeding 80-byte macOS safety cap
+    const longHome = join(fakeHomeRoot.dir, 'a'.repeat(45));
+    const longSock = join(longHome, '.cka-simulator', 'sandbox', 'cka-sbx-123456', 'broker', 'broker.sock');
+    assert.ok(Buffer.byteLength(longSock, 'utf8') > MACOS_SANDBOX_BROKER_SOCKET_MAX_BYTES);
+    assert.throws(
+      () =>
+        assertStagedSandboxArtifacts(
+          {
+            artifactDir: fakeHomeRoot.dir,
+            bashrcPath: join(fakeHomeRoot.dir, 'bashrc'),
+            kubeconfigPath: join(fakeHomeRoot.dir, 'kubeconfig'),
+            denyShimDir: fakeHomeRoot.dir,
+            brokerDir: fakeHomeRoot.dir,
+            brokerSocketPath: longSock,
+          },
+          {
+            lstatSyncFn: ((p: unknown) => {
+              const str = String(p);
+              return {
+                isSymbolicLink: () => false,
+                isDirectory: () => str === fakeHomeRoot.dir,
+                isFile: () => str.endsWith('bashrc') || str.endsWith('kubeconfig'),
+                isSocket: () => str === longSock,
+                mode: str.endsWith('bashrc') || str.endsWith('kubeconfig') ? 0o100600 : 0o040700,
+                uid: typeof process.getuid === 'function' ? process.getuid() : 0,
+              };
+            }) as unknown as typeof import('node:fs').lstatSync,
+            readdirSyncFn: (() => []) as unknown as typeof import('node:fs').readdirSync,
+            maxSocketPathBytes: MACOS_SANDBOX_BROKER_SOCKET_MAX_BYTES,
+          },
+        ),
+      /exceeds 80-byte Unix socket limit/,
+    );
+  } finally {
+    fakeHomeRoot.cleanup();
+    fakeHomeSym.cleanup();
+    fakeHomePerm.cleanup();
+  }
+});
+
+test('Live Docker kindest/node E2E (SBXSTAGE-MAC-03): TerminalSandboxManager.prepareLaunch mounts broker.sock, passes exit-78 guard, enforces live DEBUG-trap /policy-check over broker.sock, and runs __cka_switch_lab', { timeout: 60_000 }, async (t) => {
+  let kindestImage: string | undefined;
+  try {
+    const out = execFileSync('docker', ['images', '--format', '{{.Repository}}:{{.Tag}}'], {
+      encoding: 'utf8',
+      timeout: 5_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    kindestImage = out
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => /^kindest\/node:[^\s<>]+$/.test(line) && !line.endsWith(':<none>'));
+  } catch {
+    kindestImage = undefined;
+  }
+
+  if (!kindestImage) {
+    t.skip('Docker daemon or local kindest/node:* image unavailable on this host');
+    return;
+  }
+
+  const kcDir = mkdtempSync(join(tmpdir(), 'cka-live-kc-'));
+  const hostKc = join(kcDir, 'kc.yaml');
+  writeFileSync(hostKc, SAMPLE_HOST_KUBECONFIG, 'utf8');
+
+  const fakeDockerRunner: CommandRunner = {
+    async run(_cmd, args): Promise<CommandResult> {
+      if (args[0] === 'inspect' && args[2] === '{{.Config.Image}}') {
+        return { code: 0, stdout: `${kindestImage}\n`, stderr: '' };
+      }
+      if (args[0] === 'inspect' && args[2] === '{{.State.Running}}') {
+        return { code: 0, stdout: 'true\n', stderr: '' };
+      }
+      if (args[0] === 'network' && args[1] === 'inspect') {
+        return { code: 0, stdout: 'net-id\n', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+
+  const policyEvents: Array<{ command: string; code: string; source: string }> = [];
+  const mgr = new TerminalSandboxManager({
+    runner: fakeDockerRunner,
+    env: { CKA_TERMINAL_SANDBOX_MODE: 'container' },
+  });
+
+  const launch = await mgr.prepareLaunch({
+    sessionId: 'sess-live-broker-e2e',
+    clusterName: 'cka-livee2e',
+    kubeconfig: hostKc,
+    workspaceSubpath: 'lab-08-node-drain-and-cordon',
+    isAdminOverrideActive: () => false,
+    onPolicyEvent: (ev) => {
+      policyEvents.push({ command: ev.command, code: ev.decision.code, source: ev.source });
+    },
+  });
+
+  // Swap only the synthetic `--network <name>` to `--network none` so this test
+  // runs without needing a live kind cluster while executing 100% of the real
+  // `buildSandboxDockerRunArgs` mounts (including broker.sock!), UID/GID, --read-only,
+  // --cap-drop=ALL, --security-opt=no-new-privileges, and SANDBOX_MOUNT_GUARD_SCRIPT!
+  const liveArgs = [...launch.args];
+  const netIdx = liveArgs.indexOf('--network');
+  assert.ok(netIdx >= 0);
+  liveArgs[netIdx + 1] = 'none';
+
+  const pty = await createPty({
+    shell: 'docker',
+    args: liveArgs,
+    env: {
+      PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+      HOME: launch.artifactDir,
+      TERM: 'xterm-256color',
+      LANG: 'C.UTF-8',
+      ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+    },
+    cwd: launch.artifactDir,
+  });
+
+  const chunks: string[] = [];
+  let exited = false;
+  let exitCode = -1;
+  pty.onData((chunk) => chunks.push(chunk));
+  pty.onExit((ev) => {
+    exited = true;
+    exitCode = ev.exitCode;
+  });
+  const cleanOutput = () => stripAnsiCodes(chunks.join(''));
+
+  try {
+    // 1. Container passes exit-78 mount integrity guard and lands in /workspace/lab-08-node-drain-and-cordon
+    await waitFor(
+      () => cleanOutput().includes('learner@cka-sandbox:~/lab-08-node-drain-and-cordon$ '),
+      20_000,
+    );
+    assert.equal(cleanOutput().includes('is a directory'), false);
+    assert.equal(cleanOutput().includes('mount integrity check failed'), false);
+
+    // 2. Allowed command runs cleanly via live broker `/policy-check`
+    pty.write('printf "LIVE_%s=%s\\n" "OK" "$PWD"\n');
+    await waitFor(
+      () => cleanOutput().includes('LIVE_OK=/workspace/lab-08-node-drain-and-cordon'),
+      10_000,
+    );
+
+    // 3. Policy-blocked command (`chroot /`) triggers real container -> host Unix socket `/policy-check`
+    pty.write('chroot /\n');
+    await waitFor(
+      () =>
+        policyEvents.some((e) => e.code === 'CONTAINER_OR_HOST_ESCAPE') &&
+        cleanOutput().includes('CONTAINER_OR_HOST_ESCAPE'),
+      10_000,
+    );
+    assert.ok(
+      policyEvents.some((e) => e.code === 'CONTAINER_OR_HOST_ESCAPE' && e.source === 'debug_trap'),
+      `Host TerminalSessionBroker must receive /policy-check over mounted broker.sock; got=${JSON.stringify(policyEvents)}`,
+    );
+
+    // 4. Mid-session lab switch updates cwd & prompt cleanly
+    pty.write("\x15__cka_switch_lab 'lab-07-statefulset-deployment'\n");
+    await waitFor(
+      () => cleanOutput().includes('learner@cka-sandbox:~/lab-07-statefulset-deployment$ '),
+      10_000,
+    );
+    pty.write('printf "LIVE_SW=%s\\n" "$PWD"\n');
+    await waitFor(
+      () => cleanOutput().includes('LIVE_SW=/workspace/lab-07-statefulset-deployment'),
+      8_000,
+    );
+
+    pty.write('exit\n');
+    await waitFor(() => exited, 8_000);
+    assert.equal(exitCode, 0);
+  } finally {
+    pty.kill();
+    await mgr.close();
+    rmSync(kcDir, { recursive: true, force: true });
   }
 });
