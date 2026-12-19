@@ -20,6 +20,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const REFRESH_SCRIPT = path.join(ROOT_DIR, 'ci/refresh-prod-ssm.sh');
+const DEPLOY_SCRIPT = path.join(ROOT_DIR, 'ci/deploy-ssm.sh');
 const SETUP_SCRIPT = path.join(ROOT_DIR, 'ci/setup-jenkins-ssm-refresh-job.mjs');
 const JENKINSFILE_PATH = path.join(ROOT_DIR, 'ci/Jenkinsfile.ssm-refresh');
 
@@ -140,6 +141,143 @@ function readAwsCalls(logPath) {
     .split('\n')
     .filter(Boolean)
     .map((line) => JSON.parse(line));
+}
+
+function createMockSshFixtures(dir, opts = {}) {
+  const keyPath = path.join(dir, 'test-ec2-key.pem');
+  const knownHostsPath = path.join(dir, 'test-known-hosts');
+  fs.writeFileSync(
+    keyPath,
+    opts.keyContent ?? 'MOCK-ED25519-TEST-IDENTITY-MATERIAL\n',
+    { mode: opts.keyMode ?? 0o600 },
+  );
+  fs.chmodSync(keyPath, opts.keyMode ?? 0o600);
+  fs.writeFileSync(
+    knownHostsPath,
+    opts.knownHostsContent ?? `${TEST_INSTANCE_ID} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestHostKeyMaterialOnly0000000000000000\n`,
+    { mode: 0o600 },
+  );
+  return { keyPath, knownHostsPath };
+}
+
+function installMockSshTooling(binDir, config = {}) {
+  const logPath = path.join(binDir, 'mock-ssh-calls.jsonl');
+  const sshPath = path.join(binDir, 'ssh');
+  const pluginPath = path.join(binDir, 'session-manager-plugin');
+
+  if (config.installPlugin !== false) {
+    writeExecutable(pluginPath, '#!/usr/bin/env bash\necho "1.2.936.0"\n');
+  }
+
+  writeExecutable(
+    sshPath,
+    `#!/usr/bin/env python3
+import json, os, stat, sys, time
+
+log_path = ${JSON.stringify(logPath)}
+args = sys.argv[1:]
+stdin_text = sys.stdin.read()
+
+key_file = None
+known_hosts = None
+for i, arg in enumerate(args):
+    if arg == "-i" and i + 1 < len(args):
+        key_file = args[i + 1]
+    if arg == "-o" and i + 1 < len(args) and args[i + 1].startswith("UserKnownHostsFile="):
+        known_hosts = args[i + 1].split("=", 1)[1]
+
+key_mode = None
+if key_file and os.path.exists(key_file):
+    key_mode = oct(stat.S_IMODE(os.lstat(key_file).st_mode))[2:]
+
+entry = {
+    "argv": args,
+    "stdin": stdin_text,
+    "keyFile": key_file,
+    "keyMode": key_mode,
+    "knownHostsFile": known_hosts,
+    "keyExistsDuringRun": bool(key_file and os.path.exists(key_file)),
+    "knownHostsExistsDuringRun": bool(known_hosts and os.path.exists(known_hosts)),
+}
+with open(log_path, "a", encoding="utf-8") as lf:
+    lf.write(json.dumps(entry) + "\\n")
+
+sleep_sec = ${Number(config.sleepSeconds ?? 0)}
+if sleep_sec > 0:
+    time.sleep(sleep_sec)
+
+stdout_text = ${JSON.stringify(config.stdout ?? 'OK ssh-session remote script completed\n')}
+stderr_text = ${JSON.stringify(config.stderr ?? '')}
+if stdout_text:
+    sys.stdout.write(stdout_text)
+if stderr_text:
+    sys.stderr.write(stderr_text)
+sys.exit(${Number(config.exitCode ?? 0)})
+`,
+  );
+
+  return { sshPath, pluginPath, logPath };
+}
+
+function readSshCalls(logPath) {
+  if (!fs.existsSync(logPath)) return [];
+  return fs
+    .readFileSync(logPath, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function assertHardenedSshArgv(argv, expectedAwsPath, expectedRegion, expectedUser, expectedInstanceId) {
+  const joined = argv.join(' ');
+  assert.ok(!joined.includes('StrictHostKeyChecking=no'), 'Must NEVER pass StrictHostKeyChecking=no');
+  assert.ok(!joined.includes('StrictHostKeyChecking=accept-new'), 'Must NEVER pass StrictHostKeyChecking=accept-new');
+  assert.ok(!joined.includes('UserKnownHostsFile=/dev/null'), 'Must NEVER pass UserKnownHostsFile=/dev/null');
+
+  const fIdx = argv.indexOf('-F');
+  assert.notEqual(fIdx, -1, 'Expected -F /dev/null');
+  assert.equal(argv[fIdx + 1], '/dev/null');
+  assert.ok(argv.includes('-T'), 'Expected -T to disable PTY allocation');
+
+  const opts = [];
+  for (let i = 0; i < argv.length - 1; i += 1) {
+    if (argv[i] === '-o') opts.push(argv[i + 1]);
+  }
+  for (const requiredOpt of [
+    'BatchMode=yes',
+    'IdentitiesOnly=yes',
+    'StrictHostKeyChecking=yes',
+    'GlobalKnownHostsFile=/dev/null',
+    'HostKeyAlgorithms=ssh-ed25519',
+    'ForwardAgent=no',
+    'ForwardX11=no',
+    'ClearAllForwardings=yes',
+    'PermitLocalCommand=no',
+    'PasswordAuthentication=no',
+    'KbdInteractiveAuthentication=no',
+    'ConnectTimeout=15',
+    'ServerAliveInterval=10',
+    'ServerAliveCountMax=3',
+  ]) {
+    assert.ok(opts.includes(requiredOpt), `Missing required hardened SSH option: -o ${requiredOpt}`);
+  }
+
+  const khOpt = opts.find((o) => o.startsWith('UserKnownHostsFile='));
+  assert.ok(khOpt && khOpt !== 'UserKnownHostsFile=/dev/null', 'Expected pinned UserKnownHostsFile');
+
+  const proxyOpt = opts.find((o) => o.startsWith('ProxyCommand='));
+  assert.ok(proxyOpt, 'Expected ProxyCommand option');
+  assert.equal(
+    proxyOpt,
+    `ProxyCommand=${expectedAwsPath} ssm start-session --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p --region ${expectedRegion}`,
+  );
+
+  const ddIdx = argv.indexOf('--');
+  assert.notEqual(ddIdx, -1, 'Expected -- separator before user@instance');
+  assert.equal(argv[ddIdx + 1], `${expectedUser}@${expectedInstanceId}`);
+  const remoteCmd = argv[ddIdx + 2];
+  assert.ok(remoteCmd && remoteCmd.includes('sudo -n /bin/bash -s --'), 'Expected sudo -n /bin/bash -s -- remote command');
 }
 
 function extractRemoteCommandsFromSendCall(calls) {
@@ -465,6 +603,23 @@ sys.exit(0)
     { name: 'overlong REASON (>120 chars)', env: { REFRESH_REASON: 'a'.repeat(121) } },
     { name: 'zero SSM_POLL_SECONDS', env: { SSM_POLL_SECONDS: '0' } },
     { name: 'invalid SSM_POLL_TIMEOUT_SECONDS', env: { SSM_POLL_TIMEOUT_SECONDS: '10;id' } },
+    { name: 'empty SSM_TRANSPORT', env: { SSM_TRANSPORT: '' } },
+    { name: 'unknown SSM_TRANSPORT', env: { SSM_TRANSPORT: 'ssh' } },
+    { name: 'uppercase SSM_TRANSPORT', env: { SSM_TRANSPORT: 'AUTO' } },
+    { name: 'injection SSM_TRANSPORT', env: { SSM_TRANSPORT: 'auto;id' } },
+    { name: 'invalid SSM_SSH_USER uppercase', env: { SSM_SSH_USER: 'Ubuntu' } },
+    { name: 'invalid SSM_SSH_USER injection', env: { SSM_SSH_USER: 'ubuntu;id' } },
+    { name: 'invalid SSM_SSH_USER leading dash', env: { SSM_SSH_USER: '-ubuntu' } },
+    { name: 'invalid SSH_USER alias injection', env: { SSH_USER: 'ubuntu$(id)' } },
+    { name: 'invalid AWS_CLI_BIN injection', env: { AWS_CLI_BIN: 'aws;id' } },
+    { name: 'invalid SSH_CLI_BIN space', env: { SSH_CLI_BIN: 'ssh -v' } },
+    { name: 'invalid SESSION_MANAGER_PLUGIN_BIN injection', env: { SESSION_MANAGER_PLUGIN_BIN: 'plugin$(id)' } },
+    { name: 'invalid SSM_SSH_PORT zero', env: { SSM_SSH_PORT: '0' } },
+    { name: 'invalid SSM_SSH_PORT >65535', env: { SSM_SSH_PORT: '70000' } },
+    { name: 'invalid SSM_SSH_CONNECT_TIMEOUT zero', env: { SSM_SSH_CONNECT_TIMEOUT: '0' } },
+    { name: 'invalid SSM_SSH_SERVER_ALIVE_INTERVAL zero', env: { SSM_SSH_SERVER_ALIVE_INTERVAL: '0' } },
+    { name: 'invalid SSM_SSH_SERVER_ALIVE_COUNT_MAX zero', env: { SSM_SSH_SERVER_ALIVE_COUNT_MAX: '0' } },
+    { name: 'ssh-session missing key & known_hosts', env: { SSM_TRANSPORT: 'ssh-session', SSM_SSH_KEY_FILE: '', SSM_SSH_KNOWN_HOSTS_FILE: '' } },
   ];
 
   for (const tc of invalidCases) {
@@ -923,6 +1078,8 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
     '/var/jenkins_home/tools/aws-cli/bin',
     "name: 'TARGET'",
     "choices: ['all', 'cka-simulator', 'cka-alloy']",
+    "name: 'SSM_TRANSPORT'",
+    "choices: ['auto', 'send-command', 'ssh-session']",
     "name: 'CONFIRM_PROD_RESTART'",
     "name: 'REASON'",
     "stage('Validate Target & Parameters')",
@@ -932,6 +1089,10 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
     "stage('Pre-Validate SSM & Restart EC2 Service(s)')",
     "stage('External HTTPS Smoke Check')",
     'amazonWebServices(',
+    'sshUserPrivateKey(',
+    'session-manager-plugin',
+    'prod-ec2-ssm-ssh-key',
+    'prod-ec2-ssm-known-hosts',
     './ci/refresh-prod-ssm.sh --dry-run',
     './ci/refresh-prod-ssm.sh',
     'set +x',
@@ -943,6 +1104,18 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
     assert.ok(jf.includes(required), `ci/Jenkinsfile.ssm-refresh missing required contract token: ${required}`);
   }
   assert.doesNotMatch(jf, /i-[0-9a-f]{8,17}/, 'Jenkinsfile.ssm-refresh must not hardcode a real EC2 instance ID');
+  assert.doesNotMatch(jf, /BEGIN [A-Z0-9 ]*PRIVATE KEY/, 'Jenkinsfile.ssm-refresh must never embed private key material');
+
+  // SSMSSH-05: Production AWS & SSH withCredentials must be scoped strictly AFTER Owner Production Refresh Confirmation
+  const gateStageIdx = jf.indexOf("stage('Owner Production Refresh Confirmation')");
+  const execStageIdx = jf.indexOf("stage('Pre-Validate SSM & Restart EC2 Service(s)')");
+  const awsCredBindIdx = jf.indexOf('amazonWebServices(');
+  const sshCredBindIdx = jf.indexOf('sshUserPrivateKey(');
+  assert.ok(gateStageIdx > 0 && execStageIdx > gateStageIdx, 'Confirmation gate must precede execution stage');
+  assert.ok(awsCredBindIdx > execStageIdx, 'amazonWebServices withCredentials must appear strictly AFTER 2-tap gate');
+  assert.ok(sshCredBindIdx > execStageIdx, 'sshUserPrivateKey withCredentials must appear strictly AFTER 2-tap gate');
+  const preGateSlice = jf.slice(0, gateStageIdx);
+  assert.ok(!preGateSlice.includes('withCredentials('), 'Stage 1 must not bind production credentials before 2-tap gate');
 
   // SRE P0-1: Every sh ''' block must start immediately at line 1, col 1 with #!/usr/bin/env bash
   const shMatches = [...jf.matchAll(/sh '''([^\n]*)/g)];
@@ -980,6 +1153,8 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
   assert.ok(printRes.stdout.includes('CpsScmFlowDefinition'));
   assert.ok(printRes.stdout.includes('<scriptPath>ci/Jenkinsfile.ssm-refresh</scriptPath>'));
   assert.ok(printRes.stdout.includes('<name>TARGET</name>'));
+  assert.ok(printRes.stdout.includes('<name>SSM_TRANSPORT</name>'));
+  assert.ok(printRes.stdout.includes('<string>ssh-session</string>'));
   assert.ok(printRes.stdout.includes('<name>CONFIRM_PROD_RESTART</name>'));
   assert.ok(printRes.stdout.includes('<name>REASON</name>'));
 
@@ -1333,6 +1508,674 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
   }
   assert.equal(received[1].body.slaMinutes, 8);
   assert.equal(received[2].body.result, 'SUCCESS');
+}
+
+// ===========================================================================
+// 9. Track 4C / SSMSSH-01..05: SSM_TRANSPORT, Key/KnownHosts Validation,
+//    Hardened AWS-StartSSHSession, Pre-Execution-Only Auto Fallback & Redaction
+// ===========================================================================
+{
+  const workDir = makeTempDir('cka-ssm-ssh-tests-');
+  try {
+    // 9a. Key & known_hosts fail-closed edge cases (SSMSSH-02, SSMSSH-03)
+    const { keyPath, knownHostsPath } = createMockSshFixtures(workDir);
+
+    const permKey = path.join(workDir, 'perm-0644.pem');
+    fs.writeFileSync(permKey, 'MOCK-KEY\n', { mode: 0o644 });
+    fs.chmodSync(permKey, 0o644);
+    const permRes = runRefresh(
+      { SSM_TRANSPORT: 'ssh-session', SSM_SSH_KEY_FILE: permKey, SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath },
+      ['--dry-run'],
+    );
+    assert.equal(permRes.status, 2, 'Overly permissive 0644 SSH key must fail closed with exit 2');
+    assert.match(permRes.stderr, /overly permissive mode/);
+
+    const groupKey = path.join(workDir, 'perm-0640.pem');
+    fs.writeFileSync(groupKey, 'MOCK-KEY\n', { mode: 0o640 });
+    fs.chmodSync(groupKey, 0o640);
+    const groupRes = runRefresh(
+      { SSM_TRANSPORT: 'ssh-session', SSM_SSH_KEY_FILE: groupKey, SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath },
+      ['--dry-run'],
+    );
+    assert.equal(groupRes.status, 2, 'Group-readable 0640 SSH key must fail closed with exit 2');
+
+    const symlinkKey = path.join(workDir, 'symlink-key.pem');
+    fs.symlinkSync(keyPath, symlinkKey);
+    const symKeyRes = runRefresh(
+      { SSM_TRANSPORT: 'ssh-session', SSM_SSH_KEY_FILE: symlinkKey, SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath },
+      ['--dry-run'],
+    );
+    assert.equal(symKeyRes.status, 2, 'Symlink SSH key must fail closed with exit 2');
+    assert.match(symKeyRes.stderr, /must not be a symlink/);
+
+    const emptyKey = path.join(workDir, 'empty.pem');
+    fs.writeFileSync(emptyKey, '', { mode: 0o600 });
+    const emptyKeyRes = runRefresh(
+      { SSM_TRANSPORT: 'ssh-session', SSM_SSH_KEY_FILE: emptyKey, SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath },
+      ['--dry-run'],
+    );
+    assert.equal(emptyKeyRes.status, 2, 'Empty SSH key must fail closed with exit 2');
+
+    const devNullKhRes = runRefresh(
+      { SSM_TRANSPORT: 'ssh-session', SSM_SSH_KEY_FILE: keyPath, SSM_SSH_KNOWN_HOSTS_FILE: '/dev/null' },
+      ['--dry-run'],
+    );
+    assert.equal(devNullKhRes.status, 2, 'UserKnownHostsFile=/dev/null must fail closed with exit 2');
+    assert.match(devNullKhRes.stderr, /\/dev\/null/);
+
+    const symlinkKh = path.join(workDir, 'symlink-kh');
+    fs.symlinkSync(knownHostsPath, symlinkKh);
+    const symKhRes = runRefresh(
+      { SSM_TRANSPORT: 'ssh-session', SSM_SSH_KEY_FILE: keyPath, SSM_SSH_KNOWN_HOSTS_FILE: symlinkKh },
+      ['--dry-run'],
+    );
+    assert.equal(symKhRes.status, 2, 'Symlink known_hosts must fail closed with exit 2');
+
+    const commentOnlyKh = path.join(workDir, 'comment-only-kh');
+    fs.writeFileSync(commentOnlyKh, '# only a comment\n\n', { mode: 0o600 });
+    const commentKhRes = runRefresh(
+      { SSM_TRANSPORT: 'ssh-session', SSM_SSH_KEY_FILE: keyPath, SSM_SSH_KNOWN_HOSTS_FILE: commentOnlyKh },
+      ['--dry-run'],
+    );
+    assert.equal(commentKhRes.status, 2, 'Comment-only known_hosts must fail closed with exit 2');
+
+    // Valid 0400 key + pinned ED25519 known_hosts passes dry-run
+    const roKey = path.join(workDir, 'ro-0400.pem');
+    fs.writeFileSync(roKey, 'MOCK-RO-KEY\n', { mode: 0o400 });
+    fs.chmodSync(roKey, 0o400);
+    const dryOkRes = runRefresh(
+      { SSM_TRANSPORT: 'ssh-session', SSM_SSH_KEY_FILE: roKey, SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath },
+      ['--dry-run'],
+    );
+    assert.equal(dryOkRes.status, 0, `Valid 0400 ssh-session dry-run failed: ${dryOkRes.stderr}`);
+    assert.match(dryOkRes.stdout, /Transport\s+:\s+ssh-session/);
+
+    // 9b. Missing session-manager-plugin fail-fast (SRE Guardrail 1)
+    const missingPluginDir = makeTempDir('cka-no-plugin-');
+    try {
+      const { awsPath, logPath: awsLog } = installMockAwsCli(missingPluginDir, { accountId: TEST_ACCOUNT_ID });
+      const { sshPath, logPath: sshLog } = installMockSshTooling(missingPluginDir, { installPlugin: false });
+      const noPluginRes = runRefresh({
+        SSM_TRANSPORT: 'ssh-session',
+        AWS_CLI_BIN: awsPath,
+        SSH_CLI_BIN: sshPath,
+        SESSION_MANAGER_PLUGIN_BIN: 'nonexistent-session-manager-plugin-binary',
+        SSM_SSH_KEY_FILE: keyPath,
+        SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath,
+        EXPECTED_AWS_ACCOUNT_ID: TEST_ACCOUNT_ID,
+      });
+      assert.equal(noPluginRes.status, 1, 'Missing session-manager-plugin must fail fast with exit 1');
+      assert.match(noPluginRes.stderr, /session-manager-plugin/);
+      assert.equal(readAwsCalls(awsLog).length, 0, 'Must fail fast BEFORE calling STS/AWS');
+      assert.equal(readSshCalls(sshLog).length, 0, 'Must fail fast BEFORE calling ssh');
+    } finally {
+      fs.rmSync(missingPluginDir, { recursive: true, force: true });
+    }
+
+    // 9c. Direct ssh-session execution: strict SSH flags, stdin script, redaction & temp key cleanup
+    const directDir = makeTempDir('cka-direct-ssh-');
+    try {
+      const { awsPath, logPath: awsLog } = installMockAwsCli(directDir, { accountId: TEST_ACCOUNT_ID });
+      const fakePemHeader = ['-----', 'BEGIN OPENSSH', ' PRIVATE KEY', '-----'].join('');
+      const { sshPath, pluginPath, logPath: sshLog } = installMockSshTooling(directDir, {
+        stdout: [
+          '[Phase A] Pre-validation and atomic tmpfs render succeeded.',
+          `GOOGLE_CLIENT_SECRET=${CANARIES[0]}`,
+          `NEON_DATABASE_URL_PRODUCTION=${CANARIES[2]}`,
+          `bare scrypt ${CANARIES[1]}`,
+          `Authorization: Bearer ${CANARIES[7]}`,
+          fakePemHeader,
+          '[Phase C] All post-restart tmpfs and health verifications passed.',
+        ].join('\n') + '\n',
+      });
+
+      const uniqueReason = 'Direct ssh-session audit note 99';
+      const directRes = runRefresh({
+        SSM_TRANSPORT: 'ssh-session',
+        AWS_CLI_BIN: awsPath,
+        SSH_CLI_BIN: sshPath,
+        SESSION_MANAGER_PLUGIN_BIN: pluginPath,
+        SSM_SSH_KEY_FILE: keyPath,
+        SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath,
+        EXPECTED_AWS_ACCOUNT_ID: TEST_ACCOUNT_ID,
+        REFRESH_REASON: uniqueReason,
+      });
+      assert.equal(directRes.status, 0, `Direct ssh-session failed: ${directRes.stderr}`);
+      assert.match(directRes.stdout, /AWS SSM refresh succeeded via ssh-session/);
+      assert.match(directRes.stdout, /\[REDACTED_SENSITIVE_LINE\]/);
+      assert.ok(!directRes.stdout.includes('BEGIN OPENSSH PRIVATE KEY'), 'Private key markers must be redacted');
+      assertNoCanaryLeak(`${directRes.stdout}\n${directRes.stderr}`);
+
+      const awsCalls = readAwsCalls(awsLog);
+      assert.equal(awsCalls.length, 1, 'Direct ssh-session must only call sts get-caller-identity, never send-command');
+      assert.equal(awsCalls[0][0], 'sts');
+
+      const sshCalls = readSshCalls(sshLog);
+      assert.equal(sshCalls.length, 1, 'Expected exactly 1 ssh invocation');
+      const call = sshCalls[0];
+      assertHardenedSshArgv(call.argv, awsPath, 'ap-southeast-2', 'ubuntu', TEST_INSTANCE_ID);
+      assert.ok(!call.argv.join(' ').includes(uniqueReason), 'REFRESH_REASON must never appear in SSH argv');
+      assert.equal(call.keyMode, '600', 'Staged temp key must have mode 0600');
+      assert.notEqual(call.keyFile, keyPath, 'Must stage isolated temp key copy');
+      assert.equal(call.keyExistsDuringRun, true);
+      assert.equal(call.knownHostsExistsDuringRun, true);
+      assert.equal(fs.existsSync(call.keyFile), false, 'Staged temp key must be shredded/unlinked on EXIT');
+      assert.equal(fs.existsSync(call.knownHostsFile), false, 'Staged temp known_hosts must be shredded/unlinked on EXIT');
+
+      // Verify full 3-phase script delivered via stdin
+      assert.ok(call.stdin.startsWith('#!/usr/bin/env bash\nset +x\nset -euo pipefail\numask 077\n'));
+      assert.ok(call.stdin.includes('/usr/local/sbin/render-ssm-env.sh'));
+      assert.ok(call.stdin.includes('systemctl restart --job-mode=ignore-dependencies cka-simulator.service'));
+      assert.ok(call.stdin.includes('cka-imds-isolation.service'));
+      assert.ok(call.stdin.includes('trap cleanup_prev_backups EXIT INT TERM'));
+      assert.ok(!call.stdin.includes(uniqueReason), 'REFRESH_REASON must never be interpolated into remote stdin script');
+    } finally {
+      fs.rmSync(directDir, { recursive: true, force: true });
+    }
+
+    // 9d. ssh-session failure redaction + temp file cleanup + timeout enforcement
+    const failSshDir = makeTempDir('cka-fail-ssh-');
+    try {
+      const { awsPath } = installMockAwsCli(failSshDir, {});
+      const { sshPath, pluginPath, logPath: sshLog } = installMockSshTooling(failSshDir, {
+        exitCode: 1,
+        stdout: `SECRET_TOKEN=${CANARIES[0]}\n`,
+        stderr: `ERROR: failed DSN=${CANARIES[2]} grafana=${CANARIES[4]} oauth=${CANARIES[6]}\n`,
+      });
+      const failSshRes = runRefresh({
+        SSM_TRANSPORT: 'ssh-session',
+        AWS_CLI_BIN: awsPath,
+        SSH_CLI_BIN: sshPath,
+        SESSION_MANAGER_PLUGIN_BIN: pluginPath,
+        SSM_SSH_KEY_FILE: keyPath,
+        SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath,
+      });
+      assert.equal(failSshRes.status, 1);
+      assert.match(failSshRes.stderr, /AWS SSM refresh failed via ssh-session/);
+      assert.match(failSshRes.stderr, /\[REDACTED_SENSITIVE_LINE\]/);
+      assertNoCanaryLeak(`${failSshRes.stdout}\n${failSshRes.stderr}`);
+      const failCall = readSshCalls(sshLog)[0];
+      assert.equal(fs.existsSync(failCall.keyFile), false, 'Staged temp key must be cleaned up on SSH failure');
+      assert.equal(fs.existsSync(failCall.knownHostsFile), false, 'Staged temp known_hosts must be cleaned up on SSH failure');
+    } finally {
+      fs.rmSync(failSshDir, { recursive: true, force: true });
+    }
+
+    const timeoutSshDir = makeTempDir('cka-timeout-ssh-');
+    try {
+      const { awsPath } = installMockAwsCli(timeoutSshDir, {});
+      const { sshPath, pluginPath, logPath: sshLog } = installMockSshTooling(timeoutSshDir, {
+        sleepSeconds: 5,
+      });
+      const toRes = runRefresh({
+        SSM_TRANSPORT: 'ssh-session',
+        AWS_CLI_BIN: awsPath,
+        SSH_CLI_BIN: sshPath,
+        SESSION_MANAGER_PLUGIN_BIN: pluginPath,
+        SSM_SSH_KEY_FILE: keyPath,
+        SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath,
+        SSM_COMMAND_TIMEOUT_SECONDS: '1',
+      });
+      assert.equal(toRes.status, 1, 'Timed-out ssh-session must fail closed');
+      assert.match(toRes.stderr, /ssh-session timed out after 1s/);
+      const toCall = readSshCalls(sshLog)[0];
+      assert.equal(fs.existsSync(toCall.keyFile), false, 'Staged temp key must be cleaned up on timeout');
+    } finally {
+      fs.rmSync(timeoutSshDir, { recursive: true, force: true });
+    }
+
+    // 9e. Reconciled SSMSSH-05 + SRE Auto-Fallback Boundary:
+    //     Case (a): synchronous SendCommand AccessDeniedException -> falls back & succeeds
+    const autoApiDir = makeTempDir('cka-auto-api-');
+    try {
+      const { awsPath, logPath: awsLog } = installMockAwsCli(autoApiDir, {
+        sendFail: `An error occurred (AccessDeniedException) when calling the SendCommand operation: secret=${CANARIES[0]}`,
+      });
+      const { sshPath, pluginPath, logPath: sshLog } = installMockSshTooling(autoApiDir, {
+        stdout: 'OK fallback after API AccessDeniedException\n',
+      });
+      const res = runRefresh({
+        SSM_TRANSPORT: 'auto',
+        AWS_CLI_BIN: awsPath,
+        SSH_CLI_BIN: sshPath,
+        SESSION_MANAGER_PLUGIN_BIN: pluginPath,
+        SSM_SSH_KEY_FILE: keyPath,
+        SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath,
+      });
+      assert.equal(res.status, 0, `Auto fallback on API AccessDeniedException failed: ${res.stderr}`);
+      assert.match(res.stderr, /falling back to ssh-session/);
+      assert.match(res.stdout, /AWS SSM refresh succeeded via ssh-session/);
+      assertNoCanaryLeak(`${res.stdout}\n${res.stderr}`);
+      assert.equal(readAwsCalls(awsLog).length, 1);
+      assert.equal(readSshCalls(sshLog).length, 1);
+    } finally {
+      fs.rmSync(autoApiDir, { recursive: true, force: true });
+    }
+
+    //     Case (b): get-command-invocation Status=Failed + StatusDetails=AccessDenied + ResponseCode=-1 + empty/absent ExecutionStartDateTime -> falls back!
+    for (const execStartVariant of [undefined, '']) {
+      const autoPollDir = makeTempDir('cka-auto-poll-');
+      try {
+        const pollItem = {
+          Status: 'Failed',
+          StatusDetails: 'AccessDenied',
+          ResponseCode: -1,
+          StandardOutputContent: '',
+          StandardErrorContent: '',
+        };
+        if (execStartVariant !== undefined) {
+          pollItem.ExecutionStartDateTime = execStartVariant;
+        }
+        const { awsPath } = installMockAwsCli(autoPollDir, { polls: [pollItem] });
+        const { sshPath, pluginPath, logPath: sshLog } = installMockSshTooling(autoPollDir, {
+          stdout: 'OK fallback after invocation AccessDenied\n',
+        });
+        const res = runRefresh({
+          SSM_TRANSPORT: 'auto',
+          AWS_CLI_BIN: awsPath,
+          SSH_CLI_BIN: sshPath,
+          SESSION_MANAGER_PLUGIN_BIN: pluginPath,
+          SSM_SSH_KEY_FILE: keyPath,
+          SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath,
+        });
+        assert.equal(res.status, 0, `Auto fallback on pre-exec AccessDenied (execStart=${JSON.stringify(execStartVariant)}) failed: ${res.stderr}`);
+        assert.match(res.stderr, /falling back to ssh-session/);
+        assert.equal(readSshCalls(sshLog).length, 1);
+      } finally {
+        fs.rmSync(autoPollDir, { recursive: true, force: true });
+      }
+    }
+
+    //     Negative boundary cases: MUST NEVER fall back to ssh-session!
+    const nonFallbackCases = [
+      {
+        name: 'ExecutionStartDateTime present (execution may have started)',
+        transport: 'auto',
+        awsConfig: {
+          polls: [{
+            Status: 'Failed',
+            StatusDetails: 'AccessDenied',
+            ResponseCode: -1,
+            ExecutionStartDateTime: '2026-12-19T12:30:00Z',
+          }],
+        },
+      },
+      {
+        name: 'ResponseCode != -1 (script ran and returned exit 1)',
+        transport: 'auto',
+        awsConfig: {
+          polls: [{
+            Status: 'Failed',
+            StatusDetails: 'AccessDenied',
+            ResponseCode: 1,
+            ExecutionStartDateTime: '',
+          }],
+        },
+      },
+      {
+        name: 'Non-AccessDenied StatusDetails=Failed',
+        transport: 'auto',
+        awsConfig: {
+          polls: [{
+            Status: 'Failed',
+            StatusDetails: 'Failed',
+            ResponseCode: -1,
+            ExecutionStartDateTime: '',
+          }],
+        },
+      },
+      {
+        name: 'TimedOut status (never retry)',
+        transport: 'auto',
+        awsConfig: {
+          polls: [{
+            Status: 'TimedOut',
+            StatusDetails: 'DeliveryTimedOut',
+            ResponseCode: -1,
+            ExecutionStartDateTime: '',
+          }],
+        },
+      },
+      {
+        name: 'SendCommand non-AccessDenied API error (ThrottlingException)',
+        transport: 'auto',
+        awsConfig: {
+          sendFail: 'An error occurred (ThrottlingException) when calling SendCommand',
+        },
+      },
+      {
+        name: 'Explicit SSM_TRANSPORT=send-command with pre-exec AccessDenied',
+        transport: 'send-command',
+        awsConfig: {
+          polls: [{
+            Status: 'Failed',
+            StatusDetails: 'AccessDenied',
+            ResponseCode: -1,
+            ExecutionStartDateTime: '',
+          }],
+        },
+      },
+      {
+        name: 'Explicit SSM_TRANSPORT=send-command with API AccessDeniedException',
+        transport: 'send-command',
+        awsConfig: {
+          sendFail: 'An error occurred (AccessDeniedException) when calling SendCommand',
+        },
+      },
+    ];
+
+    for (const tc of nonFallbackCases) {
+      const nfDir = makeTempDir('cka-nofallback-');
+      try {
+        const { awsPath } = installMockAwsCli(nfDir, tc.awsConfig);
+        const { sshPath, pluginPath, logPath: sshLog } = installMockSshTooling(nfDir, {});
+        const res = runRefresh({
+          SSM_TRANSPORT: tc.transport,
+          AWS_CLI_BIN: awsPath,
+          SSH_CLI_BIN: sshPath,
+          SESSION_MANAGER_PLUGIN_BIN: pluginPath,
+          SSM_SSH_KEY_FILE: keyPath,
+          SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath,
+        });
+        assert.equal(res.status, 1, `Expected exit 1 for non-fallback case '${tc.name}', got ${res.status}`);
+        assert.equal(
+          readSshCalls(sshLog).length,
+          0,
+          `MUST NOT fall back to ssh-session for '${tc.name}'`,
+        );
+      } finally {
+        fs.rmSync(nfDir, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+// ===========================================================================
+// 10. ci/deploy-ssm.sh: Transport Allowlist, Pre-Exec Fallback, Attestation,
+//     & Mandatory Production VITE_API_BASE_URL / VITE_WS_BASE_URL Bundle Guard
+// ===========================================================================
+{
+  const deployDir = makeTempDir('cka-deploy-ssm-tests-');
+  try {
+    const commitSha = 'a'.repeat(40);
+    const artifactDigest = `sha256:${'b'.repeat(64)}`;
+    const provPath = path.join(deployDir, 'provenance.json');
+    fs.writeFileSync(provPath, JSON.stringify({ artifactDigest, commitSha }), 'utf8');
+
+    function makeDistFixture(name, jsContent) {
+      const d = path.join(deployDir, name);
+      fs.mkdirSync(path.join(d, 'assets'), { recursive: true });
+      fs.writeFileSync(path.join(d, 'assets', 'index-test123.js'), jsContent, 'utf8');
+      return d;
+    }
+
+    const hardcodedProdConstants =
+      'const PRODUCTION_ORIGIN="https://cka-simulator.duckdns.org",PRODUCTION_WS_ORIGIN="wss://cka-simulator.duckdns.org";';
+
+    const webDistGood = makeDistFixture(
+      'web-dist-good',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://cka-simulator.duckdns.org",VITE_WS_BASE_URL:"wss://cka-simulator.duckdns.org"};`,
+    );
+    const webDistSingleQuoteSlash = makeDistFixture(
+      'web-dist-single-slash',
+      `const cfg={VITE_API_BASE_URL:'https://cka-simulator.duckdns.org/',VITE_WS_BASE_URL:'wss://cka-simulator.duckdns.org/'};`,
+    );
+    const webDistBacktick = makeDistFixture(
+      'web-dist-backtick',
+      'const cfg={VITE_API_BASE_URL:`https://cka-simulator.duckdns.org`,VITE_WS_BASE_URL:`wss://cka-simulator.duckdns.org`};',
+    );
+    const webDistVoid0 = makeDistFixture(
+      'web-dist-void0',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:void 0,VITE_WS_BASE_URL:void 0};`,
+    );
+    const webDistNull = makeDistFixture(
+      'web-dist-null',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:null,VITE_WS_BASE_URL:null};`,
+    );
+    const webDistInsecure = makeDistFixture(
+      'web-dist-insecure',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"http://cka-simulator.duckdns.org",VITE_WS_BASE_URL:"ws://cka-simulator.duckdns.org"};`,
+    );
+    const webDistLoopback = makeDistFixture(
+      'web-dist-loopback',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://localhost:5174",VITE_WS_BASE_URL:"wss://127.0.0.1:5174"};`,
+    );
+    const webDistLoopbackIpv6 = makeDistFixture(
+      'web-dist-loopback-v6',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://0.0.0.0:5174",VITE_WS_BASE_URL:"wss://[::1]:5174"};`,
+    );
+    const webDistWrongOrigin = makeDistFixture(
+      'web-dist-wrong-origin',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://wrong.example.com",VITE_WS_BASE_URL:"wss://wrong.example.com"};`,
+    );
+    const webDistSuffixSpoof = makeDistFixture(
+      'web-dist-suffix-spoof',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://cka-simulator.duckdns.org.evil.com",VITE_WS_BASE_URL:"wss://cka-simulator.duckdns.org.evil.com"};`,
+    );
+    const webDistMissingOrigins = makeDistFixture(
+      'web-dist-missing',
+      `${hardcodedProdConstants}console.log("no VITE_API_BASE_URL or VITE_WS_BASE_URL property binding");`,
+    );
+
+    const { keyPath, knownHostsPath } = createMockSshFixtures(deployDir);
+    const { awsPath } = installMockAwsCli(deployDir, {
+      polls: [{
+        Status: 'Failed',
+        StatusDetails: 'AccessDenied',
+        ResponseCode: -1,
+        ExecutionStartDateTime: '',
+      }],
+    });
+    const { sshPath, pluginPath, logPath: sshLog } = installMockSshTooling(deployDir, {
+      stdout: `Deployed release ok\nSECRET_LEAK=${CANARIES[0]}\n`,
+    });
+
+    const baseDeployEnv = {
+      ...process.env,
+      ALLOWED_SSM_DOCUMENT: 'cka-simulator-production-deploy',
+      ALLOWED_SSM_TARGETS: TEST_INSTANCE_ID,
+      ALLOWED_AWS_ACCOUNT_ID: TEST_ACCOUNT_ID,
+      ALLOWED_AWS_REGION: 'ap-southeast-2',
+      ARTIFACT_PROVENANCE_FILE: provPath,
+      SSM_DOCUMENT_NAME: 'cka-simulator-production-deploy',
+      SSM_INSTANCE_IDS: TEST_INSTANCE_ID,
+      AWS_ACCOUNT_ID: TEST_ACCOUNT_ID,
+      AWS_REGION: 'ap-southeast-2',
+      SSM_COMMANDS: `cka-simulator-deploy --artifact-digest ${artifactDigest}`,
+      GIT_COMMIT: commitSha,
+      APPROVED_ARTIFACT_DIGEST: artifactDigest,
+      DEPLOY_ENV: 'production',
+      VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org',
+      VITE_WS_BASE_URL: 'wss://cka-simulator.duckdns.org',
+      WEB_DIST_DIR: webDistGood,
+      DEPLOY_ATTESTATION_FILE: path.join(deployDir, 'attestation.json'),
+      SSM_POLL_SECONDS: '1',
+      SSM_POLL_TIMEOUT_SECONDS: '10',
+      AWS_CLI_BIN: awsPath,
+      SSH_CLI_BIN: sshPath,
+      SESSION_MANAGER_PLUGIN_BIN: pluginPath,
+      SSM_SSH_KEY_FILE: keyPath,
+      SSM_SSH_KNOWN_HOSTS_FILE: knownHostsPath,
+    };
+
+    // 10a. Invalid SSM_TRANSPORT -> exit 2
+    const badTransportRes = spawnSync('bash', [DEPLOY_SCRIPT], {
+      encoding: 'utf8',
+      env: { ...baseDeployEnv, SSM_TRANSPORT: 'invalid-mode' },
+    });
+    assert.equal(badTransportRes.status, 2, 'deploy-ssm.sh must reject unknown SSM_TRANSPORT with exit 2');
+
+    // 10b. SRE P1: Bound property regression fixtures (all contain hardcoded PRODUCTION_ORIGIN/PRODUCTION_WS_ORIGIN!)
+    for (const badFixture of [
+      { name: 'void 0 with PRODUCTION_ORIGIN', dir: webDistVoid0, errRe: /VITE_API_BASE_URL/ },
+      { name: 'null with PRODUCTION_ORIGIN', dir: webDistNull, errRe: /VITE_API_BASE_URL/ },
+      { name: 'http:// and ws:// with PRODUCTION_ORIGIN', dir: webDistInsecure, errRe: /VITE_API_BASE_URL/ },
+      { name: 'localhost / 127.0.0.1 with PRODUCTION_ORIGIN', dir: webDistLoopback, errRe: /VITE_API_BASE_URL/ },
+      { name: '0.0.0.0 / [::1] with PRODUCTION_ORIGIN', dir: webDistLoopbackIpv6, errRe: /VITE_API_BASE_URL/ },
+      { name: 'wrong origin binding with PRODUCTION_ORIGIN', dir: webDistWrongOrigin, errRe: /does not bind both configured/ },
+      { name: 'suffix-spoofed origin binding with PRODUCTION_ORIGIN', dir: webDistSuffixSpoof, errRe: /does not bind both configured/ },
+      { name: 'missing property binding with PRODUCTION_ORIGIN', dir: webDistMissingOrigins, errRe: /does not bind both configured/ },
+    ]) {
+      const badRes = spawnSync('bash', [DEPLOY_SCRIPT], {
+        encoding: 'utf8',
+        env: { ...baseDeployEnv, WEB_DIST_DIR: badFixture.dir },
+      });
+      assert.equal(
+        badRes.status,
+        1,
+        `deploy-ssm.sh must fail closed on '${badFixture.name}', got status=${badRes.status} stderr=${badRes.stderr}`,
+      );
+      assert.match(badRes.stderr, badFixture.errRe);
+    }
+
+    // 10c. QA P1-2: Strict validate_origin() negative assertions
+    for (const badOrigin of [
+      { name: 'leading whitespace', env: { VITE_API_BASE_URL: ' https://cka-simulator.duckdns.org' } },
+      { name: 'trailing whitespace', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org ' } },
+      { name: 'embedded whitespace', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org extra' } },
+      { name: 'userinfo in API URL', env: { VITE_API_BASE_URL: 'https://user:pass@cka-simulator.duckdns.org' } },
+      { name: 'query string in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org?a=1' } },
+      { name: 'fragment in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org#frag' } },
+      { name: 'non-empty path in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org/api' } },
+      { name: 'trailing slash path in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org/' } },
+      { name: 'semicolon injection in hostname', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org;id' } },
+      { name: 'port 0', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org:0' } },
+      { name: 'port > 65535', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org:65536' } },
+      { name: 'http scheme for API URL', env: { VITE_API_BASE_URL: 'http://cka-simulator.duckdns.org' } },
+      { name: 'ws scheme for WS URL', env: { VITE_WS_BASE_URL: 'ws://cka-simulator.duckdns.org' } },
+      { name: 'localhost API URL', env: { VITE_API_BASE_URL: 'https://localhost:5174' } },
+      { name: '127.0.0.1 WS URL', env: { VITE_WS_BASE_URL: 'wss://127.0.0.1:5174' } },
+      { name: '0.0.0.0 API URL', env: { VITE_API_BASE_URL: 'https://0.0.0.0' } },
+      { name: '[::1] WS URL', env: { VITE_WS_BASE_URL: 'wss://[::1]:5174' } },
+    ]) {
+      const originRes = spawnSync('bash', [DEPLOY_SCRIPT], {
+        encoding: 'utf8',
+        env: { ...baseDeployEnv, ...badOrigin.env },
+      });
+      assert.equal(
+        originRes.status,
+        1,
+        `deploy-ssm.sh validate_origin must reject '${badOrigin.name}', got ${originRes.status}`,
+      );
+    }
+
+    // 10d. SRE P1 positive quote styles (single quote + trailing slash, Vite backtick) + QA P1-1 stripped PATH without jq!
+    for (const goodDist of [webDistSingleQuoteSlash, webDistBacktick]) {
+      const attFile = path.join(deployDir, `att-${path.basename(goodDist)}.json`);
+      const noJqRes = spawnSync('/bin/bash', [DEPLOY_SCRIPT], {
+        encoding: 'utf8',
+        env: {
+          ...baseDeployEnv,
+          PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+          SSM_TRANSPORT: 'ssh-session',
+          WEB_DIST_DIR: goodDist,
+          DEPLOY_ATTESTATION_FILE: attFile,
+        },
+      });
+      assert.equal(
+        noJqRes.status,
+        0,
+        `deploy-ssm.sh must succeed without jq for ${path.basename(goodDist)}: ${noJqRes.stderr}`,
+      );
+      const parsedAtt = JSON.parse(fs.readFileSync(attFile, 'utf8'));
+      assert.equal(parsedAtt.transport, 'ssh-session');
+      assert.equal(parsedAtt.commitSha, commitSha);
+      assert.equal(parsedAtt.artifactDigest, artifactDigest);
+    }
+
+    // 10e. auto fallback on pre-exec AccessDenied succeeds, redacts secrets, writes bounded attestation
+    const sshCallsBeforeAuto = readSshCalls(sshLog).length;
+    const deployOkRes = spawnSync('bash', [DEPLOY_SCRIPT], {
+      encoding: 'utf8',
+      env: { ...baseDeployEnv, SSM_TRANSPORT: 'auto' },
+    });
+    assert.equal(deployOkRes.status, 0, `deploy-ssm.sh auto fallback failed: ${deployOkRes.stderr}`);
+    assertNoCanaryLeak(`${deployOkRes.stdout}\n${deployOkRes.stderr}`);
+    const sshDeployCalls = readSshCalls(sshLog).slice(sshCallsBeforeAuto);
+    assert.equal(sshDeployCalls.length, 1);
+    assertHardenedSshArgv(sshDeployCalls[0].argv, awsPath, 'ap-southeast-2', 'ubuntu', TEST_INSTANCE_ID);
+    assert.ok(sshDeployCalls[0].stdin.includes(`exec cka-simulator-deploy --artifact-digest '${artifactDigest}'`));
+    assert.equal(fs.existsSync(sshDeployCalls[0].keyFile), false, 'deploy-ssm.sh must shred/unlink staged key on EXIT');
+
+    const attestation = JSON.parse(fs.readFileSync(baseDeployEnv.DEPLOY_ATTESTATION_FILE, 'utf8'));
+    assert.equal(attestation.transport, 'ssh-session');
+    assert.equal(attestation.commitSha, commitSha);
+    assert.equal(attestation.artifactDigest, artifactDigest);
+    assert.deepEqual(attestation.instanceIds, [TEST_INSTANCE_ID]);
+    assert.ok(typeof attestation.commandId === 'string' && attestation.commandId.length > 0);
+
+    // 10e2. SRE P2: Multi-instance --instance-ids array quoting passes separate argv tokens to aws ssm send-command
+    const multiDir = makeTempDir('cka-deploy-multi-');
+    try {
+      const secondInstance = 'i-0fedcba9876543210';
+      const multiTargets = `${TEST_INSTANCE_ID},${secondInstance}`;
+      const multiAws = installMockAwsCli(multiDir, {
+        polls: [
+          { Status: 'Success', ResponseCode: 0, StandardOutputContent: 'ok' },
+          { Status: 'Success', ResponseCode: 0, StandardOutputContent: 'ok' },
+        ],
+      });
+      const multiAtt = path.join(multiDir, 'multi-att.json');
+      const multiRes = spawnSync('/bin/bash', [DEPLOY_SCRIPT], {
+        encoding: 'utf8',
+        env: {
+          ...baseDeployEnv,
+          PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+          SSM_TRANSPORT: 'send-command',
+          ALLOWED_SSM_TARGETS: multiTargets,
+          SSM_INSTANCE_IDS: multiTargets,
+          AWS_CLI_BIN: multiAws.awsPath,
+          DEPLOY_ATTESTATION_FILE: multiAtt,
+        },
+      });
+      assert.equal(multiRes.status, 0, `Multi-instance send-command failed: ${multiRes.stderr}`);
+      const multiCalls = readAwsCalls(multiAws.logPath);
+      const sendCall = multiCalls.find((argv) => argv[0] === 'ssm' && argv[1] === 'send-command');
+      assert.ok(sendCall, 'Expected send-command call for multi-instance deploy');
+      const idIdx = sendCall.indexOf('--instance-ids');
+      assert.notEqual(idIdx, -1);
+      assert.equal(sendCall[idIdx + 1], TEST_INSTANCE_ID);
+      assert.equal(sendCall[idIdx + 2], secondInstance);
+      const multiAttParsed = JSON.parse(fs.readFileSync(multiAtt, 'utf8'));
+      assert.deepEqual(multiAttParsed.instanceIds, [TEST_INSTANCE_ID, secondInstance]);
+    } finally {
+      fs.rmSync(multiDir, { recursive: true, force: true });
+    }
+
+    // 10f. deploy-ssm.sh MUST NOT fall back when ExecutionStartDateTime is non-empty
+    const startedDir = makeTempDir('cka-deploy-started-');
+    try {
+      const startedAws = installMockAwsCli(startedDir, {
+        polls: [{
+          Status: 'Failed',
+          StatusDetails: 'AccessDenied',
+          ResponseCode: -1,
+          ExecutionStartDateTime: '2026-12-19T12:45:00Z',
+        }],
+      });
+      const startedSsh = installMockSshTooling(startedDir, {});
+      const startedRes = spawnSync('bash', [DEPLOY_SCRIPT], {
+        encoding: 'utf8',
+        env: {
+          ...baseDeployEnv,
+          SSM_TRANSPORT: 'auto',
+          AWS_CLI_BIN: startedAws.awsPath,
+          SSH_CLI_BIN: startedSsh.sshPath,
+          SESSION_MANAGER_PLUGIN_BIN: startedSsh.pluginPath,
+          DEPLOY_ATTESTATION_FILE: path.join(startedDir, 'att.json'),
+        },
+      });
+      assert.equal(startedRes.status, 1);
+      assert.equal(readSshCalls(startedSsh.logPath).length, 0, 'deploy-ssm.sh must NOT fall back once execution started');
+      assert.equal(fs.existsSync(path.join(startedDir, 'att.json')), false, 'Failed deploy must not write attestation');
+    } finally {
+      fs.rmSync(startedDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(deployDir, { recursive: true, force: true });
+  }
 }
 
 console.log('All Production AWS SSM refresh pipeline, rollback, and Jenkins job provisioner tests passed.');
