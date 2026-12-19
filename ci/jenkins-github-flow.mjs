@@ -18,6 +18,7 @@ export const DEFAULT_TELEGRAM_BRIDGE_TIMEOUT_MS = 5000;
 export const DEFAULT_POLL_SECONDS = 15;
 export const DEFAULT_TIMEOUT_SECONDS = 900;
 export const ALLOWED_BASE_BRANCHES = new Set(['development', 'main']);
+export const ALLOWED_DEPLOY_ENVS = new Set(['auto', 'staging', 'production']);
 export const ALLOWED_TELEGRAM_JOBS = new Set(['sample', 'prod-ssm-refresh']);
 const TELEGRAM_JOB_NAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -371,6 +372,198 @@ function parseNonNegativeInt(raw, fallback, label) {
     throw new Error(`Invalid ${label}: must be a non-negative integer.`);
   }
   return Number(str);
+}
+
+export function validateDeployEnvParam(raw) {
+  const value = raw == null || String(raw).trim() === ''
+    ? 'auto'
+    : String(raw).trim().toLowerCase();
+  if (!ALLOWED_DEPLOY_ENVS.has(value)) {
+    throw new Error(
+      `Invalid DEPLOY_ENV '${value}'. Allowed values: ${[...ALLOWED_DEPLOY_ENVS].join(', ')}.`
+    );
+  }
+  return value;
+}
+
+export function parseBooleanParam(raw, defaultValue, label) {
+  if (raw == null || String(raw).trim() === '') {
+    return Boolean(defaultValue);
+  }
+  const normalized = String(raw).trim().toLowerCase();
+  if (normalized === 'true') return true;
+  if (normalized === 'false') return false;
+  throw new Error(`Invalid ${label} '${raw}'. Expected 'true' or 'false'.`);
+}
+
+export function formatPipelineModeSummary(mode) {
+  const shortSha = mode.headSha ? mode.headSha.slice(0, 12) : 'unknown';
+  const targetLabel = mode.flowMode === 'pr'
+    ? `PR #${mode.prNumber} (${mode.headBranch} -> ${mode.baseBranch} @ ${shortSha})`
+    : `branch ${mode.headBranch} @ ${shortSha}`;
+  const workflowTitle = {
+    'prod-release-pr': 'Production Release PR',
+    'dev-pr': 'Development PR',
+    'main-branch': 'Production Main Branch',
+    'branch-check': 'Branch Validation',
+  }[mode.pipelineWorkflow] || mode.pipelineWorkflow;
+
+  const envDetail = mode.requestedDeployEnv === 'auto'
+    ? `${mode.effectiveDeployEnv} (derived from DEPLOY_ENV=auto)`
+    : `${mode.effectiveDeployEnv} (explicit DEPLOY_ENV=${mode.requestedDeployEnv})`;
+
+  let previewDetail;
+  if (mode.effectiveLocalhostPreview) {
+    previewDetail = 'on (dev PR localhost preview enabled)';
+  } else if (!mode.requestedLocalhostPreview) {
+    previewDetail = 'off (DEPLOY_LOCALHOST_PREVIEW=false)';
+  } else if (mode.flowMode === 'pr' && mode.baseBranch === 'main') {
+    previewDetail = 'off (ignored for base=main)';
+  } else {
+    previewDetail = 'off (branch-only mode)';
+  }
+
+  let ssmDetail;
+  if (mode.effectiveEnableSsmDeploy) {
+    ssmDetail = 'on (explicit opt-in on main)';
+  } else if (mode.requestedEnableSsmDeploy && !mode.isMainTarget) {
+    ssmDetail = 'off (ignored: target is not main)';
+  } else {
+    ssmDetail = 'off (opt-in not requested)';
+  }
+
+  let smokeDetail;
+  if (mode.autoSmokeForProdSsm && !mode.requestedPostDeploySmoke) {
+    smokeDetail = 'on (auto-enabled for production SSM deploy)';
+  } else if (mode.autoSmokeForProdSsm && mode.requestedPostDeploySmoke) {
+    smokeDetail = 'on (explicit opt-in + production SSM deploy)';
+  } else if (mode.effectivePostDeploySmoke) {
+    smokeDetail = 'on (explicit opt-in on main)';
+  } else if (mode.requestedPostDeploySmoke && !mode.isMainTarget) {
+    smokeDetail = 'off (ignored: target is not main)';
+  } else {
+    smokeDetail = 'off';
+  }
+
+  return [
+    '=== Pipeline Mode Summary ===',
+    `  Workflow          : ${workflowTitle}`,
+    `  Target            : ${targetLabel}`,
+    `  Flow Mode         : ${mode.flowMode} (base: ${mode.baseBranch || 'n/a'}, head: ${mode.headBranch})`,
+    `  Effective Env     : ${envDetail}`,
+    `  Localhost Preview : ${previewDetail}`,
+    `  AWS SSM Deploy    : ${ssmDetail}`,
+    `  Post-Deploy Smoke : ${smokeDetail}`,
+  ].join('\n');
+}
+
+export function resolvePipelineMode(env = process.env) {
+  const stateDir = getStateDir(env);
+  const targetPath = path.join(stateDir, 'resolved-target.json');
+  let target = readOptionalJson(targetPath);
+
+  if (!target) {
+    const flowModeFallback = String(env.FLOW_MODE || '').trim();
+    if (!flowModeFallback) {
+      throw new Error(`Missing resolved target at ${targetPath}. Run "resolve" first.`);
+    }
+    target = {
+      mode: flowModeFallback,
+      prNumber: env.PR_NUMBER ? validatePr(env.PR_NUMBER) : null,
+      headBranch: String(env.HEAD_BRANCH || '').trim(),
+      baseBranch: String(env.BASE_BRANCH || '').trim(),
+      headSha: String(env.HEAD_SHA || '').trim(),
+    };
+  }
+
+  const flowMode = String(target.mode || '').trim();
+  if (flowMode !== 'pr' && flowMode !== 'branch') {
+    throw new Error(`Invalid FLOW_MODE '${flowMode}'. Expected 'pr' or 'branch'.`);
+  }
+  const headBranch = validateBranchName(target.headBranch);
+  const baseBranch = flowMode === 'pr'
+    ? validateAllowedBaseBranch(target.baseBranch, 'resolved target baseBranch')
+    : '';
+  const headSha = target.headSha ? validateSha(target.headSha, 'resolved target headSha') : '';
+  const prNumber = flowMode === 'pr' ? validatePr(String(target.prNumber ?? '')) : null;
+  if (flowMode === 'pr' && prNumber === null) {
+    throw new Error('Resolved PR target is missing a valid prNumber.');
+  }
+
+  const requestedDeployEnv = validateDeployEnvParam(env.PARAM_DEPLOY_ENV ?? env.DEPLOY_ENV ?? 'auto');
+  const requestedLocalhostPreview = parseBooleanParam(
+    env.PARAM_DEPLOY_LOCALHOST_PREVIEW ?? env.DEPLOY_LOCALHOST_PREVIEW,
+    true,
+    'DEPLOY_LOCALHOST_PREVIEW'
+  );
+  const requestedEnableSsmDeploy = parseBooleanParam(
+    env.PARAM_ENABLE_SSM_DEPLOY ?? env.ENABLE_SSM_DEPLOY,
+    false,
+    'ENABLE_SSM_DEPLOY'
+  );
+  const requestedPostDeploySmoke = parseBooleanParam(
+    env.PARAM_POST_DEPLOY_SMOKE ?? env.POST_DEPLOY_SMOKE,
+    false,
+    'POST_DEPLOY_SMOKE'
+  );
+
+  const isMainTarget = (flowMode === 'pr' && baseBranch === 'main') ||
+    (flowMode === 'branch' && headBranch === 'main');
+  const isDevPr = flowMode === 'pr' && baseBranch === 'development';
+
+  const effectiveDeployEnv = requestedDeployEnv === 'auto'
+    ? (isMainTarget ? 'production' : 'staging')
+    : requestedDeployEnv;
+  const effectiveLocalhostPreview = isDevPr && requestedLocalhostPreview;
+  const effectiveEnableSsmDeploy = isMainTarget && requestedEnableSsmDeploy;
+  const autoSmokeForProdSsm = effectiveEnableSsmDeploy && effectiveDeployEnv === 'production';
+  const effectivePostDeploySmoke = isMainTarget && (requestedPostDeploySmoke || autoSmokeForProdSsm);
+
+  let pipelineWorkflow = 'branch-check';
+  if (flowMode === 'pr' && baseBranch === 'main') {
+    pipelineWorkflow = 'prod-release-pr';
+  } else if (isDevPr) {
+    pipelineWorkflow = 'dev-pr';
+  } else if (flowMode === 'branch' && headBranch === 'main') {
+    pipelineWorkflow = 'main-branch';
+  }
+
+  const resolvedMode = {
+    flowMode,
+    prNumber,
+    headBranch,
+    baseBranch,
+    headSha,
+    isMainTarget,
+    isDevPr,
+    pipelineWorkflow,
+    requestedDeployEnv,
+    requestedLocalhostPreview,
+    requestedEnableSsmDeploy,
+    requestedPostDeploySmoke,
+    effectiveDeployEnv,
+    effectiveLocalhostPreview,
+    effectiveEnableSsmDeploy,
+    autoSmokeForProdSsm,
+    effectivePostDeploySmoke,
+  };
+  resolvedMode.summary = formatPipelineModeSummary(resolvedMode);
+
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(stateDir, 'pipeline-mode.json'),
+    `${JSON.stringify(resolvedMode, null, 2)}\n`,
+    'utf8'
+  );
+  writeEnvFile(path.join(stateDir, 'pipeline-mode.env'), {
+    EFFECTIVE_DEPLOY_ENV: resolvedMode.effectiveDeployEnv,
+    EFFECTIVE_LOCALHOST_PREVIEW: resolvedMode.effectiveLocalhostPreview ? 'true' : 'false',
+    EFFECTIVE_ENABLE_SSM_DEPLOY: resolvedMode.effectiveEnableSsmDeploy ? 'true' : 'false',
+    EFFECTIVE_POST_DEPLOY_SMOKE: resolvedMode.effectivePostDeploySmoke ? 'true' : 'false',
+    PIPELINE_WORKFLOW: resolvedMode.pipelineWorkflow,
+  });
+
+  return resolvedMode;
 }
 
 export async function githubRequest({
@@ -1795,7 +1988,11 @@ export async function notifyTelegramBridge(env = process.env, { fetchImpl = fetc
     vercelPreviewUrl: isSsmRefresh ? '' : String(checksReport?.previewUrl || env.PREVIEW_URL || '').trim(),
     localPreviewUrl: isSsmRefresh ? '' : String(env.LOCAL_PREVIEW_WEB_URL || checksReport?.localPreviewUrl || '').trim(),
     checksSummary: isSsmRefresh ? '' : String(checksReport?.summary || '').trim(),
-    enableSsmDeploy: String(env.ENABLE_SSM_DEPLOY || 'false').toLowerCase() === 'true',
+    enableSsmDeploy: String(
+      env.EFFECTIVE_ENABLE_SSM_DEPLOY !== undefined && env.EFFECTIVE_ENABLE_SSM_DEPLOY !== ''
+        ? env.EFFECTIVE_ENABLE_SSM_DEPLOY
+        : (env.ENABLE_SSM_DEPLOY || 'false')
+    ).toLowerCase() === 'true',
   };
 
   if (isSsmRefresh || env.REFRESH_TARGET || env.REFRESH_REASON) {
@@ -1893,6 +2090,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       console.log(`Checked out detached HEAD at pinned SHA ${pinned.headSha} (${pinned.headBranch}) and initialized submodules.`);
       return pinned;
     }
+    case 'resolve-mode': {
+      const mode = resolvePipelineMode(env);
+      console.log(mode.summary);
+      return mode;
+    }
     case 'wait-checks': {
       const report = await waitForChecks(env);
       console.log(report.summary);
@@ -1934,7 +2136,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     }
     default:
       throw new Error(
-        `Unknown subcommand '${command || ''}'. Expected one of: resolve, pin-sha, wait-checks, local-preview, merge, report-cancelled, telegram-notify.`
+        `Unknown subcommand '${command || ''}'. Expected one of: resolve, pin-sha, resolve-mode, wait-checks, local-preview, merge, report-cancelled, telegram-notify.`
       );
   }
 }

@@ -8,7 +8,7 @@ This guide connects your local Docker Jenkins (`/job/sample`) pipeline to a priv
 - **Private 1:1 DM Lock:** Startup fails closed unless `TELEGRAM_CHAT_ID === TELEGRAM_ALLOWED_USER_ID` and both are positive numeric user IDs (groups, supergroups, and channels are rejected).
 - **Scoped Strictly to `/job/sample`:** Events or callbacks for any other Jenkins job are rejected.
 - **Cryptographic Single-Use Inline Buttons:** Every inline button signs `v1|<job>|<buildNumber>|<actionCode>|<headSha>|<baseBranch>|<expiresAtMs>|<nonce>` with HMAC-SHA256 (`<= 64` bytes `callback_data`), single-use nonces, and max 60-minute TTL.
-- **2-Tap Production Guard:** PRs targeting `main` (or builds with `ENABLE_SSM_DEPLOY=true`) require tapping **Step 1/2** (`⚠️ Approve PROD Merge (Step 1/2)`) before arming **Step 2/2** (`🚨 CONFIRM PROD MERGE & DEPLOY`).
+- **2-Tap Production Guard:** PRs targeting `main` (or builds with `EFFECTIVE_ENABLE_SSM_DEPLOY=true` on `main`) require tapping **Step 1/2** (`⚠️ Approve PROD Merge (Step 1/2)`) before arming **Step 2/2** (`🚨 CONFIRM PROD MERGE & DEPLOY`). Development PRs (`base=development`) keep fast 1-tap approval and never arm AWS SSM deploy.
 - **Dual-UI Race Safety:** Answering in the Jenkins Web UI or Telegram immediately locks the other surface (`HTTP 409 Conflict` handled atomically).
 
 ---
@@ -79,13 +79,45 @@ What the script does automatically:
 
 2. Trigger a `/job/sample` PR build in Jenkins (`http://localhost:8080/job/sample/`):
    - After Stage 1, you receive `🔵 BUILD STARTED · Jenkins #N`.
-   - At Stage 4 (`Deploy Localhost Preview & Health Check`), when configured, the local preview daemon spawns an ephemeral `trycloudflare.com` HTTPS preview tunnel fronted by its loopback `scrypt` lock-screen proxy (`127.0.0.1:15177`) and prints `Cloudflare HTTPS Preview: https://<ephemeral>.trycloudflare.com` in Jenkins console output.
+   - At Stage 4 (`Deploy Localhost Preview & Health Check (dev PR only)`), when configured on a `development` PR, the local preview daemon spawns an ephemeral `trycloudflare.com` HTTPS preview tunnel fronted by its loopback `scrypt` lock-screen proxy (`127.0.0.1:15177`) and prints `Cloudflare HTTPS Preview: https://<ephemeral>.trycloudflare.com` in Jenkins console output. (Automatically skipped on `development -> main` PRs.)
    - At Stage 5 (`Owner Preview Approval Gate`), you receive `🟡 APPROVAL REQUIRED · Jenkins #N` with inline buttons:
      - **`🌐 Open HTTPS Preview`** (shown at the top of the card when the Stage 4 Cloudflare HTTPS tunnel is active for the exact pinned 40-char `headSha`, alongside a clickable HTML link with link previews disabled; automatically removed as soon as the gate resolves).
-     - **`✅ Approve & Merge`** (or **`⚠️ Approve PROD Merge (Step 1/2)`** → **`🚨 CONFIRM PROD MERGE & DEPLOY`** for `main` / `ENABLE_SSM_DEPLOY=true`).
+     - **`✅ Approve & Merge`** (or **`⚠️ Approve PROD Merge (Step 1/2)`** → **`🚨 CONFIRM PROD MERGE & DEPLOY`** for `main` / `EFFECTIVE_ENABLE_SSM_DEPLOY=true`).
      - **`❌ Cancel (Add Reason)`** (sends a `ForceReply` prompt with a 5-minute window and `≤ 500` char limit, while keeping **`🚫 Cancel Without Reason`** available).
      - **`🚫 Cancel Immediately`** (cancels merge and rolls back localhost immediately).
    - When the build completes (whether approved/cancelled via Telegram or the Jenkins Web UI), open approval buttons (including **`🌐 Open HTTPS Preview`**) are removed, the ephemeral tunnel is torn down, and you receive a clear final verdict card (`✅ BUILD SUCCESS & MERGED`, `🚫 MERGE CANCELLED (ABORTED)`, or `❌ BUILD FAILED`).
+
+---
+
+## `/job/sample` Pipeline Parameters & Workflow Modes
+
+`Jenkinsfile` exposes 6 parameters in Jenkins **Build with Parameters** so `/job/sample` cleanly separates **Development PRs** (`feat/* -> development`) from **Production releases** (`development -> main` or `main` branch checks) with fail-closed defaults:
+
+| Parameter | Type | Default | Behavior |
+|---|---|---|---|
+| `PR` | `string` | `""` | GitHub PR number to validate, gate, and SHA-lock merge. Leave blank for branch-only validation. |
+| `BRANCH_NAME` | `string` | `"development"` | Git branch matching the PR head branch (e.g. `feat/...` for dev PRs, `development` for `development -> main` PRs, or `main` for branch-only checks). |
+| `DEPLOY_LOCALHOST_PREVIEW` | `booleanParam` | `true` | Development PRs only (`base=development`). Automatically ignored for `base=main` and branch-only runs. |
+| `ENABLE_SSM_DEPLOY` | `booleanParam` | `false` | Explicit opt-in to run Stage 7 (`AWS SSM deploy from main`) after approval/merge on `main`. **Always ignored on development PRs.** |
+| `POST_DEPLOY_SMOKE` | `booleanParam` | `false` | Explicit opt-in to run Stage 8 (`Post-deploy smoke gates`) on `main`. **Automatically enabled** when `ENABLE_SSM_DEPLOY=true` and `EFFECTIVE_DEPLOY_ENV=production`. |
+| `DEPLOY_ENV` | `choice` | `"auto"` (`auto`, `staging`, `production`) | When `auto`, resolves to `production` if `BASE_BRANCH == "main"` or `(FLOW_MODE == "branch" && HEAD_BRANCH == "main")`, otherwise `staging`. |
+
+Immediately after Stage 1 pins the commit SHA, `node ./ci/jenkins-github-flow.mjs resolve-mode` computes `EFFECTIVE_DEPLOY_ENV`, `EFFECTIVE_LOCALHOST_PREVIEW`, `EFFECTIVE_ENABLE_SSM_DEPLOY`, and `EFFECTIVE_POST_DEPLOY_SMOKE`, prints a secret-free **Pipeline Mode Summary** in console output, and gates Stages 4, 7, and 8 accordingly.
+
+### Syncing / Reloading `/job/sample` Parameters in Jenkins UI
+
+Jenkins Declarative Pipeline reads `parameters { ... }` from `Jenkinsfile` at build time, so newly added parameters do not appear in **Build with Parameters** until `/job/sample` runs once against the updated `Jenkinsfile`:
+
+1. Merge the updated `Jenkinsfile` into `development` (and ensure `/job/sample` -> **Configure -> Pipeline -> Branches to build** points to `*/development`, or the target branch containing the updated `Jenkinsfile`).
+2. Trigger one safe branch-only bootstrap build on `/job/sample` with `PR=""` and `BRANCH_NAME="development"` (or trigger your next normal PR build).
+   - Because `Jenkinsfile` safely defaults any not-yet-registered parameters (`ENABLE_SSM_DEPLOY=false`, `POST_DEPLOY_SMOKE=false`, `DEPLOY_ENV=auto`), the bootstrap run will never trigger an SSM deploy.
+3. Refresh `http://localhost:8080/job/sample/build` — all 6 parameters (`PR`, `BRANCH_NAME`, `DEPLOY_LOCALHOST_PREVIEW`, `ENABLE_SSM_DEPLOY`, `POST_DEPLOY_SMOKE`, `DEPLOY_ENV`) will now appear in Jenkins UI.
+
+### EC2 Production SSM Operational Note (`i-0676792f5c528e88d`)
+
+- On EC2 Production (`i-0676792f5c528e88d`, `ap-southeast-2`), `aws ssm send-command` (`AWS-RunShellScript`) currently returns `StatusDetails=AccessDenied` while interactive AWS SSM Session Manager (`AWS-StartSSHSession`) works cleanly.
+- For merge-only `development -> main` releases, keep `ENABLE_SSM_DEPLOY=false` (the safe default) until the EC2/IAM `AWS-RunShellScript` `AccessDenied` condition is resolved.
+- All fail-closed policy checks in `ci/deploy-ssm.sh` and `ci/post-deploy-smoke.sh` (approved document/target/account/region, immutable `APPROVED_ARTIFACT_DIGEST` provenance, deployment attestation, and HTTPS/WSS release-identity checks) remain strictly enforced.
 
 ---
 
