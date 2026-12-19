@@ -403,10 +403,37 @@ async function runTests() {
         assert.equal(prep.dbPath, sandboxDbPath);
         assert.equal(prep.childEnv.CKA_DB_PATH, sandboxDbPath);
         assert.equal(prep.childEnv.CKA_PUBLIC_MODE, undefined);
+        assert.equal(prep.childEnv.CKA_PREVIEW_AUTH_BYPASS, 'true');
         assert.equal(prep.childEnv.LOCAL_PREVIEW_HOOK_TOKEN, undefined);
         assert.equal(fs.statSync(sandboxDbPath).mode & 0o777, 0o600);
         assert.equal(fs.existsSync(`${sandboxDbPath}-wal`), false, 'Stale sandbox -wal sidecar must be removed');
         assert.equal(fs.existsSync(`${sandboxDbPath}-shm`), false, 'Stale sandbox -shm sidecar must be removed');
+
+        // pr-preview forces CKA_PREVIEW_AUTH_BYPASS='true' even when baseEnv sets it to 'false'
+        const prepOverride = prepareDatabaseEnvironment({
+          mode: 'pr-preview',
+          primaryRepoDir,
+          worktreeDir,
+          baseEnv: { PATH: process.env.PATH, CKA_PREVIEW_AUTH_BYPASS: 'false' },
+        });
+        assert.equal(prepOverride.childEnv.CKA_PREVIEW_AUTH_BYPASS, 'true');
+
+        // post-merge and rollback-development completely delete CKA_PREVIEW_AUTH_BYPASS even when inherited as 'true'
+        const prepPostMerge = prepareDatabaseEnvironment({
+          mode: 'post-merge',
+          primaryRepoDir,
+          worktreeDir,
+          baseEnv: { PATH: process.env.PATH, CKA_PREVIEW_AUTH_BYPASS: 'true' },
+        });
+        assert.equal('CKA_PREVIEW_AUTH_BYPASS' in prepPostMerge.childEnv, false);
+
+        const prepRollback = prepareDatabaseEnvironment({
+          mode: 'rollback-development',
+          primaryRepoDir,
+          worktreeDir,
+          baseEnv: { PATH: process.env.PATH, CKA_PREVIEW_AUTH_BYPASS: 'true' },
+        });
+        assert.equal('CKA_PREVIEW_AUTH_BYPASS' in prepRollback.childEnv, false);
 
         const sandboxDb = new DatabaseSync(sandboxDbPath, { readOnly: true });
         try {
@@ -437,6 +464,9 @@ async function runTests() {
         '  export   CKA_DB_PATH="/override/path.db"',
         'CKA_PUBLIC_MODE=true',
         'export CKA_PUBLIC_MODE=1',
+        'CKA_PREVIEW_AUTH_BYPASS=true',
+        "export CKA_PREVIEW_AUTH_BYPASS='true'",
+        '  export   CKA_PREVIEW_AUTH_BYPASS="true"',
         `LOCAL_PREVIEW_HOOK_TOKEN=${TEST_TOKEN}`,
         'LOCAL_PREVIEW_HOOK_TOKEN_FILE=/tmp/hook.token',
         '  export LOCAL_PREVIEW_HOOK_TOKEN_ALT=placeholder-val',
@@ -448,24 +478,28 @@ async function runTests() {
       const filtered = filterPreviewEnvContent(rawEnv);
       assert.equal(filtered.includes('CKA_DB_PATH'), false);
       assert.equal(filtered.includes('CKA_PUBLIC_MODE'), false);
+      assert.equal(filtered.includes('CKA_PREVIEW_AUTH_BYPASS'), false);
       assert.equal(filtered.includes('LOCAL_PREVIEW_HOOK_TOKEN'), false);
       assert.match(filtered, /DUMMY_CONFIG=local-only/);
       assert.match(filtered, /CKA_AUTH_ALLOWED_EMAILS=owner@example\.com/);
       assert.match(filtered, /CKA_GOOGLE_CLIENT_ID=dummy-client-id/);
 
-      assert.equal(syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath), true);
+      assert.equal(syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath, { tunnelEnabled: false }), true);
       assert.equal(fs.statSync(worktreeEnvPath).mode & 0o777, 0o600);
       const synced = fs.readFileSync(worktreeEnvPath, 'utf8');
       assert.equal(synced, filtered);
+      assert.equal(synced.includes('CKA_PREVIEW_AUTH_BYPASS'), false);
 
       // If primary .env is removed, syncPreviewEnvFile removes stale worktree .env
       fs.unlinkSync(primaryEnvPath);
       assert.equal(syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath), false);
       assert.equal(fs.existsSync(worktreeEnvPath), false);
 
-      // SEC-44-02: tunnelEnabled=true strips ALL CKA_LOCKSCREEN_* (incl. CKA_LOCKSCREEN_ENABLED) and CKA_TERMINAL_ADMIN_*
+      // SEC-44-02: tunnelEnabled=true strips ALL CKA_LOCKSCREEN_* (incl. CKA_LOCKSCREEN_ENABLED), CKA_TERMINAL_ADMIN_*, and CKA_PREVIEW_AUTH_BYPASS
       const tunnelRawEnv = [
         'KEEP_APP=yes',
+        'CKA_PREVIEW_AUTH_BYPASS=true',
+        "export CKA_PREVIEW_AUTH_BYPASS='true'",
         'CKA_LOCKSCREEN_ENABLED=true',
         'CKA_LOCKSCREEN_TTL_SECONDS=3600',
         'CKA_LOCKSCREEN_PASSPHRASE_HASH=scrypt$placeholder',
@@ -480,6 +514,7 @@ async function runTests() {
       assert.match(tunnelFiltered, /^KEEP_APP=yes$/m);
       assert.match(tunnelFiltered, /^CKA_TERMINAL_SANDBOX_MODE=container$/m);
       for (const forbidden of [
+        'CKA_PREVIEW_AUTH_BYPASS',
         'CKA_LOCKSCREEN_ENABLED',
         'CKA_LOCKSCREEN_TTL_SECONDS',
         'CKA_LOCKSCREEN_PASSPHRASE_HASH',
@@ -491,6 +526,11 @@ async function runTests() {
       ]) {
         assert.equal(tunnelFiltered.includes(forbidden), false, `Expected '${forbidden}' stripped when tunnelEnabled=true`);
       }
+      fs.writeFileSync(primaryEnvPath, tunnelRawEnv, { mode: 0o600 });
+      assert.equal(syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath, { tunnelEnabled: true }), true);
+      const tunnelSynced = fs.readFileSync(worktreeEnvPath, 'utf8');
+      assert.equal(tunnelSynced, tunnelFiltered);
+      assert.equal(tunnelSynced.includes('CKA_PREVIEW_AUTH_BYPASS'), false);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -520,6 +560,8 @@ async function runTests() {
           'CKA_AUTH_ALLOWED_EMAILS=owner@example.com',
           'CKA_DB_PATH=/should/be/stripped.db',
           'export CKA_PUBLIC_MODE=true',
+          'CKA_PREVIEW_AUTH_BYPASS=true',
+          "export CKA_PREVIEW_AUTH_BYPASS='true'",
           `LOCAL_PREVIEW_HOOK_TOKEN=${TEST_TOKEN}`,
           '',
         ].join('\n'),
@@ -613,6 +655,7 @@ async function runTests() {
         baseEnv: {
           PATH: process.env.PATH,
           CKA_PUBLIC_MODE: 'true',
+          CKA_PREVIEW_AUTH_BYPASS: 'true',
           LOCAL_PREVIEW_HOOK_TOKEN: TEST_TOKEN,
         },
         execFileAsync,
@@ -680,14 +723,16 @@ async function runTests() {
       assert.match(syncedEnvContent, /CKA_AUTH_ALLOWED_EMAILS=owner@example\.com/);
       assert.equal(syncedEnvContent.includes('CKA_DB_PATH'), false);
       assert.equal(syncedEnvContent.includes('CKA_PUBLIC_MODE'), false);
+      assert.equal(syncedEnvContent.includes('CKA_PREVIEW_AUTH_BYPASS'), false);
       assert.equal(syncedEnvContent.includes('LOCAL_PREVIEW_HOOK_TOKEN'), false);
       assert.equal(syncedEnvContent.includes(TEST_TOKEN), false);
 
       assert.equal(spawnCalls[0].opts.env.CKA_DB_PATH, isolatedDbPath);
       assert.equal(spawnCalls[0].opts.env.CKA_PUBLIC_MODE, undefined);
+      assert.equal(spawnCalls[0].opts.env.CKA_PREVIEW_AUTH_BYPASS, 'true');
       assert.equal(killCalls.some((k) => k.pid === 51111 && k.signal === 'SIGTERM'), true);
 
-      // 6b. post-merge: uses primaryRepoDir/.cka/simulator.db, strips CKA_PUBLIC_MODE, uses --force checkout, skips npm ci
+      // 6b. post-merge: uses primaryRepoDir/.cka/simulator.db, strips CKA_PUBLIC_MODE & CKA_PREVIEW_AUTH_BYPASS, uses --force checkout, skips npm ci
       const postMergeRes = await deployer.deploy({ mode: 'post-merge', sha: '' });
       assert.equal(postMergeRes.ok, true);
       assert.equal(postMergeRes.mode, 'post-merge');
@@ -707,16 +752,18 @@ async function runTests() {
       );
       assert.equal(spawnCalls[1].opts.env.CKA_DB_PATH, path.join(primaryRepoDir, '.cka', 'simulator.db'));
       assert.equal(spawnCalls[1].opts.env.CKA_PUBLIC_MODE, undefined, 'CKA_PUBLIC_MODE must be stripped on post-merge');
+      assert.equal('CKA_PREVIEW_AUTH_BYPASS' in spawnCalls[1].opts.env, false, 'CKA_PREVIEW_AUTH_BYPASS must be deleted on post-merge');
       assert.equal(execCalls.filter((c) => c.cmd === 'npm' && c.args[0] === 'ci').length, 1, 'npm ci should be skipped when lock hash is unchanged');
       assert.equal(killCalls.some((k) => k.pid === -spawnCalls[0].pid && k.signal === 'SIGTERM'), true);
 
-      // 6c. rollback-development: also uses primaryRepoDir/.cka/simulator.db & strips CKA_PUBLIC_MODE
+      // 6c. rollback-development: also uses primaryRepoDir/.cka/simulator.db & strips CKA_PUBLIC_MODE & CKA_PREVIEW_AUTH_BYPASS
       const rollbackRes = await deployer.deploy({ mode: 'rollback-development', sha: '' });
       assert.equal(rollbackRes.ok, true);
       assert.equal(rollbackRes.mode, 'rollback-development');
       assert.equal(rollbackRes.sha, SHA_DEV);
       assert.equal(spawnCalls[2].opts.env.CKA_DB_PATH, path.join(primaryRepoDir, '.cka', 'simulator.db'));
       assert.equal(spawnCalls[2].opts.env.CKA_PUBLIC_MODE, undefined, 'CKA_PUBLIC_MODE must be stripped on rollback-development');
+      assert.equal('CKA_PREVIEW_AUTH_BYPASS' in spawnCalls[2].opts.env, false, 'CKA_PREVIEW_AUTH_BYPASS must be deleted on rollback-development');
 
       // 6d. Health check failure (HTTP 502 via server) when web port never returns 200
       const server502 = createPreviewServer({
