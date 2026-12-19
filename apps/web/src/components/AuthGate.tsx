@@ -1,4 +1,13 @@
-import { ApiRequestError, buildGoogleAuthStartUrl, runtimeEnvironment, type RuntimeEnv, type WebRuntime } from '../lib/api.ts';
+import { useState } from 'react';
+
+import {
+  ApiRequestError,
+  buildGoogleAuthStartUrl,
+  bypassPreviewGoogleAuth,
+  runtimeEnvironment,
+  type RuntimeEnv,
+  type WebRuntime,
+} from '../lib/api.ts';
 import type { AuthSessionWire } from '../lib/types.ts';
 import type { AuthNoticeBanner } from './GoogleDriveSyncCard.tsx';
 import { LockButton } from './LockScreenGate.tsx';
@@ -9,6 +18,9 @@ export interface AuthGateProps {
   authNotice?: AuthNoticeBanner | null;
   authSessionError?: string | null;
   onDismissAuthNotice?: () => void;
+  onPreviewBypass?: () => Promise<void> | void;
+  previewBypassing?: boolean;
+  onAuthSessionChange?: (next: AuthSessionWire) => void;
   onLock?: () => void;
   locking?: boolean;
   returnTo?: string;
@@ -23,7 +35,29 @@ export function isUnauthorizedApiError(cause: unknown): boolean {
 
 export function shouldRequireInitialAuthGate(currentOrigin?: string, env?: RuntimeEnv): boolean {
   try {
-    return runtimeEnvironment(currentOrigin, env) === 'production';
+    const runtime = runtimeEnvironment(currentOrigin, env);
+    return runtime === 'production' || runtime === 'preview';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strict dual-gated Preview Bypass check (PBG-EDGE-05):
+ * renders strictly when the frontend origin resolves to `'preview'` AND the
+ * server explicitly advertises `authSession?.previewBypassAvailable === true`.
+ * Always returns `false` in `'production'`, `'local'`, or invalid origins.
+ */
+export function canShowPreviewAuthBypass(params: {
+  authSession: AuthSessionWire | null;
+  currentOrigin?: string;
+  env?: RuntimeEnv;
+}): boolean {
+  if (params.authSession?.previewBypassAvailable !== true) {
+    return false;
+  }
+  try {
+    return runtimeEnvironment(params.currentOrigin, params.env) === 'preview';
   } catch {
     return false;
   }
@@ -60,12 +94,18 @@ export function AuthGate({
   authNotice,
   authSessionError,
   onDismissAuthNotice,
+  onPreviewBypass,
+  previewBypassing,
+  onAuthSessionChange,
   onLock,
   locking = false,
   returnTo = '/',
   currentOrigin,
   env,
 }: AuthGateProps) {
+  const [internalBypassing, setInternalBypassing] = useState(false);
+  const [bypassError, setBypassError] = useState<string | null>(null);
+
   let signInHref: string | null = null;
   let originConfigError: string | null = null;
   try {
@@ -74,10 +114,48 @@ export function AuthGate({
     originConfigError = err instanceof Error ? err.message : 'Unable to determine sign-in URL.';
   }
 
+  const bypassing = previewBypassing ?? internalBypassing;
+  const showPreviewBypass = canShowPreviewAuthBypass({ authSession, currentOrigin, env });
   const oauthUnconfigured = !authLoading && authSession?.configured === false;
-  const displayError = authNotice?.tone === 'error'
-    ? authNotice.message
-    : authSessionError ?? originConfigError;
+  const displayError =
+    bypassError ??
+    (authNotice?.tone === 'error'
+      ? authNotice.message
+      : authSessionError ?? originConfigError);
+
+  const handlePreviewBypassClick = async () => {
+    if (bypassing || !showPreviewBypass) return;
+    setBypassError(null);
+    if (onPreviewBypass) {
+      setInternalBypassing(true);
+      try {
+        await onPreviewBypass();
+      } catch (cause) {
+        setBypassError(
+          cause instanceof Error && cause.message.trim().length > 0
+            ? cause.message
+            : 'Could not enter Preview Mode. Please try again.',
+        );
+      } finally {
+        setInternalBypassing(false);
+      }
+      return;
+    }
+
+    setInternalBypassing(true);
+    try {
+      const nextSession = await bypassPreviewGoogleAuth(currentOrigin, env);
+      onAuthSessionChange?.(nextSession);
+    } catch (cause) {
+      setBypassError(
+        cause instanceof Error && cause.message.trim().length > 0
+          ? cause.message
+          : 'Could not enter Preview Mode. Please try again.',
+      );
+    } finally {
+      setInternalBypassing(false);
+    }
+  };
 
   return (
     <main
@@ -112,7 +190,7 @@ export function AuthGate({
             className="mt-4 flex items-start justify-between gap-3 rounded-lg border border-critical/40 bg-critical/12 px-3.5 py-2.5 text-[12px] text-critical"
           >
             <span>{displayError}</span>
-            {authNotice && onDismissAuthNotice ? (
+            {authNotice && onDismissAuthNotice && !bypassError ? (
               <button
                 type="button"
                 onClick={onDismissAuthNotice}
@@ -132,7 +210,7 @@ export function AuthGate({
           </div>
         ) : null}
 
-        <div className="mt-6">
+        <div className="mt-6 space-y-3">
           {authLoading && !authSession ? (
             <div
               data-testid="auth-gate-loading"
@@ -151,10 +229,28 @@ export function AuthGate({
             <a
               href={signInHref}
               data-testid="auth-gate-google-signin"
-              className="flex w-full items-center justify-center gap-2.5 rounded-lg bg-green px-4 py-2.5 text-[14px] font-semibold text-ink transition-opacity hover:opacity-90"
+              className="flex min-h-[44px] w-full items-center justify-center gap-2.5 rounded-lg bg-green px-4 py-2.5 text-[14px] font-semibold text-ink transition-opacity hover:opacity-90"
             >
               Sign in with Google
             </a>
+          ) : null}
+
+          {showPreviewBypass ? (
+            <div className="border-t border-ink-line pt-3">
+              <button
+                type="button"
+                data-testid="auth-gate-preview-bypass"
+                disabled={bypassing}
+                aria-busy={bypassing}
+                onClick={() => void handlePreviewBypassClick()}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-accent bg-ink-3 px-4 py-2.5 text-[14px] font-semibold text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {bypassing ? 'Entering Preview Mode…' : 'Bypass Google Sign-In (Preview Mode)'}
+              </button>
+              <p className="mt-2 text-[12px] leading-relaxed text-inv-muted">
+                Ephemeral preview URLs cannot use Google OAuth redirect URIs. Preview Mode starts an isolated temporary learner session without Google Drive sync.
+              </p>
+            </div>
           ) : null}
         </div>
       </div>

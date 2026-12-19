@@ -174,7 +174,12 @@ export function resolvePersistedDriveError(
   session: AuthSessionWire | null | undefined,
   dismissedSignature?: string | null,
 ): DriveSyncErrorAction | null {
-  if (!session?.authenticated || !session.drive.enabled || session.drive.lastStatus !== 'error') {
+  if (
+    !session?.authenticated ||
+    Boolean(session.isPreviewBypass) ||
+    !session.drive.enabled ||
+    session.drive.lastStatus !== 'error'
+  ) {
     return null;
   }
   if (
@@ -335,6 +340,7 @@ export const DRIVE_STRATEGY_META: Record<
 export function canAutoSync(session: AuthSessionWire | null | undefined): boolean {
   if (
     !session?.authenticated ||
+    Boolean(session.isPreviewBypass) ||
     !session.drive.scopeGranted ||
     !session.drive.enabled ||
     !session.drive.autoSync

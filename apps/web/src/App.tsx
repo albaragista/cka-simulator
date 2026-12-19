@@ -32,6 +32,7 @@ import { PrepScreen } from './screens/PrepScreen.tsx';
 import { StartScreen } from './screens/StartScreen.tsx';
 import type { MainView } from './components/Sidebar.tsx';
 import {
+  bypassPreviewGoogleAuth,
   createSession,
   destroySession,
   getAttendance,
@@ -151,6 +152,7 @@ export function App() {
   const [authNotice, setAuthNotice] = useState<AuthNoticeBanner | null>(null);
   const [autoOpenDrivePreview, setAutoOpenDrivePreview] = useState(false);
   const [authRequired, setAuthRequired] = useState(() => shouldRequireInitialAuthGate());
+  const [previewBypassing, setPreviewBypassing] = useState(false);
 
   const authSessionRef = useRef<AuthSessionWire | null>(null);
   authSessionRef.current = authSession;
@@ -250,57 +252,6 @@ export function App() {
     autoSyncRef.current?.cancel();
   }, []);
 
-  const handleAuthSessionChange = useCallback(
-    (next: AuthSessionWire) => {
-      authSessionRef.current = next;
-      setAuthSession(next);
-      setAuthSessionError(null);
-      if (next.authenticated) {
-        setAuthRequired(false);
-      }
-      if (shouldResumeAutoSync(next)) {
-        autoSyncRef.current?.resume();
-      }
-      if (!canAutoSync(next)) {
-        cancelAutoSync();
-      }
-    },
-    [cancelAutoSync],
-  );
-
-  const refreshAuthSession = useCallback(async (): Promise<AuthSessionWire | null> => {
-    try {
-      const next = await getAuthSession();
-      authSessionRef.current = next;
-      setAuthSession(next);
-      setAuthSessionError(null);
-      if (next.authenticated) {
-        setAuthRequired(false);
-      }
-      if (shouldResumeAutoSync(next)) {
-        autoSyncRef.current?.resume();
-      }
-      if (!canAutoSync(next)) {
-        cancelAutoSync();
-      }
-      return next;
-    } catch (cause) {
-      if (!isLockscreenRequiredError(cause)) {
-        setAuthSessionError(cause instanceof Error ? cause.message : 'Could not check Google session.');
-      }
-      return null;
-    } finally {
-      setAuthLoading(false);
-    }
-  }, [cancelAutoSync]);
-
-  useEffect(() => {
-    hydrateStoredTheme();
-    return () => {
-      autoSyncRef.current?.cancel();
-    };
-  }, []);
-
   const [mobileOpen, setMobileOpen] = useState(false);
   const [pausingSession, setPausingSession] = useState(false);
   const [practiceBanner, setPracticeBanner] = useState<string | null>(null);
@@ -326,6 +277,83 @@ export function App() {
     setError(null);
     setOpenPathView(null);
     setPracticeBanner(null);
+  }, []);
+
+  const handleAuthSessionChange = useCallback(
+    (next: AuthSessionWire) => {
+      authSessionRef.current = next;
+      setAuthSession(next);
+      setAuthSessionError(null);
+      if (next.authenticated) {
+        setAuthRequired(false);
+      } else if (shouldRequireInitialAuthGate()) {
+        setAuthRequired(true);
+        clearSessionViewState();
+        forgetAttempt();
+      }
+      if (shouldResumeAutoSync(next)) {
+        autoSyncRef.current?.resume();
+      }
+      if (!canAutoSync(next)) {
+        cancelAutoSync();
+      }
+    },
+    [cancelAutoSync, clearSessionViewState],
+  );
+
+  const handlePreviewBypass = useCallback(async () => {
+    setPreviewBypassing(true);
+    setAuthSessionError(null);
+    setAuthNotice(null);
+    try {
+      const nextSession = await bypassPreviewGoogleAuth();
+      handleAuthSessionChange(nextSession);
+    } catch (cause) {
+      if (!isLockscreenRequiredError(cause)) {
+        setAuthSessionError(
+          cause instanceof Error && cause.message.trim().length > 0
+            ? cause.message
+            : 'Could not enter Preview Mode. Please try again.',
+        );
+      }
+    } finally {
+      setPreviewBypassing(false);
+    }
+  }, [handleAuthSessionChange]);
+
+  const refreshAuthSession = useCallback(async (): Promise<AuthSessionWire | null> => {
+    try {
+      const next = await getAuthSession();
+      authSessionRef.current = next;
+      setAuthSession(next);
+      setAuthSessionError(null);
+      if (next.authenticated) {
+        setAuthRequired(false);
+      } else if (shouldRequireInitialAuthGate()) {
+        setAuthRequired(true);
+      }
+      if (shouldResumeAutoSync(next)) {
+        autoSyncRef.current?.resume();
+      }
+      if (!canAutoSync(next)) {
+        cancelAutoSync();
+      }
+      return next;
+    } catch (cause) {
+      if (!isLockscreenRequiredError(cause)) {
+        setAuthSessionError(cause instanceof Error ? cause.message : 'Could not check Google session.');
+      }
+      return null;
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [cancelAutoSync]);
+
+  useEffect(() => {
+    hydrateStoredTheme();
+    return () => {
+      autoSyncRef.current?.cancel();
+    };
   }, []);
 
   // Boot-first gate: probe GET /api/lockscreen/status before any other /api/* call,
@@ -406,8 +434,8 @@ export function App() {
 
   useEffect(() => {
     if (!lockscreenUnlocked) return;
-    // When Production initially gates unauthenticated users behind AuthGate,
-    // do not fire protected bootstrap calls until Google session check confirms auth.
+    // When Production or Preview initially gates unauthenticated users behind AuthGate,
+    // do not fire protected bootstrap calls until session check confirms auth.
     if (authRequired && !authSession?.authenticated) {
       setLoading(false);
       return;
@@ -858,6 +886,9 @@ export function App() {
         authNotice={authNotice}
         authSessionError={authSessionError}
         onDismissAuthNotice={() => setAuthNotice(null)}
+        onPreviewBypass={handlePreviewBypass}
+        previewBypassing={previewBypassing}
+        onAuthSessionChange={handleAuthSessionChange}
         onLock={onLockAction}
         locking={lockscreen.locking}
       />

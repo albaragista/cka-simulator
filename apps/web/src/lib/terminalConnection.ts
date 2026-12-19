@@ -1,4 +1,5 @@
 import {
+  isDirectTryCloudflarePreviewTerminal,
   isLockscreenRequiredError,
   notifyLockscreenRequired,
   requestTerminalTicket,
@@ -88,15 +89,18 @@ const NOOP_HANDLE: TerminalConnectionHandle = {
  * Pure WebSocket terminal connection & ticket handshake state machine used by
  * `useTerminalSession`.
  *
- * - In `'local'` mode: connects directly to `/ws/terminal?session=...` without
- *   requesting a ticket or sending a ticket frame, emitting `'open'` and the
- *   initial `resize` frame on `socket.onopen`.
- * - In `'preview'` and `'production'` modes: requests a one-use ticket first,
- *   sends ONLY `{ type: 'ticket', ticket }` on `socket.onopen`, and gates
- *   `'open'` plus all outbound `resize`/`input` frames until the first server
- *   PTY message arrives on `socket.onmessage` (proving async ticket redemption
- *   completed on the backend and avoiding the `1008 invalid terminal ticket`
- *   handshake race).
+ * - In `'local'` mode (or Stage 4 same-origin `*.trycloudflare.com` preview
+ *   proxying `./run.sh` with neither `VITE_PREVIEW_API_BASE_URL` nor
+ *   `VITE_PREVIEW_WS_BASE_URL` configured): connects directly to
+ *   `/ws/terminal?session=...` without requesting a ticket or sending a ticket
+ *   frame, emitting `'open'` and the initial `resize` frame on `socket.onopen`.
+ * - In `'production'` and all other `'preview'` modes (Vercel Preview,
+ *   `VITE_ALLOWED_PREVIEW_ORIGINS`, or configured `VITE_PREVIEW_*_BASE_URL`):
+ *   requests a one-use ticket first, sends ONLY `{ type: 'ticket', ticket }` on
+ *   `socket.onopen`, and gates `'open'` plus all outbound `resize`/`input`
+ *   frames until the first server PTY message arrives on `socket.onmessage`
+ *   (proving async ticket redemption completed on the backend and avoiding the
+ *   `1008 invalid terminal ticket` handshake race).
  */
 export function connectTerminalSession(
   options: TerminalConnectionOptions,
@@ -245,7 +249,10 @@ export function connectTerminalSession(
     };
   };
 
-  if (runtime === 'local') {
+  const directTryCloudflarePreview =
+    runtime === 'preview' && isDirectTryCloudflarePreviewTerminal(currentOrigin, env);
+
+  if (runtime === 'local' || directTryCloudflarePreview) {
     attachSocket(null);
   } else {
     void requestTicket(sessionId, currentOrigin, env)

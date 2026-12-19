@@ -192,6 +192,7 @@ export function GoogleDriveSyncCard({
     if (
       autoOpenPreview &&
       session?.authenticated &&
+      !session.isPreviewBypass &&
       session.drive.scopeGranted &&
       !session.drive.enabled &&
       !previewOpen
@@ -387,6 +388,7 @@ export function GoogleDriveSyncCard({
   };
 
   const handleSignOut = async () => {
+    const wasPreviewBypass = session?.isPreviewBypass === true;
     setBusyAction('logout');
     setActionError(null);
     setStatusMessage(null);
@@ -400,6 +402,8 @@ export function GoogleDriveSyncCard({
           configured: session.configured,
           authenticated: false,
           user: null,
+          previewBypassAvailable: session.previewBypassAvailable,
+          isPreviewBypass: false,
           drive: {
             scopeGranted: false,
             enabled: false,
@@ -411,7 +415,11 @@ export function GoogleDriveSyncCard({
           },
         });
       }
-      setStatusMessage('Signed out of Google. Your local workspace data remains intact.');
+      setStatusMessage(
+        wasPreviewBypass
+          ? 'Ended Preview Bypass session.'
+          : 'Signed out of Google. Your local workspace data remains intact.',
+      );
       await refreshSession();
     } catch (cause) {
       setActionError(classifyDriveError(cause));
@@ -455,7 +463,7 @@ export function GoogleDriveSyncCard({
             Back up and sync study progress, attempts, read articles, and theme preference across devices via your private Google Drive app folder.
           </p>
         </div>
-        {session?.authenticated && session.drive.scopeGranted && session.drive.enabled ? (
+        {session?.authenticated && !session.isPreviewBypass && session.drive.scopeGranted && session.drive.enabled ? (
           <span
             data-testid="drive-sync-status"
             className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${statusBadgeStyle(
@@ -517,6 +525,39 @@ export function GoogleDriveSyncCard({
           >
             Retry
           </button>
+        </div>
+      ) : session && session.authenticated && session.isPreviewBypass === true ? (
+        <div
+          data-testid="preview-bypass-session-notice"
+          className="mt-3 space-y-3 rounded-md border border-caution/60 bg-ink px-3.5 py-3 text-[12.5px] text-inv"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <span className="inline-flex items-center rounded-md border border-caution bg-ink-2 px-2 py-0.5 font-mono text-[11px] font-semibold tracking-[0.06em] text-caution">
+                PREVIEW BYPASS SESSION
+              </span>
+              <p className="text-[12.5px] leading-relaxed text-inv">
+                Labs, mock exams, and terminals are active under an isolated preview session (
+                <span className="font-mono text-[12px] text-inv">
+                  {session.user?.email ?? 'preview@cka-simulator.local'}
+                </span>
+                ).
+              </p>
+              <p className="text-[12px] leading-relaxed text-inv-muted">
+                Google Drive Sync is disabled in Preview Bypass mode.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              aria-busy={busyAction === 'logout'}
+              data-testid="preview-bypass-logout-button"
+              onClick={() => void handleSignOut()}
+              className="inline-flex min-h-[40px] shrink-0 items-center justify-center rounded-md border border-ink-line bg-ink-3 px-3.5 py-2 text-[12.5px] font-semibold text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {busyAction === 'logout' ? 'Ending Preview Bypass…' : 'End Preview Bypass'}
+            </button>
+          </div>
         </div>
       ) : session && !session.configured ? (
         <div
