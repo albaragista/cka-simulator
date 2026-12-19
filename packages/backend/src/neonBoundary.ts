@@ -1369,6 +1369,10 @@ export function createNeonBackedStore(
           `DELETE FROM ${s}."attempts" WHERE (detail::jsonb ->> 'accountId') = $1`,
           [input.accountId],
         );
+        enqueue(
+          `UPDATE ${s}."attempts" SET session_id = NULL WHERE session_id IN (SELECT id FROM ${s}."sessions" WHERE account_id = $1)`,
+          [input.accountId],
+        );
         enqueue(`DELETE FROM ${s}."sessions" WHERE account_id = $1`, [input.accountId]);
         enqueue(`DELETE FROM ${s}."learner_state" WHERE key LIKE $1`, [`account:${input.accountId}:%`]);
       } else {

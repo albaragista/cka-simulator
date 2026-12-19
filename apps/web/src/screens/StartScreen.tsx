@@ -36,6 +36,7 @@ import { PracticeSessions } from '../components/PracticeSessions.tsx';
 import { ScorePredictionView } from '../components/ScorePredictionView.tsx';
 import { Sidebar, type MainView } from '../components/Sidebar.tsx';
 import { LockButton } from '../components/LockScreenGate.tsx';
+import { ViewModeToggle } from '../components/ViewModeToggle.tsx';
 import { CommandPalette } from '../components/CommandPalette.tsx';
 import { StatsStrip } from '../components/StatsStrip.tsx';
 import { StudyPathDetail } from '../components/StudyPathDetail.tsx';
@@ -314,31 +315,26 @@ export function StartScreen({
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top bar: mobile hamburger (< lg) plus manual Lock action when lockscreen is enabled. */}
-        <header
-          className={`flex h-12 shrink-0 items-center gap-3 border-b border-ink-line px-3 sm:px-4 ${
-            onLock ? '' : 'lg:hidden'
-          }`.trim()}
-        >
-          <div className="flex items-center gap-3 lg:hidden">
+        {/* Top bar: mobile hamburger (< lg) plus ViewModeToggle and optional Lock action (always visible on mobile & desktop). */}
+        <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-ink-line px-3 py-1.5 sm:px-4">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3 lg:hidden">
             <button
               type="button"
               onClick={() => onMobileChange(true)}
               aria-label="Open navigation"
-              className="grid h-8 w-8 place-items-center rounded-md border border-ink-line text-inv-muted transition-colors hover:bg-white/5 hover:text-inv"
+              className="grid h-8 w-8 shrink-0 place-items-center rounded-md border border-ink-line text-inv-muted transition-colors hover:bg-white/5 hover:text-inv"
             >
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" className="h-4 w-4" aria-hidden>
                 <path d="M4 7h16M4 12h16M4 17h16" />
               </svg>
             </button>
-            <span aria-hidden className="grid h-6 w-6 place-items-center rounded bg-green text-[11px] font-bold text-ink">K8s</span>
-            <span className="font-mono text-[12px] font-semibold tracking-[0.16em] text-inv">CKA SIMULATOR</span>
+            <span aria-hidden className="grid h-6 w-6 shrink-0 place-items-center rounded bg-green text-[11px] font-bold text-ink">K8s</span>
+            <span className="truncate font-mono text-[11px] font-semibold tracking-[0.12em] text-inv sm:text-[12px] sm:tracking-[0.16em]">CKA SIMULATOR</span>
           </div>
-          {onLock ? (
-            <div className="ml-auto flex items-center gap-2">
-              <LockButton onLock={onLock} locking={locking} />
-            </div>
-          ) : null}
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <ViewModeToggle compact />
+            {onLock ? <LockButton onLock={onLock} locking={locking} /> : null}
+          </div>
         </header>
 
         <main
@@ -1026,7 +1022,7 @@ function StudyPaths({
             value={hours}
             disabled={saving}
             onChange={(e) => commitHours(e.target.value)}
-            className="h-8 w-24 rounded-md border border-ink-3 bg-ink px-2 text-[12.5px] text-inv"
+            className="h-8 w-24 rounded-md border border-ink-3 bg-ink px-2 text-base sm:text-[12.5px] text-inv"
           />
         </div>
       </details>

@@ -7,6 +7,55 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import {
+  DEFAULT_PREVIEW_TUNNEL_PROXY_PORT,
+  TRYCLOUDFLARE_URL_PATTERN,
+  TUNNEL_COOKIE_NAME,
+  TUNNEL_MAX_TTL_MS,
+  TUNNEL_SECURITY_HEADERS,
+  UNLOCK_PAGE_CSP,
+  buildCloudflaredArgs,
+  buildScrubbedCloudflaredEnv,
+  canonicalizeTunnelRequestTarget,
+  createPreviewTunnelController,
+  createPreviewTunnelProxy,
+  extractTryCloudflareUrlFromOutput,
+  isAllowedWorktreeNodeModulesFsPath,
+  isBlockedTunnelPath,
+  isCloudflareTunnelEnabled,
+  parseScryptPassphraseHash,
+  redactTunnelLogText,
+  resolveCloudflaredBinary,
+  resolveTunnelPassphraseHash,
+  stripTunnelGateCookie,
+  validateTryCloudflareUrl,
+  verifyScryptPassphrase,
+} from './preview-tunnel-proxy.mjs';
+
+export {
+  DEFAULT_PREVIEW_TUNNEL_PROXY_PORT,
+  TRYCLOUDFLARE_URL_PATTERN,
+  TUNNEL_COOKIE_NAME,
+  TUNNEL_MAX_TTL_MS,
+  TUNNEL_SECURITY_HEADERS,
+  UNLOCK_PAGE_CSP,
+  buildCloudflaredArgs,
+  buildScrubbedCloudflaredEnv,
+  canonicalizeTunnelRequestTarget,
+  createPreviewTunnelController,
+  createPreviewTunnelProxy,
+  extractTryCloudflareUrlFromOutput,
+  isAllowedWorktreeNodeModulesFsPath,
+  isBlockedTunnelPath,
+  isCloudflareTunnelEnabled,
+  parseScryptPassphraseHash,
+  redactTunnelLogText,
+  resolveCloudflaredBinary,
+  resolveTunnelPassphraseHash,
+  stripTunnelGateCookie,
+  validateTryCloudflareUrl,
+  verifyScryptPassphrase,
+};
 
 export const DEFAULT_LISTEN_HOST = '127.0.0.1';
 export const DEFAULT_LISTEN_PORT = 15175;
@@ -24,10 +73,15 @@ export const VALID_MODES = new Set(['pr-preview', 'post-merge', 'rollback-develo
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
-const STRIPPED_PREVIEW_ENV_LINE_PATTERN = /^\s*(?:export\s+)?(?:CKA_DB_PATH|CKA_PUBLIC_MODE|LOCAL_PREVIEW_HOOK_TOKEN[A-Za-z0-9_]*)\s*=/;
+const STRIPPED_PREVIEW_ENV_LINE_PATTERN =
+  /^\s*(?:export\s+)?(?:CKA_DB_PATH|CKA_PUBLIC_MODE|CKA_PREVIEW_AUTH_BYPASS|LOCAL_PREVIEW_HOOK_TOKEN[A-Za-z0-9_]*|CKA_PREVIEW_TUNNEL_[A-Za-z0-9_]*)\s*=/;
+const STRIPPED_TUNNEL_SANDBOX_ENV_LINE_PATTERN =
+  /^\s*(?:export\s+)?(?:CKA_LOCKSCREEN_[A-Za-z0-9_]*|CKA_TERMINAL_ADMIN_[A-Za-z0-9_]*|CKA_TERMINAL_SANDBOX_MODE)\s*=/;
+const PREVIEW_TUNNEL_ENV_KEY_PATTERN = /^CKA_PREVIEW_TUNNEL_[A-Za-z0-9_]*$/;
+const LOCKSCREEN_OR_TERMINAL_ADMIN_ENV_KEY_PATTERN = /^(?:CKA_LOCKSCREEN_[A-Za-z0-9_]*|CKA_TERMINAL_ADMIN_[A-Za-z0-9_]*)$/;
 
 export function redactSecrets(text, secrets = []) {
-  let result = String(text ?? '');
+  let result = redactTunnelLogText(text, secrets);
   for (const secret of secrets) {
     if (typeof secret === 'string' && secret.length > 0) {
       result = result.split(secret).join('[REDACTED]');
@@ -171,21 +225,32 @@ function ensurePrivateDir(dirPath, fsModule = fs) {
   }
 }
 
-export function filterPreviewEnvContent(rawContent) {
+export function filterPreviewEnvContent(rawContent, { tunnelEnabled = false } = {}) {
   const raw = String(rawContent ?? '');
-  if (raw === '') return '';
   const endsWithNewline = raw.endsWith('\n');
-  const lines = raw.split(/\r?\n/);
-  if (endsWithNewline && lines[lines.length - 1] === '') {
+  const lines = raw === '' ? [] : raw.split(/\r?\n/);
+  if (endsWithNewline && lines.length > 0 && lines[lines.length - 1] === '') {
     lines.pop();
   }
-  const kept = lines.filter((line) => !STRIPPED_PREVIEW_ENV_LINE_PATTERN.test(line));
+  const kept = lines.filter((line) => {
+    if (STRIPPED_PREVIEW_ENV_LINE_PATTERN.test(line)) return false;
+    if (tunnelEnabled && STRIPPED_TUNNEL_SANDBOX_ENV_LINE_PATTERN.test(line)) return false;
+    return true;
+  });
+  if (tunnelEnabled) {
+    kept.push('CKA_TERMINAL_SANDBOX_MODE=container');
+  }
   if (kept.length === 0) return '';
   return `${kept.join('\n')}\n`;
 }
 
-export function syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath, { mode = 0o600, fsModule = fs } = {}) {
-  if (!fsModule.existsSync(primaryEnvPath)) {
+export function syncPreviewEnvFile(
+  primaryEnvPath,
+  worktreeEnvPath,
+  { mode = 0o600, fsModule = fs, tunnelEnabled = false } = {}
+) {
+  const primaryExists = fsModule.existsSync(primaryEnvPath);
+  if (!primaryExists && !tunnelEnabled) {
     if (fsModule.existsSync(worktreeEnvPath)) {
       fsModule.unlinkSync(worktreeEnvPath);
     }
@@ -193,8 +258,8 @@ export function syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath, { mode = 0o6
   }
   const dir = path.dirname(worktreeEnvPath);
   fsModule.mkdirSync(dir, { recursive: true });
-  const rawContent = fsModule.readFileSync(primaryEnvPath, 'utf8');
-  const filteredContent = filterPreviewEnvContent(rawContent);
+  const rawContent = primaryExists ? fsModule.readFileSync(primaryEnvPath, 'utf8') : '';
+  const filteredContent = filterPreviewEnvContent(rawContent, { tunnelEnabled });
   const nonce = crypto.randomBytes(6).toString('hex');
   const tmpPath = path.join(dir, `.${path.basename(worktreeEnvPath)}.tmp.${process.pid}.${nonce}`);
   try {
@@ -301,18 +366,39 @@ export function backupPrimarySqliteDb({
   return backupPath;
 }
 
+function stripTunnelSecretsFromEnv(envObj, { stripLockscreenAndSandbox = false } = {}) {
+  delete envObj.LOCAL_PREVIEW_HOOK_TOKEN;
+  delete envObj.LOCAL_PREVIEW_HOOK_TOKEN_FILE;
+  for (const key of Object.keys(envObj)) {
+    if (PREVIEW_TUNNEL_ENV_KEY_PATTERN.test(key)) {
+      delete envObj[key];
+      continue;
+    }
+    if (stripLockscreenAndSandbox && LOCKSCREEN_OR_TERMINAL_ADMIN_ENV_KEY_PATTERN.test(key)) {
+      delete envObj[key];
+    }
+  }
+  if (stripLockscreenAndSandbox) {
+    delete envObj.CKA_TERMINAL_SANDBOX_MODE;
+  }
+  return envObj;
+}
+
 export function prepareDatabaseEnvironment({
   mode,
   primaryRepoDir,
   worktreeDir,
   baseEnv = process.env,
   fsModule = fs,
+  tunnelEnabled = false,
 }) {
   const childEnv = { ...baseEnv };
-  // Never expose hook token or public-mode override to previewed application code.
-  delete childEnv.LOCAL_PREVIEW_HOOK_TOKEN;
-  delete childEnv.LOCAL_PREVIEW_HOOK_TOKEN_FILE;
+  // Never expose hook token, tunnel credentials, public-mode override, or inherited preview auth bypass to child code.
+  stripTunnelSecretsFromEnv(childEnv, {
+    stripLockscreenAndSandbox: mode === 'pr-preview' && Boolean(tunnelEnabled),
+  });
   delete childEnv.CKA_PUBLIC_MODE;
+  delete childEnv.CKA_PREVIEW_AUTH_BYPASS;
 
   const primaryDbPath = path.join(primaryRepoDir, '.cka', 'simulator.db');
   const worktreeCkaDir = path.join(worktreeDir, '.cka');
@@ -335,6 +421,10 @@ export function prepareDatabaseEnvironment({
       }
     }
     childEnv.CKA_DB_PATH = isolatedDbPath;
+    childEnv.CKA_PREVIEW_AUTH_BYPASS = 'true';
+    if (tunnelEnabled) {
+      childEnv.CKA_TERMINAL_SANDBOX_MODE = 'container';
+    }
     return { childEnv, dbPath: isolatedDbPath };
   }
 
@@ -364,9 +454,11 @@ export function createPreviewDeployer(config = {}) {
   const localApiHealthUrl = config.localApiHealthUrl || 'http://localhost:5174/api/health';
   const ports = config.ports || [5173, 5174];
   const rawBaseEnv = config.baseEnv || process.env;
-  const baseEnv = { ...rawBaseEnv };
-  delete baseEnv.LOCAL_PREVIEW_HOOK_TOKEN;
-  delete baseEnv.LOCAL_PREVIEW_HOOK_TOKEN_FILE;
+  const tunnelEnv = { ...rawBaseEnv };
+  delete tunnelEnv.LOCAL_PREVIEW_HOOK_TOKEN;
+  delete tunnelEnv.LOCAL_PREVIEW_HOOK_TOKEN_FILE;
+
+  const baseEnv = stripTunnelSecretsFromEnv({ ...rawBaseEnv }, { stripLockscreenAndSandbox: false });
 
   const execFileAsync = config.execFileAsync || defaultExecFileAsync;
   const spawnImpl = config.spawnImpl || spawnChild;
@@ -383,7 +475,27 @@ export function createPreviewDeployer(config = {}) {
     activeMode: null,
     activeSha: null,
     busy: false,
+    tunnelStatus: 'inactive',
+    tunnelUrl: null,
   };
+
+  const tunnelController =
+    config.tunnelController ||
+    createPreviewTunnelController({
+      ...(config.tunnelConfig || {}),
+      fsModule: config.tunnelConfig?.fsModule || fsModule,
+      now: config.tunnelConfig?.now || now,
+      sleep: config.tunnelConfig?.sleep || sleep,
+      onStateChange: ({ tunnelStatus, tunnelUrl }) => {
+        state.tunnelStatus = tunnelStatus;
+        state.tunnelUrl = validateTryCloudflareUrl(tunnelUrl);
+      },
+    });
+
+  async function stopPreviewTunnel(reason = 'stopped') {
+    await tunnelController.stop(reason);
+    state.tunnelUrl = null;
+  }
 
   async function findOwnedPortPids() {
     const args = ['-nP'];
@@ -430,6 +542,9 @@ export function createPreviewDeployer(config = {}) {
   }
 
   async function stopExistingPreview() {
+    // CTG-EDGE-05: Always tear down any active Cloudflare tunnel and loopback proxy first.
+    await stopPreviewTunnel('stopped');
+
     if (activeChild && !activeChild.exited && Number.isInteger(activeChild.pid) && activeChild.pid > 1) {
       const targetPid = activeChild.pid;
       safeKill(-targetPid, 'SIGTERM');
@@ -470,12 +585,13 @@ export function createPreviewDeployer(config = {}) {
     }
   }
 
-  async function ensureWorktreeAndCheckout(mode, requestedSha) {
+  async function ensureWorktreeAndCheckout(mode, requestedSha, { tunnelEnabled = false } = {}) {
     ensurePrivateDir(previewRootDir, fsModule);
     ensurePrivateDir(dbBackupsDir, fsModule);
-    const gitEnv = { ...baseEnv, GIT_TERMINAL_PROMPT: '0' };
-    delete gitEnv.LOCAL_PREVIEW_HOOK_TOKEN;
-    delete gitEnv.LOCAL_PREVIEW_HOOK_TOKEN_FILE;
+    const gitEnv = stripTunnelSecretsFromEnv(
+      { ...baseEnv, GIT_TERMINAL_PROMPT: '0' },
+      { stripLockscreenAndSandbox: true }
+    );
 
     if (!fsModule.existsSync(path.join(worktreeDir, '.git'))) {
       if (fsModule.existsSync(worktreeDir)) {
@@ -537,10 +653,10 @@ export function createPreviewDeployer(config = {}) {
     });
 
     // Sync .env atomically (mode 0600) while stripping keys that would override preview DB/mode isolation
-    // or expose hook tokens, without ever logging .env contents.
+    // or expose hook/tunnel/lockscreen secrets (CTG-EDGE-04), without ever logging .env contents.
     const primaryEnvPath = path.join(primaryRepoDir, '.env');
     const worktreeEnvPath = path.join(worktreeDir, '.env');
-    syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath, { mode: 0o600, fsModule });
+    syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath, { mode: 0o600, fsModule, tunnelEnabled });
 
     return resolvedSha;
   }
@@ -560,9 +676,7 @@ export function createPreviewDeployer(config = {}) {
     const needsInstall = !fsModule.existsSync(nodeModulesDir) || (currentLockHash !== '' && currentLockHash !== savedLockHash);
 
     if (needsInstall) {
-      const npmEnv = { ...baseEnv };
-      delete npmEnv.LOCAL_PREVIEW_HOOK_TOKEN;
-      delete npmEnv.LOCAL_PREVIEW_HOOK_TOKEN_FILE;
+      const npmEnv = stripTunnelSecretsFromEnv({ ...baseEnv }, { stripLockscreenAndSandbox: true });
       await execFileAsync('npm', ['ci', '--prefer-offline', '--no-audit', '--no-fund'], {
         cwd: worktreeDir,
         env: npmEnv,
@@ -621,10 +735,15 @@ export function createPreviewDeployer(config = {}) {
   }
 
   async function deploy({ mode, sha }) {
-    // 1. Update isolated worktree without mutating primaryRepoDir.
-    const resolvedSha = await ensureWorktreeAndCheckout(mode, sha);
+    const primaryEnvPath = path.join(primaryRepoDir, '.env');
+    const tunnelEnabled =
+      mode === 'pr-preview' &&
+      isCloudflareTunnelEnabled({ env: tunnelEnv, primaryEnvPath, fsModule });
 
-    // 2. Stop existing preview process group & any stale user-owned 5173/5174 listeners
+    // 1. Update isolated worktree without mutating primaryRepoDir.
+    const resolvedSha = await ensureWorktreeAndCheckout(mode, sha, { tunnelEnabled });
+
+    // 2. Stop existing tunnel + preview process group & any stale user-owned 5173/5174 listeners
     //    BEFORE snapshotting SQLite so active processes release locks and flush WAL state.
     await stopExistingPreview();
 
@@ -636,13 +755,15 @@ export function createPreviewDeployer(config = {}) {
       fsModule,
     });
 
-    // 4. Prepare isolated WAL-consistent DB copy (pr-preview) or primary DB single-user env (post-merge/rollback).
+    // 4. Prepare isolated WAL-consistent DB copy (pr-preview) or primary DB single-user env (post-merge/rollback),
+    //    stripping sensitive secrets and enforcing CKA_TERMINAL_SANDBOX_MODE=container when tunnel is enabled (CTG-EDGE-04).
     const { childEnv } = prepareDatabaseEnvironment({
       mode,
       primaryRepoDir,
       worktreeDir,
       baseEnv,
       fsModule,
+      tunnelEnabled,
     });
 
     // 5. Install dependencies if node_modules missing or package-lock.json hash changed.
@@ -705,6 +826,20 @@ export function createPreviewDeployer(config = {}) {
       throw error;
     }
 
+    // 8. Start ephemeral scrypt-gated Cloudflare HTTPS preview tunnel ONLY in pr-preview mode (fail-closed, non-fatal).
+    if (mode === 'pr-preview') {
+      const tunnelResult = await tunnelController.start({
+        baseEnv: tunnelEnv,
+        primaryRepoDir,
+        worktreeDir,
+      });
+      state.tunnelStatus = tunnelResult.status;
+      state.tunnelUrl = validateTryCloudflareUrl(tunnelResult.url);
+    } else {
+      state.tunnelStatus = 'inactive';
+      state.tunnelUrl = null;
+    }
+
     state.activeMode = mode;
     state.activeSha = resolvedSha;
 
@@ -714,6 +849,8 @@ export function createPreviewDeployer(config = {}) {
       sha: resolvedSha,
       localWebUrl,
       localApiHealthUrl,
+      tunnelStatus: state.tunnelStatus,
+      tunnelUrl: state.tunnelUrl,
     };
   }
 
@@ -722,6 +859,8 @@ export function createPreviewDeployer(config = {}) {
     getState: () => ({ ...state }),
     setBusy: (busy) => { state.busy = Boolean(busy); },
     stopExistingPreview,
+    stopPreviewTunnel,
+    tunnelController,
     paths: { primaryRepoDir, previewRootDir, worktreeDir, dbBackupsDir },
   };
 }
@@ -839,12 +978,14 @@ export function createPreviewHttpHandler({
       }
       const st = typeof deployer.getState === 'function'
         ? deployer.getState()
-        : { activeMode: null, activeSha: null, busy: queuedCount > 0 };
+        : { activeMode: null, activeSha: null, busy: queuedCount > 0, tunnelStatus: 'inactive', tunnelUrl: null };
       sendJson(res, 200, {
         ok: true,
         activeMode: st.activeMode ?? null,
         activeSha: st.activeSha ?? null,
         busy: Boolean(st.busy || queuedCount > 0),
+        tunnelStatus: st.tunnelStatus ?? 'inactive',
+        tunnelUrl: validateTryCloudflareUrl(st.tunnelUrl) ?? null,
       });
       return;
     }
@@ -943,10 +1084,18 @@ export function createPreviewServer(options = {}) {
           resolve(server.address());
         });
       }),
-    close: () =>
-      new Promise((resolve, reject) => {
+    close: async () => {
+      if (typeof deployer.stopPreviewTunnel === 'function') {
+        await deployer.stopPreviewTunnel('server_close');
+      }
+      await new Promise((resolve, reject) => {
+        if (!server.listening) {
+          resolve();
+          return;
+        }
         server.close((err) => (err ? reject(err) : resolve()));
-      }),
+      });
+    },
   };
 }
 
@@ -978,6 +1127,12 @@ export async function startFromEnv(env = process.env) {
   const boundHost = typeof address === 'object' && address ? address.address : host;
   const boundPort = typeof address === 'object' && address ? address.port : port;
   console.log(`Local preview daemon listening on http://${boundHost}:${boundPort}`);
+
+  const shutdown = () => {
+    instance.close().finally(() => process.exit(0));
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
   return instance;
 }
 

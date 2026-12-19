@@ -6,6 +6,7 @@ import {
   consumeAuthCallbackFromLocation,
   createDebouncedAutoSync,
   formatAuthErrorReason,
+  shouldResumeAutoSync,
   type AutoSyncController,
 } from './lib/driveSync.ts';
 import type { AuthNoticeBanner } from './components/GoogleDriveSyncCard.tsx';
@@ -31,6 +32,7 @@ import { PrepScreen } from './screens/PrepScreen.tsx';
 import { StartScreen } from './screens/StartScreen.tsx';
 import type { MainView } from './components/Sidebar.tsx';
 import {
+  bypassPreviewGoogleAuth,
   createSession,
   destroySession,
   getAttendance,
@@ -150,6 +152,7 @@ export function App() {
   const [authNotice, setAuthNotice] = useState<AuthNoticeBanner | null>(null);
   const [autoOpenDrivePreview, setAutoOpenDrivePreview] = useState(false);
   const [authRequired, setAuthRequired] = useState(() => shouldRequireInitialAuthGate());
+  const [previewBypassing, setPreviewBypassing] = useState(false);
 
   const authSessionRef = useRef<AuthSessionWire | null>(null);
   authSessionRef.current = authSession;
@@ -164,40 +167,79 @@ export function App() {
           clientLocalStorage: getThemeSyncPayload(),
         }),
       onSyncStart: () => {
-        setAuthSession((prev) =>
-          prev ? { ...prev, drive: { ...prev.drive, lastStatus: 'syncing', lastError: null } } : prev,
-        );
+        if (authSessionRef.current) {
+          authSessionRef.current = {
+            ...authSessionRef.current,
+            drive: {
+              ...authSessionRef.current.drive,
+              lastStatus: 'syncing',
+              lastError: null,
+            },
+          };
+        }
+        setAuthSession((prev) => {
+          const next = prev
+            ? { ...prev, drive: { ...prev.drive, lastStatus: 'syncing' as const, lastError: null } }
+            : prev;
+          authSessionRef.current = next;
+          return next;
+        });
       },
       onSyncSuccess: (res) => {
         applySyncedTheme(res.clientLocalStorage, res.syncedAt);
-        setAuthSession((prev) =>
-          prev
+        if (authSessionRef.current) {
+          authSessionRef.current = {
+            ...authSessionRef.current,
+            drive: {
+              ...authSessionRef.current.drive,
+              lastSyncedAt: res.syncedAt,
+              lastStatus: 'synced',
+              lastError: null,
+            },
+          };
+        }
+        setAuthSession((prev) => {
+          const next = prev
             ? {
                 ...prev,
                 drive: {
                   ...prev.drive,
                   lastSyncedAt: res.syncedAt,
-                  lastStatus: 'synced',
+                  lastStatus: 'synced' as const,
                   lastError: null,
                 },
               }
-            : prev,
-        );
+            : prev;
+          authSessionRef.current = next;
+          return next;
+        });
       },
       onSyncError: (cause) => {
         const classified = classifyDriveError(cause);
-        setAuthSession((prev) =>
-          prev
+        if (authSessionRef.current) {
+          authSessionRef.current = {
+            ...authSessionRef.current,
+            drive: {
+              ...authSessionRef.current.drive,
+              lastStatus: 'error',
+              lastError: classified.message,
+            },
+          };
+        }
+        setAuthSession((prev) => {
+          const next = prev
             ? {
                 ...prev,
                 drive: {
                   ...prev.drive,
-                  lastStatus: 'error',
+                  lastStatus: 'error' as const,
                   lastError: classified.message,
                 },
               }
-            : prev,
-        );
+            : prev;
+          authSessionRef.current = next;
+          return next;
+        });
       },
     });
   }
@@ -208,51 +250,6 @@ export function App() {
 
   const cancelAutoSync = useCallback(() => {
     autoSyncRef.current?.cancel();
-  }, []);
-
-  const handleAuthSessionChange = useCallback(
-    (next: AuthSessionWire) => {
-      authSessionRef.current = next;
-      setAuthSession(next);
-      setAuthSessionError(null);
-      if (next.authenticated) {
-        setAuthRequired(false);
-      }
-      if (!canAutoSync(next)) {
-        cancelAutoSync();
-      }
-    },
-    [cancelAutoSync],
-  );
-
-  const refreshAuthSession = useCallback(async (): Promise<AuthSessionWire | null> => {
-    try {
-      const next = await getAuthSession();
-      authSessionRef.current = next;
-      setAuthSession(next);
-      setAuthSessionError(null);
-      if (next.authenticated) {
-        setAuthRequired(false);
-      }
-      if (!canAutoSync(next)) {
-        cancelAutoSync();
-      }
-      return next;
-    } catch (cause) {
-      if (!isLockscreenRequiredError(cause)) {
-        setAuthSessionError(cause instanceof Error ? cause.message : 'Could not check Google session.');
-      }
-      return null;
-    } finally {
-      setAuthLoading(false);
-    }
-  }, [cancelAutoSync]);
-
-  useEffect(() => {
-    hydrateStoredTheme();
-    return () => {
-      autoSyncRef.current?.cancel();
-    };
   }, []);
 
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -280,6 +277,83 @@ export function App() {
     setError(null);
     setOpenPathView(null);
     setPracticeBanner(null);
+  }, []);
+
+  const handleAuthSessionChange = useCallback(
+    (next: AuthSessionWire) => {
+      authSessionRef.current = next;
+      setAuthSession(next);
+      setAuthSessionError(null);
+      if (next.authenticated) {
+        setAuthRequired(false);
+      } else if (shouldRequireInitialAuthGate()) {
+        setAuthRequired(true);
+        clearSessionViewState();
+        forgetAttempt();
+      }
+      if (shouldResumeAutoSync(next)) {
+        autoSyncRef.current?.resume();
+      }
+      if (!canAutoSync(next)) {
+        cancelAutoSync();
+      }
+    },
+    [cancelAutoSync, clearSessionViewState],
+  );
+
+  const handlePreviewBypass = useCallback(async () => {
+    setPreviewBypassing(true);
+    setAuthSessionError(null);
+    setAuthNotice(null);
+    try {
+      const nextSession = await bypassPreviewGoogleAuth();
+      handleAuthSessionChange(nextSession);
+    } catch (cause) {
+      if (!isLockscreenRequiredError(cause)) {
+        setAuthSessionError(
+          cause instanceof Error && cause.message.trim().length > 0
+            ? cause.message
+            : 'Could not enter Preview Mode. Please try again.',
+        );
+      }
+    } finally {
+      setPreviewBypassing(false);
+    }
+  }, [handleAuthSessionChange]);
+
+  const refreshAuthSession = useCallback(async (): Promise<AuthSessionWire | null> => {
+    try {
+      const next = await getAuthSession();
+      authSessionRef.current = next;
+      setAuthSession(next);
+      setAuthSessionError(null);
+      if (next.authenticated) {
+        setAuthRequired(false);
+      } else if (shouldRequireInitialAuthGate()) {
+        setAuthRequired(true);
+      }
+      if (shouldResumeAutoSync(next)) {
+        autoSyncRef.current?.resume();
+      }
+      if (!canAutoSync(next)) {
+        cancelAutoSync();
+      }
+      return next;
+    } catch (cause) {
+      if (!isLockscreenRequiredError(cause)) {
+        setAuthSessionError(cause instanceof Error ? cause.message : 'Could not check Google session.');
+      }
+      return null;
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [cancelAutoSync]);
+
+  useEffect(() => {
+    hydrateStoredTheme();
+    return () => {
+      autoSyncRef.current?.cancel();
+    };
   }, []);
 
   // Boot-first gate: probe GET /api/lockscreen/status before any other /api/* call,
@@ -360,8 +434,8 @@ export function App() {
 
   useEffect(() => {
     if (!lockscreenUnlocked) return;
-    // When Production initially gates unauthenticated users behind AuthGate,
-    // do not fire protected bootstrap calls until Google session check confirms auth.
+    // When Production or Preview initially gates unauthenticated users behind AuthGate,
+    // do not fire protected bootstrap calls until session check confirms auth.
     if (authRequired && !authSession?.authenticated) {
       setLoading(false);
       return;
@@ -812,6 +886,9 @@ export function App() {
         authNotice={authNotice}
         authSessionError={authSessionError}
         onDismissAuthNotice={() => setAuthNotice(null)}
+        onPreviewBypass={handlePreviewBypass}
+        previewBypassing={previewBypassing}
+        onAuthSessionChange={handleAuthSessionChange}
         onLock={onLockAction}
         locking={lockscreen.locking}
       />

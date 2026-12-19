@@ -33,6 +33,24 @@ import {
   type FetchLike,
 } from './google.ts';
 import {
+  hasProductionHostname,
+  isAllowedPreviewBypassOrigin,
+  isPreviewAuthBypassAvailable,
+  isPreviewBypassAccount,
+  isPreviewProviderAccount,
+  PREVIEW_BYPASS_EMAIL,
+  PREVIEW_BYPASS_NAME,
+  PREVIEW_BYPASS_PROVIDER,
+  PREVIEW_BYPASS_PROVIDER_SUB,
+  PREVIEW_BYPASS_RATE_LIMIT,
+  PREVIEW_BYPASS_SESSION_MAX_AGE_SECONDS,
+  PREVIEW_BYPASS_SESSION_TTL_MS,
+  PREVIEW_BYPASS_TOKEN_EXPIRES_AT,
+  shouldSetSecurePreviewSessionCookie,
+  type PreviewBypassBoundaryContext,
+} from './previewBypass.ts';
+import { resolveClientIp } from '../lockscreen.ts';
+import {
   deleteDriveFile,
   DriveApiError,
   downloadDriveSnapshot,
@@ -50,6 +68,7 @@ import {
   summarizeSnapshotData,
   validateClientLocalStorage,
   type ClientLocalStoragePayload,
+  type SnapshotCorruptReason,
   type SyncSnapshotData,
 } from '../sync/snapshot.ts';
 
@@ -84,6 +103,8 @@ export interface AuthSyncRouteDeps {
   now?: () => Date;
   /** Explicitly disable single-user local SQLite pre-login adoption (e.g. Preview/Production/Neon). */
   disableLocalAdoption?: boolean;
+  /** Optional boundary environment context for Preview Bypass isolation. */
+  productionBoundary?: PreviewBypassBoundaryContext;
   /** Optional observability hooks for Prometheus metrics & redacted Loki audit logs. */
   observability?: AuthSyncObservabilityHooks;
 }
@@ -91,18 +112,39 @@ export interface AuthSyncRouteDeps {
 export const OAUTH_START_LIMIT = 10;
 export const OAUTH_CALLBACK_LIMIT = 20;
 export const OAUTH_WINDOW_MS = 60_000;
+const LIMITER_MAX_KEYS = 4096;
 
 class FixedWindowLimiter {
   private readonly buckets = new Map<string, { start: number; count: number }>();
-  allow(key: string, limit: number, now: number): boolean {
+
+  consume(key: string, limit: number, now: number): { allowed: boolean; retryAfterSeconds: number } {
     const prior = this.buckets.get(key);
     if (!prior || now - prior.start >= OAUTH_WINDOW_MS) {
+      if (!prior && this.buckets.size >= LIMITER_MAX_KEYS) {
+        for (const [k, entry] of this.buckets) {
+          if (now - entry.start >= OAUTH_WINDOW_MS) {
+            this.buckets.delete(k);
+          }
+          if (this.buckets.size < LIMITER_MAX_KEYS) break;
+        }
+        if (this.buckets.size >= LIMITER_MAX_KEYS) {
+          const oldestKey = this.buckets.keys().next().value;
+          if (oldestKey !== undefined) this.buckets.delete(oldestKey);
+        }
+      }
       this.buckets.set(key, { start: now, count: 1 });
-      return true;
+      return { allowed: true, retryAfterSeconds: 0 };
     }
-    if (prior.count >= limit) return false;
+    if (prior.count >= limit) {
+      const remainingMs = Math.max(1, prior.start + OAUTH_WINDOW_MS - now);
+      return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil(remainingMs / 1000)) };
+    }
     prior.count += 1;
-    return true;
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  allow(key: string, limit: number, now: number): boolean {
+    return this.consume(key, limit, now).allowed;
   }
 }
 
@@ -168,6 +210,7 @@ function assertSnapshotReferentialIntegrity(data: SyncSnapshotData): void {
     if (a.sessionId !== null && !sessionIds.has(a.sessionId)) {
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        'SNAPSHOT_INTEGRITY_CONFLICT',
       );
     }
   }
@@ -176,6 +219,7 @@ function assertSnapshotReferentialIntegrity(data: SyncSnapshotData): void {
     if (!attemptIds.has(qr.attemptId)) {
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        'SNAPSHOT_INTEGRITY_CONFLICT',
       );
     }
   }
@@ -204,10 +248,15 @@ function isLocalSingleUserSqliteSyncMode(
   if (env.CKA_PRODUCTION_BOUNDARY === 'true') return false;
   if (env.CKA_ENVIRONMENT === 'preview' || env.CKA_ENVIRONMENT === 'production') return false;
   if (env.CKA_PUBLIC_MODE === 'true') return false;
+  if (env.CKA_PREVIEW_AUTH_BYPASS === 'true') return false;
   if (typeof store.adoptUnownedLocalData !== 'function') return false;
+  const caller = store.getAuthAccount(accountId);
+  if (!caller || caller.provider !== 'google') return false;
   const other = store.db
-    .prepare('SELECT COUNT(*) AS n FROM auth_accounts WHERE id != ?')
-    .get(accountId) as { n: number };
+    .prepare(
+      `SELECT COUNT(*) AS n FROM auth_accounts WHERE id != ? AND NOT (provider = ? AND provider_sub = ?)`,
+    )
+    .get(accountId, PREVIEW_BYPASS_PROVIDER, PREVIEW_BYPASS_PROVIDER_SUB) as { n: number };
   return other.n === 0;
 }
 
@@ -222,7 +271,10 @@ function assertSnapshotOwnedByAccount(
     (row) => row.accountId !== undefined && row.accountId !== null && !allowed.has(row.accountId),
   );
   if (foreign) {
-    throw new SnapshotCorruptError('Remote snapshot contains rows owned by another account.');
+    throw new SnapshotCorruptError(
+      'Remote snapshot contains rows owned by another account.',
+      'FOREIGN_ACCOUNT_CONFLICT',
+    );
   }
 }
 
@@ -238,11 +290,13 @@ function assertNoLocalForeignAccountConflict(
       if (existing.accountId !== null && existing.accountId !== undefined && existing.accountId !== accountId) {
         throw new SnapshotCorruptError(
           'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+          'FOREIGN_ACCOUNT_CONFLICT',
         );
       }
       if ((existing.accountId === null || existing.accountId === undefined) && !allowUnownedLocal) {
         throw new SnapshotCorruptError(
           'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+          'SNAPSHOT_INTEGRITY_CONFLICT',
         );
       }
     }
@@ -262,11 +316,13 @@ function assertNoLocalForeignAccountConflict(
     if (existingOwner !== null && existingOwner !== accountId) {
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        'FOREIGN_ACCOUNT_CONFLICT',
       );
     }
     if (existingOwner === null && !allowUnownedLocal) {
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        'SNAPSHOT_INTEGRITY_CONFLICT',
       );
     }
   }
@@ -315,8 +371,13 @@ function applySnapshotToStore(
       code === 'ERR_SQLITE_ERROR' ||
       /constraint|foreign key|FOREIGN_ACCOUNT_CONFLICT|SNAPSHOT_INTEGRITY_CONFLICT/i.test(msg)
     ) {
+      const reason: SnapshotCorruptReason =
+        /FOREIGN_ACCOUNT_CONFLICT/i.test(msg) && !/ownerless/i.test(msg)
+          ? 'FOREIGN_ACCOUNT_CONFLICT'
+          : 'SNAPSHOT_INTEGRITY_CONFLICT';
       throw new SnapshotCorruptError(
         'Remote snapshot failed integrity constraints and was rolled back without modifying local data.',
+        reason,
       );
     }
     throw err;
@@ -328,6 +389,17 @@ function formatDriveView(
   syncState: SyncStateRow | null,
   syncDebounceMs: number,
 ) {
+  if (isPreviewProviderAccount(account)) {
+    return {
+      scopeGranted: false,
+      enabled: false,
+      autoSync: false,
+      syncDebounceMs,
+      lastSyncedAt: null,
+      lastStatus: 'idle',
+      lastError: null,
+    };
+  }
   return {
     scopeGranted: account ? hasDriveScope(account.scopes) : false,
     enabled: syncState ? syncState.driveEnabled === 1 : false,
@@ -348,10 +420,15 @@ function formatUserView(account: AuthAccountRow) {
   };
 }
 
+export interface ResolveAuthenticatedAccountOptions {
+  allowPreviewBypass?: boolean;
+}
+
 export function resolveAuthenticatedAccount(
-  request: FastifyRequest,
+  request: Pick<FastifyRequest, 'headers'>,
   store: Store,
   nowMs: number,
+  options?: ResolveAuthenticatedAccountOptions,
 ): { sessionHash: string; account: AuthAccountRow } | null {
   const cookies = parseCookies(request.headers.cookie);
   const rawToken = cookies[SESSION_COOKIE_NAME];
@@ -371,6 +448,21 @@ export function resolveAuthenticatedAccount(
   if (!account) {
     store.deleteAuthSession(sessionHash);
     return null;
+  }
+
+  // PBG-EDGE-02: Hard fail-closed read-time kill-switch for synthetic preview
+  // bypass sessions. When preview bypass is disabled, the account does not
+  // match the canonical synthetic sub, or the request targets Production,
+  // delete the auth_sessions row immediately and return null.
+  if (isPreviewProviderAccount(account)) {
+    if (
+      !options?.allowPreviewBypass ||
+      !isPreviewBypassAccount(account) ||
+      hasProductionHostname(request.headers)
+    ) {
+      store.deleteAuthSession(sessionHash);
+      return null;
+    }
   }
 
   store.touchAuthSession(sessionHash, new Date(nowMs).toISOString());
@@ -477,8 +569,19 @@ function sendSyncError(
   err: unknown,
   strategy?: DriveSyncStrategy,
   observability?: AuthSyncObservabilityHooks,
+  options: { persistSyncStateError?: boolean } = {},
 ) {
+  const persistSyncStateError = options.persistSyncStateError ?? true;
+  const recordSyncError = (lastError: string): void => {
+    if (!persistSyncStateError) return;
+    store.upsertSyncState(accountId, {
+      lastStatus: 'error',
+      lastError,
+      updatedAt: nowIso,
+    });
+  };
   const result = classifyDriveSyncErrorResult(err);
+  const corruptReason = err instanceof SnapshotCorruptError ? err.reason : undefined;
   if (strategy) {
     observability?.recordDriveSync?.(strategy, result);
     observability?.emitAuditLog?.({
@@ -486,40 +589,32 @@ function sendSyncError(
       level: result === 'conflict_409' || result === 'auth_error' ? 'warn' : 'error',
       strategy,
       result,
+      ...(corruptReason ? { reason: corruptReason } : {}),
+    });
+  } else if (corruptReason) {
+    observability?.emitAuditLog?.({
+      event: 'drive_sync_error',
+      level: 'warn',
+      result,
+      reason: corruptReason,
     });
   }
   if (err instanceof SnapshotTooLargeError) {
-    store.upsertSyncState(accountId, {
-      lastStatus: 'error',
-      lastError: err.message,
-      updatedAt: nowIso,
-    });
+    recordSyncError(err.message);
     return reply.code(413).send({ error: err.code, message: err.message });
   }
   if (err instanceof SnapshotCorruptError) {
-    store.upsertSyncState(accountId, {
-      lastStatus: 'error',
-      lastError: err.message,
-      updatedAt: nowIso,
-    });
-    return reply.code(409).send({ error: err.code, message: err.message });
+    recordSyncError(err.message);
+    return reply.code(409).send({ error: err.code, reason: err.reason, message: err.message });
   }
   if (err instanceof TokenExpiredError) {
-    store.upsertSyncState(accountId, {
-      lastStatus: 'error',
-      lastError: err.message,
-      updatedAt: nowIso,
-    });
+    recordSyncError(err.message);
     return reply.code(401).send({ error: 'TOKEN_EXPIRED', message: err.message });
   }
   if (err instanceof DriveApiError) {
     if (err.status === 401) {
       const safeMsg = 'Google Drive authorization expired; please reconnect Google Drive.';
-      store.upsertSyncState(accountId, {
-        lastStatus: 'error',
-        lastError: safeMsg,
-        updatedAt: nowIso,
-      });
+      recordSyncError(safeMsg);
       return reply.code(401).send({
         error: 'TOKEN_EXPIRED',
         message: safeMsg,
@@ -528,22 +623,14 @@ function sendSyncError(
     if (err.status === 403) {
       const safeMsg =
         'Google Drive permission was revoked or is missing required scope. Please reconnect Google Drive.';
-      store.upsertSyncState(accountId, {
-        lastStatus: 'error',
-        lastError: safeMsg,
-        updatedAt: nowIso,
-      });
+      recordSyncError(safeMsg);
       return reply.code(403).send({
         error: 'DRIVE_SCOPE_REQUIRED',
         message: safeMsg,
       });
     }
     const safeMsg = `Google Drive request failed (HTTP ${err.status})`;
-    store.upsertSyncState(accountId, {
-      lastStatus: 'error',
-      lastError: safeMsg,
-      updatedAt: nowIso,
-    });
+    recordSyncError(safeMsg);
     return reply.code(502).send({
       error: 'DRIVE_API_ERROR',
       message: safeMsg,
@@ -551,11 +638,7 @@ function sendSyncError(
   }
   if (isUpstreamNetworkError(err)) {
     const safeMsg = 'Could not reach Google Drive. Local workspace data is unchanged — please retry.';
-    store.upsertSyncState(accountId, {
-      lastStatus: 'error',
-      lastError: safeMsg,
-      updatedAt: nowIso,
-    });
+    recordSyncError(safeMsg);
     return reply.code(502).send({
       error: 'DRIVE_UPSTREAM_ERROR',
       message: safeMsg,
@@ -563,11 +646,7 @@ function sendSyncError(
   }
 
   const safeMsg = 'Sync operation failed cleanly without partial local changes.';
-  store.upsertSyncState(accountId, {
-    lastStatus: 'error',
-    lastError: safeMsg,
-    updatedAt: nowIso,
-  });
+  recordSyncError(safeMsg);
   return reply.code(500).send({ error: 'SYNC_INTERNAL_ERROR', message: safeMsg });
 }
 
@@ -579,11 +658,18 @@ export function registerAuthAndSyncRoutes(
   const fetchFn: FetchLike = deps.fetchFn ?? fetch;
   const driveTimeoutMs = deps.driveTimeoutMs;
   const getNow = () => (deps.now ? deps.now() : new Date());
-  const getConfig = (): AuthConfig => resolveAuthConfig(deps.authEnv ?? process.env);
+  const getEnv = (): AuthEnvInput => deps.authEnv ?? process.env;
+  const getConfig = (): AuthConfig => resolveAuthConfig(getEnv());
   const oauthLimiter = new FixedWindowLimiter();
+  const previewBypassLimiter = new FixedWindowLimiter();
 
   function enforceCsrf(request: FastifyRequest, reply: FastifyReply, config: AuthConfig): boolean {
-    if (!isAllowedCsrfOrigin(request.headers, config.allowedOrigins)) {
+    const env = getEnv();
+    const allowed =
+      isAllowedCsrfOrigin(request.headers, config.allowedOrigins) ||
+      (isPreviewAuthBypassAvailable(request, env, deps.productionBoundary) &&
+        isAllowedPreviewBypassOrigin(request.headers, config.allowedOrigins, env));
+    if (!allowed) {
       reply.code(403).send({
         error: 'CSRF_FORBIDDEN',
         message: 'Missing or disallowed Origin/Referer header.',
@@ -606,12 +692,24 @@ export function registerAuthAndSyncRoutes(
       });
       return null;
     }
+    const env = getEnv();
+    const previewBypassAvailable = isPreviewAuthBypassAvailable(request, env, deps.productionBoundary);
     const nowMs = getNow().getTime();
-    const auth = resolveAuthenticatedAccount(request, deps.store, nowMs);
+    const auth = resolveAuthenticatedAccount(request, deps.store, nowMs, {
+      allowPreviewBypass: previewBypassAvailable,
+    });
     if (!auth) {
       reply.code(401).send({
         error: 'UNAUTHORIZED',
         message: 'Authentication required.',
+      });
+      return null;
+    }
+    // PBG-EDGE-04: Always block Preview Bypass sessions BEFORE checking config.configured.
+    if (isPreviewProviderAccount(auth.account)) {
+      reply.code(403).send({
+        error: 'PREVIEW_BYPASS_NO_DRIVE',
+        message: 'Google Drive sync is disabled for Preview Bypass sessions.',
       });
       return null;
     }
@@ -636,11 +734,17 @@ export function registerAuthAndSyncRoutes(
 
   app.get('/api/auth/session', async (request, reply) => {
     reply.header('cache-control', 'no-store');
+    const env = getEnv();
     const config = getConfig();
-    if (!deps.store || !config.configured) {
+    const previewBypassAvailable =
+      Boolean(deps.store) && isPreviewAuthBypassAvailable(request, env, deps.productionBoundary);
+
+    if (!deps.store) {
       return {
         configured: false,
         authenticated: false,
+        previewBypassAvailable: false,
+        isPreviewBypass: false,
         user: null,
         drive: formatDriveView(null, null, config.syncDebounceMs),
       };
@@ -649,8 +753,10 @@ export function registerAuthAndSyncRoutes(
     const cookies = parseCookies(request.headers.cookie);
     if (!cookies[SESSION_COOKIE_NAME]) {
       return {
-        configured: true,
+        configured: config.configured,
         authenticated: false,
+        previewBypassAvailable,
+        isPreviewBypass: false,
         user: null,
         drive: formatDriveView(null, null, config.syncDebounceMs),
       };
@@ -659,22 +765,128 @@ export function registerAuthAndSyncRoutes(
     await deps.ensureStoreHydrated?.();
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
-    const auth = resolveAuthenticatedAccount(request, deps.store, nowMs);
-    if (!auth) {
+    const auth = resolveAuthenticatedAccount(request, deps.store, nowMs, {
+      allowPreviewBypass: previewBypassAvailable,
+    });
+    const isPreviewBypass = Boolean(auth && previewBypassAvailable && isPreviewBypassAccount(auth.account));
+    if (!auth || (!config.configured && !isPreviewBypass)) {
       return {
-        configured: true,
+        configured: config.configured,
         authenticated: false,
+        previewBypassAvailable,
+        isPreviewBypass: false,
         user: null,
         drive: formatDriveView(null, null, config.syncDebounceMs),
       };
     }
 
-    const syncState = deps.store.ensureSyncState(auth.account.id, nowIso);
+    const syncState = isPreviewBypass ? null : deps.store.ensureSyncState(auth.account.id, nowIso);
     return {
-      configured: true,
+      configured: config.configured,
       authenticated: true,
+      previewBypassAvailable,
+      isPreviewBypass,
       user: formatUserView(auth.account),
       drive: formatDriveView(auth.account, syncState, config.syncDebounceMs),
+    };
+  });
+
+  app.post('/api/auth/preview-bypass', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const env = getEnv();
+    const config = getConfig();
+    const previewBypassAvailable =
+      Boolean(deps.store) && isPreviewAuthBypassAvailable(request, env, deps.productionBoundary);
+
+    if (!deps.store || !previewBypassAvailable) {
+      return reply.code(403).send({
+        error: 'PREVIEW_BYPASS_DISABLED',
+        message: 'Preview Google sign-in bypass is only available in Preview mode.',
+      });
+    }
+
+    // PBG-EDGE-01: Strict Origin + Host + Sec-Fetch-Site validation (zero Referer fallback).
+    if (!isAllowedPreviewBypassOrigin(request.headers, config.allowedOrigins, env)) {
+      return reply.code(403).send({
+        error: 'CSRF_FORBIDDEN',
+        message: 'Missing or disallowed Origin header for Preview Bypass.',
+      });
+    }
+
+    // PBG-EDGE-03: Bounded per-IP rate limit (evaluated after onRequest 423 Lock Screen).
+    const nowMs = getNow().getTime();
+    const ip = resolveClientIp(
+      { headers: request.headers, socket: request.raw.socket },
+      env as NodeJS.ProcessEnv,
+    );
+    const rate = previewBypassLimiter.consume(
+      `preview-bypass:${ip}`,
+      PREVIEW_BYPASS_RATE_LIMIT,
+      nowMs,
+    );
+    if (!rate.allowed) {
+      reply.header('retry-after', String(rate.retryAfterSeconds));
+      return reply.code(429).send({
+        error: 'RATE_LIMITED',
+        message: 'Too many Preview Bypass requests. Please try again shortly.',
+      });
+    }
+
+    await deps.ensureStoreHydrated?.();
+    const nowIso = new Date(nowMs).toISOString();
+
+    // Upsert isolated synthetic preview account (never binds to Google accounts or calls adoptUnownedLocalData).
+    const account = deps.store.upsertAuthAccount({
+      provider: PREVIEW_BYPASS_PROVIDER,
+      providerSub: PREVIEW_BYPASS_PROVIDER_SUB,
+      email: PREVIEW_BYPASS_EMAIL,
+      name: PREVIEW_BYPASS_NAME,
+      pictureUrl: null,
+      scopes: '',
+      accessTokenEnc: '',
+      refreshTokenEnc: null,
+      tokenExpiresAt: PREVIEW_BYPASS_TOKEN_EXPIRES_AT,
+      nowIso,
+    });
+
+    // PBG-EDGE-03: Rotate/delete any prior cka_session cookie row before minting a new 2h session.
+    const existingCookies = parseCookies(request.headers.cookie);
+    if (existingCookies[SESSION_COOKIE_NAME]) {
+      deps.store.deleteAuthSession(sha256Hex(existingCookies[SESSION_COOKIE_NAME]));
+    }
+    deps.store.pruneExpiredAuthSessions(nowIso);
+
+    const rawSessionToken = randomToken(32);
+    const sessionIdHash = sha256Hex(rawSessionToken);
+    const sessionExpiresAt = new Date(nowMs + PREVIEW_BYPASS_SESSION_TTL_MS).toISOString();
+    deps.store.createAuthSession({
+      id: sessionIdHash,
+      accountId: account.id,
+      expiresAt: sessionExpiresAt,
+      createdAt: nowIso,
+      lastSeenAt: nowIso,
+    });
+
+    const secure = shouldSetSecurePreviewSessionCookie(request.protocol, request.headers, env);
+    reply.header(
+      'set-cookie',
+      buildSessionCookie(rawSessionToken, secure, PREVIEW_BYPASS_SESSION_MAX_AGE_SECONDS),
+    );
+
+    deps.observability?.emitAuditLog?.({
+      event: 'auth_preview_bypass_session_created',
+      level: 'info',
+      provider: PREVIEW_BYPASS_PROVIDER,
+      ttlSeconds: PREVIEW_BYPASS_SESSION_MAX_AGE_SECONDS,
+    });
+
+    return {
+      configured: config.configured,
+      authenticated: true,
+      previewBypassAvailable: true,
+      isPreviewBypass: true,
+      user: formatUserView(account),
+      drive: formatDriveView(account, null, config.syncDebounceMs),
     };
   });
 
@@ -866,7 +1078,17 @@ export function registerAuthAndSyncRoutes(
         nowIso,
       });
 
-      deps.store.ensureSyncState(account.id, nowIso);
+      const syncState = deps.store.ensureSyncState(account.id, nowIso);
+      if (isLocalSingleUserSqliteSyncMode(deps, deps.store, account.id)) {
+        deps.store.adoptUnownedLocalData?.(account.id);
+      }
+      if (syncState.driveEnabled !== 1 && (syncState.lastStatus === 'error' || syncState.lastError !== null)) {
+        deps.store.upsertSyncState(account.id, {
+          lastStatus: 'idle',
+          lastError: null,
+          updatedAt: nowIso,
+        });
+      }
 
       // Rotate any existing browser session cookie on sign-in.
       const existingCookies = parseCookies(request.headers.cookie);
@@ -903,6 +1125,7 @@ export function registerAuthAndSyncRoutes(
 
   app.post('/api/auth/logout', async (request, reply) => {
     reply.header('cache-control', 'no-store');
+    const env = getEnv();
     const config = getConfig();
     if (!enforceCsrf(request, reply, config)) return reply;
 
@@ -914,11 +1137,12 @@ export function registerAuthAndSyncRoutes(
       const sessionHash = sha256Hex(rawToken);
       const session = deps.store.getAuthSession(sessionHash);
       const account = session ? deps.store.getAuthAccount(session.accountId) : null;
-      // Always delete the local session row first.
+      // Always delete the local session row first (works even when config.configured === false).
       deps.store.deleteAuthSession(sessionHash);
 
-      // Best-effort Google token revocation (never fails logout).
-      if (account && config.configured) {
+      // PBG-EDGE-04: Best-effort Google token revocation ONLY for Google OAuth accounts.
+      // Never decrypt empty accessTokenEnc or call Google revoke for synthetic preview accounts.
+      if (account && account.provider === 'google' && config.configured) {
         try {
           const enc = account.refreshTokenEnc ?? account.accessTokenEnc;
           const plain = decryptToken(enc, config.encryptionKey);
@@ -929,7 +1153,7 @@ export function registerAuthAndSyncRoutes(
       }
     }
 
-    const secure = isHttpsRequest(request.protocol, request.headers);
+    const secure = shouldSetSecurePreviewSessionCookie(request.protocol, request.headers, env);
     reply.header('set-cookie', buildClearSessionCookie(secure));
     return { ok: true };
   });
@@ -975,6 +1199,8 @@ export function registerAuthAndSyncRoutes(
             timeoutMs: driveTimeoutMs,
           });
           if (!snapshot) return null;
+          assertSnapshotReferentialIntegrity(snapshot.data);
+          assertSnapshotOwnedByAccount(snapshot.data, ctx.account.id, portableOwnerId(ctx.account));
           return { file, snapshot };
         },
       });
@@ -1003,7 +1229,9 @@ export function registerAuthAndSyncRoutes(
         remoteSummary,
       };
     } catch (err) {
-      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err);
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, undefined, deps.observability, {
+        persistSyncStateError: false,
+      });
     }
   });
 
@@ -1368,6 +1596,7 @@ export function registerAuthAndSyncRoutes(
     Body?: {
       enabled?: unknown;
       autoSync?: unknown;
+      clearError?: unknown;
     };
   }>('/api/sync/drive/settings', async (request, reply) => {
     reply.header('cache-control', 'no-store');
@@ -1376,7 +1605,10 @@ export function registerAuthAndSyncRoutes(
     const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: false });
     if (!ctx) return reply;
 
-    const body = request.body ?? {};
+    const body =
+      request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+        ? request.body
+        : {};
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
       return reply.code(400).send({
         error: 'INVALID_SETTINGS',
@@ -1389,6 +1621,18 @@ export function registerAuthAndSyncRoutes(
         message: 'autoSync must be a boolean.',
       });
     }
+    if (body.clearError !== undefined && typeof body.clearError !== 'boolean') {
+      return reply.code(400).send({
+        error: 'INVALID_SETTINGS',
+        message: 'clearError must be a boolean.',
+      });
+    }
+    if (body.enabled === undefined && body.autoSync === undefined && body.clearError === undefined) {
+      return reply.code(400).send({
+        error: 'INVALID_SETTINGS',
+        message: 'At least one of enabled, autoSync, or clearError must be provided.',
+      });
+    }
     if (body.enabled === true && !hasDriveScope(ctx.account.scopes)) {
       return reply.code(403).send({
         error: 'DRIVE_SCOPE_REQUIRED',
@@ -1397,9 +1641,11 @@ export function registerAuthAndSyncRoutes(
     }
 
     const nowIso = getNow().toISOString();
+    const shouldClearError = body.enabled === false || body.clearError === true;
     const updated = ctx.store.upsertSyncState(ctx.account.id, {
       ...(body.enabled !== undefined ? { driveEnabled: body.enabled ? 1 : 0 } : {}),
       ...(body.autoSync !== undefined ? { autoSync: body.autoSync ? 1 : 0 } : {}),
+      ...(shouldClearError ? { lastStatus: 'idle' as const, lastError: null } : {}),
       updatedAt: nowIso,
     });
 

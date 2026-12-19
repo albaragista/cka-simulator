@@ -470,6 +470,8 @@ test('unconfigured OAuth returns configured:false on session and 503 OAUTH_NOT_C
     assert.deepEqual(sess.json(), {
       configured: false,
       authenticated: false,
+      previewBypassAvailable: false,
+      isPreviewBypass: false,
       user: null,
       drive: {
         scopeGranted: false,
@@ -999,6 +1001,7 @@ test('corrupt remote snapshot or FK-violating snapshot returns 409 SNAPSHOT_CORR
   try {
     h1.store.setLearnerState('study:progress', { pathId: 'keep-me', done: [1] });
     const { cookiePair } = await h1.completeLogin('drive', '/');
+    const accountId1 = h1.store.getAuthSession(sha256Hex(cookiePair.replace('cka_session=', '')))!.accountId;
     const res = await h1.app.inject({
       method: 'POST',
       url: '/api/sync/drive/init',
@@ -1007,7 +1010,8 @@ test('corrupt remote snapshot or FK-violating snapshot returns 409 SNAPSHOT_CORR
     });
     assert.equal(res.statusCode, 409);
     assert.equal(res.json().error, 'SNAPSHOT_CORRUPT');
-    assert.deepEqual(h1.store.getLearnerState('study:progress'), { pathId: 'keep-me', done: [1] });
+    assert.equal(res.json().reason, 'CHECKSUM_OR_SCHEMA_INVALID');
+    assert.deepEqual(h1.store.getLearnerState(`account:${accountId1}:study:progress`), { pathId: 'keep-me', done: [1] });
   } finally {
     await h1.close();
   }
@@ -1051,6 +1055,7 @@ test('corrupt remote snapshot or FK-violating snapshot returns 409 SNAPSHOT_CORR
     h2.store.setLearnerState('study:progress', { pathId: 'original', done: [7] });
 
     const { cookiePair } = await h2.completeLogin('drive', '/');
+    const accountId2 = h2.store.getAuthSession(sha256Hex(cookiePair.replace('cka_session=', '')))!.accountId;
     const res = await h2.app.inject({
       method: 'POST',
       url: '/api/sync/drive/init',
@@ -1059,10 +1064,11 @@ test('corrupt remote snapshot or FK-violating snapshot returns 409 SNAPSHOT_CORR
     });
     assert.equal(res.statusCode, 409);
     assert.equal(res.json().error, 'SNAPSHOT_CORRUPT');
+    assert.equal(res.json().reason, 'SNAPSHOT_INTEGRITY_CONFLICT');
 
     // Original local rows are 100% preserved by transaction rollback
     assert.equal(h2.store.getSession('local-intact')?.status, 'completed');
-    assert.deepEqual(h2.store.getLearnerState('study:progress'), { pathId: 'original', done: [7] });
+    assert.deepEqual(h2.store.getLearnerState(`account:${accountId2}:study:progress`), { pathId: 'original', done: [7] });
   } finally {
     await h2.close();
   }
@@ -1332,11 +1338,11 @@ test('stalled Google Drive fetch triggers upstream timeout and returns 502 DRIVE
     const { cookiePair } = await h.completeLogin('drive', '/#settings');
     const accountId = h.store.getAuthSession(sha256Hex(cookiePair.replace('cka_session=', '')))!.accountId;
 
-    const assertLocalUnchanged = (adopted = false) => {
+    const assertLocalUnchanged = () => {
       assert.equal(h.store.getSession('local-session-1')?.status, 'completed');
       assert.equal(h.store.getSession('remote-session-1'), null, 'remote session must not leak into local SQLite');
       assert.deepEqual(
-        h.store.getLearnerState(adopted ? `account:${accountId}:study:progress` : 'study:progress'),
+        h.store.getLearnerState(`account:${accountId}:study:progress`),
         { pathId: 'local-only', done: [1, 2] },
       );
     };
@@ -1405,7 +1411,7 @@ test('stalled Google Drive fetch triggers upstream timeout and returns 502 DRIVE
     });
     assert.equal(syncMergeRes.statusCode, 502);
     assert.equal(syncMergeRes.json().error, 'DRIVE_UPSTREAM_ERROR');
-    assertLocalUnchanged(true);
+    assertLocalUnchanged();
 
     // Stall all Drive calls during /sync pull and DELETE /remote -> 502 DRIVE_UPSTREAM_ERROR
     h.setStallDriveRequests(true);
@@ -1417,7 +1423,7 @@ test('stalled Google Drive fetch triggers upstream timeout and returns 502 DRIVE
     });
     assert.equal(syncPullRes.statusCode, 502);
     assert.equal(syncPullRes.json().error, 'DRIVE_UPSTREAM_ERROR');
-    assertLocalUnchanged(true);
+    assertLocalUnchanged();
 
     const deleteRes = await h.app.inject({
       method: 'DELETE',
@@ -1426,7 +1432,7 @@ test('stalled Google Drive fetch triggers upstream timeout and returns 502 DRIVE
     });
     assert.equal(deleteRes.statusCode, 502);
     assert.equal(deleteRes.json().error, 'DRIVE_UPSTREAM_ERROR');
-    assertLocalUnchanged(true);
+    assertLocalUnchanged();
 
     // Session view records clean error status and never leaks tokens
     const sessRes = await h.app.inject({

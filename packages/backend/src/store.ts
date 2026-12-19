@@ -1022,9 +1022,20 @@ function makeStore(db: DatabaseSync, path: string): Store {
     adoptUnownedLocalData(accountId) {
       db.exec('BEGIN IMMEDIATE');
       try {
-        // Single-account SQLite guard: never auto-claim ownerless rows when >= 2 accounts exist.
+        // Synthetic preview-bypass accounts must never adopt unowned local data.
+        const target = db
+          .prepare('SELECT provider FROM auth_accounts WHERE id = ?')
+          .get(accountId) as { provider: string } | undefined;
+        if (!target || target.provider !== 'google') {
+          db.exec('ROLLBACK');
+          return false;
+        }
+        // Single-account SQLite guard: never auto-claim ownerless rows when >= 2 real accounts exist.
+        // Ignore the isolated synthetic preview-bypass row so it never blocks a real single-user owner.
         const other = db
-          .prepare('SELECT COUNT(*) AS n FROM auth_accounts WHERE id != ?')
+          .prepare(
+            `SELECT COUNT(*) AS n FROM auth_accounts WHERE id != ? AND NOT (provider = 'preview' AND provider_sub = 'preview-local-learner')`,
+          )
           .get(accountId) as { n: number };
         if (other.n > 0) {
           db.exec('ROLLBACK');
@@ -1110,13 +1121,20 @@ function makeStore(db: DatabaseSync, path: string): Store {
       db.exec('BEGIN IMMEDIATE');
       try {
         // Reconciling colliding ownerless (account_id IS NULL) rows requires explicit caller
-        // opt-in AND zero other auth_accounts rows in SQLite.
+        // opt-in, a real Google account, AND zero other non-preview auth_accounts rows in SQLite.
         let canAdoptUnowned = false;
         if (input.accountId && input.adoptUnownedLocal === true) {
-          const other = db
-            .prepare('SELECT COUNT(*) AS n FROM auth_accounts WHERE id != ?')
-            .get(input.accountId) as { n: number };
-          canAdoptUnowned = other.n === 0;
+          const target = db
+            .prepare('SELECT provider FROM auth_accounts WHERE id = ?')
+            .get(input.accountId) as { provider: string } | undefined;
+          if (target?.provider === 'google') {
+            const other = db
+              .prepare(
+                `SELECT COUNT(*) AS n FROM auth_accounts WHERE id != ? AND NOT (provider = 'preview' AND provider_sub = 'preview-local-learner')`,
+              )
+              .get(input.accountId) as { n: number };
+            canAdoptUnowned = other.n === 0;
+          }
         }
 
         // Referential integrity check (ALWAYS enforced before any mutation):
@@ -1244,6 +1262,10 @@ function makeStore(db: DatabaseSync, path: string): Store {
               db.prepare(`DELETE FROM learner_state WHERE key LIKE ?`).run(`account:${input.accountId}:%`);
             }
           } else {
+            db.prepare(
+              `UPDATE attempts SET session_id = NULL
+               WHERE session_id IN (SELECT id FROM sessions WHERE account_id = ?)`,
+            ).run(input.accountId);
             db.prepare('DELETE FROM sessions WHERE account_id = ?').run(input.accountId);
             db.prepare(`DELETE FROM learner_state WHERE key LIKE ?`).run(`account:${input.accountId}:%`);
           }

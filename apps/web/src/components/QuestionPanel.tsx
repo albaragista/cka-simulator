@@ -44,6 +44,8 @@ interface QuestionPanelProps {
   onVerify: (index: number) => void;
   /** Learner's own journey tick; never authoritative. */
   onSelfCheck: (index: number) => void;
+  /** When true (Mobile Mode), fill full available pane width instead of fixed desktop sidebar width. */
+  fullWidth?: boolean;
 }
 
 /** Renders `code spans` inside task prose without a markdown dependency. */
@@ -292,11 +294,18 @@ export function QuestionPanel({
   onPrecheck,
   onVerify,
   onSelfCheck,
+  fullWidth = false,
 }: QuestionPanelProps) {
   const btn = revealButton(revealPhase, submitted);
   const solution = revealedSolution ?? question?.solution ?? null;
   return (
-    <section className="flex min-h-0 w-full flex-col bg-panel lg:w-[27rem] lg:shrink-0 xl:w-[30rem]">
+    <section
+      className={
+        fullWidth
+          ? 'flex min-h-0 w-full flex-1 flex-col bg-panel'
+          : 'flex min-h-0 w-full flex-1 flex-col bg-panel lg:w-[27rem] lg:shrink-0 xl:w-[30rem]'
+      }
+    >
       <div className="min-h-0 flex-1 overflow-y-auto scroll-slim px-5 py-5 sm:px-6">
         {question ? (
           <>

@@ -119,7 +119,7 @@ export function MappingView({ onStartLab, onStartMock }: MappingViewProps) {
           <select
             value={domainFilter}
             onChange={(e) => setDomainFilter(e.target.value as DomainId | 'all')}
-            className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+            className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-base sm:text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
           >
             <option value="all">All domains</option>
             {domains.map((d) => (

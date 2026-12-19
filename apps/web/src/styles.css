@@ -83,6 +83,10 @@
 }
 
 @layer base {
+  :root {
+    --app-vvh: 100dvh;
+  }
+
   html {
     color-scheme: dark;
   }
@@ -155,6 +159,11 @@
 /* The terminal host must not accumulate inline-block gaps from xterm's canvas. */
 .xterm .xterm-viewport {
   background-color: transparent !important;
+}
+
+/* Prevent iOS Safari / Telegram WebView auto-zoom when focusing xterm's hidden textarea. */
+.xterm .xterm-helper-textarea {
+  font-size: 16px !important;
 }
 
 /* Light Mode — warm paper-stone surfaces with soft deep-ink text (low eye strain) */

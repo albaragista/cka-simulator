@@ -1,4 +1,5 @@
 import {
+  isDirectTryCloudflarePreviewTerminal,
   isLockscreenRequiredError,
   notifyLockscreenRequired,
   requestTerminalTicket,
@@ -9,8 +10,23 @@ import {
   type TerminalTicketResponse,
   type WebRuntime,
 } from './api.ts';
+import {
+  parseServerTerminalFrame,
+  type ServerTerminalFrame,
+  type TerminalAdminOverrideState,
+  type TerminalPolicyDisconnectReason,
+  type TerminalPolicyNotice,
+} from './terminalPolicy.ts';
 
-export type TerminalStatus = 'connecting' | 'open' | 'closed' | 'error';
+export type {
+  ServerTerminalFrame,
+  TerminalAdminOverrideState,
+  TerminalPolicyDisconnectReason,
+  TerminalPolicyNotice,
+};
+export { parseServerTerminalFrame };
+
+export type TerminalStatus = 'connecting' | 'open' | 'closed' | 'error' | 'policy_locked';
 
 export interface TerminalMessage {
   type: 'input' | 'resize';
@@ -41,6 +57,9 @@ export interface TerminalConnectionOptions {
   refit: () => void;
   onStatus?: (status: TerminalStatus) => void;
   onLockRequired?: () => void;
+  onPolicyNotice?: (notice: TerminalPolicyNotice) => void;
+  onAdminOverride?: (state: TerminalAdminOverrideState) => void;
+  onPolicyDisconnect?: (reason: TerminalPolicyDisconnectReason) => void;
   currentOrigin?: string;
   env?: RuntimeEnv;
   getEnvironment?: (origin?: string, env?: RuntimeEnv) => WebRuntime;
@@ -70,24 +89,19 @@ const NOOP_HANDLE: TerminalConnectionHandle = {
  * Pure WebSocket terminal connection & ticket handshake state machine used by
  * `useTerminalSession`.
  *
- * - In `'local'` mode: connects directly to `/ws/terminal?session=...` without
- *   requesting a ticket or sending a ticket frame, emitting `'open'` and the
- *   initial `resize` frame on `socket.onopen`.
- * - In `'preview'` and `'production'` modes: requests a one-use ticket first,
- *   sends ONLY `{ type: 'ticket', ticket }` on `socket.onopen`, and gates
- *   `'open'` plus all outbound `resize`/`input` frames until the first server
- *   PTY message arrives on `socket.onmessage` (proving async ticket redemption
- *   completed on the backend and avoiding the `1008 invalid terminal ticket`
- *   handshake race).
+ * - In `'local'` mode (or Stage 4 same-origin `*.trycloudflare.com` preview
+ *   proxying `./run.sh` with neither `VITE_PREVIEW_API_BASE_URL` nor
+ *   `VITE_PREVIEW_WS_BASE_URL` configured): connects directly to
+ *   `/ws/terminal?session=...` without requesting a ticket or sending a ticket
+ *   frame, emitting `'open'` and the initial `resize` frame on `socket.onopen`.
+ * - In `'production'` and all other `'preview'` modes (Vercel Preview,
+ *   `VITE_ALLOWED_PREVIEW_ORIGINS`, or configured `VITE_PREVIEW_*_BASE_URL`):
+ *   requests a one-use ticket first, sends ONLY `{ type: 'ticket', ticket }` on
+ *   `socket.onopen`, and gates `'open'` plus all outbound `resize`/`input`
+ *   frames until the first server PTY message arrives on `socket.onmessage`
+ *   (proving async ticket redemption completed on the backend and avoiding the
+ *   `1008 invalid terminal ticket` handshake race).
  */
-function isLockscreenWsClose(event?: { code?: number; reason?: string }): boolean {
-  return (
-    event?.code === 1008 &&
-    typeof event?.reason === 'string' &&
-    event.reason.includes('LOCKSCREEN_REQUIRED')
-  );
-}
-
 export function connectTerminalSession(
   options: TerminalConnectionOptions,
 ): TerminalConnectionHandle {
@@ -97,6 +111,9 @@ export function connectTerminalSession(
     refit,
     onStatus,
     onLockRequired = notifyLockscreenRequired,
+    onPolicyNotice,
+    onAdminOverride,
+    onPolicyDisconnect,
     currentOrigin,
     env,
     getEnvironment = runtimeEnvironment,
@@ -170,18 +187,51 @@ export function connectTerminalSession(
         refit();
         send({ type: 'resize', cols: term.cols, rows: term.rows });
       }
-      term.write(event.data);
+      const frame = parseServerTerminalFrame(event.data);
+      switch (frame.kind) {
+        case 'output':
+        case 'raw_output':
+          term.write(frame.data);
+          break;
+        case 'policy_notice':
+          onPolicyNotice?.(frame.notice);
+          break;
+        case 'admin_override':
+          onAdminOverride?.(frame.state);
+          break;
+      }
     };
 
     ws.onclose = (event) => {
       if (cancelled || socket !== ws) return;
-      if (isLockscreenWsClose(event)) {
-        cancelled = true;
-        handshakeComplete = false;
-        socket = null;
-        onStatus?.('closed');
-        onLockRequired();
-        return;
+      if (event?.code === 1008) {
+        const reason = typeof event.reason === 'string' ? event.reason : '';
+        if (reason.includes('LOCKSCREEN_REQUIRED')) {
+          cancelled = true;
+          handshakeComplete = false;
+          socket = null;
+          onStatus?.('closed');
+          onLockRequired();
+          return;
+        }
+        if (reason.includes('POLICY_VIOLATION')) {
+          cancelled = true;
+          handshakeComplete = false;
+          socket = null;
+          onPolicyDisconnect?.('policy_violation');
+          onStatus?.('policy_locked');
+          term.write('\r\n\x1b[31m[terminal disconnected: 5/5 blocked commands]\x1b[0m\r\n');
+          return;
+        }
+        if (reason.includes('ADMIN_UNLOCK_LOCKOUT')) {
+          cancelled = true;
+          handshakeComplete = false;
+          socket = null;
+          onPolicyDisconnect?.('admin_lockout');
+          onStatus?.('policy_locked');
+          term.write('\r\n\x1b[31m[terminal disconnected: admin override locked out]\x1b[0m\r\n');
+          return;
+        }
       }
       const failedBeforeHandshake = ticket !== null && !handshakeComplete;
       handshakeComplete = false;
@@ -199,7 +249,10 @@ export function connectTerminalSession(
     };
   };
 
-  if (runtime === 'local') {
+  const directTryCloudflarePreview =
+    runtime === 'preview' && isDirectTryCloudflarePreviewTerminal(currentOrigin, env);
+
+  if (runtime === 'local' || directTryCloudflarePreview) {
     attachSocket(null);
   } else {
     void requestTicket(sessionId, currentOrigin, env)

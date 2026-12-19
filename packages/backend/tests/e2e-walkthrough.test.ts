@@ -238,7 +238,12 @@ test('E2E mock-user: pausing detaches live WebSocket terminal and resuming allow
     assert.equal(resumeRes.statusCode, 200);
     const ws2 = new WebSocket(`${wsBase}/ws/terminal?session=${encodeURIComponent(id)}`);
     const msg = await new Promise<string>((resolve, reject) => {
-      ws2.once('message', (data) => resolve(data.toString()));
+      ws2.on('message', (data) => {
+        const frame = JSON.parse(data.toString()) as { type: string; data?: string };
+        if (frame.type === 'output' && typeof frame.data === 'string') {
+          resolve(frame.data);
+        }
+      });
       ws2.once('error', reject);
     });
     assert.match(msg, /ready\$/);
@@ -484,6 +489,7 @@ test('E2E mock-user: POST /api/admin/reset after backend restart destroys persis
     const pauseRes = await boot1.app.inject({
       method: 'POST',
       url: `/api/sessions/${created.id}/pause`,
+      headers: { cookie: boot1.authCookie },
     });
     assert.equal(pauseRes.statusCode, 200);
   } finally {

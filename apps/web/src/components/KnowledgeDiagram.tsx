@@ -42,7 +42,7 @@ function Arrow({ x1, y1, x2, y2 }: { x1: number; y1: number; x2: number; y2: num
 
 export function KnowledgeDiagram({ kind }: { kind: DiagramKind }) {
   return (
-    <div className="overflow-x-auto rounded-lg border border-ink-line bg-ink-3/40 p-3">
+    <div className="w-full max-w-full overflow-x-auto rounded-lg border border-ink-line bg-ink-3/40 p-3">
       <svg viewBox="0 0 640 120" className="h-28 w-full min-w-[520px]" role="img" aria-label={`${kind} flowchart`}>
         <defs>
           <marker id="kw-arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">

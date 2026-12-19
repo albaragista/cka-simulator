@@ -4,6 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { validateTryCloudflareUrl } from './preview-tunnel-proxy.mjs';
+
+export { validateTryCloudflareUrl };
 
 export const DEFAULT_GITHUB_REPO = 'albaragista/cka-simulator';
 export const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
@@ -15,7 +18,27 @@ export const DEFAULT_TELEGRAM_BRIDGE_TIMEOUT_MS = 5000;
 export const DEFAULT_POLL_SECONDS = 15;
 export const DEFAULT_TIMEOUT_SECONDS = 900;
 export const ALLOWED_BASE_BRANCHES = new Set(['development', 'main']);
-export const ALLOWED_TELEGRAM_JOBS = new Set(['sample']);
+export const ALLOWED_TELEGRAM_JOBS = new Set(['sample', 'prod-ssm-refresh']);
+const TELEGRAM_JOB_NAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+export function parseAllowedTelegramJobs(raw) {
+  if (raw == null || String(raw).trim() === '') {
+    return new Set(ALLOWED_TELEGRAM_JOBS);
+  }
+  const jobs = new Set();
+  for (const part of String(raw).split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (!TELEGRAM_JOB_NAME_PATTERN.test(trimmed)) {
+      throw new Error(`Invalid TELEGRAM_JENKINS_JOBS entry '${trimmed}'.`);
+    }
+    jobs.add(trimmed);
+  }
+  if (jobs.size === 0) {
+    throw new Error('Invalid TELEGRAM_JENKINS_JOBS: must specify at least one valid job name.');
+  }
+  return jobs;
+}
 export const VALID_TELEGRAM_EVENTS = new Set([
   'build_started',
   'approval_requested',
@@ -41,7 +64,9 @@ export const PR_REQUIRED_CHECK_RUNS = Object.freeze([
   'Dependency & Security Patch Audit',
 ]);
 
-export const PR_REQUIRED_STATUS_CONTEXTS = Object.freeze([
+export const PR_REQUIRED_STATUS_CONTEXTS = Object.freeze([]);
+
+export const PR_OPTIONAL_STATUS_CONTEXTS = Object.freeze([
   'Vercel',
   'Vercel CI',
 ]);
@@ -67,6 +92,55 @@ const FAIL_CHECK_CONCLUSIONS = new Set([
 ]);
 
 const FAIL_STATUS_STATES = new Set(['failure', 'error']);
+
+export const VERCEL_QUOTA_PAUSED_REASON = 'VERCEL_QUOTA_PAUSED';
+export const VERCEL_IGNORED_BUILD_REASON = 'VERCEL_IGNORED_BUILD';
+export const VERCEL_REMOVED_REASON = 'VERCEL_REMOVED';
+
+const VERCEL_QUOTA_BLOCKED_HOSTNAME = 'vercel.com';
+const VERCEL_QUOTA_BLOCKED_PATH = '/knowledge/why-is-my-account-deployment-blocked';
+const VERCEL_QUOTA_DESCRIPTION_REGEX = /\b(?:account is blocked|fair[_ -]?use(?: limits? exceeded)?|deployment[_ -]?blocked)\b/i;
+const VERCEL_IGNORED_BUILD_DESCRIPTION_REGEX = /ignored build step|deployment (?:has been )?(?:canceled|cancelled|skipped)|build skipped/i;
+
+export function isVercelQuotaBlockedUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+    return false;
+  }
+  if (parsed.hostname.toLowerCase() !== VERCEL_QUOTA_BLOCKED_HOSTNAME) {
+    return false;
+  }
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+  return (
+    normalizedPath === VERCEL_QUOTA_BLOCKED_PATH ||
+    normalizedPath.startsWith(`${VERCEL_QUOTA_BLOCKED_PATH}/`)
+  );
+}
+
+export function isVercelQuotaPausedStatus(status) {
+  if (!status || typeof status !== 'object') return false;
+  const state = String(status.state || '');
+  if (!FAIL_STATUS_STATES.has(state)) return false;
+  if (isVercelQuotaBlockedUrl(status.target_url)) return true;
+  const description = String(status.description || '');
+  return VERCEL_QUOTA_DESCRIPTION_REGEX.test(description);
+}
+
+export function isVercelIgnoredBuildStatus(status) {
+  if (!status || typeof status !== 'object') return false;
+  const state = String(status.state || '');
+  if (state !== 'success' && state !== 'neutral') return false;
+  const description = String(status.description || '');
+  return VERCEL_IGNORED_BUILD_DESCRIPTION_REGEX.test(description);
+}
 
 const PR_PATTERN = /^[0-9]{0,6}$/;
 const BRANCH_PATTERN = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[A-Za-z0-9._/-]{1,120}$/;
@@ -553,6 +627,21 @@ function evaluateSingleCheck({ name, preferredSource, required, checkRunsByName,
   if (preferredSource === 'status') {
     if (status) {
       const state = String(status.state || 'pending');
+      const url = String(status.target_url || '');
+      const description = String(status.description || '');
+      if (name === 'Vercel' && isVercelIgnoredBuildStatus(status)) {
+        return {
+          name,
+          source: 'status',
+          required,
+          outcome: 'passed',
+          reason: VERCEL_IGNORED_BUILD_REASON,
+          status: 'completed',
+          conclusion: state,
+          url,
+          description,
+        };
+      }
       if (state === 'success') {
         return {
           name,
@@ -561,8 +650,21 @@ function evaluateSingleCheck({ name, preferredSource, required, checkRunsByName,
           outcome: 'passed',
           status: 'completed',
           conclusion: 'success',
-          url: String(status.target_url || ''),
-          description: String(status.description || ''),
+          url,
+          description,
+        };
+      }
+      if (name === 'Vercel' && isVercelQuotaPausedStatus(status)) {
+        return {
+          name,
+          source: 'status',
+          required,
+          outcome: 'warning',
+          reason: VERCEL_QUOTA_PAUSED_REASON,
+          status: 'completed',
+          conclusion: state,
+          url,
+          description,
         };
       }
       if (FAIL_STATUS_STATES.has(state)) {
@@ -573,8 +675,8 @@ function evaluateSingleCheck({ name, preferredSource, required, checkRunsByName,
           outcome: 'failed',
           status: 'completed',
           conclusion: state,
-          url: String(status.target_url || ''),
-          description: String(status.description || ''),
+          url,
+          description,
         };
       }
       return {
@@ -584,8 +686,8 @@ function evaluateSingleCheck({ name, preferredSource, required, checkRunsByName,
         outcome: 'pending',
         status: state,
         conclusion: '',
-        url: String(status.target_url || ''),
-        description: String(status.description || ''),
+        url,
+        description,
       };
     }
     if (run) {
@@ -670,6 +772,69 @@ function evaluateCheckRun(name, required, run) {
   };
 }
 
+function resolveSkippedVercel(entry) {
+  if (entry.name !== 'Vercel' || entry.status !== 'missing') {
+    return entry;
+  }
+  return {
+    name: 'Vercel',
+    source: 'status',
+    required: entry.required,
+    outcome: 'skipped',
+    reason: VERCEL_REMOVED_REASON,
+    status: 'skipped',
+    conclusion: 'skipped',
+    url: '',
+    description: 'Skipped because Vercel GitHub App integration is optional/disconnected.',
+  };
+}
+
+function resolveSkippedVercelCi(entry, vercelEntry, { allowRemoved = false } = {}) {
+  if (entry.name !== 'Vercel CI' || entry.status !== 'missing') {
+    return entry;
+  }
+  if (vercelEntry?.outcome === 'warning' && vercelEntry.reason === VERCEL_QUOTA_PAUSED_REASON) {
+    return {
+      name: 'Vercel CI',
+      source: 'status',
+      required: entry.required,
+      outcome: 'skipped',
+      reason: VERCEL_QUOTA_PAUSED_REASON,
+      status: 'skipped',
+      conclusion: 'skipped',
+      url: '',
+      description: 'Skipped because Vercel account deployment is quota-paused.',
+    };
+  }
+  if (vercelEntry?.outcome === 'passed' && vercelEntry.reason === VERCEL_IGNORED_BUILD_REASON) {
+    return {
+      name: 'Vercel CI',
+      source: 'status',
+      required: entry.required,
+      outcome: 'skipped',
+      reason: VERCEL_IGNORED_BUILD_REASON,
+      status: 'skipped',
+      conclusion: 'skipped',
+      url: '',
+      description: 'Skipped because Vercel ignored build step skipped deployment.',
+    };
+  }
+  if (allowRemoved) {
+    return {
+      name: 'Vercel CI',
+      source: 'status',
+      required: entry.required,
+      outcome: 'skipped',
+      reason: VERCEL_REMOVED_REASON,
+      status: 'skipped',
+      conclusion: 'skipped',
+      url: '',
+      description: 'Skipped because Vercel CI status is optional/not reported.',
+    };
+  }
+  return entry;
+}
+
 export function evaluateCommitChecks({ mode, checkRuns = [], statuses = [] }) {
   const checkRunsByName = indexLatestCheckRuns(checkRuns);
   const statusesByContext = indexCommitStatuses(statuses);
@@ -682,13 +847,30 @@ export function evaluateCommitChecks({ mode, checkRuns = [], statuses = [] }) {
     for (const name of PR_REQUIRED_STATUS_CONTEXTS) {
       evaluated.push(evaluateSingleCheck({ name, preferredSource: 'status', required: true, checkRunsByName, statusesByContext }));
     }
+    let vercelEntry = null;
+    for (const name of PR_OPTIONAL_STATUS_CONTEXTS) {
+      let entry = evaluateSingleCheck({ name, preferredSource: 'status', required: false, checkRunsByName, statusesByContext });
+      if (name === 'Vercel') {
+        entry = resolveSkippedVercel(entry);
+        vercelEntry = entry;
+      } else if (name === 'Vercel CI') {
+        entry = resolveSkippedVercelCi(entry, vercelEntry, { allowRemoved: true });
+      }
+      evaluated.push(entry);
+    }
   } else {
     for (const name of BRANCH_REQUIRED_CHECK_RUNS) {
       evaluated.push(evaluateSingleCheck({ name, preferredSource: 'check_run', required: true, checkRunsByName, statusesByContext }));
     }
+    let vercelEntry = null;
     for (const name of BRANCH_OPTIONAL_CHECKS) {
       const preferredSource = name.startsWith('Vercel') ? 'status' : 'check_run';
-      const entry = evaluateSingleCheck({ name, preferredSource, required: false, checkRunsByName, statusesByContext });
+      let entry = evaluateSingleCheck({ name, preferredSource, required: false, checkRunsByName, statusesByContext });
+      if (name === 'Vercel') {
+        vercelEntry = entry;
+      } else if (name === 'Vercel CI') {
+        entry = resolveSkippedVercelCi(entry, vercelEntry);
+      }
       if (entry.outcome !== 'absent') {
         evaluated.push(entry);
       }
@@ -697,9 +879,11 @@ export function evaluateCommitChecks({ mode, checkRuns = [], statuses = [] }) {
 
   const failed = evaluated.filter((c) => c.outcome === 'failed');
   const pending = evaluated.filter((c) => c.outcome === 'pending');
+  const warnings = evaluated.filter((c) => c.outcome === 'warning');
+  const skipped = evaluated.filter((c) => c.outcome === 'skipped');
   const overallStatus = failed.length > 0 ? 'failed' : pending.length > 0 ? 'pending' : 'passed';
 
-  return { overallStatus, checks: evaluated, failed, pending };
+  return { overallStatus, checks: evaluated, failed, pending, warnings, skipped };
 }
 
 function extractVercelAppUrl(text) {
@@ -710,7 +894,19 @@ function extractVercelAppUrl(text) {
 
 async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetchImpl }) {
   const vercelCheck = checks.find((c) => c.name === 'Vercel');
-  const vercelInspectUrl = vercelCheck?.url || '';
+  if (
+    !vercelCheck ||
+    vercelCheck.reason === VERCEL_QUOTA_PAUSED_REASON ||
+    vercelCheck.reason === VERCEL_IGNORED_BUILD_REASON ||
+    vercelCheck.reason === VERCEL_REMOVED_REASON
+  ) {
+    return {
+      previewUrl: '',
+      vercelInspectUrl: '',
+    };
+  }
+  const rawVercelUrl = vercelCheck?.url || '';
+  const vercelInspectUrl = isVercelQuotaBlockedUrl(rawVercelUrl) ? '' : rawVercelUrl;
   let previewUrl = extractVercelAppUrl(vercelCheck?.description) || extractVercelAppUrl(vercelInspectUrl);
   let fallbackDeploymentUrl = '';
 
@@ -738,7 +934,12 @@ async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetch
                 previewUrl = vercelUrl;
                 break;
               }
-              if (!fallbackDeploymentUrl && envUrl.startsWith('https://') && String(dep?.environment || '').toLowerCase() !== 'dockerhub') {
+              if (
+                !fallbackDeploymentUrl &&
+                envUrl.startsWith('https://') &&
+                !isVercelQuotaBlockedUrl(envUrl) &&
+                String(dep?.environment || '').toLowerCase() !== 'dockerhub'
+              ) {
                 fallbackDeploymentUrl = envUrl;
               }
             }
@@ -782,6 +983,20 @@ async function discoverPreviewUrls({ apiBase, repo, target, checks, token, fetch
   };
 }
 
+function formatCheckLabel(check) {
+  if (check.outcome === 'passed') return 'PASS';
+  if (check.outcome === 'warning') {
+    return check.reason ? `WARN: ${check.reason}` : `WARN (${check.conclusion || check.status || 'warning'})`;
+  }
+  if (check.outcome === 'skipped') {
+    return check.reason ? `SKIPPED: ${check.reason}` : 'SKIPPED';
+  }
+  if (check.outcome === 'failed') {
+    return `FAIL (${check.conclusion || check.status})`;
+  }
+  return `PENDING (${check.status})`;
+}
+
 export function formatChecksReport({
   target,
   checks,
@@ -790,6 +1005,7 @@ export function formatChecksReport({
   vercelInspectUrl,
   localPreviewUrl,
   localApiHealthUrl,
+  cloudflareTunnelUrl = '',
 }) {
   const lines = [];
   const header = target.mode === 'pr'
@@ -803,19 +1019,22 @@ export function formatChecksReport({
       : '';
     lines.push(`Localhost Preview (./run.sh): ${localPreviewUrl}${healthNote}`);
   }
+  const safeTunnelUrl = validateTryCloudflareUrl(cloudflareTunnelUrl);
+  if (safeTunnelUrl) {
+    lines.push(`Cloudflare HTTPS Preview: ${safeTunnelUrl}`);
+  }
   if (target.prUrl) lines.push(`PR URL: ${target.prUrl}`);
   if (previewUrl) lines.push(`Preview URL: ${previewUrl}`);
   if (vercelInspectUrl && vercelInspectUrl !== previewUrl) lines.push(`Vercel Inspect: ${vercelInspectUrl}`);
   lines.push('Jenkins Preflight: PASSED');
   lines.push('Checks:');
   for (const check of checks) {
-    const label = check.outcome === 'passed'
-      ? 'PASS'
-      : check.outcome === 'failed'
-        ? `FAIL (${check.conclusion || check.status})`
-        : `PENDING (${check.status})`;
-    const suffix = check.url ? ` - ${check.url}` : '';
-    lines.push(`  - [${label}] ${check.name}${suffix}`);
+    const label = formatCheckLabel(check);
+    const descriptionSuffix = check.outcome === 'warning' && check.description
+      ? ` — ${check.description}`
+      : '';
+    const urlSuffix = check.url ? ` - ${check.url}` : '';
+    lines.push(`  - [${label}] ${check.name}${descriptionSuffix}${urlSuffix}`);
   }
   return lines.join('\n');
 }
@@ -828,6 +1047,7 @@ export function formatInteractiveContextMarkdown({
   vercelInspectUrl = '',
   localPreviewUrl = '',
   localApiHealthUrl = '',
+  cloudflareTunnelUrl = '',
 }) {
   const lines = ['### Owner Preview Approval Summary', ''];
   if (localPreviewUrl) {
@@ -835,6 +1055,10 @@ export function formatInteractiveContextMarkdown({
     lines.push(
       `- **Localhost Preview (\`./run.sh\`):** [${localPreviewUrl}](${localPreviewUrl}) *(Backend Health \`200 OK\`: \`${healthUrl}\`)*`
     );
+  }
+  const safeTunnelUrl = validateTryCloudflareUrl(cloudflareTunnelUrl);
+  if (safeTunnelUrl) {
+    lines.push(`- **Cloudflare HTTPS Preview:** [${safeTunnelUrl}](${safeTunnelUrl})`);
   }
   if (previewUrl) {
     lines.push(`- **Vercel Cloud Preview:** [${previewUrl}](${previewUrl})`);
@@ -854,13 +1078,10 @@ export function formatInteractiveContextMarkdown({
   lines.push('');
   lines.push(`#### Required Checks (${String(overallStatus || 'passed').toUpperCase()})`);
   for (const check of checks) {
-    const label = check.outcome === 'passed'
-      ? 'PASS'
-      : check.outcome === 'failed'
-        ? `FAIL (${check.conclusion || check.status})`
-        : `PENDING (${check.status})`;
+    const label = formatCheckLabel(check);
     const title = check.url ? `[${check.name}](${check.url})` : check.name;
-    lines.push(`- **[${label}]** ${title}`);
+    const detail = check.outcome === 'warning' && check.description ? ` — ${check.description}` : '';
+    lines.push(`- **[${label}]** ${title}${detail}`);
   }
   return lines.join('\n');
 }
@@ -882,6 +1103,7 @@ function writeChecksArtifacts(stateDir, report) {
     vercelInspectUrl: report.vercelInspectUrl,
     localPreviewUrl: report.localPreviewUrl || '',
     localApiHealthUrl: report.localApiHealthUrl || '',
+    cloudflareTunnelUrl: report.cloudflareTunnelUrl || '',
   });
   fs.writeFileSync(path.join(stateDir, 'github-checks-report.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
   fs.writeFileSync(path.join(stateDir, 'github-checks-summary.txt'), `${report.summary}\n`, 'utf8');
@@ -1057,6 +1279,8 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
         ...target,
         overallStatus: 'failed',
         checks: evaluation.checks,
+        warnings: evaluation.warnings,
+        skipped: evaluation.skipped,
         ...urls,
         localPreviewUrl,
         localApiHealthUrl,
@@ -1081,6 +1305,8 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
         ...target,
         overallStatus: 'passed',
         checks: evaluation.checks,
+        warnings: evaluation.warnings,
+        skipped: evaluation.skipped,
         ...urls,
         localPreviewUrl,
         localApiHealthUrl,
@@ -1104,6 +1330,8 @@ export async function waitForChecks(env = process.env, { fetchImpl = fetch, slee
         ...target,
         overallStatus: 'timed_out',
         checks: evaluation.checks,
+        warnings: evaluation.warnings,
+        skipped: evaluation.skipped,
         ...urls,
         localPreviewUrl,
         localApiHealthUrl,
@@ -1180,15 +1408,18 @@ export async function triggerLocalPreview(env = process.env, { fetchImpl = fetch
   const localWebUrl = String(json.localWebUrl || DEFAULT_LOCAL_PREVIEW_WEB_URL);
   const localApiHealthUrl = String(json.localApiHealthUrl || DEFAULT_LOCAL_PREVIEW_API_HEALTH_URL);
   const resolvedSha = String(json.sha || requestedSha || '');
+  const tunnelUrl = validateTryCloudflareUrl(json.tunnelUrl);
+  const tunnelStatus = typeof json.tunnelStatus === 'string' ? json.tunnelStatus : '';
 
   fs.mkdirSync(stateDir, { recursive: true });
   writeEnvFile(path.join(stateDir, 'local-preview.env'), {
     LOCAL_PREVIEW_WEB_URL: localWebUrl,
     LOCAL_PREVIEW_API_HEALTH_URL: localApiHealthUrl,
     LOCAL_PREVIEW_SHA: resolvedSha,
+    CLOUDFLARE_PREVIEW_URL: tunnelUrl || '',
   });
 
-  // Refresh approval gate summary/context with verified localhost preview link when in pr-preview mode.
+  // Refresh approval gate summary/context with verified localhost & Cloudflare preview links when in pr-preview mode.
   const checksReportPath = path.join(stateDir, 'github-checks-report.json');
   if (mode === 'pr-preview' && fs.existsSync(checksReportPath)) {
     const checksReport = JSON.parse(fs.readFileSync(checksReportPath, 'utf8'));
@@ -1208,11 +1439,13 @@ export async function triggerLocalPreview(env = process.env, { fetchImpl = fetch
       vercelInspectUrl: checksReport.vercelInspectUrl || '',
       localPreviewUrl: localWebUrl,
       localApiHealthUrl,
+      cloudflareTunnelUrl: tunnelUrl || '',
     });
     const updatedReport = {
       ...checksReport,
       localPreviewUrl: localWebUrl,
       localApiHealthUrl,
+      cloudflareTunnelUrl: tunnelUrl || '',
       summary: updatedSummary,
     };
     writeChecksArtifacts(stateDir, updatedReport);
@@ -1224,6 +1457,8 @@ export async function triggerLocalPreview(env = process.env, { fetchImpl = fetch
     sha: resolvedSha,
     localWebUrl,
     localApiHealthUrl,
+    tunnelUrl,
+    tunnelStatus,
   };
 }
 
@@ -1492,13 +1727,14 @@ export async function notifyTelegramBridge(env = process.env, { fetchImpl = fetc
     );
   }
 
+  const allowedJobs = parseAllowedTelegramJobs(env.TELEGRAM_JENKINS_JOBS);
   const job = String(env.JOB_NAME || 'sample').trim();
-  if (!ALLOWED_TELEGRAM_JOBS.has(job)) {
+  if (!allowedJobs.has(job)) {
     return {
       ok: true,
       skipped: true,
       event,
-      reason: `Job '${job}' is outside Telegram bridge scope (sample only).`,
+      reason: `Job '${job}' is outside Telegram bridge scope (${[...allowedJobs].join(', ')}).`,
     };
   }
 
@@ -1529,11 +1765,20 @@ export async function notifyTelegramBridge(env = process.env, { fetchImpl = fetc
   const checksReport = readOptionalJson(path.join(stateDir, 'github-checks-report.json'));
   const mergeResult = readOptionalJson(path.join(stateDir, 'merge-result.json'));
 
-  const prNumberRaw = target?.prNumber ?? (env.PR_NUMBER ? validatePr(env.PR_NUMBER) : null);
-  const headSha = String(target?.headSha || env.HEAD_SHA || '').trim();
-  const baseBranch = String(target?.baseBranch || env.BASE_BRANCH || '').trim();
-  const headBranch = String(target?.headBranch || env.HEAD_BRANCH || '').trim();
-  const flowMode = String(target?.mode || env.FLOW_MODE || '').trim();
+  const isSsmRefresh = job === 'prod-ssm-refresh';
+  const prNumberRaw = isSsmRefresh ? null : (target?.prNumber ?? (env.PR_NUMBER ? validatePr(env.PR_NUMBER) : null));
+  const headSha = isSsmRefresh
+    ? String(env.HEAD_SHA || '').trim()
+    : String(target?.headSha || env.HEAD_SHA || '').trim();
+  const baseBranch = isSsmRefresh
+    ? String(env.BASE_BRANCH || '').trim()
+    : String(target?.baseBranch || env.BASE_BRANCH || '').trim();
+  const headBranch = isSsmRefresh
+    ? String(env.HEAD_BRANCH || '').trim()
+    : String(target?.headBranch || env.HEAD_BRANCH || '').trim();
+  const flowMode = isSsmRefresh
+    ? String(env.FLOW_MODE || 'ssm-refresh').trim()
+    : String(target?.mode || env.FLOW_MODE || '').trim();
 
   const payload = {
     event,
@@ -1542,16 +1787,27 @@ export async function notifyTelegramBridge(env = process.env, { fetchImpl = fetc
     buildUrl: String(env.BUILD_URL || '').trim(),
     flowMode,
     prNumber: prNumberRaw,
-    prTitle: String(target?.prTitle || env.PR_TITLE || '').trim(),
-    githubPrUrl: String(target?.prUrl || env.PR_URL || '').trim(),
+    prTitle: isSsmRefresh ? '' : String(target?.prTitle || env.PR_TITLE || '').trim(),
+    githubPrUrl: isSsmRefresh ? '' : String(target?.prUrl || env.PR_URL || '').trim(),
     headBranch,
     baseBranch,
     headSha,
-    vercelPreviewUrl: String(checksReport?.previewUrl || env.PREVIEW_URL || '').trim(),
-    localPreviewUrl: String(env.LOCAL_PREVIEW_WEB_URL || checksReport?.localPreviewUrl || '').trim(),
-    checksSummary: String(checksReport?.summary || '').trim(),
+    vercelPreviewUrl: isSsmRefresh ? '' : String(checksReport?.previewUrl || env.PREVIEW_URL || '').trim(),
+    localPreviewUrl: isSsmRefresh ? '' : String(env.LOCAL_PREVIEW_WEB_URL || checksReport?.localPreviewUrl || '').trim(),
+    checksSummary: isSsmRefresh ? '' : String(checksReport?.summary || '').trim(),
     enableSsmDeploy: String(env.ENABLE_SSM_DEPLOY || 'false').toLowerCase() === 'true',
   };
+
+  if (isSsmRefresh || env.REFRESH_TARGET || env.REFRESH_REASON) {
+    const refreshTarget = String(env.REFRESH_TARGET || env.TARGET || '').trim();
+    const refreshReason = String(env.REFRESH_REASON || env.REASON || '').trim();
+    const awsRegion = String(env.AWS_REGION || '').trim();
+    const ssmPath = String(env.SSM_PATH || '').trim();
+    if (refreshTarget) payload.refreshTarget = refreshTarget;
+    if (refreshReason) payload.refreshReason = refreshReason;
+    if (awsRegion) payload.awsRegion = awsRegion;
+    if (ssmPath) payload.ssmPath = ssmPath;
+  }
 
   if (env.TELEGRAM_APPROVAL_SLA_MINUTES) {
     payload.slaMinutes = parsePositiveInt(env.TELEGRAM_APPROVAL_SLA_MINUTES, 60, 'TELEGRAM_APPROVAL_SLA_MINUTES');
@@ -1648,6 +1904,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         `Local preview (${preview.mode}) healthy @ ${preview.sha || 'origin/development'}: ` +
         `${preview.localWebUrl} (API: ${preview.localApiHealthUrl})`
       );
+      if (preview.tunnelUrl) {
+        console.log(`Cloudflare HTTPS Preview: ${preview.tunnelUrl}`);
+      }
       return preview;
     }
     case 'merge': {

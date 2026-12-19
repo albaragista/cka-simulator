@@ -316,7 +316,7 @@ export function ScorePredictionView({
                 const parsed = Number(e.target.value);
                 if (Number.isFinite(parsed)) setTargetInput(parsed);
               }}
-              className="h-7 w-16 rounded border border-ink-line bg-ink-2 px-2 font-mono text-[12px] text-inv focus:border-green focus:outline-none"
+              className="h-7 w-16 rounded border border-ink-line bg-ink-2 px-2 font-mono text-base sm:text-[12px] text-inv focus:border-green focus:outline-none"
             />
             <span className="font-mono text-[11.5px] text-inv-muted">%</span>
             <div className="flex items-center gap-1">

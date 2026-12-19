@@ -531,6 +531,8 @@ export interface AuthSessionWire {
   authenticated: boolean;
   user: AuthUserWire | null;
   drive: DriveSyncStateWire;
+  previewBypassAvailable?: boolean;
+  isPreviewBypass?: boolean;
 }
 
 export interface DriveLocalSummaryWire {

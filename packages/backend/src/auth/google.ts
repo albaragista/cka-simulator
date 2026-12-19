@@ -36,9 +36,16 @@ export interface AuthEnvInput {
   CKA_TOKEN_ENCRYPTION_KEY?: string;
   CKA_SYNC_DEBOUNCE_MS?: string;
   CKA_ALLOWED_ORIGINS?: string;
+  CKA_ALLOWED_PREVIEW_ORIGINS?: string;
+  VITE_ALLOWED_PREVIEW_ORIGINS?: string;
   CKA_AUTH_ALLOWED_EMAILS?: string;
   CKA_PUBLIC_MODE?: string;
   CKA_ENVIRONMENT?: string;
+  CKA_PRODUCTION_BOUNDARY?: string;
+  CKA_PREVIEW_MOCK_RUNNER?: string;
+  CKA_PREVIEW_AUTH_BYPASS?: string;
+  CKA_TRUST_PROXY?: string;
+  VERCEL?: string;
   VERCEL_ENV?: string;
   VERCEL_URL?: string;
   VERCEL_BRANCH_URL?: string;
@@ -627,13 +634,17 @@ export function isHttpsRequest(protocol: string | undefined, headers: IncomingHt
   return first === 'https';
 }
 
-export function buildSessionCookie(rawToken: string, secure: boolean): string {
+export function buildSessionCookie(
+  rawToken: string,
+  secure: boolean,
+  maxAgeSeconds: number = SESSION_MAX_AGE_SECONDS,
+): string {
   const attrs = [
     `${SESSION_COOKIE_NAME}=${rawToken}`,
     'HttpOnly',
     'SameSite=Lax',
     'Path=/',
-    `Max-Age=${SESSION_MAX_AGE_SECONDS}`,
+    `Max-Age=${maxAgeSeconds}`,
   ];
   if (secure) attrs.push('Secure');
   return attrs.join('; ');

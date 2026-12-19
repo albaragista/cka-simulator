@@ -12,6 +12,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveAuthConfig, type AuthEnvInput, type FetchLike } from './auth/google.ts';
+import { assertValidPreviewAuthBypassConfig } from './auth/previewBypass.ts';
 import {
   NeonLockscreenStore,
   SqliteLockscreenStore,
@@ -56,6 +57,14 @@ import { buildServer, type ServerDeps } from './server.ts';
 import { SessionManager } from './sessions.ts';
 import { createProcessRunner, type CommandRunner } from './shell.ts';
 import { openStore, type Store } from './store.ts';
+import { resolveTerminalAdminConfig } from './terminalAdmin.ts';
+import {
+  TerminalSandboxManager,
+  parseMaxSandboxes,
+  parseSandboxIdleTtlMs,
+  resolveSandboxMode,
+  sweepOrphanedTerminalSandboxes,
+} from './terminalSandbox.ts';
 
 const PORT = Number(process.env.PORT ?? 5174);
 const HOST = process.env.HOST ?? '127.0.0.1';
@@ -97,18 +106,42 @@ export interface MainServerOptions {
   lokiFetchFn?: FetchLike;
   /** Optional Loki push timeout override (ms) for tests (clamped <= 2500ms). */
   lokiTimeoutMs?: number;
+  /** Optional terminal admin override TTL override (ms) for tests. */
+  terminalAdminOverrideTtlMs?: number;
+  /** Optional clock override for terminal admin override timestamps/lockouts in tests. */
+  terminalAdminNow?: () => Date;
+  /** Optional async scrypt derivation override for terminal admin override tests. */
+  terminalAdminScrypt?: ScryptDeriveFn;
+  /** Optional terminal sandbox manager override for tests. */
+  terminalSandboxManager?: TerminalSandboxManager;
+  /** Optional CommandRunner for terminal sandbox & SSH broker in tests. */
+  terminalSandboxRunner?: CommandRunner;
+  /** Optional structured redacted terminal policy audit log callback for tests. */
+  terminalPolicyAuditLog?: ServerDeps['terminalPolicyAuditLog'];
+  /** Optional stdout writer for Production journald audit fallback (`SRE P1-2`). */
+  terminalAuditStdout?: ServerDeps['terminalAuditStdout'];
+  /** Optional startup orphan sandbox sweep toggle (defaults to true in real non-preview server). */
+  sweepOrphanSandboxesOnStartup?: boolean;
 }
 
 export function createMainServer(options: MainServerOptions = {}) {
   const runtimeEnv = options.env ?? process.env;
   const authEnv = options.authEnv ?? runtimeEnv;
+  const productionEnabled = options.productionBoundary ?? runtimeEnv.CKA_PRODUCTION_BOUNDARY === 'true';
+
+  // Fail closed on invalid CKA_PREVIEW_AUTH_BYPASS or any Production + bypass combination.
+  assertValidPreviewAuthBypassConfig(runtimeEnv, { productionBoundaryEnabled: productionEnabled });
+  assertValidPreviewAuthBypassConfig(
+    { ...runtimeEnv, ...authEnv },
+    { productionBoundaryEnabled: productionEnabled },
+  );
+
   const authConfig = resolveAuthConfig(authEnv);
   const publicMode = authEnv.CKA_PUBLIC_MODE === 'true';
   if (publicMode && authConfig.allowedEmails.size === 0) {
     throw new Error('CKA_AUTH_ALLOWED_EMAILS is required when CKA_PUBLIC_MODE=true');
   }
 
-  const productionEnabled = options.productionBoundary ?? runtimeEnv.CKA_PRODUCTION_BOUNDARY === 'true';
   if (productionEnabled && runtimeEnv.CKA_ENVIRONMENT === 'preview') {
     throw new Error('CKA_PRODUCTION_BOUNDARY=true cannot be combined with CKA_ENVIRONMENT=preview');
   }
@@ -137,11 +170,16 @@ export function createMainServer(options: MainServerOptions = {}) {
   assertDistinctSigningSecrets(runtimeEnv);
   const lockscreenEnvironment = resolveLockscreenEnvironment(runtimeEnv, productionEnabled);
   const lockscreenConfig = resolveLockscreenConfig(runtimeEnv, lockscreenEnvironment);
+  const terminalAdminConfig = resolveTerminalAdminConfig(runtimeEnv);
   const upstashConfig = resolveUpstashConfig(runtimeEnv, lockscreenEnvironment);
   const previewMockRunner =
     !productionEnabled &&
     previewEnabled &&
     runtimeEnv.CKA_PREVIEW_MOCK_RUNNER === 'true';
+  const mandatoryContainerSandbox = !previewMockRunner && (publicMode || productionEnabled);
+  parseMaxSandboxes(runtimeEnv, mandatoryContainerSandbox);
+  parseSandboxIdleTtlMs(runtimeEnv);
+  resolveSandboxMode(runtimeEnv, mandatoryContainerSandbox);
   const metricsConfig = resolveMetricsConfig(runtimeEnv, {
     publicMode,
     productionBoundary: productionEnabled,
@@ -347,6 +385,23 @@ export function createMainServer(options: MainServerOptions = {}) {
           timeoutMs: options.lokiTimeoutMs,
         });
 
+  const shouldSweepOrphans =
+    options.sweepOrphanSandboxesOnStartup ?? (!previewMockRunner && !options.runner);
+  const terminalSandboxManager =
+    options.terminalSandboxManager ??
+    new TerminalSandboxManager({
+      runner: options.terminalSandboxRunner ?? runner,
+      env: runtimeEnv,
+      publicMode,
+      productionBoundary: productionEnabled,
+      previewMockRunner,
+      sweepOnClose: shouldSweepOrphans,
+    });
+  if (shouldSweepOrphans) {
+    // Non-blocking best-effort startup sweep of labeled orphan sandbox containers/networks.
+    void sweepOrphanedTerminalSandboxes(options.terminalSandboxRunner ?? runner).catch(() => {});
+  }
+
   const app = buildServer({
     content,
     sessions,
@@ -373,9 +428,21 @@ export function createMainServer(options: MainServerOptions = {}) {
     lokiShipper,
     lokiFetchFn: options.lokiFetchFn,
     lokiTimeoutMs: options.lokiTimeoutMs,
+    terminalEnv: runtimeEnv,
+    terminalAdminConfig,
+    terminalAdminOverrideTtlMs: options.terminalAdminOverrideTtlMs,
+    terminalAdminNow: options.terminalAdminNow,
+    terminalAdminScrypt: options.terminalAdminScrypt,
+    terminalSandboxManager,
+    terminalSandboxRunner: options.terminalSandboxRunner,
+    terminalPolicyAuditLog: options.terminalPolicyAuditLog,
+    terminalAuditStdout: options.terminalAuditStdout,
   });
 
   app.addHook('onClose', async () => {
+    if (!options.terminalSandboxManager) {
+      await terminalSandboxManager.close();
+    }
     if (options.lokiShipper === undefined && lokiShipper) {
       await lokiShipper.close();
     }
@@ -394,6 +461,8 @@ export function createMainServer(options: MainServerOptions = {}) {
     productionBoundary,
     lockscreenConfig,
     lockscreenStore,
+    terminalAdminConfig,
+    terminalSandboxManager,
     metricsConfig,
     lokiConfig,
     lokiShipper,

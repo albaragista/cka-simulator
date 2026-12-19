@@ -6,6 +6,7 @@ import { domainName } from '../lib/domains.ts';
 import { formatKnowledgeUsageMetric } from '../lib/knowledgeTime.ts';
 import { GoogleDriveSyncCard, type AuthNoticeBanner } from './GoogleDriveSyncCard.tsx';
 import { Pagination } from './Pagination.tsx';
+import { ViewModeToggle } from './ViewModeToggle.tsx';
 import {
   RESET_SCOPE_ORDER,
   formatResetOutcome,
@@ -231,6 +232,24 @@ export function UsageSettings({
         initialPreviewOpen={initialDrivePreviewOpen}
       />
 
+      {/* 2b. Display & View Mode Override */}
+      <section
+        aria-label="Display and view mode"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-ink-line bg-ink-2 p-4"
+      >
+        <div className="min-w-0">
+          <h2 className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-inv-muted">
+            Display &amp; View Mode
+          </h2>
+          <p className="mt-1 text-[12px] text-inv-muted">
+            Auto detects mobile browsers and Telegram WebViews. Override to Mobile or Desktop anytime.
+          </p>
+        </div>
+        <div className="shrink-0">
+          <ViewModeToggle compact />
+        </div>
+      </section>
+
       {/* 3. Plan Profile & Reset Controls + 4. Paginated Sessions List */}
       {usage ? (
         <>
@@ -265,7 +284,7 @@ export function UsageSettings({
                     });
                   }}
                   placeholder="—"
-                  className="h-8 w-16 rounded-md border border-ink-line bg-ink px-2 font-mono text-[12.5px] tabular-nums text-inv focus-visible:border-green focus-visible:outline-2 focus-visible:outline-green"
+                  className="h-8 w-16 rounded-md border border-ink-line bg-ink px-2 font-mono text-base sm:text-[12.5px] tabular-nums text-inv focus-visible:border-green focus-visible:outline-2 focus-visible:outline-green"
                 />
               </li>
             ))}
@@ -281,7 +300,7 @@ export function UsageSettings({
               value={hours}
               onChange={(e) => setHours(e.target.value === '' ? '' : Math.max(0, Number(e.target.value)))}
               placeholder="—"
-              className="h-8 w-20 rounded-md border border-ink-line bg-ink px-2 font-mono text-[12.5px] tabular-nums text-inv focus-visible:border-green focus-visible:outline-2 focus-visible:outline-green"
+              className="h-8 w-20 rounded-md border border-ink-line bg-ink px-2 font-mono text-base sm:text-[12.5px] tabular-nums text-inv focus-visible:border-green focus-visible:outline-2 focus-visible:outline-green"
             />
             <button
               type="button"

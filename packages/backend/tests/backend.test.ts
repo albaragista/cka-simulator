@@ -235,7 +235,7 @@ test('attachTerminal bridges PTY output, input, resize and close', () => {
   attachTerminal(socket, pty);
 
   dataHandlers[0]!('hello\r\n');
-  assert.deepEqual(sent, ['hello\r\n']);
+  assert.deepEqual(sent, [JSON.stringify({ type: 'output', data: 'hello\r\n' })]);
 
   messageHandlers[0]!(JSON.stringify({ type: 'input', data: 'ls -la\n' }));
   messageHandlers[0]!(JSON.stringify({ type: 'resize', cols: 120, rows: 40 }));
@@ -858,6 +858,7 @@ test('submit grades all questions, persists the attempt and history endpoints re
     const submitted = await app.inject({
       method: 'POST',
       url: `/api/sessions/${id}/submit`,
+      headers: authHeaders,
       payload: { reason: 'manual' },
     });
     assert.equal(submitted.statusCode, 200);
@@ -927,6 +928,7 @@ test('grading a lab persists a kind=exercise attempt in history', async () => {
     const grade = await app.inject({
       method: 'POST',
       url: `/api/sessions/${id}/grade`,
+      headers: authHeaders,
       payload: { exerciseNumber: 1 },
     });
     assert.equal(grade.statusCode, 200);
