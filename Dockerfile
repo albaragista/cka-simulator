@@ -4,7 +4,7 @@
 # Stage 1: Base Node runtime (Node >= 22.13 required for node:sqlite,
 # --experimental-strip-types, and Vite 8 / Rolldown).
 # -----------------------------------------------------------------------------
-FROM node:22.15.0-bookworm-slim AS base
+FROM node:26.15.0-bookworm-slim AS base
 WORKDIR /app
 
 # -----------------------------------------------------------------------------
