@@ -74,6 +74,8 @@ Scope the IAM identity used by Jenkins strictly to `ap-southeast-2`, `AWS-RunShe
 - `ssm:GetCommandInvocation` on `*` conditioned on `aws:RequestedRegion = ap-southeast-2`
 - `sts:GetCallerIdentity` (when `prod-aws-account-id` is configured)
 
+> **EC2 Production Operational Note (`i-0676792f5c528e88d`):** `aws ssm send-command` (`AWS-RunShellScript`) currently returns `StatusDetails=AccessDenied` on `i-0676792f5c528e88d` while AWS SSM Session Manager (`AWS-StartSSHSession`) works cleanly. Until the `AWS-RunShellScript` `AccessDenied` permission is resolved on the instance/IAM side, keep `ENABLE_SSM_DEPLOY=false` on `/job/sample` for merge-only `development -> main` releases (see `docs/telegram-jenkins-setup.md` for `/job/sample` parameter details and UI reload steps). Do **not** weaken `ci/deploy-ssm.sh` or `ci/refresh-prod-ssm.sh` fail-closed SSM policy guards.
+
 ### 4. Add Jenkins Credentials
 In **Manage Jenkins -> Credentials -> System -> Global credentials**:
 

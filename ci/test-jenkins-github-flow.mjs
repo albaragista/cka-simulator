@@ -8,20 +8,24 @@ import {
   evaluateCommitChecks,
   formatChecksReport,
   formatInteractiveContextMarkdown,
+  formatPipelineModeSummary,
   isVercelIgnoredBuildStatus,
   isVercelQuotaBlockedUrl,
   isVercelQuotaPausedStatus,
   mergePullRequest,
   notifyTelegramBridge,
+  parseBooleanParam,
   pinShaCheckout,
   PR_OPTIONAL_STATUS_CONTEXTS,
   PR_REQUIRED_CHECK_RUNS,
   PR_REQUIRED_STATUS_CONTEXTS,
   redactSecrets,
   reportCancelled,
+  resolvePipelineMode,
   resolveTarget,
   triggerLocalPreview,
   validateBranchName,
+  validateDeployEnvParam,
   validateLocalPreviewUrl,
   validatePr,
   validateRepoSlug,
@@ -2028,6 +2032,253 @@ async function runTests() {
       }
     } finally {
       fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  }
+
+  // 20. Pipeline mode resolution (dev PR vs dev->main prod PR vs branch) & Jenkinsfile parameter/stage gating
+  {
+    assert.equal(validateDeployEnvParam(''), 'auto');
+    assert.equal(validateDeployEnvParam(undefined), 'auto');
+    assert.equal(validateDeployEnvParam('AUTO'), 'auto');
+    assert.equal(validateDeployEnvParam('staging'), 'staging');
+    assert.equal(validateDeployEnvParam('Production'), 'production');
+    for (const badEnv of ['prod', 'dev', 'development', 'staging;id']) {
+      assert.throws(() => validateDeployEnvParam(badEnv), /Invalid DEPLOY_ENV/);
+    }
+
+    assert.equal(parseBooleanParam('', true, 'TEST_FLAG'), true);
+    assert.equal(parseBooleanParam(undefined, false, 'TEST_FLAG'), false);
+    assert.equal(parseBooleanParam('true', false, 'TEST_FLAG'), true);
+    assert.equal(parseBooleanParam('FALSE', true, 'TEST_FLAG'), false);
+    assert.throws(() => parseBooleanParam('yes', false, 'TEST_FLAG'), /Invalid TEST_FLAG/);
+
+    const stateDir = makeTempStateDir();
+    try {
+      const writeTarget = (target) => {
+        fs.writeFileSync(path.join(stateDir, 'resolved-target.json'), JSON.stringify(target), 'utf8');
+      };
+
+      // 20a. Development PR with defaults: staging, preview on, SSM off, smoke off
+      writeTarget({
+        mode: 'pr',
+        repo: 'albaragista/cka-simulator',
+        prNumber: 60,
+        headBranch: 'feat/ci-jenkinsfile-pipeline-params',
+        baseBranch: 'development',
+        headSha: SHA_A,
+      });
+      const devDefault = resolvePipelineMode({ CI_STATE_DIR: stateDir });
+      assert.equal(devDefault.pipelineWorkflow, 'dev-pr');
+      assert.equal(devDefault.effectiveDeployEnv, 'staging');
+      assert.equal(devDefault.effectiveLocalhostPreview, true);
+      assert.equal(devDefault.effectiveEnableSsmDeploy, false);
+      assert.equal(devDefault.effectivePostDeploySmoke, false);
+      assert.match(devDefault.summary, /Development PR/);
+      assert.match(devDefault.summary, /Effective Env\s+: staging \(derived from DEPLOY_ENV=auto\)/);
+      assert.match(devDefault.summary, /Localhost Preview\s+: on/);
+      assert.match(devDefault.summary, /AWS SSM Deploy\s+: off/);
+      assert.match(devDefault.summary, /Post-Deploy Smoke\s+: off/);
+      const devEnvFile = fs.readFileSync(path.join(stateDir, 'pipeline-mode.env'), 'utf8');
+      assert.match(devEnvFile, /^EFFECTIVE_DEPLOY_ENV=staging$/m);
+      assert.match(devEnvFile, /^EFFECTIVE_LOCALHOST_PREVIEW=true$/m);
+      assert.match(devEnvFile, /^EFFECTIVE_ENABLE_SSM_DEPLOY=false$/m);
+      assert.match(devEnvFile, /^EFFECTIVE_POST_DEPLOY_SMOKE=false$/m);
+
+      // 20b. Development PR with ENABLE_SSM_DEPLOY=true & POST_DEPLOY_SMOKE=true NEVER arms SSM or smoke
+      const devAttemptedSsm = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_DEPLOY_LOCALHOST_PREVIEW: 'false',
+        PARAM_ENABLE_SSM_DEPLOY: 'true',
+        PARAM_POST_DEPLOY_SMOKE: 'true',
+        PARAM_DEPLOY_ENV: 'production',
+      });
+      assert.equal(devAttemptedSsm.effectiveDeployEnv, 'production');
+      assert.equal(devAttemptedSsm.effectiveLocalhostPreview, false);
+      assert.equal(devAttemptedSsm.effectiveEnableSsmDeploy, false);
+      assert.equal(devAttemptedSsm.effectivePostDeploySmoke, false);
+      assert.match(devAttemptedSsm.summary, /AWS SSM Deploy\s+: off \(ignored: target is not main\)/);
+      assert.match(devAttemptedSsm.summary, /Post-Deploy Smoke\s+: off \(ignored: target is not main\)/);
+
+      // 20c. Production release PR (development -> main) with defaults: production, preview ignored, SSM off, smoke off
+      writeTarget({
+        mode: 'pr',
+        repo: 'albaragista/cka-simulator',
+        prNumber: 59,
+        headBranch: 'development',
+        baseBranch: 'main',
+        headSha: SHA_B,
+      });
+      const prodPrDefault = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_DEPLOY_LOCALHOST_PREVIEW: 'true',
+        PARAM_ENABLE_SSM_DEPLOY: 'false',
+        PARAM_POST_DEPLOY_SMOKE: 'false',
+        PARAM_DEPLOY_ENV: 'auto',
+      });
+      assert.equal(prodPrDefault.pipelineWorkflow, 'prod-release-pr');
+      assert.equal(prodPrDefault.effectiveDeployEnv, 'production');
+      assert.equal(prodPrDefault.effectiveLocalhostPreview, false);
+      assert.equal(prodPrDefault.effectiveEnableSsmDeploy, false);
+      assert.equal(prodPrDefault.effectivePostDeploySmoke, false);
+      assert.match(prodPrDefault.summary, /Production Release PR/);
+      assert.match(prodPrDefault.summary, /Effective Env\s+: production \(derived from DEPLOY_ENV=auto\)/);
+      assert.match(prodPrDefault.summary, /Localhost Preview\s+: off \(ignored for base=main\)/);
+
+      // 20d. Production release PR with ENABLE_SSM_DEPLOY=true auto-enables POST_DEPLOY_SMOKE
+      const prodPrSsm = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_DEPLOY_LOCALHOST_PREVIEW: 'true',
+        PARAM_ENABLE_SSM_DEPLOY: 'true',
+        PARAM_POST_DEPLOY_SMOKE: 'false',
+        PARAM_DEPLOY_ENV: 'auto',
+      });
+      assert.equal(prodPrSsm.effectiveDeployEnv, 'production');
+      assert.equal(prodPrSsm.effectiveLocalhostPreview, false);
+      assert.equal(prodPrSsm.effectiveEnableSsmDeploy, true);
+      assert.equal(prodPrSsm.autoSmokeForProdSsm, true);
+      assert.equal(prodPrSsm.effectivePostDeploySmoke, true);
+      assert.match(prodPrSsm.summary, /AWS SSM Deploy\s+: on \(explicit opt-in on main\)/);
+      assert.match(prodPrSsm.summary, /Post-Deploy Smoke\s+: on \(auto-enabled for production SSM deploy\)/);
+
+      // 20e. Main PR with explicit DEPLOY_ENV=staging + ENABLE_SSM_DEPLOY=true does NOT auto-enable smoke unless requested
+      const mainStagingSsm = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_ENABLE_SSM_DEPLOY: 'true',
+        PARAM_POST_DEPLOY_SMOKE: 'false',
+        PARAM_DEPLOY_ENV: 'staging',
+      });
+      assert.equal(mainStagingSsm.effectiveDeployEnv, 'staging');
+      assert.equal(mainStagingSsm.effectiveEnableSsmDeploy, true);
+      assert.equal(mainStagingSsm.autoSmokeForProdSsm, false);
+      assert.equal(mainStagingSsm.effectivePostDeploySmoke, false);
+
+      // 20f. Main PR with explicit POST_DEPLOY_SMOKE=true without SSM deploy
+      const mainSmokeOnly = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_ENABLE_SSM_DEPLOY: 'false',
+        PARAM_POST_DEPLOY_SMOKE: 'true',
+        PARAM_DEPLOY_ENV: 'auto',
+      });
+      assert.equal(mainSmokeOnly.effectiveDeployEnv, 'production');
+      assert.equal(mainSmokeOnly.effectiveEnableSsmDeploy, false);
+      assert.equal(mainSmokeOnly.effectivePostDeploySmoke, true);
+
+      // 20g. Main branch-only check: auto -> production; defaults keep SSM & smoke off; opt-in SSM auto-enables smoke
+      writeTarget({
+        mode: 'branch',
+        repo: 'albaragista/cka-simulator',
+        prNumber: null,
+        headBranch: 'main',
+        baseBranch: '',
+        headSha: SHA_B,
+      });
+      const mainBranchDefault = resolvePipelineMode({ CI_STATE_DIR: stateDir });
+      assert.equal(mainBranchDefault.pipelineWorkflow, 'main-branch');
+      assert.equal(mainBranchDefault.effectiveDeployEnv, 'production');
+      assert.equal(mainBranchDefault.effectiveLocalhostPreview, false);
+      assert.equal(mainBranchDefault.effectiveEnableSsmDeploy, false);
+      assert.equal(mainBranchDefault.effectivePostDeploySmoke, false);
+
+      const mainBranchSsm = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_ENABLE_SSM_DEPLOY: 'true',
+        PARAM_POST_DEPLOY_SMOKE: 'false',
+        PARAM_DEPLOY_ENV: 'auto',
+      });
+      assert.equal(mainBranchSsm.effectiveDeployEnv, 'production');
+      assert.equal(mainBranchSsm.effectiveEnableSsmDeploy, true);
+      assert.equal(mainBranchSsm.effectivePostDeploySmoke, true);
+
+      // 20h. Development branch-only check: auto -> staging, SSM & smoke stay off even if requested
+      writeTarget({
+        mode: 'branch',
+        repo: 'albaragista/cka-simulator',
+        prNumber: null,
+        headBranch: 'development',
+        baseBranch: '',
+        headSha: SHA_A,
+      });
+      const devBranch = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_ENABLE_SSM_DEPLOY: 'true',
+        PARAM_POST_DEPLOY_SMOKE: 'true',
+        PARAM_DEPLOY_ENV: 'auto',
+      });
+      assert.equal(devBranch.pipelineWorkflow, 'branch-check');
+      assert.equal(devBranch.effectiveDeployEnv, 'staging');
+      assert.equal(devBranch.effectiveLocalhostPreview, false);
+      assert.equal(devBranch.effectiveEnableSsmDeploy, false);
+      assert.equal(devBranch.effectivePostDeploySmoke, false);
+
+      // 20i. notifyTelegramBridge prefers EFFECTIVE_ENABLE_SSM_DEPLOY over raw ENABLE_SSM_DEPLOY
+      const hookToken = 'b'.repeat(40);
+      const tgRouter = createRouter({
+        'POST /v1/telegram-event': () => mockResponse(200, { ok: true, event: 'build_started', messageId: 321 }),
+      });
+      await notifyTelegramBridge(
+        {
+          CI_STATE_DIR: stateDir,
+          JOB_NAME: 'sample',
+          TELEGRAM_EVENT: 'build_started',
+          BUILD_NUMBER: '95',
+          ENABLE_SSM_DEPLOY: 'true',
+          EFFECTIVE_ENABLE_SSM_DEPLOY: 'false',
+          TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+          TELEGRAM_BRIDGE_URL: 'http://127.0.0.1:15176/v1/telegram-event',
+        },
+        { fetchImpl: tgRouter.fetchImpl }
+      );
+      assert.equal(tgRouter.calls[0].body.enableSsmDeploy, false);
+
+      // 20j. Static assertions on Jenkinsfile parameters, mode resolution, and stage gating
+      const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+      const jenkinsfile = fs.readFileSync(path.join(repoRoot, 'Jenkinsfile'), 'utf8');
+
+      // Parameter definitions and safe defaults
+      assert.match(jenkinsfile, /string\(\s*name:\s*'PR',\s*defaultValue:\s*''/s);
+      assert.match(jenkinsfile, /string\(\s*name:\s*'BRANCH_NAME',\s*defaultValue:\s*'development'/s);
+      assert.match(jenkinsfile, /booleanParam\(\s*name:\s*'DEPLOY_LOCALHOST_PREVIEW',\s*defaultValue:\s*true/s);
+      assert.match(jenkinsfile, /booleanParam\(\s*name:\s*'ENABLE_SSM_DEPLOY',\s*defaultValue:\s*false/s);
+      assert.match(jenkinsfile, /booleanParam\(\s*name:\s*'POST_DEPLOY_SMOKE',\s*defaultValue:\s*false/s);
+      assert.match(jenkinsfile, /choice\(\s*name:\s*'DEPLOY_ENV',\s*choices:\s*\['auto',\s*'staging',\s*'production'\]/s);
+
+      // Mode resolution wired right after pin-sha in Stage 1
+      const pinShaIdx = jenkinsfile.indexOf('node ./ci/jenkins-github-flow.mjs pin-sha');
+      const resolveModeIdx = jenkinsfile.indexOf('node ./ci/jenkins-github-flow.mjs resolve-mode');
+      const buildStartedIdx = jenkinsfile.indexOf("notifyTelegram('build_started')");
+      assert.ok(pinShaIdx > 0 && resolveModeIdx > pinShaIdx && buildStartedIdx > resolveModeIdx,
+        'Expected resolve-mode to run after pin-sha and before notifyTelegram(build_started)');
+
+      // Stage 4 gated on dev PR + EFFECTIVE_LOCALHOST_PREVIEW
+      assert.match(
+        jenkinsfile,
+        /stage\('Deploy Localhost Preview & Health Check[^']*'\)\s*\{\s*when\s*\{\s*allOf\s*\{[\s\S]*?env\.FLOW_MODE == 'pr'[\s\S]*?env\.BASE_BRANCH == 'development'[\s\S]*?env\.EFFECTIVE_LOCALHOST_PREVIEW == 'true'/
+      );
+
+      // Stage 5 exact name preserved for Telegram bridge
+      assert.match(jenkinsfile, /stage\('Owner Preview Approval Gate'\)/);
+
+      // Stage 7 gated on EFFECTIVE_ENABLE_SSM_DEPLOY == 'true' AND main branch or approved main PR
+      assert.match(
+        jenkinsfile,
+        /stage\('AWS SSM deploy from main \(explicit opt-in\)'\)\s*\{\s*when\s*\{\s*allOf\s*\{[\s\S]*?env\.EFFECTIVE_ENABLE_SSM_DEPLOY == 'true'[\s\S]*?\(env\.FLOW_MODE == 'branch' && env\.HEAD_BRANCH == 'main'\)\s*\|\|\s*\(env\.FLOW_MODE == 'pr' && env\.MERGE_APPROVED == 'true' && env\.BASE_BRANCH == 'main'\)/
+      );
+      assert.match(jenkinsfile, /"DEPLOY_ENV=\$\{env\.EFFECTIVE_DEPLOY_ENV\}"[\s\S]*?sh '\.\/ci\/deploy-ssm\.sh'/);
+
+      // Stage 8 gated on EFFECTIVE_POST_DEPLOY_SMOKE or prod SSM_DEPLOYED, and binds resolved DEPLOY_ENV & POST_DEPLOY_SMOKE
+      assert.match(
+        jenkinsfile,
+        /stage\('Post-deploy smoke gates[^']*'\)\s*\{\s*when\s*\{\s*allOf\s*\{[\s\S]*?env\.EFFECTIVE_POST_DEPLOY_SMOKE == 'true'[\s\S]*?env\.SSM_DEPLOYED == 'true'[\s\S]*?sh '\.\/ci\/post-deploy-smoke\.sh'/
+      );
+      assert.match(
+        jenkinsfile,
+        /"DEPLOY_ENV=\$\{env\.EFFECTIVE_DEPLOY_ENV\}",\s*"POST_DEPLOY_SMOKE=\$\{smokeFlag\}"[\s\S]*?sh '\.\/ci\/post-deploy-smoke\.sh'/
+      );
+
+      // Summary formatter never leaks tokens if present in unrelated env vars
+      assert.equal(formatPipelineModeSummary(prodPrSsm).includes(FAKE_TOKEN), false);
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
     }
   }
 
