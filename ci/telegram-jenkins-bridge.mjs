@@ -74,6 +74,7 @@ const CALLBACK_DATA_V2_PATTERN = /^cka2:([a-z0-9_-]{1,8}):([a-z]):([1-9][0-9]{0,
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const ANSI_ESCAPE_PATTERN = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const CHECKS_SUMMARY_CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+const BARE_TELEGRAM_COMMAND_PATTERN = /^\/[A-Za-z0-9_]{1,64}(?:@[A-Za-z0-9_]{1,64})?$/;
 
 export function makeGateKey(job, buildNumber) {
   const cleanJob = String(job || 'sample').trim() || 'sample';
@@ -175,6 +176,16 @@ export function sanitizeCancelReason(raw, maxLength = MAX_CANCEL_REASON_LENGTH) 
     .replace(/[\u0000-\u001f\u007f]/g, '')
     .trim();
   return cleaned.slice(0, maxLength);
+}
+
+export function isBareTelegramCommand(raw) {
+  if (typeof raw !== 'string') return false;
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim();
+  if (!cleaned) return false;
+  return BARE_TELEGRAM_COMMAND_PATTERN.test(cleaned);
 }
 
 function isPrivateOrLocalHostname(hostname) {
@@ -3506,6 +3517,11 @@ export function createTelegramJenkinsBridge(options = {}) {
       return;
     }
 
+    const rawCandidate = message?.text ?? message?.caption;
+    if (isBareTelegramCommand(rawCandidate)) {
+      return;
+    }
+
     const currentMs = now();
     const isForceReplyArmedAndUnexpired = (g) =>
       Boolean(
@@ -3531,7 +3547,6 @@ export function createTelegramJenkinsBridge(options = {}) {
       if (armedGates.length === 0) {
         return;
       }
-      const rawCandidate = message.text ?? message.caption;
       if (typeof rawCandidate !== 'string' || !sanitizeCancelReason(rawCandidate, MAX_CANCEL_REASON_LENGTH)) {
         return;
       }
@@ -3582,7 +3597,7 @@ export function createTelegramJenkinsBridge(options = {}) {
       return;
     }
 
-    const sanitizedReason = sanitizeCancelReason(message.text ?? message.caption ?? '', MAX_CANCEL_REASON_LENGTH);
+    const sanitizedReason = sanitizeCancelReason(rawCandidate ?? '', MAX_CANCEL_REASON_LENGTH);
     const reasonDisplay = sanitizedReason ? escapeTelegramHtmlBounded(sanitizedReason, 1200) : '(no reason provided)';
     await submitDecisionToJenkins({
       gate,

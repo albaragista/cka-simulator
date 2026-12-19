@@ -24,6 +24,7 @@ import {
   formatBuildVerdictMessage,
   formatFetchErrorDetail,
   isActiveQuestionStatus,
+  isBareTelegramCommand,
   isIndeterminatePostConnectError,
   isProvablyPreWriteConnectError,
   isPublicHttpsButtonUrl,
@@ -4812,6 +4813,242 @@ test('20. prod-ssm-refresh E2E 2-tap Telegram flow, decision mapping, zero key/i
   } finally {
     await bridge.stop();
     await new Promise((r) => healthzServer.close(r));
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('21. PR #54 P3 polish (Item 221): bare Telegram /commands ignored in 1:1 DM cancel-reason handler while prose and path-containing reasons are accepted', async () => {
+  // 21a. Pure helper unit tests
+  for (const bareCmd of [
+    '/start',
+    '/help',
+    '/cancel',
+    '/status',
+    '/menu',
+    '/commands',
+    '/start@mybot',
+    '/help@cka_jenkins_bot',
+    '  /start  ',
+    '\n/cancel\r\n',
+    '/STATUS_2@MyBot_1',
+  ]) {
+    assert.equal(isBareTelegramCommand(bareCmd), true, `Expected bare command to be ignored: ${JSON.stringify(bareCmd)}`);
+  }
+
+  for (const validReason of [
+    '/api/health returned 502',
+    '/api/health broken',
+    'fixing /ws/terminal timeout',
+    'rollback /ws/terminal',
+    '/api/health',
+    '/ws/terminal',
+    '/health-check',
+    '/cancel because preview modal is broken',
+    '/start@mybot preview is down',
+    'Hold merge until QA signs off',
+    '/',
+    '/start@',
+    '',
+    '   ',
+    null,
+    undefined,
+  ]) {
+    assert.equal(isBareTelegramCommand(validReason), false, `Expected non-bare-command input not to be filtered: ${JSON.stringify(validReason)}`);
+  }
+
+  // 21b. End-to-end 1:1 DM cancel-reason handler regression tests
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+
+  for (const num of [401, 402, 403, 404]) {
+    jk.setQuestion({
+      id: `q-${num}`,
+      jobFullName: 'sample',
+      buildNumber: num,
+      status: 'WAITING',
+      parameters: [
+        { name: 'DECISION', choices: ['Approve & Merge', 'Cancel Merge'] },
+        { name: 'CANCEL_REASON', defaultValue: '' },
+      ],
+    });
+  }
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    localPreviewHealthzUrl: null,
+    pollEnabled: false,
+  });
+
+  const armGate = async (addrPort, buildNumber, updateId) => {
+    const ev = await postEvent(addrPort, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber,
+      prNumber: buildNumber,
+      headBranch: `feat/bare-cmd-${buildNumber}`,
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(ev.status, 200);
+    const card = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const reasonCb = card.body.reply_markup.inline_keyboard[1][0].callback_data;
+    await bridge.processUpdate({
+      update_id: updateId,
+      callback_query: {
+        id: `cb-r-${buildNumber}`,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: reasonCb,
+      },
+    });
+    const gate = bridge.getState().gates[makeGateKey('sample', buildNumber)];
+    assert.ok(Number.isInteger(gate.pendingForceReplyMessageId));
+    return gate;
+  };
+
+  try {
+    const addr = await bridge.start();
+    const gate401 = await armGate(addr.port, 401, 4100);
+
+    // Stray bare slash commands (plain 1:1 DM and explicit ForceReply/card replies) are ignored
+    const strayUpdates = [
+      { update_id: 4101, text: '/start' },
+      { update_id: 4102, text: '/help' },
+      { update_id: 4103, text: '/cancel' },
+      { update_id: 4104, text: '/status' },
+      { update_id: 4105, text: '/menu' },
+      { update_id: 4106, text: '/commands' },
+      { update_id: 4107, text: '/start@mybot' },
+      { update_id: 4108, text: '  /help@cka_jenkins_bot  ' },
+      { update_id: 4109, text: '/cancel', replyTo: gate401.pendingForceReplyMessageId },
+      { update_id: 4110, text: '/start@mybot', replyTo: gate401.messageId },
+    ];
+    const sendCountBefore = tg.calls.filter((c) => c.method === 'sendMessage').length;
+    for (const item of strayUpdates) {
+      const msg = {
+        message_id: 9500 + item.update_id,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        text: item.text,
+      };
+      if (item.replyTo !== undefined) {
+        msg.reply_to_message = { message_id: item.replyTo };
+      }
+      await bridge.processUpdate({ update_id: item.update_id, message: msg });
+    }
+
+    assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0, 'Bare /commands must never submit to Jenkins');
+    assert.equal(tg.calls.filter((c) => c.method === 'sendMessage').length, sendCountBefore, 'Bare /commands must not trigger extra Telegram messages');
+    const stillArmed401 = bridge.getState().gates['sample:401'];
+    assert.equal(stillArmed401.consumed, false, 'Gate must stay waiting after bare /commands');
+    assert.equal(stillArmed401.buttonsLocked, false);
+    assert.equal(stillArmed401.pendingForceReplyMessageId, gate401.pendingForceReplyMessageId);
+    assert.equal(bridge.getState().lastUpdateOffset, 4111);
+
+    // Path-containing reason starting with '/' (e.g. '/api/health returned 502') is accepted normally on the still-armed gate
+    await bridge.processUpdate({
+      update_id: 4111,
+      message: {
+        message_id: 9601,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        text: '/api/health returned 502',
+      },
+    });
+    const ans401 = jk.calls.find((c) => c.pathname === '/interactive-input/api/v1/questions/q-401/answer');
+    assert.ok(ans401, 'Expected path-containing reason /api/health returned 502 to cancel gate #401');
+    assert.deepEqual(ans401.body, {
+      parameters: { DECISION: 'Cancel Merge', CANCEL_REASON: '/api/health returned 502' },
+    });
+    assert.equal(bridge.getState().gates['sample:401'].consumed, true);
+
+    // Gate #402: path-containing reason mid-sentence ('rollback /ws/terminal') accepted in 1:1 DM
+    await armGate(addr.port, 402, 4120);
+    await bridge.processUpdate({
+      update_id: 4121,
+      message: {
+        message_id: 9602,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        text: 'rollback /ws/terminal',
+      },
+    });
+    const ans402 = jk.calls.find((c) => c.pathname === '/interactive-input/api/v1/questions/q-402/answer');
+    assert.ok(ans402);
+    assert.deepEqual(ans402.body, {
+      parameters: { DECISION: 'Cancel Merge', CANCEL_REASON: 'rollback /ws/terminal' },
+    });
+    assert.equal(bridge.getState().gates['sample:402'].consumed, true);
+
+    // Multi-gate armed (#403 & #404): bare /start must NOT even trigger disambiguation notice; then both accept real reasons
+    const gate403 = await armGate(addr.port, 403, 4130);
+    await armGate(addr.port, 404, 4131);
+    const sendsBeforeMultiBare = tg.calls.filter((c) => c.method === 'sendMessage').length;
+    await bridge.processUpdate({
+      update_id: 4132,
+      message: {
+        message_id: 9603,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        text: '/start',
+      },
+    });
+    assert.equal(
+      tg.calls.filter((c) => c.method === 'sendMessage').length,
+      sendsBeforeMultiBare,
+      'Bare /start with multiple armed gates must be ignored silently without disambiguation notice'
+    );
+    assert.equal(bridge.getState().gates['sample:403'].consumed, false);
+    assert.equal(bridge.getState().gates['sample:404'].consumed, false);
+
+    // Explicit reply to #403 ForceReply with path-containing prose ('fixing /ws/terminal timeout')
+    await bridge.processUpdate({
+      update_id: 4133,
+      message: {
+        message_id: 9604,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        reply_to_message: { message_id: gate403.pendingForceReplyMessageId },
+        text: 'fixing /ws/terminal timeout',
+      },
+    });
+    const ans403 = jk.calls.find((c) => c.pathname === '/interactive-input/api/v1/questions/q-403/answer');
+    assert.ok(ans403);
+    assert.deepEqual(ans403.body, {
+      parameters: { DECISION: 'Cancel Merge', CANCEL_REASON: 'fixing /ws/terminal timeout' },
+    });
+    assert.equal(bridge.getState().gates['sample:403'].consumed, true);
+
+    // Plain 1:1 DM normal cancel prose on remaining #404
+    await bridge.processUpdate({
+      update_id: 4134,
+      message: {
+        message_id: 9605,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        text: 'Normal cancel prose after verifying preview',
+      },
+    });
+    const ans404 = jk.calls.find((c) => c.pathname === '/interactive-input/api/v1/questions/q-404/answer');
+    assert.ok(ans404);
+    assert.deepEqual(ans404.body, {
+      parameters: { DECISION: 'Cancel Merge', CANCEL_REASON: 'Normal cancel prose after verifying preview' },
+    });
+    assert.equal(bridge.getState().gates['sample:404'].consumed, true);
+  } finally {
+    await bridge.stop();
     await tg.close();
     await jk.close();
     fs.rmSync(stateDir, { recursive: true, force: true });
