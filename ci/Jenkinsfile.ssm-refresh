@@ -1,0 +1,368 @@
+pipeline {
+  agent any
+  tools {
+    nodejs 'NodeJS'
+  }
+  options {
+    buildDiscarder(logRotator(numToKeepStr: '30'))
+    disableConcurrentBuilds()
+    timeout(time: 20, unit: 'MINUTES')
+    timestamps()
+  }
+  parameters {
+    choice(
+      name: 'TARGET',
+      choices: ['all', 'cka-simulator', 'cka-alloy'],
+      description: 'Which EC2 systemd service(s) to refresh from AWS SSM Parameter Store (/cka-simulator/production/*) and restart'
+    )
+    booleanParam(
+      name: 'CONFIRM_PROD_RESTART',
+      defaultValue: true,
+      description: 'Confirm rolling restart of selected Production service(s) after zero-downtime SSM pre-validation'
+    )
+    string(
+      name: 'REASON',
+      defaultValue: 'Manual AWS SSM env refresh',
+      description: 'Short audit note for Jenkins build history (no secrets)'
+    )
+  }
+  environment {
+    AWS_REGION = 'ap-southeast-2'
+    SSM_PATH = '/cka-simulator/production'
+    PROD_HEALTH_URL = 'https://cka-simulator.duckdns.org/api/health'
+    AWS_CREDENTIALS_ID = 'aws-prod-ssm-refresh'
+    EC2_INSTANCE_CREDENTIAL_ID = 'prod-ec2-instance-id'
+    AWS_ACCOUNT_CREDENTIAL_ID = 'prod-aws-account-id'
+  }
+  stages {
+    stage('Validate Target & Parameters') {
+      steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+          env.OWNER_CONFIRMED = 'false'
+          env.DECIDED_BY = ''
+          env.CANCEL_REASON_LAST = ''
+
+          if (!params.CONFIRM_PROD_RESTART) {
+            error('Aborted: CONFIRM_PROD_RESTART must be enabled to refresh and restart Production EC2 service(s).')
+          }
+
+          def allowedTargets = ['all', 'cka-simulator', 'cka-alloy']
+          if (!allowedTargets.contains(params.TARGET)) {
+            error("Invalid TARGET '${params.TARGET}'. Allowed values: ${allowedTargets.join(', ')}.")
+          }
+
+          def awsCredId = env.AWS_CREDENTIALS_ID ?: 'aws-prod-ssm-refresh'
+          def ec2CredId = env.EC2_INSTANCE_CREDENTIAL_ID ?: 'prod-ec2-instance-id'
+          def accountCredId = env.AWS_ACCOUNT_CREDENTIAL_ID ?: 'prod-aws-account-id'
+          def reasonText = params.REASON ?: ''
+          def safeReason = String.valueOf(reasonText).replaceAll('[\\r\\n]+', ' ').trim()
+          def extraPath = '/var/jenkins_home/tools/aws-cli/bin:/var/jenkins_home/tools/aws-cli/v2/current/bin:/usr/local/bin'
+
+          notifyTelegram('build_started', [
+            FLOW_MODE: 'ssm-refresh',
+            REFRESH_TARGET: params.TARGET,
+            REFRESH_REASON: safeReason,
+            AWS_REGION: env.AWS_REGION,
+            SSM_PATH: env.SSM_PATH
+          ])
+
+          withEnv([
+            "PATH=${extraPath}:${env.PATH}",
+            "REFRESH_TARGET=${params.TARGET}",
+            "AWS_REGION=${env.AWS_REGION}",
+            "SSM_PATH=${env.SSM_PATH}",
+            "REFRESH_REASON=${reasonText}"
+          ]) {
+            withCredentials([
+              amazonWebServices(
+                credentialsId: awsCredId,
+                accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+              ),
+              string(
+                credentialsId: ec2CredId,
+                variable: 'EC2_INSTANCE_ID'
+              )
+            ]) {
+              runWithOptionalAccountCredential(accountCredId) {
+                sh '''#!/usr/bin/env bash
+                  set +x
+                  set -euo pipefail
+                  if ! command -v aws >/dev/null 2>&1; then
+                    echo "ERROR: AWS CLI ('aws') is not installed in this Jenkins agent. See docs/jenkins-prod-ssm-refresh.md." >&2
+                    exit 1
+                  fi
+                  aws --version
+                  ./ci/refresh-prod-ssm.sh --dry-run
+                '''
+              }
+            }
+          }
+        }
+      }
+    }
+
+    stage('Owner Production Refresh Confirmation') {
+      steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+          def safeReason = String.valueOf(params.REASON ?: '').replaceAll('[\\r\\n]+', ' ').trim()
+          def contextMd = [
+            '### Production AWS SSM Refresh Confirmation (2-Tap Gate)',
+            '',
+            "- **Target Service(s):** `${params.TARGET}`",
+            "- **AWS Region:** `${env.AWS_REGION}`",
+            "- **SSM Path:** `${env.SSM_PATH}/*`",
+            "- **Audit Reason:** `${safeReason ?: '(none)'}`",
+            '- **Safety Controls:** Zero-downtime `tmpfs` pre-validation before restart + automatic `.prev.$$` rollback (`systemctl restart --job-mode=ignore-dependencies`) if post-restart health fails.',
+          ].join('\n')
+
+          def gateMessage = "Confirm Production AWS SSM refresh & restart?\nTarget: ${params.TARGET}\nRegion: ${env.AWS_REGION}\nSSM Path: ${env.SSM_PATH}/*\nReason: ${safeReason ?: '(none)'}"
+
+          def decision = 'Cancel Refresh'
+          def cancelReason = ''
+          def decidedBy = ''
+          def abortedByException = false
+
+          notifyTelegram('approval_requested', [
+            FLOW_MODE: 'ssm-refresh',
+            REFRESH_TARGET: params.TARGET,
+            REFRESH_REASON: safeReason,
+            AWS_REGION: env.AWS_REGION,
+            SSM_PATH: env.SSM_PATH,
+            TELEGRAM_APPROVAL_SLA_MINUTES: '8'
+          ])
+
+          try {
+            def response = null
+            timeout(time: 8, unit: 'MINUTES') {
+              def useFallbackInput = false
+              try {
+                response = askInteractive(
+                  prompt: "Confirm Production AWS SSM refresh for target '${params.TARGET}'?",
+                  contextMarkdown: contextMd,
+                  slaMinutes: 8,
+                  submitterFilter: 'cka-simulator-owners',
+                  parameters: [
+                    choice(
+                      name: 'DECISION',
+                      choices: ['Confirm Production Refresh', 'Cancel Refresh'],
+                      description: 'Approve live Production SSM tmpfs refresh and systemd restart, or cancel'
+                    ),
+                    string(
+                      name: 'CANCEL_REASON',
+                      defaultValue: '',
+                      description: 'Optional note if cancelling'
+                    )
+                  ]
+                )
+              } catch (NoSuchMethodError ignored) {
+                useFallbackInput = true
+              } catch (MissingMethodException ignored) {
+                useFallbackInput = true
+              }
+
+              if (useFallbackInput) {
+                echo 'askInteractive step is unavailable; falling back to Jenkins input step.'
+                response = input(
+                  id: 'prod-ssm-refresh-confirmation',
+                  message: gateMessage,
+                  ok: 'Submit Decision',
+                  submitter: 'cka-simulator-owners',
+                  submitterParameter: 'APPROVED_BY',
+                  parameters: [
+                    choice(
+                      name: 'DECISION',
+                      choices: ['Confirm Production Refresh', 'Cancel Refresh'],
+                      description: 'Approve live Production SSM tmpfs refresh and systemd restart, or cancel'
+                    ),
+                    string(
+                      name: 'CANCEL_REASON',
+                      defaultValue: '',
+                      description: 'Optional note if cancelling'
+                    )
+                  ]
+                )
+              }
+            }
+
+            if (response instanceof Map) {
+              decision = response['DECISION'] ?: 'Cancel Refresh'
+              cancelReason = response['CANCEL_REASON'] ?: ''
+              decidedBy = response['APPROVED_BY'] ?: ''
+            } else {
+              decision = 'Cancel Refresh'
+            }
+          } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException ignored) {
+            abortedByException = true
+            decision = 'Cancel Refresh'
+            echo 'Owner Production Refresh Confirmation was aborted or denied.'
+          } catch (java.util.concurrent.TimeoutException ignored) {
+            abortedByException = true
+            decision = 'Cancel Refresh'
+            echo 'Owner Production Refresh Confirmation timed out; failing closed to Cancel Refresh.'
+          }
+
+          env.DECIDED_BY = decidedBy
+          env.CANCEL_REASON_LAST = cancelReason
+          if (decision == 'Confirm Production Refresh' && !abortedByException) {
+            env.OWNER_CONFIRMED = 'true'
+            echo "Production SSM refresh confirmed by '${decidedBy ?: 'owner'}' for target '${params.TARGET}'."
+          } else {
+            env.OWNER_CONFIRMED = 'false'
+            currentBuild.result = 'ABORTED'
+            echo "Production SSM refresh cancelled (${cancelReason ?: 'owner declined or gate timed out'}). Live EC2 untouched."
+          }
+        }
+      }
+    }
+
+    stage('Pre-Validate SSM & Restart EC2 Service(s)') {
+      when {
+        expression { env.OWNER_CONFIRMED == 'true' }
+      }
+      steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+          def awsCredId = env.AWS_CREDENTIALS_ID ?: 'aws-prod-ssm-refresh'
+          def ec2CredId = env.EC2_INSTANCE_CREDENTIAL_ID ?: 'prod-ec2-instance-id'
+          def accountCredId = env.AWS_ACCOUNT_CREDENTIAL_ID ?: 'prod-aws-account-id'
+          def reasonText = params.REASON ?: ''
+          def extraPath = '/var/jenkins_home/tools/aws-cli/bin:/var/jenkins_home/tools/aws-cli/v2/current/bin:/usr/local/bin'
+
+          withEnv([
+            "PATH=${extraPath}:${env.PATH}",
+            "REFRESH_TARGET=${params.TARGET}",
+            "AWS_REGION=${env.AWS_REGION}",
+            "SSM_PATH=${env.SSM_PATH}",
+            "REFRESH_REASON=${reasonText}"
+          ]) {
+            withCredentials([
+              amazonWebServices(
+                credentialsId: awsCredId,
+                accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+              ),
+              string(
+                credentialsId: ec2CredId,
+                variable: 'EC2_INSTANCE_ID'
+              )
+            ]) {
+              runWithOptionalAccountCredential(accountCredId) {
+                sh '''#!/usr/bin/env bash
+                  set +x
+                  set -euo pipefail
+                  ./ci/refresh-prod-ssm.sh
+                '''
+              }
+            }
+          }
+        }
+      }
+    }
+
+    stage('External HTTPS Smoke Check') {
+      when {
+        allOf {
+          expression { env.OWNER_CONFIRMED == 'true' }
+          expression { params.TARGET == 'all' || params.TARGET == 'cka-simulator' }
+        }
+      }
+      steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+        }
+        withEnv([
+          "HEALTH_URL=${env.PROD_HEALTH_URL}"
+        ]) {
+          sh '''#!/usr/bin/env bash
+            set +x
+            set -euo pipefail
+            case "$HEALTH_URL" in
+              https://*) ;;
+              *)
+                echo "ERROR: PROD_HEALTH_URL must use https:// (refusing insecure URL)." >&2
+                exit 1
+                ;;
+            esac
+
+            max_attempts=6
+            attempt=1
+            code="000"
+            while [ "$attempt" -le "$max_attempts" ]; do
+              code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 "$HEALTH_URL" || true)"
+              if [ "$code" = "200" ]; then
+                echo "External HTTPS health check passed: ${HEALTH_URL} returned HTTP 200 (attempt ${attempt}/${max_attempts})."
+                exit 0
+              fi
+              echo "External HTTPS health check attempt ${attempt}/${max_attempts} returned HTTP ${code:-000}; retrying..."
+              attempt=$((attempt + 1))
+              sleep 5
+            done
+
+            echo "ERROR: External HTTPS health check failed for ${HEALTH_URL} (last HTTP ${code:-000})." >&2
+            exit 1
+          '''
+        }
+      }
+    }
+  }
+  post {
+    always {
+      script {
+        def verdictResult = currentBuild.currentResult ?: 'SUCCESS'
+        def safeReason = String.valueOf(params.REASON ?: '').replaceAll('[\\r\\n]+', ' ').trim()
+        notifyTelegram('build_verdict', [
+          FLOW_MODE: 'ssm-refresh',
+          REFRESH_TARGET: params.TARGET ?: '',
+          REFRESH_REASON: safeReason,
+          AWS_REGION: env.AWS_REGION ?: '',
+          SSM_PATH: env.SSM_PATH ?: '',
+          BUILD_RESULT: verdictResult,
+          DECIDED_BY: env.DECIDED_BY ?: '',
+          CANCEL_REASON: env.CANCEL_REASON_LAST ?: '',
+          FAILED_STAGE: (verdictResult == 'FAILURE' || verdictResult == 'UNSTABLE') ? (env.LAST_STAGE ?: '') : ''
+        ])
+      }
+      deleteDir()
+    }
+  }
+}
+
+def runWithOptionalAccountCredential(String accountCredId, Closure body) {
+  try {
+    withCredentials([string(credentialsId: accountCredId, variable: 'EXPECTED_AWS_ACCOUNT_ID')]) {
+      body()
+    }
+  } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException ignored) {
+    body()
+  }
+}
+
+def notifyTelegram(String eventName, Map extraEnv = [:]) {
+  if ((env.ENABLE_TELEGRAM_NOTIFY ?: 'true') == 'false') {
+    return
+  }
+  def telegramCredId = env.TELEGRAM_BRIDGE_CREDENTIAL_ID ?: 'telegram-bridge-hook-token'
+  def envList = ["TELEGRAM_EVENT=${eventName}"]
+  extraEnv.each { k, v ->
+    def safeVal = String.valueOf(v == null ? '' : v).replaceAll('[\\r\\n]+', ' ')
+    envList.add("${k}=${safeVal}")
+  }
+  try {
+    withEnv(envList) {
+      withCredentials([string(credentialsId: telegramCredId, variable: 'TELEGRAM_BRIDGE_HOOK_TOKEN')]) {
+        sh '''#!/usr/bin/env bash
+          set +x
+          set -euo pipefail
+          node ./ci/jenkins-github-flow.mjs telegram-notify
+        '''
+      }
+    }
+  } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException ignored) {
+    echo "Skipping Telegram notification (${eventName}): credential '${telegramCredId}' not found (non-fatal)."
+  } catch (Throwable err) {
+    echo "Telegram notification warning (${eventName}, non-fatal): ${err.message ?: err}"
+  }
+}
