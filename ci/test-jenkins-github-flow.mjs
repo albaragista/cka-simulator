@@ -14,6 +14,9 @@ import {
   mergePullRequest,
   notifyTelegramBridge,
   pinShaCheckout,
+  PR_OPTIONAL_STATUS_CONTEXTS,
+  PR_REQUIRED_CHECK_RUNS,
+  PR_REQUIRED_STATUS_CONTEXTS,
   redactSecrets,
   reportCancelled,
   resolveTarget,
@@ -25,6 +28,7 @@ import {
   validateTelegramBridgeUrl,
   VERCEL_IGNORED_BUILD_REASON,
   VERCEL_QUOTA_PAUSED_REASON,
+  VERCEL_REMOVED_REASON,
   waitForChecks,
 } from './jenkins-github-flow.mjs';
 
@@ -1673,7 +1677,7 @@ async function runTests() {
       });
       assert.match(ignoredReport, /\[SKIPPED: VERCEL_IGNORED_BUILD\] Vercel CI/);
 
-      // Normal Vercel success without ignored-build description STILL requires Vercel CI (remains pending when missing)
+      // Normal Vercel success without Vercel CI also passes immediately (Vercel CI is optional and marked SKIPPED: VERCEL_REMOVED)
       const normalSuccessMissingCi = evaluateCommitChecks({
         mode: 'pr',
         checkRuns: greenPrCheckRuns,
@@ -1686,8 +1690,230 @@ async function runTests() {
           },
         ],
       });
-      assert.equal(normalSuccessMissingCi.overallStatus, 'pending');
-      assert.equal(normalSuccessMissingCi.pending.some((c) => c.name === 'Vercel CI'), true);
+      assert.equal(normalSuccessMissingCi.overallStatus, 'passed');
+      assert.equal(normalSuccessMissingCi.pending.length, 0);
+      const skippedCi = normalSuccessMissingCi.checks.find((c) => c.name === 'Vercel CI');
+      assert.equal(skippedCi?.outcome, 'skipped');
+      assert.equal(skippedCi?.reason, VERCEL_REMOVED_REASON);
+      assert.equal(skippedCi?.required, false);
+    }
+  }
+
+  // 19. Optional/disconnected Vercel & Vercel CI (Item 203): 0 statuses posted must never hang wait-checks
+  {
+    assert.deepEqual(PR_REQUIRED_CHECK_RUNS, [
+      'Typecheck, Test & Build',
+      'Docker Build & Health Validation',
+      'Secret & Token Leak Scan',
+      'Dependency & Security Patch Audit',
+    ]);
+    assert.deepEqual(PR_REQUIRED_STATUS_CONTEXTS, []);
+    assert.deepEqual(PR_OPTIONAL_STATUS_CONTEXTS, ['Vercel', 'Vercel CI']);
+
+    const greenPrCheckRuns = [
+      { id: 1, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/1' },
+      { id: 2, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/2' },
+      { id: 3, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/3' },
+      { id: 4, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/4' },
+    ];
+
+    // 19a. evaluateCommitChecks passes immediately with 0 statuses and emits SKIPPED: VERCEL_REMOVED for Vercel & Vercel CI
+    const noVercelEval = evaluateCommitChecks({
+      mode: 'pr',
+      checkRuns: greenPrCheckRuns,
+      statuses: [],
+    });
+    assert.equal(noVercelEval.overallStatus, 'passed');
+    assert.equal(noVercelEval.pending.length, 0);
+    assert.equal(noVercelEval.failed.length, 0);
+    assert.equal(noVercelEval.skipped.length, 2);
+    const vercelRemoved = noVercelEval.checks.find((c) => c.name === 'Vercel');
+    const vercelCiRemoved = noVercelEval.checks.find((c) => c.name === 'Vercel CI');
+    assert.equal(vercelRemoved?.outcome, 'skipped');
+    assert.equal(vercelRemoved?.reason, VERCEL_REMOVED_REASON);
+    assert.equal(vercelRemoved?.required, false);
+    assert.equal(vercelCiRemoved?.outcome, 'skipped');
+    assert.equal(vercelCiRemoved?.reason, VERCEL_REMOVED_REASON);
+    assert.equal(vercelCiRemoved?.required, false);
+
+    const pr57Target = {
+      mode: 'pr',
+      repo: 'albaragista/cka-simulator',
+      prNumber: 57,
+      prUrl: 'https://github.com/albaragista/cka-simulator/pull/57',
+      headBranch: 'fix/ci-jenkins-optional-vercel-checks',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    };
+    const reportText = formatChecksReport({
+      target: pr57Target,
+      checks: noVercelEval.checks,
+      overallStatus: noVercelEval.overallStatus,
+      previewUrl: '',
+      vercelInspectUrl: '',
+    });
+    assert.match(reportText, /\[SKIPPED: VERCEL_REMOVED\] Vercel\n/);
+    assert.match(reportText, /\[SKIPPED: VERCEL_REMOVED\] Vercel CI/);
+    assert.equal(reportText.includes('Preview URL:'), false);
+    assert.equal(reportText.includes('Vercel Inspect:'), false);
+
+    const mdText = formatInteractiveContextMarkdown({
+      target: pr57Target,
+      checks: noVercelEval.checks,
+      overallStatus: noVercelEval.overallStatus,
+      previewUrl: '',
+      vercelInspectUrl: '',
+    });
+    assert.match(mdText, /- \*\*\[SKIPPED: VERCEL_REMOVED\]\*\* Vercel\n/);
+    assert.match(mdText, /- \*\*\[SKIPPED: VERCEL_REMOVED\]\*\* Vercel CI/);
+
+    // 19b. When 0 statuses are posted and a required GH Actions check is pending, ONLY the GH Actions check is in pending (never Vercel/Vercel CI)
+    const pendingWithoutVercel = evaluateCommitChecks({
+      mode: 'pr',
+      checkRuns: [
+        { id: 1, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success' },
+        { id: 2, name: 'Docker Build & Health Validation', status: 'in_progress', conclusion: null },
+        { id: 3, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success' },
+      ],
+      statuses: [],
+    });
+    assert.equal(pendingWithoutVercel.overallStatus, 'pending');
+    assert.deepEqual(
+      pendingWithoutVercel.pending.map((c) => c.name),
+      ['Docker Build & Health Validation', 'Dependency & Security Patch Audit']
+    );
+
+    // 19c. End-to-end waitForChecks with 0 commit statuses succeeds in 1 poll, writes empty PREVIEW_URL/VERCEL_INSPECT_URL, and skips deployment/comment lookups
+    const stateDir = makeTempStateDir();
+    try {
+      fs.writeFileSync(path.join(stateDir, 'resolved-target.json'), JSON.stringify(pr57Target));
+      let sleepCalls = 0;
+      const noVercelRouter = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/57': mockResponse(200, {
+          number: 57,
+          state: 'open',
+          mergeable: true,
+          head: { ref: 'fix/ci-jenkins-optional-vercel-checks', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
+          check_runs: greenPrCheckRuns,
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, {
+          state: 'pending',
+          statuses: [],
+        }),
+        [`GET /repos/albaragista/cka-simulator/deployments?sha=${SHA_A}&per_page=20`]: () => {
+          throw new Error('Must NOT query deployments when Vercel status is absent (VERCEL_REMOVED)');
+        },
+        'GET /repos/albaragista/cka-simulator/issues/57/comments?per_page=50': () => {
+          throw new Error('Must NOT query PR comments for Vercel preview when Vercel status is absent (VERCEL_REMOVED)');
+        },
+      });
+      const report = await waitForChecks(
+        { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+        {
+          fetchImpl: noVercelRouter.fetchImpl,
+          sleep: async () => { sleepCalls += 1; },
+        }
+      );
+      assert.equal(sleepCalls, 0, 'Expected waitForChecks to succeed immediately on first poll when all 4 GH Actions pass and Vercel is absent');
+      assert.equal(report.overallStatus, 'passed');
+      assert.equal(report.previewUrl, '');
+      assert.equal(report.vercelInspectUrl, '');
+      assert.equal(report.skipped.length, 2);
+      assert.match(report.summary, /\[SKIPPED: VERCEL_REMOVED\] Vercel/);
+      assert.match(report.summary, /\[SKIPPED: VERCEL_REMOVED\] Vercel CI/);
+      const checksEnvText = fs.readFileSync(path.join(stateDir, 'github-checks-report.env'), 'utf8');
+      assert.match(checksEnvText, /^CHECKS_STATUS=passed$/m);
+      assert.match(checksEnvText, /^PREVIEW_URL=$/m);
+      assert.match(checksEnvText, /^VERCEL_INSPECT_URL=$/m);
+
+      // 19d. End-to-end waitForChecks with Fine-Grained PAT 403 fallback + 0 statuses + 1 poll pending -> pass (never logs Vercel as blocker)
+      let fallbackPoll = 0;
+      const waitLogs = [];
+      const origLog = console.log;
+      console.log = (...args) => waitLogs.push(args.join(' '));
+      try {
+        const fallbackNoVercelRouter = createRouter({
+          'GET /repos/albaragista/cka-simulator/pulls/57': mockResponse(200, {
+            number: 57,
+            state: 'open',
+            mergeable: true,
+            head: { ref: 'fix/ci-jenkins-optional-vercel-checks', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
+            base: { ref: 'development' },
+          }),
+          [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(403, {
+            message: 'Resource not accessible by personal access token',
+          }),
+          [`GET /repos/albaragista/cka-simulator/actions/runs?head_sha=${SHA_A}&per_page=100`]: mockResponse(200, {
+            workflow_runs: [{ id: 501, head_sha: SHA_A }],
+          }),
+          'GET /repos/albaragista/cka-simulator/actions/runs/501/jobs?filter=latest&per_page=100': () => {
+            fallbackPoll += 1;
+            return mockResponse(200, {
+              jobs: [
+                { id: 5001, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/5001' },
+                { id: 5002, name: 'Docker Build & Health Validation', status: fallbackPoll === 1 ? 'in_progress' : 'completed', conclusion: fallbackPoll === 1 ? null : 'success', html_url: 'https://github.com/run/5002' },
+                { id: 5003, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/5003' },
+                { id: 5004, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/5004' },
+              ],
+            });
+          },
+          [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, {
+            state: 'pending',
+            statuses: [],
+          }),
+        });
+        const fallbackReport = await waitForChecks(
+          { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+          { fetchImpl: fallbackNoVercelRouter.fetchImpl, sleep: async () => {} }
+        );
+        assert.equal(fallbackPoll, 2);
+        assert.equal(fallbackReport.overallStatus, 'passed');
+        assert.equal(fallbackReport.vercelInspectUrl, '');
+        assert.equal(waitLogs.length, 1);
+        assert.match(waitLogs[0], /Waiting for checks on aaaaaaaa \(Docker Build & Health Validation\)\.\.\./);
+        assert.equal(waitLogs[0].includes('Vercel'), false, 'Wait message must never list absent Vercel/Vercel CI as blockers');
+      } finally {
+        console.log = origLog;
+      }
+
+      // 19e. Branch mode end-to-end waitForChecks with 0 statuses succeeds immediately with empty VERCEL_INSPECT_URL
+      fs.writeFileSync(
+        path.join(stateDir, 'resolved-target.json'),
+        JSON.stringify({
+          mode: 'branch',
+          repo: 'albaragista/cka-simulator',
+          prNumber: null,
+          prTitle: '',
+          prUrl: '',
+          headBranch: 'development',
+          baseBranch: '',
+          headSha: SHA_A,
+        })
+      );
+      const branchNoVercelRouter = createRouter({
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
+          check_runs: [
+            { id: 1, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success' },
+            { id: 2, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, {
+          state: 'pending',
+          statuses: [],
+        }),
+      });
+      const branchReport = await waitForChecks(
+        { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+        { fetchImpl: branchNoVercelRouter.fetchImpl, sleep: async () => {} }
+      );
+      assert.equal(branchReport.overallStatus, 'passed');
+      assert.equal(branchReport.previewUrl, '');
+      assert.equal(branchReport.vercelInspectUrl, '');
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
     }
   }
 
