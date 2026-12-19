@@ -470,6 +470,8 @@ test('unconfigured OAuth returns configured:false on session and 503 OAUTH_NOT_C
     assert.deepEqual(sess.json(), {
       configured: false,
       authenticated: false,
+      previewBypassAvailable: false,
+      isPreviewBypass: false,
       user: null,
       drive: {
         scopeGranted: false,

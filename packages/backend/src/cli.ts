@@ -11,6 +11,7 @@ import { delimiter, join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
+import { assertValidPreviewAuthBypassConfig } from './auth/previewBypass.ts';
 import { hashPassphrase } from './lockscreen.ts';
 import { createMainServer, type MainServerOptions } from './main.ts';
 import { createProcessRunner, type CommandRunner } from './shell.ts';
@@ -85,6 +86,13 @@ export interface CliServeOptions extends MainServerOptions {
  */
 export async function createCliServer(options: CliServeOptions = {}) {
   const runtimeEnv = options.env ?? process.env;
+  const authEnv = options.authEnv ?? runtimeEnv;
+  const productionEnabled = options.productionBoundary ?? runtimeEnv.CKA_PRODUCTION_BOUNDARY === 'true';
+  assertValidPreviewAuthBypassConfig(runtimeEnv, { productionBoundaryEnabled: productionEnabled });
+  assertValidPreviewAuthBypassConfig(
+    { ...runtimeEnv, ...authEnv },
+    { productionBoundaryEnabled: productionEnabled },
+  );
   const hadInjectedRunner = options.runner !== undefined;
   const runner = options.runner ?? createProcessRunner();
   const previewMockRunner =
