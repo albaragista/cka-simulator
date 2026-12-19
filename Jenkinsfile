@@ -237,9 +237,11 @@ pipeline {
               def tldrSafe = sh(
                 script: '''
                   set -eu
-                  test ! -L .ci && test -d .ci
-                  test -f .ci/pr-tldr.txt && test ! -L .ci/pr-tldr.txt
-                  bytes=$(wc -c < .ci/pr-tldr.txt)
+                  test ! -L .ci
+                  test -d .ci
+                  test ! -L .ci/pr-tldr.txt
+                  test -f .ci/pr-tldr.txt
+                  bytes=$(wc -c < .ci/pr-tldr.txt | tr -d "[:space:]")
                   test "$bytes" -le 8192
                 ''',
                 returnStatus: true
@@ -247,7 +249,7 @@ pipeline {
               if (tldrSafe) {
                 prTldrText = readFile('.ci/pr-tldr.txt').trim()
               } else {
-                echo 'WARNING: Ignoring unsafe .ci/pr-tldr.txt (symlink or > 8 KiB).'
+                echo 'WARNING: Ignoring unsafe .ci/pr-tldr.txt (symlink, non-regular, or > 8 KiB).'
               }
             } catch (Throwable tldrErr) {
               echo "WARNING: Unable to read .ci/pr-tldr.txt (${tldrErr.message ?: tldrErr}); continuing with fallback."
@@ -269,19 +271,30 @@ pipeline {
           def gateMessage = "Owner Preview Approval Gate for PR #${env.PR_NUMBER}\n${deployModeLine}\n${localPreviewLine}\n${previewLine}${tldrBlock}\n\n${summaryText}\n\nReview the checks and preview links above, then choose Approve & Merge or Cancel Merge."
 
           def contextMd = ''
-          def contextSafe = fileExists('.ci/interactive-context.md') && (sh(
-            script: '''
-              set -eu
-              test ! -L .ci && test -d .ci
-              test -f .ci/interactive-context.md && test ! -L .ci/interactive-context.md
-              bytes=$(wc -c < .ci/interactive-context.md)
-              test "$bytes" -le 8192
-            ''',
-            returnStatus: true
-          ) == 0)
-          if (contextSafe) {
-            contextMd = readFile('.ci/interactive-context.md').trim()
-          } else {
+          if (fileExists('.ci/interactive-context.md')) {
+            try {
+              def contextSafe = sh(
+                script: '''
+                  set -eu
+                  test ! -L .ci
+                  test -d .ci
+                  test ! -L .ci/interactive-context.md
+                  test -f .ci/interactive-context.md
+                  bytes=$(wc -c < .ci/interactive-context.md | tr -d "[:space:]")
+                  test "$bytes" -le 8192
+                ''',
+                returnStatus: true
+              ) == 0
+              if (contextSafe) {
+                contextMd = readFile('.ci/interactive-context.md').trim()
+              } else {
+                echo 'WARNING: Ignoring unsafe .ci/interactive-context.md (symlink, non-regular, or > 8 KiB).'
+              }
+            } catch (Throwable ctxErr) {
+              echo "WARNING: Unable to read .ci/interactive-context.md (${ctxErr.message ?: ctxErr}); continuing with fallback."
+            }
+          }
+          if (!contextMd) {
             def mdLines = [
               '### Owner Preview Approval Summary',
               '',

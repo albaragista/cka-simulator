@@ -2600,8 +2600,8 @@ async function runTests() {
       assert.match(jenkinsfile, /env\.PR_TITLE = resolved\.get\('PR_TITLE'\)/);
       assert.match(jenkinsfile, /env\.PR_TLDR_B64 = resolved\.get\('PR_TLDR_B64'\)/);
       assert.match(jenkinsfile, /fileExists\('\.ci\/pr-tldr\.txt'\)/);
-      assert.match(jenkinsfile, /test ! -L \.ci && test -d \.ci/);
-      assert.match(jenkinsfile, /test -f \.ci\/pr-tldr\.txt && test ! -L \.ci\/pr-tldr\.txt/);
+      assert.match(jenkinsfile, /test ! -L \.ci\s*\n\s*test -d \.ci/);
+      assert.match(jenkinsfile, /test ! -L \.ci\/pr-tldr\.txt\s*\n\s*test -f \.ci\/pr-tldr\.txt/);
       assert.match(jenkinsfile, /test "\$bytes" -le 8192/);
       assert.match(jenkinsfile, /TL;DR Overview/);
     } finally {
