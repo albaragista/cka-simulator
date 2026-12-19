@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -11,6 +12,7 @@ import {
   DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS,
   classifyInactiveGateState,
   createJenkinsInteractiveClient,
+  createTelegramApiClient,
   createTelegramJenkinsBridge,
   escapeTelegramHtml,
   escapeTelegramHtmlBounded,
@@ -2494,6 +2496,747 @@ test('15. Pre-PR-44 approval_requested fallback discovers cloudflareTunnelUrl fr
   } finally {
     await bridge.stop();
     await new Promise((r) => healthzServer.close(r));
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('15b. Fix #1 (Build #31 crash): enqueueGateCardUpdate never leaks UnhandledPromiseRejection when fn rejects and keeps queue usable', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const jk = await startMockJenkinsServer();
+  jk.setQuestion({ id: 'q-310', jobFullName: 'sample', buildNumber: 310, status: 'WAITING' });
+  jk.setQuestion({ id: 'q-311', jobFullName: 'sample', buildNumber: 311, status: 'WAITING' });
+
+  const unhandledRejections = [];
+  const onUnhandled = (reason) => unhandledRejections.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
+  let nextMessageId = 7000;
+  let failNextEdit = false;
+  let failNextSend = false;
+  const tgCalls = [];
+  const flakyTgClient = {
+    sendMessage: async (args) => {
+      tgCalls.push({ method: 'sendMessage', args });
+      if (failNextSend) {
+        failNextSend = false;
+        const err = new Error('Telegram sendMessage network error: Connect Timeout Error');
+        err.isAbort = true;
+        throw err;
+      }
+      nextMessageId += 1;
+      return { message_id: nextMessageId };
+    },
+    editMessageText: async (args) => {
+      tgCalls.push({ method: 'editMessageText', args });
+      if (failNextEdit) {
+        failNextEdit = false;
+        const err = new Error('Telegram editMessageText network error: Connect Timeout Error');
+        err.isAbort = true;
+        throw err;
+      }
+      return { message_id: args.messageId };
+    },
+    answerCallbackQuery: async (args) => {
+      tgCalls.push({ method: 'answerCallbackQuery', args });
+      return true;
+    },
+    getUpdates: async () => [],
+  };
+
+  const logs = [];
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: 'https://api.telegram.org',
+    localPreviewHealthzUrl: null,
+    pollEnabled: false,
+    telegramClient: flakyTgClient,
+    logger: {
+      info: (m) => logs.push({ level: 'info', m }),
+      warn: (m) => logs.push({ level: 'warn', m }),
+      error: (m) => logs.push({ level: 'error', m }),
+    },
+  });
+
+  const getGateByBuild = (buildNumber) => {
+    const gates = bridge.getState().gates;
+    return gates[`sample:${buildNumber}`] ?? gates[String(buildNumber)];
+  };
+
+  try {
+    // Create a PROD gate (2-step) so 'm' exercises enqueueGateCardUpdate + editMessageText rejection
+    const ev310 = await bridge.handleEvent({
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 310,
+      prNumber: 310,
+      headBranch: 'development',
+      baseBranch: 'main',
+      headSha: SHA_A,
+      slaMinutes: 60,
+    });
+    const card310 = tgCalls.filter((c) => c.method === 'sendMessage').at(-1);
+    const step1Cb310 = card310.args.replyMarkup.inline_keyboard[0][0].callback_data;
+
+    // Force editMessageText inside enqueueGateCardUpdate to reject
+    failNextEdit = true;
+    await bridge.processUpdate({
+      update_id: 780096494,
+      callback_query: {
+        id: 'cb-310-m-fail',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev310.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: step1Cb310,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(unhandledRejections.length, 0, 'enqueueGateCardUpdate must never emit UnhandledPromiseRejection on fn rejection');
+    assert.equal(bridge.getState().lastUpdateOffset, 780096495);
+
+    // Subsequent update on the same gate must still run cleanly (queue not wedged)
+    await bridge.processUpdate({
+      update_id: 780096495,
+      callback_query: {
+        id: 'cb-310-m-retry',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev310.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: step1Cb310,
+      },
+    });
+    assert.equal(getGateByBuild(310).mainConfirmArmed, true);
+
+    // Also verify direct sendApprovalCardForGate rejection via handleEvent does not leak UnhandledPromiseRejection
+    failNextSend = true;
+    await assert.rejects(
+      () =>
+        bridge.handleEvent({
+          event: 'approval_requested',
+          job: 'sample',
+          buildNumber: 311,
+          questionId: 'q-311',
+          prNumber: 311,
+          headBranch: 'feat/send-reject',
+          baseBranch: 'development',
+          headSha: SHA_B,
+          slaMinutes: 60,
+        }),
+      /Connect Timeout Error/
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(unhandledRejections.length, 0, 'sendApprovalCardForGate rejection must never emit UnhandledPromiseRejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await bridge.stop();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('15c. Fix #2 (IPv4-first DNS, transient callMethod retries & ForceReply fallback): ipv4first order, bounded retries on timeout/502/503/504, and 1-tap Cancel Immediately (Default Reason)', async () => {
+  // 2a. Startup configures ipv4first DNS result order to avoid dual-stack IPv6 stalls to api.telegram.org
+  if (typeof dns.getDefaultResultOrder === 'function') {
+    assert.equal(dns.getDefaultResultOrder(), 'ipv4first');
+  }
+
+  const secrets = makeValidSecrets();
+
+  // 2b. Unit-test bounded retries (up to 2 retries = 3 total attempts) on sendMessage, editMessageText, answerCallbackQuery
+  const retryDelays = [];
+  let fetchAttempts = 0;
+  let fetchScript = [];
+  const scriptedFetch = async (url, init) => {
+    fetchAttempts += 1;
+    assert.equal(init.redirect, 'error');
+    const step = fetchScript.shift();
+    if (!step) {
+      throw new Error('Unexpected fetch call');
+    }
+    if (step.throwError) {
+      throw step.throwError;
+    }
+    return {
+      ok: step.status >= 200 && step.status < 300,
+      status: step.status,
+      text: async () => JSON.stringify(step.body),
+    };
+  };
+
+  const apiClient = createTelegramApiClient({
+    botToken: secrets.botToken,
+    telegramApiBase: 'https://api.telegram.org',
+    fetchImpl: scriptedFetch,
+    secretsToRedact: [secrets.botToken],
+    retryBaseDelayMs: 50,
+    retryDelay: async (ms) => {
+      retryDelays.push(ms);
+    },
+  });
+
+  // sendMessage: 2 transient connect-timeout / AbortError failures, then 3rd attempt succeeds
+  const connectTimeoutErr = Object.assign(new TypeError(`fetch failed for bot${secrets.botToken}`), {
+    cause: { code: 'UND_ERR_CONNECT_TIMEOUT', message: 'Connect Timeout Error' },
+  });
+  const abortTimeoutErr = Object.assign(new Error('The operation was aborted due to timeout'), {
+    name: 'TimeoutError',
+  });
+  fetchAttempts = 0;
+  retryDelays.length = 0;
+  fetchScript = [
+    { throwError: connectTimeoutErr },
+    { throwError: abortTimeoutErr },
+    { status: 200, body: { ok: true, result: { message_id: 4001 } } },
+  ];
+  const sentOk = await apiClient.sendMessage({ chatId: OWNER_ID, text: 'hello' });
+  assert.equal(sentOk.message_id, 4001);
+  assert.equal(fetchAttempts, 3);
+  assert.deepEqual(retryDelays, [50, 100]);
+
+  // editMessageText: HTTP 502 then HTTP 503 then HTTP 200
+  fetchAttempts = 0;
+  retryDelays.length = 0;
+  fetchScript = [
+    { status: 502, body: { ok: false, description: 'Bad Gateway' } },
+    { status: 503, body: { ok: false, description: 'Service Unavailable' } },
+    { status: 200, body: { ok: true, result: { message_id: 4001 } } },
+  ];
+  const editedOk = await apiClient.editMessageText({ chatId: OWNER_ID, messageId: 4001, text: 'updated' });
+  assert.equal(editedOk.message_id, 4001);
+  assert.equal(fetchAttempts, 3);
+  assert.deepEqual(retryDelays, [50, 100]);
+
+  // answerCallbackQuery: HTTP 504 then HTTP 200
+  fetchAttempts = 0;
+  retryDelays.length = 0;
+  fetchScript = [
+    { status: 504, body: { ok: false, description: 'Gateway Timeout' } },
+    { status: 200, body: { ok: true, result: true } },
+  ];
+  const answeredOk = await apiClient.answerCallbackQuery({ callbackQueryId: 'cb-504', text: 'ok' });
+  assert.equal(answeredOk, true);
+  assert.equal(fetchAttempts, 2);
+  assert.deepEqual(retryDelays, [50]);
+
+  // Exhausted retries (3 failures) throws redacted error without leaking botToken
+  fetchAttempts = 0;
+  retryDelays.length = 0;
+  fetchScript = [
+    { throwError: connectTimeoutErr },
+    { throwError: connectTimeoutErr },
+    { throwError: connectTimeoutErr },
+  ];
+  await assert.rejects(
+    () => apiClient.sendMessage({ chatId: OWNER_ID, text: 'fail' }),
+    (err) => {
+      assert.match(err.message, /Telegram sendMessage network error/);
+      assert.equal(err.message.includes(secrets.botToken), false, 'botToken must be redacted');
+      return true;
+    }
+  );
+  assert.equal(fetchAttempts, 3);
+  assert.deepEqual(retryDelays, [50, 100]);
+
+  // Non-retryable HTTP 400 and getUpdates HTTP 502 must NOT retry in callMethod
+  fetchAttempts = 0;
+  retryDelays.length = 0;
+  fetchScript = [{ status: 400, body: { ok: false, description: 'Bad Request: chat not found' } }];
+  await assert.rejects(() => apiClient.sendMessage({ chatId: OWNER_ID, text: 'bad' }), /HTTP 400/);
+  assert.equal(fetchAttempts, 1);
+  assert.equal(retryDelays.length, 0);
+
+  fetchAttempts = 0;
+  retryDelays.length = 0;
+  fetchScript = [{ status: 502, body: { ok: false, description: 'Bad Gateway' } }];
+  await assert.rejects(() => apiClient.getUpdates({ offset: 1 }), /HTTP 502/);
+  assert.equal(fetchAttempts, 1);
+  assert.equal(retryDelays.length, 0);
+
+  // 2c. End-to-end callback branch 'r' when ForceReply sendMessage fails across all retries:
+  // keeps gate usable, edits card with 1-tap "Cancel Immediately (Default Reason)", answers callback cleanly, and 0 unhandled rejections!
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  jk.setQuestion({
+    id: 'q-320',
+    jobFullName: 'sample',
+    buildNumber: 320,
+    status: 'WAITING',
+    parameters: [
+      { name: 'DECISION', choices: ['Approve & Merge', 'Cancel Merge'] },
+      { name: 'CANCEL_REASON', defaultValue: '' },
+    ],
+  });
+
+  const unhandledRejections = [];
+  const onUnhandled = (reason) => unhandledRejections.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
+  let forceReplySendFailsRemaining = 0;
+  let forceReplySendAttempts = 0;
+  const wrappedFetch = async (url, init = {}) => {
+    const urlStr = String(url);
+    if (urlStr.endsWith('/sendMessage') && typeof init.body === 'string' && init.body.includes('"force_reply":true')) {
+      forceReplySendAttempts += 1;
+      if (forceReplySendFailsRemaining > 0) {
+        forceReplySendFailsRemaining -= 1;
+        throw Object.assign(new TypeError('fetch failed'), {
+          cause: { code: 'UND_ERR_CONNECT_TIMEOUT', message: 'Connect Timeout Error' },
+        });
+      }
+    }
+    return fetch(url, init);
+  };
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    localPreviewHealthzUrl: null,
+    pollEnabled: false,
+    fetchImpl: wrappedFetch,
+    telegramRetryBaseDelayMs: 0,
+    telegramRetryDelay: async () => {},
+  });
+
+  const getGateByBuild = (buildNumber) => {
+    const gates = bridge.getState().gates;
+    return gates[`sample:${buildNumber}`] ?? gates[String(buildNumber)];
+  };
+
+  try {
+    const addr = await bridge.start();
+    const ev320 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 320,
+      prNumber: 320,
+      headBranch: 'feat/r-timeout-fallback',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(ev320.status, 200);
+    const card320 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const reasonCb320 = card320.body.reply_markup.inline_keyboard[1][0].callback_data;
+
+    // Fail all 3 attempts (initial + 2 retries) on ForceReply sendMessage
+    forceReplySendAttempts = 0;
+    forceReplySendFailsRemaining = 3;
+    await bridge.processUpdate({
+      update_id: 780096494,
+      callback_query: {
+        id: 'cb-320-r-timeout',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev320.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: reasonCb320,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(unhandledRejections.length, 0, 'ForceReply timeout fallback must never emit UnhandledPromiseRejection');
+    assert.equal(forceReplySendAttempts, 3, 'Expected 1 initial + 2 retry attempts on ForceReply sendMessage');
+    assert.equal(getGateByBuild(320).consumed, false);
+    assert.equal(getGateByBuild(320).buttonsLocked, false);
+    assert.equal(getGateByBuild(320).pendingForceReplyMessageId, null);
+
+    // Card edited to expose 1-tap "Cancel Immediately (Default Reason)" fallback button
+    const fallbackEdit = tg.calls
+      .filter((c) => c.method === 'editMessageText' && c.body.message_id === ev320.json.messageId)
+      .at(-1);
+    assert.ok(fallbackEdit, 'Expected fallback editMessageText on approval card');
+    assert.match(fallbackEdit.body.text, /Could not open cancel-reason reply prompt/i);
+    const fallbackButtons = fallbackEdit.body.reply_markup.inline_keyboard.flat();
+    const defaultReasonCancelBtn = fallbackButtons.find((b) => b.text === '🚫 Cancel Immediately (Default Reason)');
+    assert.ok(defaultReasonCancelBtn, 'Expected inline 1-tap Cancel Immediately (Default Reason) fallback button');
+    assert.ok(defaultReasonCancelBtn.callback_data.includes(':x:320:'));
+    assert.ok(Buffer.byteLength(defaultReasonCancelBtn.callback_data, 'utf8') <= 64);
+
+    // Callback query answered cleanly with alert
+    const fallbackAck = tg.calls.find(
+      (c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb-320-r-timeout'
+    );
+    assert.ok(fallbackAck);
+    assert.equal(fallbackAck.body.show_alert, true);
+    assert.match(fallbackAck.body.text, /Cancel Immediately \(Default Reason\)/i);
+
+    // Owner taps the 1-tap fallback button -> Jenkins receives Cancel Merge & default reason and card locks!
+    await bridge.processUpdate({
+      update_id: 780096495,
+      callback_query: {
+        id: 'cb-320-x-fallback',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev320.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: defaultReasonCancelBtn.callback_data,
+      },
+    });
+    const ans320 = jk.calls.find((c) => c.pathname === '/interactive-input/api/v1/questions/q-320/answer');
+    assert.ok(ans320);
+    assert.deepEqual(ans320.body, {
+      parameters: {
+        DECISION: 'Cancel Merge',
+        CANCEL_REASON: 'Cancelled via Telegram inline button',
+      },
+    });
+    assert.equal(getGateByBuild(320).consumed, true);
+    assert.equal(getGateByBuild(320).buttonsLocked, true);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('15d. Fix #3 (1:1 DM cancel reason reply flow & dynamic DECISION verification): card reply, single-gate omitted reply_to_message, multi-gate fail-closed, and exact Jenkinsfile DECISION/CANCEL_REASON', async () => {
+  const secrets = makeValidSecrets();
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  let fakeNow = 1_700_100_000_000;
+
+  for (const num of [330, 331, 332, 333, 334]) {
+    jk.setQuestion({
+      id: `q-${num}`,
+      jobFullName: 'sample',
+      buildNumber: num,
+      status: 'WAITING',
+      parameters: [
+        { name: 'DECISION', choices: ['Approve & Merge', 'Cancel Merge'] },
+        { name: 'CANCEL_REASON', defaultValue: '' },
+      ],
+    });
+  }
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    localPreviewHealthzUrl: null,
+    pollEnabled: false,
+    now: () => fakeNow,
+  });
+
+  const getGateByBuild = (buildNumber) => {
+    const gates = bridge.getState().gates;
+    return gates[`sample:${buildNumber}`] ?? gates[String(buildNumber)];
+  };
+
+  try {
+    const addr = await bridge.start();
+
+    // 3a. Reply to gate.messageId (approval card) is IGNORED before ForceReply is armed, then ACCEPTED while ForceReply is active/unexpired
+    const ev330 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 330,
+      prNumber: 330,
+      headBranch: 'feat/reply-to-card',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    const card330 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const reasonCb330 = card330.body.reply_markup.inline_keyboard[1][0].callback_data;
+
+    // Reply to approval card BEFORE tapping Cancel (Add Reason) -> must be ignored
+    await bridge.processUpdate({
+      update_id: 3300,
+      message: {
+        message_id: 8001,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        reply_to_message: { message_id: ev330.json.messageId },
+        text: 'Should NOT cancel before ForceReply is armed',
+      },
+    });
+    assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
+    assert.equal(getGateByBuild(330).consumed, false);
+
+    // Arm ForceReply on #330
+    await bridge.processUpdate({
+      update_id: 3301,
+      callback_query: {
+        id: 'cb-330-r',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev330.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: reasonCb330,
+      },
+    });
+    assert.ok(Number.isInteger(getGateByBuild(330).pendingForceReplyMessageId));
+
+    // Foreign user replying to gate.messageId must still be ignored
+    await bridge.processUpdate({
+      update_id: 3302,
+      message: {
+        message_id: 8002,
+        from: { id: 999999, is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        reply_to_message: { message_id: ev330.json.messageId },
+        text: 'Unauthorized card reply',
+      },
+    });
+    assert.equal(jk.calls.filter((c) => c.pathname.endsWith('/answer')).length, 0);
+
+    // Authorized owner replies to gate.messageId while ForceReply is active -> accepted!
+    await bridge.processUpdate({
+      update_id: 3303,
+      message: {
+        message_id: 8003,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        reply_to_message: { message_id: ev330.json.messageId },
+        text: 'Hold merge for CSS fix',
+      },
+    });
+    const ans330 = jk.calls.find((c) => c.pathname === '/interactive-input/api/v1/questions/q-330/answer');
+    assert.ok(ans330);
+    assert.deepEqual(ans330.body, {
+      parameters: { DECISION: 'Cancel Merge', CANCEL_REASON: 'Hold merge for CSS fix' },
+    });
+    assert.equal(getGateByBuild(330).consumed, true);
+
+    // 3b. Reply to gate.messageId AFTER 5m ForceReply expiry is NOT accepted
+    const ev331 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 331,
+      prNumber: 331,
+      headBranch: 'feat/card-reply-expired',
+      baseBranch: 'development',
+      headSha: SHA_A,
+      slaMinutes: 60,
+    });
+    const card331 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const reasonCb331 = card331.body.reply_markup.inline_keyboard[1][0].callback_data;
+    await bridge.processUpdate({
+      update_id: 3310,
+      callback_query: {
+        id: 'cb-331-r',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev331.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: reasonCb331,
+      },
+    });
+    fakeNow += 6 * 60_000;
+    await bridge.processUpdate({
+      update_id: 3311,
+      message: {
+        message_id: 8010,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        reply_to_message: { message_id: ev331.json.messageId },
+        text: 'Expired card reply should not cancel',
+      },
+    });
+    // Plain omitted reply_to_message after expiry must also NOT cancel
+    await bridge.processUpdate({
+      update_id: 3312,
+      message: {
+        message_id: 8011,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        text: 'Expired plain message should not cancel',
+      },
+    });
+    assert.equal(jk.calls.filter((c) => c.pathname === '/interactive-input/api/v1/questions/q-331/answer').length, 0);
+    assert.equal(getGateByBuild(331).consumed, false);
+
+    // 3c. Single active armed gate + omitted reply_to_message in 1:1 DM -> accepted!
+    const ev332 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 332,
+      prNumber: 332,
+      headBranch: 'feat/plain-dm-reason',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    const card332 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const reasonCb332 = card332.body.reply_markup.inline_keyboard[1][0].callback_data;
+    await bridge.processUpdate({
+      update_id: 3320,
+      callback_query: {
+        id: 'cb-332-r',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev332.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: reasonCb332,
+      },
+    });
+    // Explicit reply to an unrelated message must NOT fall back to omitted-reply branch
+    await bridge.processUpdate({
+      update_id: 3321,
+      message: {
+        message_id: 8020,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        reply_to_message: { message_id: 999999 },
+        text: 'Reply to unrelated message',
+      },
+    });
+    assert.equal(jk.calls.filter((c) => c.pathname === '/interactive-input/api/v1/questions/q-332/answer').length, 0);
+
+    // Plain 1:1 DM message without reply_to_message cancels the single armed gate #332!
+    await bridge.processUpdate({
+      update_id: 3322,
+      message: {
+        message_id: 8021,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        text: 'Need to tweak modal padding first',
+      },
+    });
+    const ans332 = jk.calls.find((c) => c.pathname === '/interactive-input/api/v1/questions/q-332/answer');
+    assert.ok(ans332);
+    assert.deepEqual(ans332.body, {
+      parameters: { DECISION: 'Cancel Merge', CANCEL_REASON: 'Need to tweak modal padding first' },
+    });
+    assert.equal(getGateByBuild(332).consumed, true);
+
+    // 3d. >1 active gates with non-expired ForceReply armed + omitted reply_to_message -> FAIL CLOSED!
+    const ev333 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 333,
+      prNumber: 333,
+      headBranch: 'feat/multi-1',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    const card333 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const reasonCb333 = card333.body.reply_markup.inline_keyboard[1][0].callback_data;
+
+    const ev334 = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 334,
+      prNumber: 334,
+      headBranch: 'feat/multi-2',
+      baseBranch: 'development',
+      headSha: SHA_B,
+    });
+    const card334 = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    const reasonCb334 = card334.body.reply_markup.inline_keyboard[1][0].callback_data;
+
+    await bridge.processUpdate({
+      update_id: 3330,
+      callback_query: {
+        id: 'cb-333-r',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev333.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: reasonCb333,
+      },
+    });
+    await bridge.processUpdate({
+      update_id: 3331,
+      callback_query: {
+        id: 'cb-334-r',
+        from: { id: Number(OWNER_ID), is_bot: false },
+        message: { message_id: ev334.json.messageId, chat: { id: Number(OWNER_ID), type: 'private' } },
+        data: reasonCb334,
+      },
+    });
+
+    // Plain DM without reply_to_message must FAIL CLOSED when 2 gates have ForceReply armed
+    await bridge.processUpdate({
+      update_id: 3332,
+      message: {
+        message_id: 8030,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        text: 'Ambiguous cancel reason',
+      },
+    });
+    assert.equal(jk.calls.filter((c) => c.pathname === '/interactive-input/api/v1/questions/q-333/answer').length, 0);
+    assert.equal(jk.calls.filter((c) => c.pathname === '/interactive-input/api/v1/questions/q-334/answer').length, 0);
+    assert.equal(getGateByBuild(333).consumed, false);
+    assert.equal(getGateByBuild(334).consumed, false);
+    const disambigNotice = tg.calls.filter((c) => c.method === 'sendMessage').at(-1);
+    assert.match(disambigNotice.body.text, /Multiple approval gates.*#333.*#334/i);
+
+    // Explicit reply to #334's card cancels ONLY #334; then omitted reply_to_message cancels remaining #333!
+    await bridge.processUpdate({
+      update_id: 3333,
+      message: {
+        message_id: 8031,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        reply_to_message: { message_id: ev334.json.messageId },
+        text: 'Cancel 334 specifically',
+      },
+    });
+    const ans334 = jk.calls.find((c) => c.pathname === '/interactive-input/api/v1/questions/q-334/answer');
+    assert.deepEqual(ans334.body, {
+      parameters: { DECISION: 'Cancel Merge', CANCEL_REASON: 'Cancel 334 specifically' },
+    });
+    assert.equal(getGateByBuild(334).consumed, true);
+    assert.equal(getGateByBuild(333).consumed, false);
+
+    // Now only #333 has an active non-expired ForceReply -> omitted reply_to_message cancels #333
+    await bridge.processUpdate({
+      update_id: 3334,
+      message: {
+        message_id: 8032,
+        from: { id: Number(OWNER_ID), is_bot: false },
+        chat: { id: Number(OWNER_ID), type: 'private' },
+        text: 'Now cancel 333 unambiguously',
+      },
+    });
+    const ans333 = jk.calls.find((c) => c.pathname === '/interactive-input/api/v1/questions/q-333/answer');
+    assert.deepEqual(ans333.body, {
+      parameters: { DECISION: 'Cancel Merge', CANCEL_REASON: 'Now cancel 333 unambiguously' },
+    });
+    assert.equal(getGateByBuild(333).consumed, true);
+
+    // 3e. Verify answerQuestion dynamically resolves exact Jenkinsfile DECISION choice & CANCEL_REASON
+    jk.setQuestion({
+      id: 'q-335',
+      jobFullName: 'sample',
+      buildNumber: 335,
+      status: 'WAITING',
+      parameters: [
+        { name: 'DECISION', choices: ['Approve & Merge', 'Cancel Merge'] },
+        { name: 'CANCEL_REASON', defaultValue: '' },
+      ],
+    });
+    const jkClient = createJenkinsInteractiveClient({
+      jenkinsBaseUrl: jk.baseUrl,
+      jenkinsUser: 'admin',
+      jenkinsApiToken: secrets.jenkinsApiToken,
+    });
+    const resolvedCancel = await jkClient.answerQuestion({
+      questionId: 'q-335',
+      job: 'sample',
+      buildNumber: 335,
+      decision: 'Cancel',
+      cancelReason: 'Dynamic choice verification',
+    });
+    assert.equal(resolvedCancel.ok, true);
+    const ans335 = jk.calls.find((c) => c.pathname === '/interactive-input/api/v1/questions/q-335/answer');
+    assert.deepEqual(ans335.body, {
+      parameters: { DECISION: 'Cancel Merge', CANCEL_REASON: 'Dynamic choice verification' },
+    });
+  } finally {
+    await bridge.stop();
     await tg.close();
     await jk.close();
     fs.rmSync(stateDir, { recursive: true, force: true });
