@@ -486,3 +486,84 @@ test('LabPrepDialog theme token pairs satisfy WCAG AA (>= 4.5:1) in both dark an
     }
   }
 });
+
+test('PrepScreen step rows lock solid bg-ink across all statuses and satisfy WCAG AA (>= 4.5:1) for caution & critical badges', () => {
+  const session: SessionView = {
+    id: 'sess-prep-wcag',
+    cluster: 'cka-sess-prep-wcag',
+    context: 'kind-cka-sess-prep-wcag',
+    createdAt: '2026-12-19T12:00:00.000Z',
+    exam: null,
+    prep: {
+      status: 'running',
+      startedAt: '2026-12-19T12:00:00.000Z',
+      finishedAt: null,
+      ok: null,
+      steps: [
+        { questionNumber: 1, title: 'RBAC setup', status: 'ok' },
+        { questionNumber: 2, title: 'ETCD snapshot', status: 'running' },
+        { questionNumber: 3, title: 'Broken manifest', status: 'failed', error: 'kubectl apply exited 1' },
+        { questionNumber: 4, title: 'NetworkPolicy', status: 'pending' },
+      ],
+    },
+    exerciseNumber: null,
+  };
+
+  const html = renderToStaticMarkup(
+    React.createElement(PrepScreen, {
+      session,
+      exam: null,
+      prep: session.prep,
+      onRefresh: () => undefined,
+      onEnter: () => undefined,
+      onBack: () => undefined,
+    }),
+  );
+
+  // Every [data-testid="prep-step"] row across ok, running, failed (with error), and pending uses solid bg-ink
+  const stepTags = [...html.matchAll(/<li[^>]*data-testid="prep-step"[^>]*>/g)].map((m) => m[0]);
+  assert.equal(stepTags.length, 4);
+  for (const status of ['ok', 'running', 'failed', 'pending']) {
+    const tag = stepTags.find((t) => t.includes(`data-status="${status}"`));
+    assert.ok(tag, `Expected prep-step row with data-status="${status}"`);
+    assert.match(tag, /\bbg-ink(?=["\s])/, `prep-step (${status}) must use solid bg-ink`);
+    assert.doesNotMatch(tag, /bg-ink-3\/70/, `prep-step (${status}) must not use translucent bg-ink-3/70`);
+    assert.doesNotMatch(tag, /bg-ink\/50/, `prep-step (${status}) must not use translucent bg-ink/50`);
+  }
+  assert.match(html, /kubectl apply exited 1/);
+  assert.doesNotMatch(html, /bg-ink-3\/70/);
+  assert.doesNotMatch(html, /bg-ink\/50/);
+
+  // Verify >= 4.5:1 WCAG AA contrast for text-caution, text-critical, text-green, and text-inv-muted on solid --color-ink
+  const css = readFileSync(join(WEB_SRC, 'styles.css'), 'utf8');
+  const darkBlockMatch = css.match(/@theme\s*\{([\s\S]*?)\n\}/);
+  const lightBlockMatch = css.match(/:root\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/);
+  assert.ok(darkBlockMatch && lightBlockMatch);
+
+  const darkTokens = extractCssTokens(darkBlockMatch[1]);
+  const lightTokens = { ...darkTokens, ...extractCssTokens(lightBlockMatch[1]) };
+
+  const prepStepPairs: Array<{ label: string; fg: string; bg: string }> = [
+    { label: 'running badge caution on solid ink (caution/ink)', fg: '--color-caution', bg: '--color-ink' },
+    { label: 'failed badge & step.error critical on solid ink (critical/ink)', fg: '--color-critical', bg: '--color-ink' },
+    { label: 'ok badge green on solid ink (green/ink)', fg: '--color-green', bg: '--color-ink' },
+    { label: 'pending & Q-number muted on solid ink (inv-muted/ink)', fg: '--color-inv-muted', bg: '--color-ink' },
+    { label: 'step title inv on solid ink (inv/ink)', fg: '--color-inv', bg: '--color-ink' },
+  ];
+
+  for (const [themeName, tokens] of [
+    ['dark', darkTokens],
+    ['light', lightTokens],
+  ] as const) {
+    for (const pair of prepStepPairs) {
+      const fg = tokens[pair.fg];
+      const bg = tokens[pair.bg];
+      assert.ok(fg && bg, `Missing token ${pair.fg} or ${pair.bg} in ${themeName} theme`);
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `WCAG AA failed in ${themeName} mode for ${pair.label} (${fg} on ${bg}): ${ratio.toFixed(2)}:1 < 4.5:1`,
+      );
+    }
+  }
+});

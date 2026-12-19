@@ -190,7 +190,7 @@ export function PrepScreen({ session, exam, prep, onRefresh, onEnter, onBack, on
                     data-testid="prep-step"
                     data-status={step.status}
                     className={`rounded-lg border px-2.5 py-1.5 ${
-                      isRunning ? 'border-ink-line bg-ink-3/70' : 'border-transparent bg-ink/50'
+                      isRunning ? 'border-ink-line bg-ink' : 'border-transparent bg-ink'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
