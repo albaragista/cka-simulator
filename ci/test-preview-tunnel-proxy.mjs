@@ -31,7 +31,7 @@ import {
   stripTunnelGateCookie,
   validateTryCloudflareUrl,
 } from './local-preview-daemon.mjs';
-import { mergeProxyResponseHeaders } from './preview-tunnel-proxy.mjs';
+import { TUNNEL_UNLOCK_CSRF_TTL_MS, mergeProxyResponseHeaders } from './preview-tunnel-proxy.mjs';
 import {
   formatChecksReport,
   formatInteractiveContextMarkdown,
@@ -262,7 +262,7 @@ function assertMandatorySecurityHeaders(headers, { expectedCsp = TUNNEL_SECURITY
   assert.equal(headers['cache-control'], 'no-store');
   assert.equal(headers['x-content-type-options'], 'nosniff');
   assert.equal(headers['x-frame-options'], 'DENY');
-  assert.equal(headers['referrer-policy'], 'no-referrer');
+  assert.equal(headers['referrer-policy'], 'same-origin');
   assert.equal(headers['x-robots-tag'], 'noindex, nofollow');
   assert.equal(headers['content-security-policy'], expectedCsp);
 }
@@ -1806,5 +1806,263 @@ test('8. QA P1-1 & QA P2-1: Malformed/NUL query strings fail closed (400) and RF
     await proxy.close();
     hopUpstream.closeAllConnections?.();
     await new Promise((r) => hopUpstream.close(r));
+  }
+});
+
+test('9. iOS Safari / WebKit unlock: Referrer-Policy same-origin & ephemeral HMAC CSRF token for Origin: null / omitted-Origin unlock submits', async () => {
+  const validHash = await generateTestScryptHash(TEST_PASSPHRASE);
+  const parsedHash = parseScryptPassphraseHash(validHash);
+  const upstreams = await startMockUpstreamServers();
+  let currentNowMs = 1_700_000_000_000;
+  let scryptCalls = 0;
+
+  const countingScryptDerive = async (passphrase, salt, keylen, opts) => {
+    scryptCalls += 1;
+    return new Promise((resolve, reject) => {
+      crypto.scrypt(passphrase, salt, keylen, opts, (err, key) => {
+        if (err) reject(err);
+        else resolve(key);
+      });
+    });
+  };
+
+  const proxy = createPreviewTunnelProxy({
+    parsedHash,
+    proxyPort: 0,
+    allowZeroPort: true,
+    webUpstreamPort: upstreams.webPort,
+    apiUpstreamPort: upstreams.apiPort,
+    hasTerminalSandboxOnDisk: true,
+    initialTunnelOrigin: TEST_TUNNEL_ORIGIN,
+    now: () => currentNowMs,
+    scryptDeriveFn: countingScryptDerive,
+  });
+
+  const { port } = await proxy.listen();
+  const extractCsrfToken = (html) => {
+    const match = /<input\s+type="hidden"\s+name="csrf"\s+value="([^"]+)"\s*\/>/.exec(html);
+    assert.ok(match, 'Expected hidden csrf input inside unlock HTML form');
+    return match[1];
+  };
+
+  try {
+    // 9a. GET / unlock page returns Referrer-Policy: same-origin and embeds HMAC CSRF token <issuedAtMs>.<base64url>
+    const unlockPage = await sendHttp({ port, method: 'GET', path: '/' });
+    assert.equal(unlockPage.status, 401);
+    assert.equal(unlockPage.headers['referrer-policy'], 'same-origin');
+    assertMandatorySecurityHeaders(unlockPage.headers, { expectedCsp: UNLOCK_PAGE_CSP });
+    const csrfToken = extractCsrfToken(unlockPage.text);
+    assert.match(csrfToken, /^\d+\.[A-Za-z0-9_-]+$/);
+    assert.equal(scryptCalls, 0);
+
+    // 9c. Origin: null + Sec-Fetch-Site: same-site (sibling *.trycloudflare.com attacker) -> 403 even with valid CSRF and 0 scrypt calls
+    const sameSiteAttack = await sendHttp({
+      port,
+      method: 'POST',
+      path: '/__cka_tunnel_unlock',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: 'null',
+        'Sec-Fetch-Site': 'same-site',
+        'CF-Connecting-IP': '203.0.113.71',
+      },
+      body: `csrf=${encodeURIComponent(csrfToken)}&passphrase=${encodeURIComponent(TEST_PASSPHRASE)}`,
+    });
+    assert.equal(sameSiteAttack.status, 403);
+    assert.deepEqual(sameSiteAttack.json, { error: 'ORIGIN_FORBIDDEN' });
+    assert.equal(scryptCalls, 0, 'Sibling same-site attack must reject before scrypt');
+
+    // Also reject Origin: null with cross-site, none, missing Sec-Fetch-Site, or non-form Content-Type (all 0 scrypt calls)
+    for (const [label, headers] of [
+      ['cross-site', { 'Content-Type': 'application/x-www-form-urlencoded', Origin: 'null', 'Sec-Fetch-Site': 'cross-site' }],
+      ['none', { 'Content-Type': 'application/x-www-form-urlencoded', Origin: 'null', 'Sec-Fetch-Site': 'none' }],
+      ['missing-sfs', { 'Content-Type': 'application/x-www-form-urlencoded', Origin: 'null' }],
+      ['non-form-ct', { 'Content-Type': 'text/plain', Origin: 'null', 'Sec-Fetch-Site': 'same-origin' }],
+      ['omitted-origin-same-site', { 'Content-Type': 'application/x-www-form-urlencoded', 'Sec-Fetch-Site': 'same-site' }],
+    ]) {
+      const res = await sendHttp({
+        port,
+        method: 'POST',
+        path: '/__cka_tunnel_unlock',
+        headers,
+        body: `csrf=${encodeURIComponent(csrfToken)}&passphrase=${encodeURIComponent(TEST_PASSPHRASE)}`,
+      });
+      assert.equal(res.status, 403, `Expected 403 ORIGIN_FORBIDDEN for ${label}`);
+      assert.deepEqual(res.json, { error: 'ORIGIN_FORBIDDEN' });
+    }
+    assert.equal(scryptCalls, 0);
+
+    // 9e. Explicit sibling/evil Origin -> 403 ORIGIN_FORBIDDEN even with valid CSRF and Sec-Fetch-Site: same-origin
+    const evilSiblingOrigin = await sendHttp({
+      port,
+      method: 'POST',
+      path: '/__cka_tunnel_unlock',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: 'https://evil.trycloudflare.com',
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      body: `csrf=${encodeURIComponent(csrfToken)}&passphrase=${encodeURIComponent(TEST_PASSPHRASE)}`,
+    });
+    assert.equal(evilSiblingOrigin.status, 403);
+    assert.deepEqual(evilSiblingOrigin.json, { error: 'ORIGIN_FORBIDDEN' });
+    assert.equal(scryptCalls, 0);
+
+    // 9d. Origin: null + Sec-Fetch-Site: same-origin with missing, forged, duplicate, or expired CSRF -> 403 with 0 scrypt calls and 0 lockouts
+    const forgedSig = crypto.randomBytes(32).toString('base64url');
+    const forgedToken = `${currentNowMs}.${forgedSig}`;
+    for (const [label, body] of [
+      ['missing-csrf', `passphrase=${encodeURIComponent(TEST_PASSPHRASE)}`],
+      ['empty-csrf', `csrf=&passphrase=${encodeURIComponent(TEST_PASSPHRASE)}`],
+      ['forged-csrf', `csrf=${encodeURIComponent(forgedToken)}&passphrase=${encodeURIComponent(TEST_PASSPHRASE)}`],
+      ['malformed-csrf', `csrf=not-a-valid-token&passphrase=${encodeURIComponent(TEST_PASSPHRASE)}`],
+      ['duplicate-csrf', `csrf=${encodeURIComponent(csrfToken)}&csrf=${encodeURIComponent(csrfToken)}&passphrase=${encodeURIComponent(TEST_PASSPHRASE)}`],
+    ]) {
+      const res = await sendHttp({
+        port,
+        method: 'POST',
+        path: '/__cka_tunnel_unlock',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: 'null',
+          'Sec-Fetch-Site': 'same-origin',
+          'CF-Connecting-IP': '203.0.113.72',
+        },
+        body,
+      });
+      assert.equal(res.status, 403, `Expected 403 ORIGIN_FORBIDDEN for ${label}`);
+      assert.deepEqual(res.json, { error: 'ORIGIN_FORBIDDEN' });
+    }
+
+    // Tampered CSRF even with matching Origin === TEST_TUNNEL_ORIGIN must also fail closed before scrypt
+    const tamperedWithValidOrigin = await sendHttp({
+      port,
+      method: 'POST',
+      path: '/__cka_tunnel_unlock',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: TEST_TUNNEL_ORIGIN,
+        'Sec-Fetch-Site': 'same-origin',
+        'CF-Connecting-IP': '203.0.113.72',
+      },
+      body: `csrf=${encodeURIComponent(forgedToken)}&passphrase=${encodeURIComponent(TEST_PASSPHRASE)}`,
+    });
+    assert.equal(tamperedWithValidOrigin.status, 403);
+    assert.deepEqual(tamperedWithValidOrigin.json, { error: 'ORIGIN_FORBIDDEN' });
+    assert.equal(scryptCalls, 0, 'Invalid/missing CSRF must never invoke scrypt');
+    assert.equal(proxy.getStats().lockoutCount, 0, 'Invalid/missing CSRF must not touch IP lockout table');
+    assert.equal(proxy.getStats().totalTunnelFailures, 0, 'Invalid/missing CSRF must not increment circuit breaker');
+
+    // Expired CSRF (>= 15m TTL) -> 403 ORIGIN_FORBIDDEN with 0 scrypt calls
+    currentNowMs += TUNNEL_UNLOCK_CSRF_TTL_MS;
+    const expiredCsrfRes = await sendHttp({
+      port,
+      method: 'POST',
+      path: '/__cka_tunnel_unlock',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: 'null',
+        'Sec-Fetch-Site': 'same-origin',
+        'CF-Connecting-IP': '203.0.113.73',
+      },
+      body: `csrf=${encodeURIComponent(csrfToken)}&passphrase=${encodeURIComponent(TEST_PASSPHRASE)}`,
+    });
+    assert.equal(expiredCsrfRes.status, 403);
+    assert.deepEqual(expiredCsrfRes.json, { error: 'ORIGIN_FORBIDDEN' });
+    assert.equal(scryptCalls, 0, 'Expired CSRF must reject before scrypt');
+
+    // 9b. WebKit / iOS WebView simulation: fresh GET / -> extract CSRF -> POST with Origin: null + Sec-Fetch-Site: same-origin -> 303 + cookie!
+    const freshUnlockPage = await sendHttp({ port, method: 'GET', path: '/' });
+    assert.equal(freshUnlockPage.status, 401);
+    const freshCsrf = extractCsrfToken(freshUnlockPage.text);
+
+    // Wrong passphrase with Origin: null re-renders 401 form with a valid CSRF token for immediate retry
+    const wrongPassWebkit = await sendHttp({
+      port,
+      method: 'POST',
+      path: '/__cka_tunnel_unlock',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
+        Origin: 'null',
+        'Sec-Fetch-Site': 'same-origin',
+        'CF-Connecting-IP': '203.0.113.74',
+      },
+      body: `csrf=${encodeURIComponent(freshCsrf)}&passphrase=wrong-passphrase`,
+    });
+    assert.equal(wrongPassWebkit.status, 401);
+    assert.equal(wrongPassWebkit.headers['referrer-policy'], 'same-origin');
+    const retryCsrf = extractCsrfToken(wrongPassWebkit.text);
+    assert.equal(scryptCalls, 1);
+
+    // Retry with correct passphrase + Origin: null + Sec-Fetch-Site: same-origin -> 303 See Other + __Host-cka_tunnel_gate cookie!
+    const webkitUnlockOk = await sendHttp({
+      port,
+      method: 'POST',
+      path: '/__cka_tunnel_unlock',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
+        Origin: 'null',
+        'Sec-Fetch-Site': 'same-origin',
+        'CF-Connecting-IP': '203.0.113.74',
+      },
+      body: `csrf=${encodeURIComponent(retryCsrf)}&passphrase=${encodeURIComponent(TEST_PASSPHRASE)}`,
+    });
+    assert.equal(webkitUnlockOk.status, 303);
+    assert.equal(webkitUnlockOk.headers.location, '/');
+    assertMandatorySecurityHeaders(webkitUnlockOk.headers);
+    const rawSetCookie = Array.isArray(webkitUnlockOk.headers['set-cookie'])
+      ? webkitUnlockOk.headers['set-cookie'][0]
+      : webkitUnlockOk.headers['set-cookie'];
+    assert.ok(rawSetCookie && rawSetCookie.startsWith(`${TUNNEL_COOKIE_NAME}=`));
+    const cookiePair = rawSetCookie.split(';')[0];
+    assert.equal(scryptCalls, 2);
+
+    // Omitted Origin + Sec-Fetch-Site: same-origin + valid CSRF also unlocks cleanly
+    const omittedOriginUnlock = await sendHttp({
+      port,
+      method: 'POST',
+      path: '/__cka_tunnel_unlock',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Sec-Fetch-Site': 'same-origin',
+        'CF-Connecting-IP': '203.0.113.75',
+      },
+      body: `csrf=${encodeURIComponent(retryCsrf)}&passphrase=${encodeURIComponent(TEST_PASSPHRASE)}`,
+    });
+    assert.equal(omittedOriginUnlock.status, 303);
+    assert.equal(omittedOriginUnlock.headers.location, '/');
+
+    // Post-unlock defense-in-depth: Origin: null MUST remain strictly forbidden on /ws/terminal and mutating proxied API routes
+    const nullOriginApiPost = await sendHttp({
+      port,
+      method: 'POST',
+      path: '/api/study/test',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        Origin: 'null',
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      body: '{}',
+    });
+    assert.equal(nullOriginApiPost.status, 403);
+    assert.deepEqual(nullOriginApiPost.json, { error: 'ORIGIN_FORBIDDEN' });
+
+    const nullOriginWs = await sendRawHttpUpgrade({
+      port,
+      reqPath: '/ws/terminal?session=webkit',
+      headers: {
+        Origin: 'null',
+        'Sec-Fetch-Site': 'same-origin',
+        Cookie: cookiePair,
+      },
+    });
+    assert.equal(nullOriginWs.statusCode, 403);
+    nullOriginWs.socket.destroy();
+    assert.equal(upstreams.apiRequests.length, 0);
+    assert.equal(upstreams.wsConnections.length, 0);
+  } finally {
+    await proxy.close();
+    await upstreams.close();
   }
 });
