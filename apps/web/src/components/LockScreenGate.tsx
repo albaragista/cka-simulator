@@ -1,8 +1,12 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   canSubmitLockscreenPassphrase,
   formatLockscreenCountdown,
   formatRateLimitMessage,
+  getPassphraseInputAttributes,
+  getPassphraseToggleAttributes,
+  registerPassphraseVisibilityRemask,
+  togglePassphraseVisibility,
 } from '../lib/lockscreen.ts';
 
 export interface LockScreenGateProps {
@@ -16,6 +20,8 @@ export interface LockScreenGateProps {
   submitting?: boolean;
   /** True while a status check retry is in flight. */
   checkingStatus?: boolean;
+  /** Initial visibility state for the passphrase input (defaults to false / masked). */
+  initialShowPassphrase?: boolean;
   /** Called with the submitted passphrase; receives a callback to clear local input state immediately. */
   onUnlock: (passphrase: string, onPassphraseCleared?: () => void) => Promise<boolean> | boolean;
   /** Called when the user clicks "Retry status check" after a fail-closed status error. */
@@ -28,10 +34,12 @@ export function LockScreenGate({
   cooldownSeconds = 0,
   submitting = false,
   checkingStatus = false,
+  initialShowPassphrase = false,
   onUnlock,
   onRetryStatus,
 }: LockScreenGateProps) {
   const [passphrase, setPassphrase] = useState('');
+  const [showPassphrase, setShowPassphrase] = useState(initialShowPassphrase);
 
   const activeError =
     cooldownSeconds > 0
@@ -39,16 +47,31 @@ export function LockScreenGate({
       : errorMessage ?? statusError ?? null;
 
   const submitAllowed = canSubmitLockscreenPassphrase({ submitting, cooldownSeconds }, passphrase);
+  const passphraseInputAttrs = getPassphraseInputAttributes(showPassphrase);
+  const passphraseToggleAttrs = getPassphraseToggleAttributes(showPassphrase);
+
+  useEffect(() => {
+    if (!showPassphrase || typeof document === 'undefined') return;
+    return registerPassphraseVisibilityRemask(document, () => {
+      setShowPassphrase(false);
+    });
+  }, [showPassphrase]);
+
+  const clearPassphraseState = () => {
+    setPassphrase('');
+    setShowPassphrase(false);
+  };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!submitAllowed) return;
     const submittedValue = passphrase;
     try {
-      await onUnlock(submittedValue, () => setPassphrase(''));
+      await onUnlock(submittedValue, clearPassphraseState);
     } finally {
-      // Defense in depth: guarantee plaintext passphrase never lingers in React state or DOM.
-      setPassphrase('');
+      // Defense in depth: guarantee plaintext passphrase never lingers in React state or DOM
+      // and always re-mask the input after every submit attempt.
+      clearPassphraseState();
     }
   };
 
@@ -112,21 +135,67 @@ export function LockScreenGate({
             >
               Administrator passphrase
             </label>
-            <input
-              id="lockscreen-passphrase"
-              data-testid="lockscreen-passphrase-input"
-              name="passphrase"
-              type="password"
-              autoComplete="current-password"
-              required
-              value={passphrase}
-              onChange={(event) => setPassphrase(event.target.value)}
-              disabled={submitting}
-              aria-invalid={Boolean(activeError)}
-              aria-describedby={activeError ? 'lockscreen-error' : undefined}
-              placeholder="Enter passphrase"
-              className="mt-1.5 block w-full rounded-lg border border-ink-line bg-ink px-3.5 py-2.5 text-base sm:text-[14px] text-inv placeholder:text-inv-muted/70 focus:border-green focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-60"
-            />
+            <div className="relative mt-1.5">
+              <input
+                id="lockscreen-passphrase"
+                data-testid="lockscreen-passphrase-input"
+                name="passphrase"
+                {...passphraseInputAttrs}
+                required
+                value={passphrase}
+                onChange={(event) => setPassphrase(event.target.value)}
+                disabled={submitting}
+                aria-invalid={Boolean(activeError)}
+                aria-describedby={activeError ? 'lockscreen-error' : undefined}
+                placeholder="Enter passphrase"
+                className="block w-full rounded-lg border border-ink-line bg-ink py-2.5 pl-3.5 pr-24 text-base sm:text-[14px] text-inv placeholder:text-inv-muted/70 focus:border-green focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-60"
+              />
+              <button
+                type="button"
+                data-testid="lockscreen-passphrase-toggle"
+                aria-controls="lockscreen-passphrase"
+                aria-pressed={passphraseToggleAttrs.ariaPressed}
+                aria-label={passphraseToggleAttrs.ariaLabel}
+                disabled={submitting}
+                onPointerDown={(event) => event.preventDefault()}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => setShowPassphrase((current) => togglePassphraseVisibility(current))}
+                className="absolute right-1.5 top-1/2 inline-flex min-h-[36px] -translate-y-1/2 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {showPassphrase ? (
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={1.8}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="h-4 w-4 shrink-0"
+                  >
+                    <path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" />
+                    <path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" />
+                    <path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" />
+                    <path d="m2 2 20 20" />
+                  </svg>
+                ) : (
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={1.8}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="h-4 w-4 shrink-0"
+                  >
+                    <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                )}
+                <span>{passphraseToggleAttrs.label}</span>
+              </button>
+            </div>
           </div>
 
           <button

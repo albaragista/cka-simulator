@@ -23,8 +23,13 @@ import {
   canSubmitLockscreenPassphrase,
   createLockscreenController,
   formatLockscreenCountdown,
+  getPassphraseInputAttributes,
+  getPassphraseToggleAttributes,
+  registerPassphraseVisibilityRemask,
+  resolvePassphraseVisibilityOnVisibilityChange,
   shouldFallbackUnlockedOnStatusError,
   shouldShowLockButton,
+  togglePassphraseVisibility,
 } from '../src/lib/lockscreen.ts';
 import type { AuthSessionWire } from '../src/lib/types.ts';
 
@@ -737,5 +742,247 @@ test('secret hygiene: zero VITE_LOCKSCREEN_* vars, zero client storage/cookie/UR
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: originalLocal });
     Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: originalSession });
     Object.defineProperty(globalThis, 'document', { configurable: true, value: originalDocument });
+  }
+});
+
+function parseRelativeLuminance(hex: string): number {
+  const normalized = hex.trim().replace(/^#/, '');
+  assert.equal(normalized.length, 6, `Expected 6-digit hex color, got ${hex}`);
+  const channels = [0, 2, 4].map((offset) => {
+    const srgb = Number.parseInt(normalized.slice(offset, offset + 2), 16) / 255;
+    return srgb <= 0.03928 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0]! + 0.7152 * channels[1]! + 0.0722 * channels[2]!;
+}
+
+function contrastRatio(hexA: string, hexB: string): number {
+  const lumA = parseRelativeLuminance(hexA);
+  const lumB = parseRelativeLuminance(hexB);
+  return (Math.max(lumA, lumB) + 0.05) / (Math.min(lumA, lumB) + 0.05);
+}
+
+function extractCssToken(block: string, tokenName: string): string {
+  const match = block.match(new RegExp(`${tokenName}:\\s*(#[0-9a-fA-F]{6})`));
+  assert.ok(match?.[1], `Missing CSS color token ${tokenName}`);
+  return match[1];
+}
+
+test('LockScreenGate Show/Hide passphrase toggle renders accessible SSR markup for masked, revealed, and submitting states', () => {
+  // 1. Default masked state
+  const maskedHtml = renderToStaticMarkup(
+    React.createElement(LockScreenGate, {
+      onUnlock: async () => false,
+    }),
+  );
+  assert.match(maskedHtml, /<div[^>]*class="relative mt-1\.5"/);
+  assert.match(maskedHtml, /<input[^>]*data-testid="lockscreen-passphrase-input"[^>]*type="password"/);
+  assert.match(maskedHtml, /autoComplete="current-password"/i);
+  assert.match(maskedHtml, /autoCapitalize="off"/i);
+  assert.match(maskedHtml, /autoCorrect="off"/i);
+  assert.match(maskedHtml, /spellCheck="false"/i);
+  assert.match(maskedHtml, /text-base sm:text-\[14px\]/);
+  assert.match(maskedHtml, /pr-24/);
+
+  const maskedToggleMatch = maskedHtml.match(/<button[^>]*data-testid="lockscreen-passphrase-toggle"[\s\S]*?<\/button>/);
+  assert.ok(maskedToggleMatch, 'Expected lockscreen-passphrase-toggle button in default render');
+  const maskedToggleHtml = maskedToggleMatch[0];
+  assert.match(maskedToggleHtml, /type="button"/);
+  assert.match(maskedToggleHtml, /aria-controls="lockscreen-passphrase"/);
+  assert.match(maskedToggleHtml, /aria-pressed="false"/);
+  assert.match(maskedToggleHtml, /aria-label="Show passphrase"/);
+  assert.match(maskedToggleHtml, /<svg[^>]*aria-hidden="true"/);
+  assert.match(maskedToggleHtml, /min-h-\[36px\]/);
+  assert.match(maskedToggleHtml, /px-2\.5/);
+  assert.match(maskedToggleHtml, /focus-visible:outline-2/);
+  assert.match(maskedToggleHtml, /focus-visible:outline-green/);
+  assert.match(maskedToggleHtml, />Show</);
+  assert.equal(/\bdisabled=""/.test(maskedToggleHtml), false);
+
+  // 2. Revealed state (initialShowPassphrase={true})
+  const revealedHtml = renderToStaticMarkup(
+    React.createElement(LockScreenGate, {
+      initialShowPassphrase: true,
+      onUnlock: async () => false,
+    }),
+  );
+  assert.match(revealedHtml, /<input[^>]*data-testid="lockscreen-passphrase-input"[^>]*type="text"/);
+  assert.match(revealedHtml, /autoComplete="off"/i);
+  assert.match(revealedHtml, /autoCapitalize="off"/i);
+  assert.match(revealedHtml, /autoCorrect="off"/i);
+  assert.match(revealedHtml, /spellCheck="false"/i);
+
+  const revealedToggleMatch = revealedHtml.match(/<button[^>]*data-testid="lockscreen-passphrase-toggle"[\s\S]*?<\/button>/);
+  assert.ok(revealedToggleMatch, 'Expected lockscreen-passphrase-toggle button in revealed render');
+  const revealedToggleHtml = revealedToggleMatch[0];
+  assert.match(revealedToggleHtml, /type="button"/);
+  assert.match(revealedToggleHtml, /aria-controls="lockscreen-passphrase"/);
+  assert.match(revealedToggleHtml, /aria-pressed="true"/);
+  assert.match(revealedToggleHtml, /aria-label="Hide passphrase"/);
+  assert.match(revealedToggleHtml, />Hide</);
+
+  // 3. Disabled state while submitting={true}
+  const submittingHtml = renderToStaticMarkup(
+    React.createElement(LockScreenGate, {
+      submitting: true,
+      onUnlock: async () => false,
+    }),
+  );
+  const submittingToggleMatch = submittingHtml.match(/<button[^>]*data-testid="lockscreen-passphrase-toggle"[^>]*>/);
+  assert.ok(submittingToggleMatch);
+  assert.match(submittingToggleMatch[0], /disabled=""/);
+});
+
+test('passphrase visibility helpers toggle cleanly and auto-remask on submit completion and hidden visibilitychange', async () => {
+  // Toggle cycle: false -> true -> false
+  assert.equal(togglePassphraseVisibility(false), true);
+  assert.equal(togglePassphraseVisibility(true), false);
+
+  // Input and toggle attribute mappings
+  assert.deepEqual(getPassphraseInputAttributes(false), {
+    type: 'password',
+    autoComplete: 'current-password',
+    autoCapitalize: 'off',
+    autoCorrect: 'off',
+    spellCheck: false,
+  });
+  assert.deepEqual(getPassphraseInputAttributes(true), {
+    type: 'text',
+    autoComplete: 'off',
+    autoCapitalize: 'off',
+    autoCorrect: 'off',
+    spellCheck: false,
+  });
+  assert.deepEqual(getPassphraseToggleAttributes(false), {
+    ariaPressed: false,
+    ariaLabel: 'Show passphrase',
+    label: 'Show',
+  });
+  assert.deepEqual(getPassphraseToggleAttributes(true), {
+    ariaPressed: true,
+    ariaLabel: 'Hide passphrase',
+    label: 'Hide',
+  });
+
+  // Visibility change predicate
+  assert.equal(resolvePassphraseVisibilityOnVisibilityChange(true, 'visible'), true);
+  assert.equal(resolvePassphraseVisibilityOnVisibilityChange(true, 'hidden'), false);
+  assert.equal(resolvePassphraseVisibilityOnVisibilityChange(false, 'hidden'), false);
+  assert.equal(resolvePassphraseVisibilityOnVisibilityChange(false, 'visible'), false);
+
+  // Listener registration and cleanup
+  let visibilityState: DocumentVisibilityState = 'visible';
+  const listeners = new Set<() => void>();
+  let remaskCount = 0;
+  const cleanup = registerPassphraseVisibilityRemask(
+    {
+      get visibilityState() {
+        return visibilityState;
+      },
+      addEventListener(type, listener) {
+        if (type === 'visibilitychange') listeners.add(listener as () => void);
+      },
+      removeEventListener(type, listener) {
+        if (type === 'visibilitychange') listeners.delete(listener as () => void);
+      },
+    },
+    () => {
+      remaskCount += 1;
+    },
+  );
+  assert.equal(listeners.size, 1);
+  for (const listener of listeners) listener();
+  assert.equal(remaskCount, 0);
+  visibilityState = 'hidden';
+  for (const listener of listeners) listener();
+  assert.equal(remaskCount, 1);
+  cleanup();
+  assert.equal(listeners.size, 0);
+
+  // Submit completion always invokes the clear+remask callback across 200/401/403/429/503/network
+  const intervals = createFakeIntervals();
+  const outcomes: Array<() => Promise<{ unlocked: boolean; expiresAt?: string }>> = [
+    async () => ({ unlocked: true, expiresAt: '2026-12-19T00:00:00.000Z' }),
+    async () => {
+      throw new ApiRequestError('INVALID_PASSPHRASE', 401, 'INVALID_PASSPHRASE');
+    },
+    async () => {
+      throw new ApiRequestError('CSRF_FORBIDDEN', 403, 'CSRF_FORBIDDEN');
+    },
+    async () => {
+      throw new ApiRequestError('LOCKSCREEN_RATE_LIMITED', 429, 'LOCKSCREEN_RATE_LIMITED', 5);
+    },
+    async () => {
+      throw new ApiRequestError('LOCKSCREEN_UNAVAILABLE', 503, 'LOCKSCREEN_UNAVAILABLE');
+    },
+    async () => {
+      throw new TypeError('Failed to fetch');
+    },
+  ];
+  for (const unlockFn of outcomes) {
+    let passphrase = 'revealed-secret';
+    let showPassphrase = true;
+    const controller = createLockscreenController({
+      getEnvironment: () => 'preview',
+      getStatus: async () => ({ enabled: true, unlocked: false }),
+      unlock: unlockFn,
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+    });
+    await controller.checkStatus();
+    await controller.submitPassphrase(passphrase, () => {
+      passphrase = '';
+      showPassphrase = false;
+    });
+    assert.equal(passphrase, '');
+    assert.equal(showPassphrase, false);
+    controller.dispose();
+  }
+
+  // Verify LockScreenGate preserves mobile focus hygiene, auto-remask wiring, and zero dangerouslySetInnerHTML
+  const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const gateSource = readFileSync(path.join(webRoot, 'src/components/LockScreenGate.tsx'), 'utf8');
+  assert.match(gateSource, /onPointerDown=\{\(event\) => event\.preventDefault\(\)\}/);
+  assert.match(gateSource, /onMouseDown=\{\(event\) => event\.preventDefault\(\)\}/);
+  assert.match(gateSource, /registerPassphraseVisibilityRemask\(document/);
+  assert.match(gateSource, /setShowPassphrase\(false\)/);
+  assert.match(gateSource, /await onUnlock\(submittedValue, clearPassphraseState\)/);
+  assert.match(gateSource, /finally\s*\{[\s\S]*clearPassphraseState\(\)/);
+  assert.equal(gateSource.includes('dangerouslySetInnerHTML'), false);
+});
+
+test('lockscreen-passphrase-toggle meets WCAG AA (>= 4.5:1) contrast in both dark and light themes', () => {
+  const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const css = readFileSync(path.join(webRoot, 'src/styles.css'), 'utf8');
+
+  const darkThemeMatch = css.match(/@theme\s*\{([\s\S]*?)\n\}/);
+  const lightThemeMatch = css.match(/:root\[data-theme="light"\]\s*\{([\s\S]*?--shadow-lift:[\s\S]*?)\n\}/);
+  assert.ok(darkThemeMatch?.[1], 'Expected @theme dark block in styles.css');
+  assert.ok(lightThemeMatch?.[1], 'Expected :root[data-theme="light"] block in styles.css');
+
+  for (const [themeName, block] of [
+    ['dark', darkThemeMatch[1]],
+    ['light', lightThemeMatch[1]],
+  ] as const) {
+    const ink = extractCssToken(block, '--color-ink');
+    const surfaceHover = extractCssToken(block, '--color-surface-hover');
+    const invMuted = extractCssToken(block, '--color-inv-muted');
+    const inv = extractCssToken(block, '--color-inv');
+
+    const defaultRatio = contrastRatio(invMuted, ink);
+    const hoverMutedRatio = contrastRatio(invMuted, surfaceHover);
+    const hoverTextRatio = contrastRatio(inv, surfaceHover);
+
+    assert.ok(
+      defaultRatio >= 4.5,
+      `${themeName} toggle default contrast (${defaultRatio.toFixed(2)}:1) must be >= 4.5:1`,
+    );
+    assert.ok(
+      hoverMutedRatio >= 4.5,
+      `${themeName} toggle inv-muted on hover contrast (${hoverMutedRatio.toFixed(2)}:1) must be >= 4.5:1`,
+    );
+    assert.ok(
+      hoverTextRatio >= 4.5,
+      `${themeName} toggle hover text contrast (${hoverTextRatio.toFixed(2)}:1) must be >= 4.5:1`,
+    );
   }
 });

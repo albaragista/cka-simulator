@@ -108,6 +108,64 @@ export function canSubmitLockscreenPassphrase(
   return !state.submitting && state.cooldownSeconds <= 0 && passphrase.length > 0;
 }
 
+export interface PassphraseInputAttributes {
+  type: 'password' | 'text';
+  autoComplete: 'current-password' | 'off';
+  autoCapitalize: 'off';
+  autoCorrect: 'off';
+  spellCheck: false;
+}
+
+export interface PassphraseToggleAttributes {
+  ariaPressed: boolean;
+  ariaLabel: 'Show passphrase' | 'Hide passphrase';
+  label: 'Show' | 'Hide';
+}
+
+export function togglePassphraseVisibility(current: boolean): boolean {
+  return !current;
+}
+
+export function resolvePassphraseVisibilityOnVisibilityChange(
+  current: boolean,
+  visibilityState: DocumentVisibilityState | string | undefined,
+): boolean {
+  return visibilityState === 'hidden' ? false : current;
+}
+
+export function getPassphraseInputAttributes(showPassphrase: boolean): PassphraseInputAttributes {
+  return {
+    type: showPassphrase ? 'text' : 'password',
+    autoComplete: showPassphrase ? 'off' : 'current-password',
+    autoCapitalize: 'off',
+    autoCorrect: 'off',
+    spellCheck: false,
+  };
+}
+
+export function getPassphraseToggleAttributes(showPassphrase: boolean): PassphraseToggleAttributes {
+  return {
+    ariaPressed: showPassphrase,
+    ariaLabel: showPassphrase ? 'Hide passphrase' : 'Show passphrase',
+    label: showPassphrase ? 'Hide' : 'Show',
+  };
+}
+
+export function registerPassphraseVisibilityRemask(
+  doc: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>,
+  onRemask: () => void,
+): () => void {
+  const handleVisibilityChange = () => {
+    if (!resolvePassphraseVisibilityOnVisibilityChange(true, doc.visibilityState)) {
+      onRemask();
+    }
+  };
+  doc.addEventListener('visibilitychange', handleVisibilityChange);
+  return () => {
+    doc.removeEventListener('visibilitychange', handleVisibilityChange);
+  };
+}
+
 /**
  * Only local development falls back to unlocked on HTTP 404 (e.g., older local
  * backend without lockscreen routes). Preview/Production and all 423/503/500/
