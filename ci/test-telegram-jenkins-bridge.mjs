@@ -5192,6 +5192,74 @@ test('22. Owner Preview Approval Gate TL;DR on Telegram approval card: escaping,
     assert.equal(dns.getDefaultResultOrder(), 'ipv4first');
     assert.equal(isBareTelegramCommand('/start'), true);
     assert.equal(isBareTelegramCommand('/api/health broken'), false);
+
+    // 22d. SEC-80-01 defense-in-depth redaction in Telegram bridge sanitizePrTldr & /v1/telegram-event
+    const fakePg = ['postgresql://', 'dbuser', ':', 'pgPassSecret99', '@ep-cool.neon.tech/neondb'].join('');
+    const fakeGoogle = ['GOCSPX', '-', 'SecretValue1234567890abcd'].join('');
+    const fakeGrafana = ['glsa', '_', 'GrafanaServiceToken1234567'].join('');
+    const fakeNeon = ['npg', '_', 'NeonPass12345678'].join('');
+    const fakeScrypt = ['scrypt', 'N=16384,r=8,p=1', 'saltCanary99', 'hashCanary88'].join('$');
+    const sec80Tldr = sanitizePrTldr(
+      [
+        `- DB ${fakePg} ${fakeNeon}`,
+        `- Auth ${fakeGoogle} ${fakeGrafana} ${fakeScrypt}`,
+        '- Host i-0123456789abcdef0 at /Users/alice/app /var/jenkins_home/key /run/cka-sandbox',
+        '- COOKIE=sess_val12345 CRUMB=crumb_987654 DSN=postgres://u:p@h/db',
+      ].join('\n')
+    );
+    for (const secretPart of [
+      'pgPassSecret99',
+      fakeGoogle,
+      fakeGrafana,
+      fakeNeon,
+      'saltCanary99',
+      'hashCanary88',
+      'i-0123456789abcdef0',
+      '/Users/alice',
+      '/var/jenkins_home',
+      '/run/cka-sandbox',
+      'sess_val12345',
+      'crumb_987654',
+    ]) {
+      assert.equal(sec80Tldr.includes(secretPart), false, `Telegram sanitizePrTldr leaked SEC-80-01 vector: ${secretPart}`);
+    }
+    assert.match(sec80Tldr, /postgresql:\/\/\[REDACTED\]@ep-cool\.neon\.tech/);
+    assert.match(sec80Tldr, /\[REDACTED_TOKEN\]/);
+    assert.match(sec80Tldr, /\[REDACTED_HASH\]/);
+    assert.match(sec80Tldr, /\[REDACTED_INSTANCE_ID\]/);
+    assert.match(sec80Tldr, /\[REDACTED_PATH\]/);
+
+    // 22e. QA Item 261 (P1-1 surrogate-safe slicing, P1-2 empty-user Redis & Basic == auth, P2-2 Bidi stripping)
+    const hasLoneSurrogate = (s) => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+    const bidiRegex = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/;
+    const emojiOverflowTldr = sanitizePrTldr('🚀'.repeat(400), 550);
+    assert.equal(hasLoneSurrogate(emojiOverflowTldr), false, 'sanitizePrTldr must never emit lone UTF-16 surrogates');
+    assert.ok(emojiOverflowTldr.length <= 550);
+
+    const qaRes = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 522,
+      prNumber: 83,
+      prTitle: `Fix \u202Ebidi\u202C ${'🎉'.repeat(160)}`,
+      prTldr: [
+        `- \u2066Bidi\u2069 ${'🔥'.repeat(300)}`,
+        `- ${['redis://', ':onlyPass88', '@redis.local:6379'].join('')}`,
+        `- Authorization: Basic ${Buffer.from('admin:supersecret').toString('base64')}`,
+      ].join('\n'),
+      headBranch: 'feat/ci-approval-gate-tldr',
+      baseBranch: 'development',
+      headSha: SHA_A,
+    });
+    assert.equal(qaRes.status, 200);
+    const qaGate = bridge.getState().gates[makeGateKey('sample', 522)];
+    assert.ok(qaGate);
+    assert.equal(hasLoneSurrogate(qaGate.prTitle), false, 'validateEventPayload prTitle must never emit lone surrogate');
+    assert.equal(hasLoneSurrogate(qaGate.prTldr), false, 'validateEventPayload prTldr must never emit lone surrogate');
+    assert.equal(bidiRegex.test(qaGate.prTitle), false, 'validateEventPayload must strip Bidi chars from prTitle');
+    assert.equal(bidiRegex.test(qaGate.prTldr), false, 'validateEventPayload must strip Bidi chars from prTldr');
+    assert.equal(qaGate.prTldr.includes('onlyPass88'), false);
+    assert.equal(qaGate.prTldr.includes(Buffer.from('admin:supersecret').toString('base64')), false);
   } finally {
     await bridge.stop();
     await tg.close();

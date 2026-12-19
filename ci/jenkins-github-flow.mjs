@@ -153,21 +153,32 @@ export const MAX_PR_TLDR_BULLETS = 4;
 export const MAX_PR_TLDR_BULLET_CHARS = 140;
 export const MAX_PR_TLDR_CHARS = 550;
 export const MAX_PR_TITLE_CHARS = 200;
+export const MAX_RAW_PR_BODY_CHARS = 32_768;
+export const MAX_PR_TLDR_B64_CHARS = 2048;
+export const MAX_STATE_FILE_BYTES = 8 * 1024;
+const MAX_MARKDOWN_STRIP_PASSES = 4;
 
 const ANSI_ESCAPE_REGEX = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const CONTROL_CHARS_REGEX = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 const INLINE_CONTROL_CHARS_REGEX = /[\u0000-\u001f\u007f]/g;
+const BIDI_CONTROL_CHARS_REGEX = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g;
 const PEM_PRIVATE_KEY_BLOCK_REGEX = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi;
 const PEM_PRIVATE_KEY_HEADER_REGEX = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*(?:[\r\n]+[A-Za-z0-9+/=]{16,})*/gi;
 const GITHUB_TOKEN_REGEX = /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g;
 const AWS_ACCESS_KEY_REGEX = /\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b/g;
-const GENERIC_PROVIDER_TOKEN_REGEX = /\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,})\b/g;
+const GENERIC_PROVIDER_TOKEN_REGEX = /\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|GOCSPX-[A-Za-z0-9_-]{16,}|glc_[A-Za-z0-9+/_=-]{12,}|glsa_[A-Za-z0-9_-]{16,}|npg_[A-Za-z0-9]{12,})\b/g;
+const SCRYPT_HASH_REGEX = /\$?scrypt\$[A-Za-z0-9+/=$:,_-]{11,}[A-Za-z0-9+/=$_-]/gi;
 const JWT_TOKEN_REGEX = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
-const AUTH_SCHEME_TOKEN_REGEX = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}\b/gi;
-const URL_EMBEDDED_CREDS_REGEX = /\b(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi;
-const URL_SENSITIVE_QUERY_REGEX = /([?&](?:token|key|api_key|apikey|secret|password|passwd|auth|sig|signature|access_token|client_secret)=)[^&#\s]+/gi;
-const SECRET_ENV_ASSIGN_REGEX = /\b([A-Za-z0-9_-]*(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key|client[_-]?secret|signing[_-]?key|webhook[_-]?url)[A-Za-z0-9_-]*)\s*=\s*(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s,;'"`]{6,}))/gi;
-const SECRET_COLON_ASSIGN_REGEX = /\b([A-Za-z0-9_-]*(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key|client[_-]?secret|signing[_-]?key)[A-Za-z0-9_-]*)\s*:\s*(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s,;'"`]{8,}))/gi;
+const AUTH_SCHEME_TOKEN_REGEX = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}(?![A-Za-z0-9._~+/=-])/gi;
+const URL_EMBEDDED_CREDS_REGEX = /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]*):([^/\s@]+)@/gi;
+const URL_SENSITIVE_QUERY_REGEX = /([?&](?:token|key|api_key|apikey|secret|password|passwd|auth|sig|signature|access_token|client_secret|cookie|crumb|passphrase|dsn)=)[^&#\s]+/gi;
+const SECRET_ENV_ASSIGN_REGEX = /\b([A-Za-z0-9_-]{0,64}(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key|client[_-]?secret|signing[_-]?key|webhook[_-]?url|dsn|database[_-]?url|redis[_-]?url|mongodb[_-]?uri|mongo[_-]?uri|connection[_-]?string|passphrase|hash|cookie|crumb)[A-Za-z0-9_-]{0,64})\s*=\s*(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s,;'"`]{4,}))/gi;
+const SECRET_COLON_ASSIGN_REGEX = /\b([A-Za-z0-9_-]{0,64}(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key|client[_-]?secret|signing[_-]?key|dsn|database[_-]?url|redis[_-]?url|mongodb[_-]?uri|mongo[_-]?uri|connection[_-]?string|passphrase|hash|cookie|crumb)[A-Za-z0-9_-]{0,64})\s*:\s*(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s,;'"`]{8,}))/gi;
+const EC2_INSTANCE_ID_REGEX = /\bi-(?:[0-9a-f]{17}|[0-9a-f]{8})\b/gi;
+const HOST_PATH_REGEX = /(?:^|(?<=[\s"'`(\[=:,]|file:\/\/))(?:\/private\/Users|\/Users|\/home|\/var\/jenkins_home|\/opt\/cka-simulator|\/run\/(?:cka-simulator|cka-alloy|cka-sandbox|alloy|sandbox))(?:\/[^\s"'`<>()\]\\,;]*)?(?=$|[\s"'`<>()\]\\,;:])/g;
+const DANGEROUS_URI_SCHEME_REGEX = /\b(?:javascript|vbscript|data):[^\s)'"<>]*/gi;
+const STRICT_BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 const PREFERRED_TLDR_HEADING_REGEX = /\b(?:tl\s*;?\s*dr|summary|overview|what(?:'s|s|\s+is|\s+was)?\s+(?:changed|new|fixed)|changes(?:\s+made)?|key\s+changes|bug\s+fixes|fixes|highlights)\b/i;
 const SKIPPED_TLDR_HEADING_REGEX = /\b(?:checklist|test\s*plan|testing|verification|how\s+to\s+test|screenshots?|screen\s+recordings?|rollback|related\s+issues?|references|deployment\s+checklist)\b/i;
@@ -197,10 +208,13 @@ export function redactPotentialSecrets(text, extraSecrets = []) {
     .replace(GITHUB_TOKEN_REGEX, '[REDACTED_TOKEN]')
     .replace(AWS_ACCESS_KEY_REGEX, '[REDACTED_AWS_KEY]')
     .replace(GENERIC_PROVIDER_TOKEN_REGEX, '[REDACTED_TOKEN]')
+    .replace(SCRYPT_HASH_REGEX, '[REDACTED_HASH]')
     .replace(JWT_TOKEN_REGEX, '[REDACTED_JWT]')
     .replace(AUTH_SCHEME_TOKEN_REGEX, '$1 [REDACTED]')
     .replace(URL_EMBEDDED_CREDS_REGEX, '$1[REDACTED]@')
     .replace(URL_SENSITIVE_QUERY_REGEX, '$1[REDACTED]')
+    .replace(EC2_INSTANCE_ID_REGEX, '[REDACTED_INSTANCE_ID]')
+    .replace(HOST_PATH_REGEX, '[REDACTED_PATH]')
     .replace(SECRET_ENV_ASSIGN_REGEX, (match, key, dq, sq, bare) => {
       const val = dq ?? sq ?? bare ?? '';
       if (/^\[REDACTED(?:_[A-Z0-9_]+)?\]$/.test(val)) return match;
@@ -218,13 +232,34 @@ export function redactPotentialSecrets(text, extraSecrets = []) {
   return result;
 }
 
+export function sliceUtf16Safe(raw, maxCodeUnits) {
+  const str = String(raw ?? '');
+  if (!Number.isFinite(maxCodeUnits) || maxCodeUnits <= 0) return '';
+  let sliced = str.length <= maxCodeUnits ? str : str.slice(0, maxCodeUnits);
+  if (sliced.length > 0 && sliced.length < str.length) {
+    const lastCode = sliced.charCodeAt(sliced.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      sliced = sliced.slice(0, -1);
+    }
+  }
+  if (typeof sliced.toWellFormed === 'function') {
+    sliced = sliced.toWellFormed();
+  }
+  return sliced;
+}
+
+export function stripBidiControlChars(raw) {
+  return String(raw ?? '').replace(BIDI_CONTROL_CHARS_REGEX, '');
+}
+
 function truncateCleanly(text, maxChars) {
-  const str = String(text ?? '').trim();
+  const rawStr = String(text ?? '').trim();
+  const str = typeof rawStr.toWellFormed === 'function' ? rawStr.toWellFormed() : rawStr;
   if (!Number.isFinite(maxChars) || maxChars <= 0) return '';
   if (str.length <= maxChars) return str;
   if (maxChars === 1) return '…';
 
-  let cut = str.slice(0, maxChars - 1);
+  let cut = sliceUtf16Safe(str, maxChars - 1);
   // Never slice mid-[REDACTED...] marker
   const lastRedactedOpen = cut.lastIndexOf('[REDACTED');
   if (lastRedactedOpen !== -1 && cut.indexOf(']', lastRedactedOpen) === -1) {
@@ -236,38 +271,64 @@ function truncateCleanly(text, maxChars) {
   }
   cut = cut.replace(/[\s,;:\-–—]+$/g, '').trim();
   if (!cut) {
-    return `${str.slice(0, maxChars - 1).trim()}…`.slice(0, maxChars);
+    const fallback = sliceUtf16Safe(str, maxChars - 1).trim();
+    return `${fallback}…`;
   }
   return `${cut}…`;
 }
 
-function shortenLongUrl(rawUrl) {
-  if (rawUrl.length <= 42) return rawUrl;
+export function shortenLongUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  let parsed;
   try {
-    const parsed = new URL(rawUrl);
-    return `${parsed.protocol}//${parsed.host}/…`;
+    parsed = new URL(trimmed);
   } catch {
-    return truncateCleanly(rawUrl, 42);
+    return '';
   }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return '';
+  }
+  if (trimmed.length <= 42) return trimmed;
+  return `${parsed.protocol}//${parsed.host}/…`;
+}
+
+const BALANCED_LINK_TARGET_SRC = '[^()]*(?:\\([^()]*\\)[^()]*)*';
+const MD_LINKED_BADGE_REGEX = new RegExp(`\\[!\\[[^\\]]*\\]\\(${BALANCED_LINK_TARGET_SRC}\\)\\]\\(${BALANCED_LINK_TARGET_SRC}\\)`, 'g');
+const MD_IMAGE_REGEX = new RegExp(`!\\[[^\\]]*\\]\\(${BALANCED_LINK_TARGET_SRC}\\)`, 'g');
+const MD_LINK_REGEX = new RegExp(`\\[([^\\]]*)\\]\\((${BALANCED_LINK_TARGET_SRC})\\)`, 'g');
+
+function stripMarkdownLinksAndImages(raw, { maxPasses = MAX_MARKDOWN_STRIP_PASSES } = {}) {
+  let s = String(raw ?? '');
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const next = s
+      .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
+      .replace(MD_LINKED_BADGE_REGEX, ' ')
+      .replace(MD_IMAGE_REGEX, ' ')
+      .replace(/<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?>/g, ' ')
+      .replace(MD_LINK_REGEX, (_, label, target) => {
+        const cleanLabel = String(label || '').trim();
+        const targetToken = String(target || '').trim().split(/\s+/)[0] || '';
+        if (!cleanLabel) return '';
+        if (/^[a-z][a-z0-9+.-]*:/i.test(cleanLabel)) {
+          return shortenLongUrl(targetToken) || shortenLongUrl(cleanLabel);
+        }
+        return cleanLabel;
+      });
+    if (next === s) break;
+    s = next;
+  }
+  return s.replace(DANGEROUS_URI_SCHEME_REGEX, '').replace(/\]\(/g, '] (');
 }
 
 function sanitizeTldrInlineText(raw, { extraSecrets = [], maxChars = MAX_PR_TLDR_BULLET_CHARS } = {}) {
   if (raw == null) return '';
-  let s = String(raw);
+  let s = sliceUtf16Safe(String(raw), MAX_RAW_PR_BODY_CHARS);
   s = redactPotentialSecrets(s, extraSecrets);
+  s = stripBidiControlChars(s.replace(ANSI_ESCAPE_REGEX, ''));
+  s = stripMarkdownLinksAndImages(s);
   s = s
-    .replace(ANSI_ESCAPE_REGEX, '')
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
-    .replace(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, ' ')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-    .replace(/<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?>/g, ' ')
-    .replace(/\[([^\]]+)\]\(([^)\s]+(?:\s+"[^"]*")?)\)/g, (_, label, target) => {
-      const cleanLabel = String(label || '').trim();
-      if (!cleanLabel || /^https?:\/\//i.test(cleanLabel)) {
-        return shortenLongUrl(String(target || '').split(/\s+/)[0]);
-      }
-      return cleanLabel;
-    })
     .replace(/https?:\/\/[^\s<>)\]]+/gi, (url) => shortenLongUrl(url))
     .replace(/`([^`\r\n]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
@@ -277,7 +338,7 @@ function sanitizeTldrInlineText(raw, { extraSecrets = [], maxChars = MAX_PR_TLDR
     .replace(INLINE_CONTROL_CHARS_REGEX, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  s = redactPotentialSecrets(s, extraSecrets);
+  s = stripBidiControlChars(redactPotentialSecrets(s, extraSecrets));
   if (!s || PLACEHOLDER_LINE_REGEX.test(s)) return '';
   return truncateCleanly(s, maxChars);
 }
@@ -287,8 +348,9 @@ export function sanitizePrTitle(raw, { extraSecrets = [], maxChars = MAX_PR_TITL
 }
 
 function stripPrBodyNoise(rawBody, extraSecrets = []) {
-  let body = redactPotentialSecrets(String(rawBody ?? ''), extraSecrets);
-  body = body
+  const bounded = sliceUtf16Safe(String(rawBody ?? ''), MAX_RAW_PR_BODY_CHARS);
+  let body = redactPotentialSecrets(bounded, extraSecrets);
+  body = stripBidiControlChars(body)
     .replace(ANSI_ESCAPE_REGEX, '')
     .replace(/\r\n?/g, '\n')
     .replace(CONTROL_CHARS_REGEX, '')
@@ -405,9 +467,21 @@ export function formatDiffStatsLine({ changedFiles = null, additions = null, del
 export function decodePrTldrBase64(raw) {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
-  if (!trimmed || !/^[A-Za-z0-9+/=]+$/.test(trimmed)) return '';
+  if (
+    !trimmed ||
+    trimmed.length > MAX_PR_TLDR_B64_CHARS ||
+    trimmed.length % 4 !== 0 ||
+    !STRICT_BASE64_REGEX.test(trimmed)
+  ) {
+    return '';
+  }
   try {
-    return Buffer.from(trimmed, 'base64').toString('utf8');
+    const bytes = Buffer.from(trimmed, 'base64');
+    const decoded = STRICT_UTF8_DECODER.decode(bytes);
+    if (decoded.length > MAX_PR_TLDR_CHARS) {
+      return '';
+    }
+    return decoded;
   } catch {
     return '';
   }
@@ -440,14 +514,15 @@ export function extractPrTldrSummary({
     if (candidates.length >= boundedMaxBullets) return;
     const item = truncateCleanly(rawText, maxBulletTextChars);
     if (!item) return;
-    const norm = item.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const norm = item.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim() || item.trim();
     if (!norm || seenNormalized.has(norm)) return;
     seenNormalized.add(norm);
     candidates.push(item);
   };
 
-  if (typeof prBody === 'string' && prBody.trim().length > 0) {
-    const cleanBody = stripPrBodyNoise(prBody, extraSecrets);
+  const boundedBody = typeof prBody === 'string' ? sliceUtf16Safe(prBody, MAX_RAW_PR_BODY_CHARS) : '';
+  if (boundedBody.trim().length > 0) {
+    const cleanBody = stripPrBodyNoise(boundedBody, extraSecrets);
     const sections = parseMarkdownSections(cleanBody);
     const preferredSections = sections.filter((s) => classifySectionHeading(s.heading) === 'preferred');
     const preambleSections = sections.filter((s) => classifySectionHeading(s.heading) === 'preamble');
@@ -733,20 +808,153 @@ function getStateDir(env) {
   return path.resolve(env.CI_STATE_DIR || '.ci');
 }
 
+export function ensureSafeStateDir(stateDir) {
+  const resolvedDir = path.resolve(stateDir);
+  let stat = null;
+  try {
+    stat = fs.lstatSync(resolvedDir);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  if (stat) {
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing symlinked CI state directory '${resolvedDir}'.`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`Refusing non-directory CI state path '${resolvedDir}'.`);
+    }
+    return resolvedDir;
+  }
+  fs.mkdirSync(resolvedDir, { recursive: true });
+  const createdStat = fs.lstatSync(resolvedDir);
+  if (createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
+    throw new Error(`Refusing unsafe CI state directory '${resolvedDir}'.`);
+  }
+  return resolvedDir;
+}
+
+function resolveStateFilePath(stateDir, fileNameOrPath) {
+  const resolvedDir = path.resolve(stateDir);
+  const resolvedFile = path.isAbsolute(fileNameOrPath)
+    ? path.resolve(fileNameOrPath)
+    : path.resolve(resolvedDir, fileNameOrPath);
+  const rel = path.relative(resolvedDir, resolvedFile);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Refusing CI state path outside state directory: '${resolvedFile}'.`);
+  }
+  return { resolvedDir, resolvedFile };
+}
+
+export function writeStateFileSafe(stateDir, fileNameOrPath, content) {
+  const { resolvedDir, resolvedFile } = resolveStateFilePath(stateDir, fileNameOrPath);
+  ensureSafeStateDir(resolvedDir);
+  let existing = null;
+  try {
+    existing = fs.lstatSync(resolvedFile);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  if (existing) {
+    if (existing.isDirectory()) {
+      throw new Error(`Refusing to overwrite directory at CI state path '${resolvedFile}'.`);
+    }
+    fs.unlinkSync(resolvedFile);
+  }
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(resolvedFile, flags, 0o600);
+  try {
+    fs.writeFileSync(fd, String(content ?? ''), 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+  return resolvedFile;
+}
+
+export function readStateFileSafe(stateDir, fileNameOrPath, { maxBytes = MAX_STATE_FILE_BYTES, allowMissing = false } = {}) {
+  const { resolvedDir, resolvedFile } = resolveStateFilePath(stateDir, fileNameOrPath);
+  let dirStat = null;
+  try {
+    dirStat = fs.lstatSync(resolvedDir);
+  } catch (error) {
+    if (error?.code === 'ENOENT' && allowMissing) return null;
+    throw error;
+  }
+  if (dirStat.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked CI state directory '${resolvedDir}'.`);
+  }
+  if (!dirStat.isDirectory()) {
+    throw new Error(`Refusing non-directory CI state path '${resolvedDir}'.`);
+  }
+  let stat = null;
+  try {
+    stat = fs.lstatSync(resolvedFile);
+  } catch (error) {
+    if (error?.code === 'ENOENT' && allowMissing) return null;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked CI state file '${resolvedFile}'.`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`Refusing non-regular CI state file '${resolvedFile}'.`);
+  }
+  if (stat.size > maxBytes) {
+    throw new Error(`Refusing oversized CI state file '${resolvedFile}' (${stat.size} bytes > ${maxBytes} byte limit).`);
+  }
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(resolvedFile, openFlags);
+  try {
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile()) {
+      throw new Error(`Refusing non-regular CI state file '${resolvedFile}'.`);
+    }
+    if (fstat.size > maxBytes) {
+      throw new Error(`Refusing oversized CI state file '${resolvedFile}' (${fstat.size} bytes > ${maxBytes} byte limit).`);
+    }
+    const buf = Buffer.alloc(maxBytes + 1);
+    let total = 0;
+    while (total <= maxBytes) {
+      const n = fs.readSync(fd, buf, total, buf.length - total, null);
+      if (n === 0) break;
+      total += n;
+    }
+    if (total > maxBytes) {
+      throw new Error(`Refusing oversized CI state file '${resolvedFile}' (> ${maxBytes} byte limit).`);
+    }
+    return buf.subarray(0, total).toString('utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function sanitizeEnvValue(value) {
   return String(value ?? '').replace(/[\r\n]+/g, ' ').trim();
 }
 
 function writeEnvFile(filePath, entries) {
   const lines = Object.entries(entries).map(([key, value]) => `${key}=${sanitizeEnvValue(value)}`);
-  fs.writeFileSync(filePath, `${lines.join('\n')}\n`, 'utf8');
+  writeStateFileSafe(path.dirname(filePath), path.basename(filePath), `${lines.join('\n')}\n`);
+}
+
+function readBestEffortPrTldrFile(stateDir) {
+  try {
+    const raw = readStateFileSafe(stateDir, 'pr-tldr.txt', { allowMissing: true });
+    return raw ? raw.trim() : '';
+  } catch (error) {
+    if (error?.code === 'EACCES' || error?.code === 'EPERM') {
+      console.warn(`Warning: unable to read .ci/pr-tldr.txt (${error.code}); continuing with fallback.`);
+      return '';
+    }
+    throw error;
+  }
 }
 
 function readJsonFile(filePath, description) {
-  if (!fs.existsSync(filePath)) {
+  const raw = readStateFileSafe(path.dirname(filePath), path.basename(filePath), { allowMissing: true });
+  if (raw === null) {
     throw new Error(`Missing ${description} at ${filePath}. Run "resolve" first.`);
   }
-  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  return JSON.parse(raw);
 }
 
 function parsePositiveInt(raw, fallback, label) {
@@ -942,12 +1150,7 @@ export function resolvePipelineMode(env = process.env) {
   };
   resolvedMode.summary = formatPipelineModeSummary(resolvedMode);
 
-  fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(stateDir, 'pipeline-mode.json'),
-    `${JSON.stringify(resolvedMode, null, 2)}\n`,
-    'utf8'
-  );
+  writeStateFileSafe(stateDir, 'pipeline-mode.json', `${JSON.stringify(resolvedMode, null, 2)}\n`);
   writeEnvFile(path.join(stateDir, 'pipeline-mode.env'), {
     EFFECTIVE_DEPLOY_ENV: resolvedMode.effectiveDeployEnv,
     EFFECTIVE_LOCALHOST_PREVIEW: resolvedMode.effectiveLocalhostPreview ? 'true' : 'false',
@@ -1074,7 +1277,7 @@ export async function resolveTarget(env = process.env, { fetchImpl = fetch } = {
       );
     }
 
-    const rawBody = typeof pr.body === 'string' ? pr.body : '';
+    const rawBody = typeof pr.body === 'string' ? sliceUtf16Safe(pr.body, MAX_RAW_PR_BODY_CHARS) : '';
     const commitSubjects = rawBody.trim() ? [] : await fetchPrCommitSubjectsBestEffort(prNumber);
     const changedFiles = parseOptionalNonNegInt(pr.changed_files);
     const additions = parseOptionalNonNegInt(pr.additions);
@@ -1144,7 +1347,7 @@ export async function resolveTarget(env = process.env, { fetchImpl = fetch } = {
         }
       }
 
-      const rawBody = typeof pr.body === 'string' ? pr.body : '';
+      const rawBody = typeof pr.body === 'string' ? sliceUtf16Safe(pr.body, MAX_RAW_PR_BODY_CHARS) : '';
       const commitSubjects = rawBody.trim() ? [] : await fetchPrCommitSubjectsBestEffort(Number(pr.number));
       const changedFiles = parseOptionalNonNegInt(pr.changed_files);
       const additions = parseOptionalNonNegInt(pr.additions);
@@ -1216,13 +1419,11 @@ export async function resolveTarget(env = process.env, { fetchImpl = fetch } = {
   }
 
   const stateDir = getStateDir(env);
-  fs.mkdirSync(stateDir, { recursive: true });
-  const targetJsonPath = path.join(stateDir, 'resolved-target.json');
+  ensureSafeStateDir(stateDir);
   const targetEnvPath = path.join(stateDir, 'resolved-target.env');
-  const prTldrPath = path.join(stateDir, 'pr-tldr.txt');
   const prTldrB64 = resolved.prTldr ? Buffer.from(resolved.prTldr, 'utf8').toString('base64') : '';
-  fs.writeFileSync(targetJsonPath, `${JSON.stringify(resolved, null, 2)}\n`, 'utf8');
-  fs.writeFileSync(prTldrPath, resolved.prTldr ? `${resolved.prTldr}\n` : '', 'utf8');
+  writeStateFileSafe(stateDir, 'resolved-target.json', `${JSON.stringify(resolved, null, 2)}\n`);
+  writeStateFileSafe(stateDir, 'pr-tldr.txt', resolved.prTldr ? `${resolved.prTldr}\n` : '');
   writeEnvFile(targetEnvPath, {
     FLOW_MODE: resolved.mode,
     PR_NUMBER: resolved.prNumber ?? '',
@@ -1276,6 +1477,16 @@ export function pinShaCheckout(env = process.env, { execFile = execFileSync } = 
         fs.rmSync(askpassDir, { recursive: true, force: true });
       }
     }
+  }
+
+  const trackedCi = execFile('git', ['ls-tree', '-r', headSha, '--', '.ci'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (String(trackedCi ?? '').trim().length > 0) {
+    throw new Error(
+      `Refusing checkout of ${headSha}: commit contains tracked '.ci' path(s), which is forbidden to protect CI state integrity.`
+    );
   }
 
   execFile('git', ['checkout', '--detach', headSha], { stdio: 'inherit' });
@@ -1726,16 +1937,16 @@ export function formatChecksReport({
 }
 
 function sanitizeRenderedTldr(raw, extraSecrets = []) {
-  const str = String(raw ?? '').trim();
+  const str = sliceUtf16Safe(String(raw ?? ''), MAX_RAW_PR_BODY_CHARS).trim();
   if (!str) return '';
-  const cleaned = redactPotentialSecrets(str, extraSecrets)
+  let cleaned = stripBidiControlChars(redactPotentialSecrets(str, extraSecrets))
     .replace(ANSI_ESCAPE_REGEX, '')
     .replace(/\r\n?/g, '\n')
-    .replace(CONTROL_CHARS_REGEX, '')
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-    .replace(/<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?>/g, '')
+    .replace(CONTROL_CHARS_REGEX, '');
+  cleaned = stripMarkdownLinksAndImages(cleaned)
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+  cleaned = stripBidiControlChars(redactPotentialSecrets(cleaned, extraSecrets));
   return truncateCleanly(cleaned, MAX_PR_TLDR_CHARS);
 }
 
@@ -1809,7 +2020,7 @@ export function formatInteractiveContextMarkdown({
 }
 
 function writeChecksArtifacts(stateDir, report) {
-  fs.mkdirSync(stateDir, { recursive: true });
+  ensureSafeStateDir(stateDir);
   const contextMarkdown = formatInteractiveContextMarkdown({
     target: {
       mode: report.mode,
@@ -1829,9 +2040,9 @@ function writeChecksArtifacts(stateDir, report) {
     localApiHealthUrl: report.localApiHealthUrl || '',
     cloudflareTunnelUrl: report.cloudflareTunnelUrl || '',
   });
-  fs.writeFileSync(path.join(stateDir, 'github-checks-report.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
-  fs.writeFileSync(path.join(stateDir, 'github-checks-summary.txt'), `${report.summary}\n`, 'utf8');
-  fs.writeFileSync(path.join(stateDir, 'interactive-context.md'), `${contextMarkdown}\n`, 'utf8');
+  writeStateFileSafe(stateDir, 'github-checks-report.json', `${JSON.stringify(report, null, 2)}\n`);
+  writeStateFileSafe(stateDir, 'github-checks-summary.txt', `${report.summary}\n`);
+  writeStateFileSafe(stateDir, 'interactive-context.md', `${contextMarkdown}\n`);
   writeEnvFile(path.join(stateDir, 'github-checks-report.env'), {
     CHECKS_STATUS: report.overallStatus,
     PREVIEW_URL: report.previewUrl,
@@ -2135,7 +2346,7 @@ export async function triggerLocalPreview(env = process.env, { fetchImpl = fetch
   const tunnelUrl = validateTryCloudflareUrl(json.tunnelUrl);
   const tunnelStatus = typeof json.tunnelStatus === 'string' ? json.tunnelStatus : '';
 
-  fs.mkdirSync(stateDir, { recursive: true });
+  ensureSafeStateDir(stateDir);
   writeEnvFile(path.join(stateDir, 'local-preview.env'), {
     LOCAL_PREVIEW_WEB_URL: localWebUrl,
     LOCAL_PREVIEW_API_HEALTH_URL: localApiHealthUrl,
@@ -2144,12 +2355,13 @@ export async function triggerLocalPreview(env = process.env, { fetchImpl = fetch
   });
 
   // Refresh approval gate summary/context with verified localhost & Cloudflare preview links when in pr-preview mode.
-  const checksReportPath = path.join(stateDir, 'github-checks-report.json');
-  if (mode === 'pr-preview' && fs.existsSync(checksReportPath)) {
-    const checksReport = JSON.parse(fs.readFileSync(checksReportPath, 'utf8'));
+  const rawChecksReport = mode === 'pr-preview'
+    ? readStateFileSafe(stateDir, 'github-checks-report.json', { allowMissing: true })
+    : null;
+  if (mode === 'pr-preview' && rawChecksReport !== null) {
+    const checksReport = JSON.parse(rawChecksReport);
     const resolvedTarget = readOptionalJson(path.join(stateDir, 'resolved-target.json'));
-    const prTldrPath = path.join(stateDir, 'pr-tldr.txt');
-    const fallbackTldr = fs.existsSync(prTldrPath) ? fs.readFileSync(prTldrPath, 'utf8').trim() : '';
+    const fallbackTldr = readBestEffortPrTldrFile(stateDir);
     const prTitle = checksReport.prTitle || resolvedTarget?.prTitle || '';
     const prTldr = checksReport.prTldr || resolvedTarget?.prTldr || fallbackTldr;
     const target = {
@@ -2316,26 +2528,21 @@ export async function mergePullRequest(env = process.env, { fetchImpl = fetch } 
     branchDeleted,
     webhookPosted,
   };
-  fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(path.join(stateDir, 'merge-result.json'), `${JSON.stringify(mergeResult, null, 2)}\n`, 'utf8');
+  writeStateFileSafe(stateDir, 'merge-result.json', `${JSON.stringify(mergeResult, null, 2)}\n`);
   return mergeResult;
 }
 
 export async function reportCancelled(env = process.env, { fetchImpl = fetch } = {}) {
   const stateDir = getStateDir(env);
-  const targetPath = path.join(stateDir, 'resolved-target.json');
-  const checksPath = path.join(stateDir, 'github-checks-report.json');
-  const target = fs.existsSync(targetPath)
-    ? JSON.parse(fs.readFileSync(targetPath, 'utf8'))
-    : {
-        mode: env.FLOW_MODE || 'pr',
-        repo: validateRepoSlug(env.GITHUB_REPO),
-        prNumber: env.PR_NUMBER ? validatePr(env.PR_NUMBER) : null,
-        headBranch: env.HEAD_BRANCH || '',
-        baseBranch: env.BASE_BRANCH || '',
-        headSha: env.HEAD_SHA || '',
-      };
-  const checksReport = fs.existsSync(checksPath) ? JSON.parse(fs.readFileSync(checksPath, 'utf8')) : null;
+  const target = readOptionalJson(path.join(stateDir, 'resolved-target.json')) || {
+    mode: env.FLOW_MODE || 'pr',
+    repo: validateRepoSlug(env.GITHUB_REPO),
+    prNumber: env.PR_NUMBER ? validatePr(env.PR_NUMBER) : null,
+    headBranch: env.HEAD_BRANCH || '',
+    baseBranch: env.BASE_BRANCH || '',
+    headSha: env.HEAD_SHA || '',
+  };
+  const checksReport = readOptionalJson(path.join(stateDir, 'github-checks-report.json'));
   const repo = validateRepoSlug(target.repo || env.GITHUB_REPO);
   const apiBase = validateApiBase(env.GITHUB_API_BASE);
   const token = env.GITHUB_TOKEN || '';
@@ -2422,7 +2629,6 @@ export async function reportCancelled(env = process.env, { fetchImpl = fetch } =
     }
   }
 
-  fs.mkdirSync(stateDir, { recursive: true });
   const result = {
     cancelled: true,
     merged: false,
@@ -2439,14 +2645,15 @@ export async function reportCancelled(env = process.env, { fetchImpl = fetch } =
     webhookPosted,
     message,
   };
-  fs.writeFileSync(path.join(stateDir, 'cancel-report.json'), `${JSON.stringify(result, null, 2)}\n`, 'utf8');
+  writeStateFileSafe(stateDir, 'cancel-report.json', `${JSON.stringify(result, null, 2)}\n`);
   return result;
 }
 
 function readOptionalJson(filePath) {
-  if (!fs.existsSync(filePath)) return null;
+  const raw = readStateFileSafe(path.dirname(filePath), path.basename(filePath), { allowMissing: true });
+  if (raw === null) return null;
   try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return JSON.parse(raw);
   } catch {
     return null;
   }
@@ -2513,12 +2720,12 @@ export async function notifyTelegramBridge(env = process.env, { fetchImpl = fetc
     ? String(env.FLOW_MODE || 'ssm-refresh').trim()
     : String(target?.mode || env.FLOW_MODE || '').trim();
 
-  const prTldrFile = path.join(stateDir, 'pr-tldr.txt');
+  const bestEffortPrTldrFile = isSsmRefresh ? '' : readBestEffortPrTldrFile(stateDir);
   const rawPrTldr = isSsmRefresh
     ? ''
     : (
         target?.prTldr ||
-        (fs.existsSync(prTldrFile) ? fs.readFileSync(prTldrFile, 'utf8').trim() : '') ||
+        bestEffortPrTldrFile ||
         decodePrTldrBase64(env.PR_TLDR_B64 || '') ||
         String(env.PR_TLDR || '').trim()
       );

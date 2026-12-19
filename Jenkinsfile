@@ -233,7 +233,25 @@ pipeline {
           }
           def prTldrText = ''
           if (fileExists('.ci/pr-tldr.txt')) {
-            prTldrText = readFile('.ci/pr-tldr.txt').trim()
+            try {
+              def tldrSafe = sh(
+                script: '''
+                  set -eu
+                  test ! -L .ci && test -d .ci
+                  test -f .ci/pr-tldr.txt && test ! -L .ci/pr-tldr.txt
+                  bytes=$(wc -c < .ci/pr-tldr.txt)
+                  test "$bytes" -le 8192
+                ''',
+                returnStatus: true
+              ) == 0
+              if (tldrSafe) {
+                prTldrText = readFile('.ci/pr-tldr.txt').trim()
+              } else {
+                echo 'WARNING: Ignoring unsafe .ci/pr-tldr.txt (symlink or > 8 KiB).'
+              }
+            } catch (Throwable tldrErr) {
+              echo "WARNING: Unable to read .ci/pr-tldr.txt (${tldrErr.message ?: tldrErr}); continuing with fallback."
+            }
           }
           if (!prTldrText && env.PR_TITLE) {
             prTldrText = "- ${env.PR_TITLE}"
@@ -251,7 +269,17 @@ pipeline {
           def gateMessage = "Owner Preview Approval Gate for PR #${env.PR_NUMBER}\n${deployModeLine}\n${localPreviewLine}\n${previewLine}${tldrBlock}\n\n${summaryText}\n\nReview the checks and preview links above, then choose Approve & Merge or Cancel Merge."
 
           def contextMd = ''
-          if (fileExists('.ci/interactive-context.md')) {
+          def contextSafe = fileExists('.ci/interactive-context.md') && (sh(
+            script: '''
+              set -eu
+              test ! -L .ci && test -d .ci
+              test -f .ci/interactive-context.md && test ! -L .ci/interactive-context.md
+              bytes=$(wc -c < .ci/interactive-context.md)
+              test "$bytes" -le 8192
+            ''',
+            returnStatus: true
+          ) == 0)
+          if (contextSafe) {
             contextMd = readFile('.ci/interactive-context.md').trim()
           } else {
             def mdLines = [

@@ -6,7 +6,13 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { MAX_PR_TLDR_CHARS, redactPotentialSecrets } from './jenkins-github-flow.mjs';
+import {
+  MAX_PR_TLDR_CHARS,
+  MAX_RAW_PR_BODY_CHARS,
+  redactPotentialSecrets,
+  sliceUtf16Safe,
+  stripBidiControlChars,
+} from './jenkins-github-flow.mjs';
 import { validateTryCloudflareUrl } from './preview-tunnel-proxy.mjs';
 
 export { validateTryCloudflareUrl };
@@ -138,7 +144,9 @@ export function sanitizeChecksSummary(raw) {
 }
 
 export function sanitizePrTldr(raw, maxLength = MAX_PR_TLDR_LENGTH) {
-  const cleaned = redactPotentialSecrets(String(raw ?? ''))
+  const cleaned = stripBidiControlChars(
+    redactPotentialSecrets(sliceUtf16Safe(String(raw ?? ''), MAX_RAW_PR_BODY_CHARS))
+  )
     .replace(ANSI_ESCAPE_PATTERN, '')
     .replace(/\r\n?/g, '\n')
     .replace(CHECKS_SUMMARY_CONTROL_PATTERN, '')
@@ -147,7 +155,7 @@ export function sanitizePrTldr(raw, maxLength = MAX_PR_TLDR_LENGTH) {
   if (!cleaned) return '';
   if (!Number.isFinite(maxLength) || maxLength <= 0) return '';
   if (cleaned.length <= maxLength) return cleaned;
-  return maxLength === 1 ? '…' : `${cleaned.slice(0, maxLength - 1).trimEnd()}…`;
+  return maxLength === 1 ? '…' : `${sliceUtf16Safe(cleaned, maxLength - 1).trimEnd()}…`;
 }
 
 export function redactBridgeSecrets(text, extraSecrets = []) {
@@ -624,7 +632,7 @@ function parseOptionalString(val, maxLen = 2000) {
   if (typeof val !== 'string') {
     throw new Error('Expected string field.');
   }
-  return val.trim().slice(0, maxLen);
+  return sliceUtf16Safe(val.trim(), maxLen);
 }
 
 function parsePositiveIntStrict(val, label) {
@@ -743,11 +751,13 @@ export function validateEventPayload(body, { allowedJobs = ALLOWED_JENKINS_JOBS 
     buildUrl: parseOptionalString(body.buildUrl, 500),
     flowMode: rawFlowMode || (isSsmRefresh ? 'ssm-refresh' : ''),
     prNumber,
-    prTitle: redactPotentialSecrets(parseOptionalString(body.prTitle, 300))
-      .replace(/[\r\n\t]+/g, ' ')
-      .replace(/[\u0000-\u001f\u007f]/g, '')
-      .trim()
-      .slice(0, 300),
+    prTitle: sliceUtf16Safe(
+      stripBidiControlChars(redactPotentialSecrets(parseOptionalString(body.prTitle, 300)))
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/[\u0000-\u001f\u007f]/g, '')
+        .trim(),
+      300
+    ),
     prTldr: sanitizePrTldr(parseOptionalString(body.prTldr, 1200), MAX_PR_TLDR_LENGTH),
     githubPrUrl: parseOptionalString(body.githubPrUrl ?? body.prUrl, 500),
     headBranch: parseOptionalString(body.headBranch, 160),
@@ -939,7 +949,8 @@ function formatBuildUrl(buildUrl, job, buildNumber) {
 function formatTargetSummaryLines(payload) {
   const lines = [];
   if (payload.prNumber) {
-    const titleSuffix = payload.prTitle ? ` — ${escapeTelegramHtmlBounded(payload.prTitle, 240)}` : '';
+    const safeTitle = stripBidiControlChars(payload.prTitle || '');
+    const titleSuffix = safeTitle ? ` — ${escapeTelegramHtmlBounded(safeTitle, 240)}` : '';
     lines.push(`<b>PR:</b> #${payload.prNumber}${titleSuffix}`);
   }
   if (payload.refreshTarget) {

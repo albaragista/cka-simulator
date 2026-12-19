@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   decodePrTldrBase64,
+  ensureSafeStateDir,
   evaluateCommitChecks,
   extractPrTldrSummary,
   formatChecksReport,
@@ -15,9 +16,12 @@ import {
   isVercelIgnoredBuildStatus,
   isVercelQuotaBlockedUrl,
   isVercelQuotaPausedStatus,
+  MAX_PR_TLDR_B64_CHARS,
   MAX_PR_TLDR_BULLET_CHARS,
   MAX_PR_TLDR_BULLETS,
   MAX_PR_TLDR_CHARS,
+  MAX_RAW_PR_BODY_CHARS,
+  MAX_STATE_FILE_BYTES,
   mergePullRequest,
   notifyTelegramBridge,
   parseBooleanParam,
@@ -25,12 +29,16 @@ import {
   PR_OPTIONAL_STATUS_CONTEXTS,
   PR_REQUIRED_CHECK_RUNS,
   PR_REQUIRED_STATUS_CONTEXTS,
+  readStateFileSafe,
   redactPotentialSecrets,
   redactSecrets,
   reportCancelled,
   resolvePipelineMode,
   resolveTarget,
   sanitizePrTitle,
+  shortenLongUrl,
+  sliceUtf16Safe,
+  stripBidiControlChars,
   triggerLocalPreview,
   validateBranchName,
   validateDeployEnvParam,
@@ -42,6 +50,7 @@ import {
   VERCEL_QUOTA_PAUSED_REASON,
   VERCEL_REMOVED_REASON,
   waitForChecks,
+  writeStateFileSafe,
 } from './jenkins-github-flow.mjs';
 
 const SHA_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -309,6 +318,7 @@ async function runTests() {
         [
           ['git', ['cat-file', '-e', `${SHA_A}^{commit}`]],
           ['git', ['fetch', '--no-tags', 'origin', SHA_A]],
+          ['git', ['ls-tree', '-r', SHA_A, '--', '.ci']],
           ['git', ['checkout', '--detach', SHA_A]],
           ['git', ['submodule', 'update', '--init', '--recursive']],
         ]
@@ -2590,9 +2600,374 @@ async function runTests() {
       assert.match(jenkinsfile, /env\.PR_TITLE = resolved\.get\('PR_TITLE'\)/);
       assert.match(jenkinsfile, /env\.PR_TLDR_B64 = resolved\.get\('PR_TLDR_B64'\)/);
       assert.match(jenkinsfile, /fileExists\('\.ci\/pr-tldr\.txt'\)/);
+      assert.match(jenkinsfile, /test ! -L \.ci && test -d \.ci/);
+      assert.match(jenkinsfile, /test -f \.ci\/pr-tldr\.txt && test ! -L \.ci\/pr-tldr\.txt/);
+      assert.match(jenkinsfile, /test "\$bytes" -le 8192/);
       assert.match(jenkinsfile, /TL;DR Overview/);
     } finally {
       fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 22. SEC-80-01 & SEC-80-02 security hardening regression tests
+  {
+    // Dynamically constructed canary credentials so secret scanners never false-positive.
+    const fakePgUri = ['postgresql://', 'appuser', ':', 'pgSecretPass987', '@db.neon.tech/neondb?sslmode=require'].join('');
+    const fakeRedisUri = ['redis://', 'default', ':', 'redisPass1234', '@cache.internal:6379'].join('');
+    const fakeAmqpUri = ['amqp://', 'mqadmin', ':', 'amqpPass5678', '@broker.local/vhost'].join('');
+    const fakeGoogleSecret = ['GOCSPX', '-', 'AbCdEfGhIjKlMnOpQrStUvWx'].join('');
+    const fakeGrafanaCloud = ['glc', '_', 'eyJvIjoiMTIzIiwidyI6InRlc3QifQ=='].join('');
+    const fakeGrafanaSa = ['glsa', '_', 'AbCdEf1234567890GhIjKlMn'].join('');
+    const fakeNeonToken = ['npg', '_', 'AbCd1234EfGh5678'].join('');
+    const fakeScryptHash = ['scrypt', 'N=16384,r=8,p=1', 'canarysalt11', 'canaryhash22'].join('$');
+    const fakeDollarScryptHash = ['', 'scrypt', 'ln=14,r=8,p=1', 'saltvalue123', 'digestvalue456'].join('$');
+    const fakeEc2Id = 'i-0123456789abcdef0';
+    const fakeLegacyEc2Id = 'i-1a2b3c4d';
+
+    const fakeEnvPassphrase = ['PASSPHRASE', '=', 'superSecretPhrase1'].join('');
+    const fakeEnvHash = ['HASH', '=', 'abcdef01', '23456789'].join('');
+    const fakeEnvCookie = ['COOKIE', '=', 'sid=xyz98765'].join('');
+    const fakeEnvCrumb = ['CRUMB', '=', 'crumbval1234'].join('');
+    const fakeColonCookie = ['cookie', ': ', 'session_val12345'].join('');
+    const fakeColonCrumb = ['crumb', ': ', '9f8e7d6c5b4a'].join('');
+
+    // 22a. SEC-80-01: URI embedded creds across all schemes, cka-simulator providers, new key names, EC2 IDs & host paths
+    const sec80Sample = [
+      `URIs: ${fakePgUri} ${fakeRedisUri} ${fakeAmqpUri}`,
+      `Providers: ${fakeGoogleSecret} ${fakeGrafanaCloud} ${fakeGrafanaSa} ${fakeNeonToken}`,
+      `Hashes: ${fakeScryptHash} ${fakeDollarScryptHash}`,
+      `Assignments: DATABASE_URL=${fakePgUri} DSN="https://dsn.example/123" CONNECTION_STRING=Server=1.2.3.4;Pwd=abc12345`,
+      `More: ${fakeEnvPassphrase} ${fakeEnvHash} ${fakeEnvCookie} ${fakeEnvCrumb}`,
+      `Colon: database_url: ${fakePgUri} ${fakeColonCookie} ${fakeColonCrumb} passphrase: "my phrase"`,
+      `EC2: ${fakeEc2Id} ${fakeLegacyEc2Id}`,
+      'Paths: /private/Users/alice/.ssh/id_ed25519 /Users/alice/work /home/ubuntu/.aws /var/jenkins_home/secrets /opt/cka-simulator/env /run/cka-simulator/app.env /run/cka-alloy/a.env /run/cka-sandbox /run/alloy/x /run/sandbox/y',
+      'Safe URL: https://example.com/home/docs',
+    ].join('\n');
+
+    const redacted = redactPotentialSecrets(sec80Sample);
+    for (const leaked of [
+      'pgSecretPass987',
+      'redisPass1234',
+      'amqpPass5678',
+      fakeGoogleSecret,
+      fakeGrafanaCloud,
+      fakeGrafanaSa,
+      fakeNeonToken,
+      'canarysalt11',
+      'canaryhash22',
+      'digestvalue456',
+      'https://dsn.example/123',
+      'Server=1.2.3.4',
+      'superSecretPhrase1',
+      ['abcdef01', '23456789'].join(''),
+      'xyz98765',
+      'crumbval1234',
+      'session_val12345',
+      '9f8e7d6c5b4a',
+      'my phrase',
+      fakeEc2Id,
+      fakeLegacyEc2Id,
+      '/private/Users/alice',
+      '/Users/alice',
+      '/home/ubuntu',
+      '/var/jenkins_home',
+      '/opt/cka-simulator',
+      '/run/cka-simulator',
+      '/run/cka-alloy',
+      '/run/cka-sandbox',
+      '/run/alloy',
+      '/run/sandbox',
+    ]) {
+      assert.equal(redacted.includes(leaked), false, `SEC-80-01 leak survived redaction: ${leaked}`);
+    }
+    assert.match(redacted, /postgresql:\/\/\[REDACTED\]@db\.neon\.tech/);
+    assert.match(redacted, /redis:\/\/\[REDACTED\]@cache\.internal:6379/);
+    assert.match(redacted, /amqp:\/\/\[REDACTED\]@broker\.local\/vhost/);
+    assert.match(redacted, /\[REDACTED_TOKEN\]/);
+    assert.match(redacted, /\[REDACTED_HASH\]/);
+    assert.match(redacted, /\[REDACTED_INSTANCE_ID\]/);
+    assert.match(redacted, /\[REDACTED_PATH\]/);
+    assert.match(redacted, /https:\/\/example\.com\/home\/docs/, 'Non-host https URL containing /home path must remain intact');
+
+    // 22b. SEC-80-02: pinShaCheckout fails closed BEFORE checkout when commit contains tracked .ci entries
+    {
+      const stateDir = makeTempStateDir();
+      try {
+        writeStateFileSafe(
+          stateDir,
+          'resolved-target.json',
+          JSON.stringify({ mode: 'pr', repo: 'albaragista/cka-simulator', prNumber: 80, headBranch: 'feat/x', baseBranch: 'development', headSha: SHA_A })
+        );
+        const calledArgs = [];
+        const poisonedExecFile = (cmd, args) => {
+          calledArgs.push([cmd, args]);
+          if (args[0] === 'ls-tree') {
+            return '120000 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\t.ci/pr-tldr.txt\n';
+          }
+          return '';
+        };
+        assert.throws(
+          () => pinShaCheckout({ CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN }, { execFile: poisonedExecFile }),
+          /commit contains tracked '\.ci' path/
+        );
+        assert.equal(
+          calledArgs.some(([, args]) => args[0] === 'checkout'),
+          false,
+          'git checkout must never run when .ci is tracked in headSha'
+        );
+      } finally {
+        fs.rmSync(stateDir, { recursive: true, force: true });
+      }
+    }
+
+    // 22c. SEC-80-02: lstatSync-guarded .ci/* helpers reject symlinked stateDir, symlinked files, > 8 KiB files & unlink symlinks before write
+    {
+      const outerDir = makeTempStateDir();
+      try {
+        const realDir = path.join(outerDir, 'real');
+        fs.mkdirSync(realDir, { recursive: true });
+        const targetVictim = path.join(outerDir, 'victim.txt');
+        fs.writeFileSync(targetVictim, 'ORIGINAL_VICTIM_CONTENT', 'utf8');
+
+        // Symlinked stateDir rejected on ensureSafeStateDir / read / write
+        const symlinkStateDir = path.join(outerDir, 'ci-link');
+        fs.symlinkSync(realDir, symlinkStateDir);
+        assert.throws(() => ensureSafeStateDir(symlinkStateDir), /Refusing symlinked CI state directory/);
+        assert.throws(() => writeStateFileSafe(symlinkStateDir, 'pr-tldr.txt', 'hello'), /Refusing symlinked CI state directory/);
+        assert.throws(() => readStateFileSafe(symlinkStateDir, 'pr-tldr.txt'), /Refusing symlinked CI state directory/);
+
+        // Symlinked file inside real stateDir rejected on read, and unlinked (not followed!) on write
+        const symlinkFile = path.join(realDir, 'pr-tldr.txt');
+        fs.symlinkSync(targetVictim, symlinkFile);
+        assert.throws(() => readStateFileSafe(realDir, 'pr-tldr.txt'), /Refusing symlinked CI state file/);
+
+        writeStateFileSafe(realDir, 'pr-tldr.txt', 'SAFE_NEW_TLDR\n');
+        assert.equal(fs.lstatSync(symlinkFile).isSymbolicLink(), false, 'writeStateFileSafe must replace symlink with regular file');
+        assert.equal(fs.readFileSync(symlinkFile, 'utf8'), 'SAFE_NEW_TLDR\n');
+        assert.equal(fs.readFileSync(targetVictim, 'utf8'), 'ORIGINAL_VICTIM_CONTENT', 'writeStateFileSafe must never write through symlink');
+
+        // Oversized (> 8 KiB) file rejected on read
+        const bigFile = path.join(realDir, 'oversized.txt');
+        fs.writeFileSync(bigFile, 'x'.repeat(MAX_STATE_FILE_BYTES + 1), 'utf8');
+        assert.throws(() => readStateFileSafe(realDir, 'oversized.txt'), /Refusing oversized CI state file/);
+
+        // Path traversal outside stateDir rejected
+        assert.throws(() => readStateFileSafe(realDir, '../victim.txt'), /outside state directory/);
+        assert.throws(() => writeStateFileSafe(realDir, '../victim.txt', 'bad'), /outside state directory/);
+      } finally {
+        fs.rmSync(outerDir, { recursive: true, force: true });
+      }
+    }
+
+    // 22d. SEC-80-02: rawBody clamped upfront to MAX_RAW_PR_BODY_CHARS (32768) & bounded SECRET_*_ASSIGN_REGEX (no ReDoS)
+    {
+      const hugePrefix = `${'a'.repeat(MAX_RAW_PR_BODY_CHARS + 5000)}\n## Summary\n- Hidden after 32KiB limit\n`;
+      const t0 = Date.now();
+      const clampedRes = extractPrTldrSummary({
+        prTitle: 'Huge body fallback',
+        prBody: hugePrefix,
+      });
+      const elapsedMs = Date.now() - t0;
+      assert.ok(elapsedMs < 2000, `Expected fast bounded processing without ReDoS, took ${elapsedMs}ms`);
+      assert.equal(clampedRes.text.includes('Hidden after 32KiB limit'), false, 'Content past MAX_RAW_PR_BODY_CHARS must be truncated upfront');
+
+      // ReDoS probe on bounded identifier prefix/suffix [A-Za-z0-9_-]{0,64}
+      const redosProbe = `${'a'.repeat(20_000)}token${'b'.repeat(20_000)} = `;
+      const t1 = Date.now();
+      redactPotentialSecrets(redosProbe);
+      assert.ok(Date.now() - t1 < 1000, 'SECRET_*_ASSIGN_REGEX must not exhibit quadratic backtracking');
+    }
+
+    // 22e. SEC-80-02: decodePrTldrBase64 enforces MAX_PR_TLDR_B64_CHARS (2048) pre-decode & MAX_PR_TLDR_CHARS (550) post-decode
+    {
+      assert.equal(MAX_PR_TLDR_B64_CHARS, 2048);
+      const validStr = 'Changes: 2 files (+10/-3)\n- Short valid summary';
+      assert.equal(decodePrTldrBase64(Buffer.from(validStr, 'utf8').toString('base64')), validStr);
+
+      // > 2048 base64 chars pre-decode rejected
+      const tooLongB64 = 'A'.repeat(MAX_PR_TLDR_B64_CHARS + 4);
+      assert.equal(decodePrTldrBase64(tooLongB64), '');
+
+      // <= 2048 base64 chars but > 550 decoded chars post-decode rejected
+      const over550 = Buffer.from('x'.repeat(MAX_PR_TLDR_CHARS + 1), 'utf8').toString('base64');
+      assert.ok(over550.length <= MAX_PR_TLDR_B64_CHARS);
+      assert.equal(decodePrTldrBase64(over550), '');
+    }
+
+    // 22f. SEC-80-02: fixed-point nested Markdown link/image stripping & shortenLongUrl scheme rejection
+    {
+      assert.equal(shortenLongUrl('javascript:alert(1)'), '');
+      assert.equal(shortenLongUrl('data:text/html,<script>alert(1)</script>'), '');
+      assert.equal(shortenLongUrl('vbscript:msgbox(1)'), '');
+      assert.equal(shortenLongUrl('file:///etc/passwd'), '');
+      assert.equal(shortenLongUrl('https://localhost:5173/ok'), 'https://localhost:5173/ok');
+      assert.equal(
+        shortenLongUrl('https://github.com/albaragista/cka-simulator/actions/runs/123456789012'),
+        'https://github.com/…'
+      );
+
+      const nestedAttackBody = [
+        '## Summary',
+        '- Click [Approve]([ ](javascript:alert(1))) now',
+        '- Deep [[[Run]([ ](javascript:alert(2)))](data:text/html,evil)](vbscript:bad)',
+        '- Badge [![img](javascript:alert(3))](javascript:alert(4)) safe text',
+      ].join('\n');
+      const cleanedAttack = extractPrTldrSummary({
+        prTitle: '[Approve]([ ](javascript:alert(1)))',
+        prBody: nestedAttackBody,
+      });
+      for (const forbidden of ['javascript:', 'data:', 'vbscript:', '](', 'alert(']) {
+        assert.equal(cleanedAttack.text.toLowerCase().includes(forbidden), false, `Nested markdown attack survived in text: ${forbidden}`);
+        assert.equal(cleanedAttack.title.toLowerCase().includes(forbidden), false, `Nested markdown attack survived in title: ${forbidden}`);
+      }
+      assert.match(cleanedAttack.text, /Click Approve now/);
+
+      // Direct formatInteractiveContextMarkdown defense-in-depth against nested markdown links
+      const mdCtx = formatInteractiveContextMarkdown({
+        target: {
+          mode: 'pr',
+          prNumber: 80,
+          prTitle: '[Approve]([ ](javascript:alert(1)))',
+          prTldr: '- [Approve]([ ](javascript:alert(1)))\n- [x]([y](data:text/html,boom))',
+          prUrl: 'https://github.com/albaragista/cka-simulator/pull/80',
+          headBranch: 'feat/ci-approval-gate-tldr',
+          baseBranch: 'development',
+          headSha: SHA_A,
+        },
+        checks: [],
+      });
+      assert.equal(mdCtx.toLowerCase().includes('javascript:'), false);
+      assert.equal(mdCtx.toLowerCase().includes('data:text/html'), false);
+      assert.equal(mdCtx.includes('[Approve]('), false);
+    }
+
+    // 22g. QA Item 261 (P1-1, P1-2, P2-1..3, P3) regression tests
+    {
+      // P1-1: UTF-16 surrogate-safe slicing never emits lone surrogates on emoji/astral characters
+      const hasLoneSurrogate = (s) => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+      const emojiRun = '🚀'.repeat(100);
+      for (const cutLen of [1, 2, 3, 5, 139, 140, 141]) {
+        const sliced = sliceUtf16Safe(emojiRun, cutLen);
+        assert.equal(hasLoneSurrogate(sliced), false, `sliceUtf16Safe(${cutLen}) emitted lone surrogate`);
+        assert.ok(sliced.length <= cutLen);
+      }
+      const emojiTldr = extractPrTldrSummary({
+        prTitle: `Fix ${'🎉'.repeat(120)}`,
+        prBody: `## Summary\n- ${'🚀'.repeat(90)}\n- ${'🔥'.repeat(90)}`,
+      });
+      assert.equal(hasLoneSurrogate(emojiTldr.title), false, 'Emoji PR title must never contain lone surrogate');
+      assert.equal(hasLoneSurrogate(emojiTldr.text), false, 'Emoji PR TL;DR must never contain lone surrogate');
+
+      // P1-2 & P3: empty-username URIs, REDIS_URL/MONGODB_URI/DATABASE_URL/DSN, unquoted >=4 chars, and Basic Auth Base64 ending in = / ==
+      const emptyUserRedis = ['redis://', ':redisOnlyPass99', '@cache.local:6379'].join('');
+      const mongoSrvUri = ['mongodb+srv://', 'muser', ':', 'mongoPass42', '@cluster0.example.net/db'].join('');
+      const mysqlUri = ['mysql://', 'root', ':', 'mysqlPass88', '@db.local:3306/app'].join('');
+      const basicEqEq = ['Basic ', Buffer.from('admin:supersecret').toString('base64')].join(''); // ends with ==
+      const basicEq = ['Basic ', Buffer.from('admin:supersecr').toString('base64')].join(''); // ends with =
+      const p12Sample = [
+        `${emptyUserRedis} ${mongoSrvUri} ${mysqlUri}`,
+        `Authorization: ${basicEqEq} / ${basicEq}`,
+        'REDIS_URL=redis://:short@cache MONGODB_URI=mongodb+srv://u:p@c/d DATABASE_URL=postgres://u:p@h/d DSN=http://k@s/1',
+        'TOKEN=abcd PASS=1234 PASSWORD=test',
+      ].join('\n');
+      const p12Redacted = redactPotentialSecrets(p12Sample);
+      for (const secretPart of [
+        'redisOnlyPass99',
+        'mongoPass42',
+        'mysqlPass88',
+        Buffer.from('admin:supersecret').toString('base64'),
+        Buffer.from('admin:supersecr').toString('base64'),
+        'abcd',
+        'test',
+      ]) {
+        assert.equal(p12Redacted.includes(secretPart), false, `P1-2/P3 leak survived redaction: ${secretPart}`);
+      }
+      assert.match(p12Redacted, /redis:\/\/\[REDACTED\]@cache\.local:6379/);
+      assert.match(p12Redacted, /mongodb\+srv:\/\/\[REDACTED\]@cluster0\.example\.net\/db/);
+      assert.match(p12Redacted, /mysql:\/\/\[REDACTED\]@db\.local:3306\/app/);
+      assert.match(p12Redacted, /Authorization: Basic \[REDACTED\] \/ Basic \[REDACTED\]/);
+      assert.match(p12Redacted, /REDIS_URL=\[REDACTED\]/);
+      assert.match(p12Redacted, /MONGODB_URI=\[REDACTED\]/);
+      assert.match(p12Redacted, /DATABASE_URL=\[REDACTED\]/);
+      assert.match(p12Redacted, /DSN=\[REDACTED\]/);
+      assert.match(p12Redacted, /TOKEN=\[REDACTED\]/);
+      assert.match(p12Redacted, /PASSWORD=\[REDACTED\]/);
+
+      // P2-1: Non-Latin / CJK bullets and titles are preserved (not dropped) and deduplicated cleanly
+      const cjkTldr = extractPrTldrSummary({
+        prTitle: '修复预览审批门控摘要显示',
+        prBody: [
+          '## Summary',
+          '- 修复终端 WebSocket 重连竞态问题',
+          '- 修复终端 WebSocket 重连竞态问题',
+          '- プレビュー承認ゲートに要約を追加',
+          '- 승인 게이트 요약 기능 추가',
+        ].join('\n'),
+        changedFiles: 3,
+        additions: 45,
+        deletions: 7,
+      });
+      assert.equal(cjkTldr.bullets.length, 3, `Expected 3 unique CJK bullets, got ${cjkTldr.bullets.length}: ${JSON.stringify(cjkTldr.bullets)}`);
+      assert.match(cjkTldr.text, /修复终端 WebSocket 重连竞态问题/);
+      assert.match(cjkTldr.text, /プレビュー承認ゲートに要約を追加/);
+      assert.match(cjkTldr.text, /승인 게이트 요약 기능 추가/);
+      assert.equal(cjkTldr.title, '修复预览审批门控摘要显示');
+
+      // P2-2: Unicode Bidi override characters stripped from prTitle and prTldr
+      const bidiPayload = 'Safe\u202Etxt.exe\u202C \u2066override\u2069 \u200E\u200F\u061Cend';
+      const bidiTldr = extractPrTldrSummary({
+        prTitle: bidiPayload,
+        prBody: `## Summary\n- ${bidiPayload}`,
+      });
+      const bidiRegex = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/;
+      assert.equal(bidiRegex.test(bidiTldr.title), false, 'Bidi control chars must be stripped from prTitle');
+      assert.equal(bidiRegex.test(bidiTldr.text), false, 'Bidi control chars must be stripped from prTldr');
+      assert.equal(bidiRegex.test(stripBidiControlChars(bidiPayload)), false);
+
+      // P2-3: Strict RFC 4648 base64 (length % 4 === 0, canonical padding, no mid-string =) + fatal UTF-8 decoding
+      assert.equal(decodePrTldrBase64('YWJj'), 'abc');
+      assert.equal(decodePrTldrBase64('YWJ='), 'ab');
+      assert.equal(decodePrTldrBase64('YQ=='), 'a');
+      assert.equal(decodePrTldrBase64('abc'), '', 'Non-multiple-of-4 base64 must be rejected');
+      assert.equal(decodePrTldrBase64('YW=jZA=='), '', 'Mid-string = padding must be rejected');
+      assert.equal(decodePrTldrBase64('===='), '', 'All-padding base64 must be rejected');
+      assert.equal(decodePrTldrBase64(Buffer.from([0xff, 0xfe, 0xfd]).toString('base64')), '', 'Invalid UTF-8 bytes must fail closed');
+
+      // P3 (reconciled with SEC-80-02): EACCES on best-effort .ci/pr-tldr.txt degrades gracefully while symlink still fails closed
+      if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+        const permDir = makeTempStateDir();
+        const tldrPath = path.join(permDir, 'pr-tldr.txt');
+        try {
+          fs.writeFileSync(tldrPath, '- Secret-free summary\n', { mode: 0o000 });
+          const hookToken = ['tg', 'perm', 'hook', 'token', '7'.repeat(28)].join('-');
+          const envB64 = Buffer.from('- Fallback from env', 'utf8').toString('base64');
+          const permRouter = createRouter({
+            'POST /v1/telegram-event': () => mockResponse(200, { ok: true, event: 'approval_requested', queued: true }),
+          });
+          const res = await notifyTelegramBridge(
+            {
+              CI_STATE_DIR: permDir,
+              JOB_NAME: 'sample',
+              TELEGRAM_EVENT: 'approval_requested',
+              BUILD_NUMBER: '110',
+              PR_NUMBER: '80',
+              PR_TITLE: 'EACCES fallback title',
+              PR_TLDR_B64: envB64,
+              HEAD_BRANCH: 'feat/ci-approval-gate-tldr',
+              BASE_BRANCH: 'development',
+              HEAD_SHA: SHA_A,
+              TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+              TELEGRAM_BRIDGE_URL: 'http://127.0.0.1:15176/v1/telegram-event',
+            },
+            { fetchImpl: permRouter.fetchImpl }
+          );
+          assert.equal(res.ok, true);
+          assert.equal(permRouter.calls[0].body.prTldr, '- Fallback from env');
+        } finally {
+          try { fs.chmodSync(tldrPath, 0o600); } catch {}
+          fs.rmSync(permDir, { recursive: true, force: true });
+        }
+      }
     }
   }
 
