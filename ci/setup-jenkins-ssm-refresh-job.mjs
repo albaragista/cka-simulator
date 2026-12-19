@@ -189,6 +189,17 @@ export function buildJobConfigXml({
             </a>
           </choices>
         </hudson.model.ChoiceParameterDefinition>
+        <hudson.model.ChoiceParameterDefinition>
+          <name>SSM_TRANSPORT</name>
+          <description>SSM transport mode: auto (try AWS-RunShellScript, fall back to AWS-StartSSHSession strictly on pre-execution AccessDenied), send-command, or ssh-session</description>
+          <choices class="java.util.Arrays$ArrayList">
+            <a class="string-array">
+              <string>auto</string>
+              <string>send-command</string>
+              <string>ssh-session</string>
+            </a>
+          </choices>
+        </hudson.model.ChoiceParameterDefinition>
         <hudson.model.BooleanParameterDefinition>
           <name>CONFIRM_PROD_RESTART</name>
           <description>Confirm rolling restart of selected Production service(s) after zero-downtime SSM pre-validation</description>

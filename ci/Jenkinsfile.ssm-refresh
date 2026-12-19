@@ -15,6 +15,11 @@ pipeline {
       choices: ['all', 'cka-simulator', 'cka-alloy'],
       description: 'Which EC2 systemd service(s) to refresh from AWS SSM Parameter Store (/cka-simulator/production/*) and restart'
     )
+    choice(
+      name: 'SSM_TRANSPORT',
+      choices: ['auto', 'send-command', 'ssh-session'],
+      description: 'SSM transport mode: auto (try AWS-RunShellScript, fall back to AWS-StartSSHSession strictly on pre-execution AccessDenied), send-command, or ssh-session'
+    )
     booleanParam(
       name: 'CONFIRM_PROD_RESTART',
       defaultValue: true,
@@ -33,6 +38,8 @@ pipeline {
     AWS_CREDENTIALS_ID = 'aws-prod-ssm-refresh'
     EC2_INSTANCE_CREDENTIAL_ID = 'prod-ec2-instance-id'
     AWS_ACCOUNT_CREDENTIAL_ID = 'prod-aws-account-id'
+    SSM_SSH_KEY_CREDENTIAL_ID = 'prod-ec2-ssm-ssh-key'
+    SSM_SSH_KNOWN_HOSTS_CREDENTIAL_ID = 'prod-ec2-ssm-known-hosts'
   }
   stages {
     stage('Validate Target & Parameters') {
@@ -52,12 +59,18 @@ pipeline {
             error("Invalid TARGET '${params.TARGET}'. Allowed values: ${allowedTargets.join(', ')}.")
           }
 
-          def awsCredId = env.AWS_CREDENTIALS_ID ?: 'aws-prod-ssm-refresh'
-          def ec2CredId = env.EC2_INSTANCE_CREDENTIAL_ID ?: 'prod-ec2-instance-id'
-          def accountCredId = env.AWS_ACCOUNT_CREDENTIAL_ID ?: 'prod-aws-account-id'
+          def selectedTransport = params.SSM_TRANSPORT ?: 'auto'
+          def allowedTransports = ['auto', 'send-command', 'ssh-session']
+          if (!allowedTransports.contains(selectedTransport)) {
+            error("Invalid SSM_TRANSPORT '${selectedTransport}'. Allowed values: ${allowedTransports.join(', ')}.")
+          }
+
           def reasonText = params.REASON ?: ''
+          if (reasonText.contains('\n') || reasonText.contains('\r') || !(reasonText ==~ /^[A-Za-z0-9 ._:/@-]{0,120}$/)) {
+            error('Invalid REASON: must be <=120 chars matching ^[A-Za-z0-9 ._:/@-]{0,120}$ without newlines.')
+          }
           def safeReason = String.valueOf(reasonText).replaceAll('[\\r\\n]+', ' ').trim()
-          def extraPath = '/var/jenkins_home/tools/aws-cli/bin:/var/jenkins_home/tools/aws-cli/v2/current/bin:/usr/local/bin'
+          def extraPath = '/var/jenkins_home/tools/aws-cli/bin:/var/jenkins_home/tools/aws-cli/v2/current/bin:/var/jenkins_home/tools/session-manager-plugin/bin:/usr/local/bin'
 
           notifyTelegram('build_started', [
             FLOW_MODE: 'ssm-refresh',
@@ -67,37 +80,38 @@ pipeline {
             SSM_PATH: env.SSM_PATH
           ])
 
+          // Production AWS & SSH credentials are intentionally NOT bound until AFTER
+          // the 2-tap Owner Production Refresh Confirmation gate (SSMSSH-05).
           withEnv([
             "PATH=${extraPath}:${env.PATH}",
-            "REFRESH_TARGET=${params.TARGET}",
-            "AWS_REGION=${env.AWS_REGION}",
-            "SSM_PATH=${env.SSM_PATH}",
-            "REFRESH_REASON=${reasonText}"
+            "SSM_TRANSPORT=${selectedTransport}"
           ]) {
-            withCredentials([
-              amazonWebServices(
-                credentialsId: awsCredId,
-                accessKeyVariable: 'AWS_ACCESS_KEY_ID',
-                secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
-              ),
-              string(
-                credentialsId: ec2CredId,
-                variable: 'EC2_INSTANCE_ID'
-              )
-            ]) {
-              runWithOptionalAccountCredential(accountCredId) {
-                sh '''#!/usr/bin/env bash
-                  set +x
-                  set -euo pipefail
-                  if ! command -v aws >/dev/null 2>&1; then
-                    echo "ERROR: AWS CLI ('aws') is not installed in this Jenkins agent. See docs/jenkins-prod-ssm-refresh.md." >&2
-                    exit 1
-                  fi
-                  aws --version
-                  ./ci/refresh-prod-ssm.sh --dry-run
-                '''
-              }
-            }
+            sh '''#!/usr/bin/env bash
+              set +x
+              set -euo pipefail
+              if ! command -v aws >/dev/null 2>&1; then
+                echo "ERROR: AWS CLI ('aws') is not installed in this Jenkins agent. See docs/jenkins-prod-ssm-refresh.md." >&2
+                exit 1
+              fi
+              aws --version
+              if [[ "$SSM_TRANSPORT" == "ssh-session" ]]; then
+                if ! command -v session-manager-plugin >/dev/null 2>&1; then
+                  echo "ERROR: AWS Session Manager plugin ('session-manager-plugin') is required for SSM_TRANSPORT=ssh-session. See docs/jenkins-prod-ssm-refresh.md." >&2
+                  exit 1
+                fi
+                if ! command -v ssh >/dev/null 2>&1; then
+                  echo "ERROR: OpenSSH client ('ssh') is required for SSM_TRANSPORT=ssh-session." >&2
+                  exit 1
+                fi
+                session-manager-plugin --version
+              elif [[ "$SSM_TRANSPORT" == "auto" ]]; then
+                if command -v session-manager-plugin >/dev/null 2>&1; then
+                  session-manager-plugin --version
+                else
+                  echo "WARN: session-manager-plugin not found in PATH; auto fallback to ssh-session will fail closed if AWS-RunShellScript hits AccessDenied."
+                fi
+              fi
+            '''
           }
         }
       }
@@ -107,18 +121,20 @@ pipeline {
       steps {
         script {
           env.LAST_STAGE = env.STAGE_NAME
+          def selectedTransport = params.SSM_TRANSPORT ?: 'auto'
           def safeReason = String.valueOf(params.REASON ?: '').replaceAll('[\\r\\n]+', ' ').trim()
           def contextMd = [
             '### Production AWS SSM Refresh Confirmation (2-Tap Gate)',
             '',
             "- **Target Service(s):** `${params.TARGET}`",
+            "- **SSM Transport:** `${selectedTransport}`",
             "- **AWS Region:** `${env.AWS_REGION}`",
             "- **SSM Path:** `${env.SSM_PATH}/*`",
             "- **Audit Reason:** `${safeReason ?: '(none)'}`",
-            '- **Safety Controls:** Zero-downtime `tmpfs` pre-validation before restart + automatic `.prev.$$` rollback (`systemctl restart --job-mode=ignore-dependencies`) if post-restart health fails.',
+            '- **Safety Controls:** Zero-downtime `tmpfs` pre-validation before restart + automatic `.prev.$$` rollback (`systemctl restart --job-mode=ignore-dependencies`) if post-restart health fails. Production AWS/SSH credentials are bound only after approval.',
           ].join('\n')
 
-          def gateMessage = "Confirm Production AWS SSM refresh & restart?\nTarget: ${params.TARGET}\nRegion: ${env.AWS_REGION}\nSSM Path: ${env.SSM_PATH}/*\nReason: ${safeReason ?: '(none)'}"
+          def gateMessage = "Confirm Production AWS SSM refresh & restart?\nTarget: ${params.TARGET}\nTransport: ${selectedTransport}\nRegion: ${env.AWS_REGION}\nSSM Path: ${env.SSM_PATH}/*\nReason: ${safeReason ?: '(none)'}"
 
           def decision = 'Cancel Refresh'
           def cancelReason = ''
@@ -208,7 +224,7 @@ pipeline {
           env.CANCEL_REASON_LAST = cancelReason
           if (decision == 'Confirm Production Refresh' && !abortedByException) {
             env.OWNER_CONFIRMED = 'true'
-            echo "Production SSM refresh confirmed by '${decidedBy ?: 'owner'}' for target '${params.TARGET}'."
+            echo "Production SSM refresh confirmed by '${decidedBy ?: 'owner'}' for target '${params.TARGET}' (transport=${selectedTransport})."
           } else {
             env.OWNER_CONFIRMED = 'false'
             currentBuild.result = 'ABORTED'
@@ -225,15 +241,19 @@ pipeline {
       steps {
         script {
           env.LAST_STAGE = env.STAGE_NAME
+          def selectedTransport = params.SSM_TRANSPORT ?: 'auto'
           def awsCredId = env.AWS_CREDENTIALS_ID ?: 'aws-prod-ssm-refresh'
           def ec2CredId = env.EC2_INSTANCE_CREDENTIAL_ID ?: 'prod-ec2-instance-id'
           def accountCredId = env.AWS_ACCOUNT_CREDENTIAL_ID ?: 'prod-aws-account-id'
+          def sshKeyCredId = env.SSM_SSH_KEY_CREDENTIAL_ID ?: 'prod-ec2-ssm-ssh-key'
+          def knownHostsCredId = env.SSM_SSH_KNOWN_HOSTS_CREDENTIAL_ID ?: 'prod-ec2-ssm-known-hosts'
           def reasonText = params.REASON ?: ''
-          def extraPath = '/var/jenkins_home/tools/aws-cli/bin:/var/jenkins_home/tools/aws-cli/v2/current/bin:/usr/local/bin'
+          def extraPath = '/var/jenkins_home/tools/aws-cli/bin:/var/jenkins_home/tools/aws-cli/v2/current/bin:/var/jenkins_home/tools/session-manager-plugin/bin:/usr/local/bin'
 
           withEnv([
             "PATH=${extraPath}:${env.PATH}",
             "REFRESH_TARGET=${params.TARGET}",
+            "SSM_TRANSPORT=${selectedTransport}",
             "AWS_REGION=${env.AWS_REGION}",
             "SSM_PATH=${env.SSM_PATH}",
             "REFRESH_REASON=${reasonText}"
@@ -250,11 +270,14 @@ pipeline {
               )
             ]) {
               runWithOptionalAccountCredential(accountCredId) {
-                sh '''#!/usr/bin/env bash
-                  set +x
-                  set -euo pipefail
-                  ./ci/refresh-prod-ssm.sh
-                '''
+                runWithSsmSshCredentials(selectedTransport, sshKeyCredId, knownHostsCredId) {
+                  sh '''#!/usr/bin/env bash
+                    set +x
+                    set -euo pipefail
+                    ./ci/refresh-prod-ssm.sh --dry-run
+                    ./ci/refresh-prod-ssm.sh
+                  '''
+                }
               }
             }
           }
@@ -336,6 +359,48 @@ def runWithOptionalAccountCredential(String accountCredId, Closure body) {
       body()
     }
   } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException ignored) {
+    body()
+  }
+}
+
+def runWithSsmSshCredentials(String transport, String sshKeyCredId, String knownHostsCredId, Closure body) {
+  if (transport == 'send-command') {
+    body()
+    return
+  }
+  if (transport == 'ssh-session') {
+    withCredentials([
+      sshUserPrivateKey(
+        credentialsId: sshKeyCredId,
+        keyFileVariable: 'SSM_SSH_KEY_FILE',
+        usernameVariable: 'SSM_SSH_USER'
+      ),
+      file(
+        credentialsId: knownHostsCredId,
+        variable: 'SSM_SSH_KNOWN_HOSTS_FILE'
+      )
+    ]) {
+      body()
+    }
+    return
+  }
+  // auto mode: bind SSH fallback credentials when configured; otherwise allow send-command-only execution
+  try {
+    withCredentials([
+      sshUserPrivateKey(
+        credentialsId: sshKeyCredId,
+        keyFileVariable: 'SSM_SSH_KEY_FILE',
+        usernameVariable: 'SSM_SSH_USER'
+      ),
+      file(
+        credentialsId: knownHostsCredId,
+        variable: 'SSM_SSH_KNOWN_HOSTS_FILE'
+      )
+    ]) {
+      body()
+    }
+  } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException ignored) {
+    echo "NOTE: Optional SSH fallback credentials ('${sshKeyCredId}', '${knownHostsCredId}') not found; auto mode will fail closed if AWS-RunShellScript hits AccessDenied."
     body()
   }
 }
