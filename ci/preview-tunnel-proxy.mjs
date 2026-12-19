@@ -54,7 +54,25 @@ export const TUNNEL_SECURITY_HEADERS = Object.freeze({
 });
 
 export const UNLOCK_PAGE_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'none'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+const CSP_NONCE_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function assertValidCspNonce(nonce) {
+  if (typeof nonce !== 'string' || !CSP_NONCE_BASE64_RE.test(nonce)) {
+    throw new Error('Unlock page CSP nonce must be valid base64.');
+  }
+  const decoded = Buffer.from(nonce, 'base64');
+  if (decoded.length < 16 || decoded.toString('base64') !== nonce) {
+    throw new Error('Unlock page CSP nonce must be canonical base64 with at least 128 bits of entropy.');
+  }
+  return nonce;
+}
+
+export function buildUnlockPageCsp(nonce) {
+  const validNonce = assertValidCspNonce(nonce);
+  return `default-src 'none'; script-src 'nonce-${validNonce}'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`;
+}
 
 const SCRYPT_HASH_RE =
   /^scrypt\$N=(\d+),r=(\d+),p=(\d+)\$([A-Za-z0-9_-]+)\$([A-Za-z0-9_-]+)$/;
@@ -805,7 +823,8 @@ export function mergeProxyResponseHeaders(upstreamHeaders = {}) {
   return out;
 }
 
-function renderUnlockHtml({ errorMessage = '', csrfToken = '' } = {}) {
+function renderUnlockHtml({ errorMessage = '', csrfToken = '', cspNonce } = {}) {
+  const validNonce = assertValidCspNonce(cspNonce);
   const safeError = errorMessage
     ? `<p class="err" role="alert">${errorMessage.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`
     : '';
@@ -826,8 +845,12 @@ function renderUnlockHtml({ errorMessage = '', csrfToken = '' } = {}) {
     h1 { margin: 0 0 8px; font-size: 1.25rem; }
     p { margin: 0 0 16px; color: #8b949e; font-size: 0.9rem; line-height: 1.45; }
     label { display: block; font-size: 0.85rem; margin-bottom: 6px; color: #c9d1d9; }
-    input { width: 100%; box-sizing: border-box; padding: 12px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #e6edf3; font-size: 1rem; margin-bottom: 14px; }
-    button { width: 100%; padding: 12px; border-radius: 8px; border: 0; background: #238636; color: #ffffff; font-weight: 600; font-size: 1rem; cursor: pointer; }
+    .passphrase-row { display: flex; align-items: stretch; gap: 8px; margin-bottom: 14px; }
+    .passphrase-row input { flex: 1 1 auto; min-width: 0; box-sizing: border-box; min-height: 44px; padding: 10px 12px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #e6edf3; font-size: 16px; }
+    .toggle-btn { flex: 0 0 auto; min-width: 44px; min-height: 44px; padding: 0 14px; border-radius: 8px; border: 1px solid #30363d; background: #21262d; color: #c9d1d9; font-weight: 600; font-size: 0.9rem; cursor: pointer; white-space: nowrap; }
+    .toggle-btn:hover { background: #30363d; color: #ffffff; }
+    .toggle-btn:focus-visible, .passphrase-row input:focus-visible, .submit-btn:focus-visible { outline: 2px solid #58a6ff; outline-offset: 2px; }
+    .submit-btn { width: 100%; min-height: 44px; padding: 12px; border-radius: 8px; border: 0; background: #238636; color: #ffffff; font-weight: 600; font-size: 1rem; cursor: pointer; }
     .err { color: #ff7b72; background: #3c1e22; border: 1px solid #6e2b32; border-radius: 8px; padding: 10px 12px; }
   </style>
 </head>
@@ -836,12 +859,40 @@ function renderUnlockHtml({ errorMessage = '', csrfToken = '' } = {}) {
     <h1>CKA Stage 4 Preview</h1>
     <p>Enter the preview passphrase to unlock this ephemeral HTTPS tunnel.</p>
     ${safeError}
-    <form method="POST" action="${TUNNEL_UNLOCK_PATH}" autocomplete="off">
+    <form method="POST" action="${TUNNEL_UNLOCK_PATH}">
       ${safeCsrfInput}<label for="passphrase">Passphrase</label>
-      <input id="passphrase" name="passphrase" type="password" required minlength="1" maxlength="256" autofocus />
-      <button type="submit">Unlock Preview</button>
+      <div class="passphrase-row">
+        <input id="passphrase" name="passphrase" type="password" required minlength="1" maxlength="256" autocomplete="current-password" autofocus />
+        <button id="toggle-passphrase" class="toggle-btn" type="button" aria-pressed="false" aria-label="Show passphrase" aria-controls="passphrase">Show</button>
+      </div>
+      <button class="submit-btn" type="submit">Unlock Preview</button>
     </form>
   </main>
+  <script nonce="${validNonce}">
+    (() => {
+      const input = document.getElementById('passphrase');
+      const toggle = document.getElementById('toggle-passphrase');
+      const form = input && input.form;
+      if (!input || !toggle) return;
+      const setVisible = (visible) => {
+        input.type = visible ? 'text' : 'password';
+        toggle.setAttribute('aria-pressed', visible ? 'true' : 'false');
+        toggle.setAttribute('aria-label', visible ? 'Hide passphrase' : 'Show passphrase');
+        toggle.textContent = visible ? 'Hide' : 'Show';
+      };
+      toggle.addEventListener('click', () => {
+        setVisible(input.type === 'password');
+      });
+      if (form) {
+        form.addEventListener('submit', () => {
+          setVisible(false);
+        });
+      }
+      window.addEventListener('pageshow', () => {
+        setVisible(false);
+      });
+    })();
+  </script>
 </body>
 </html>
 `;
@@ -1093,13 +1144,14 @@ export function createPreviewTunnelProxy(options = {}) {
 
   function sendUnlockForm(res, statusCode, { errorMessage = '', extraHeaders = {}, method = 'GET' } = {}) {
     const csrfToken = issueUnlockCsrfToken(now());
+    const cspNonce = crypto.randomBytes(16).toString('base64');
     sendTextResponse(
       res,
       statusCode,
       'text/html; charset=utf-8',
-      renderUnlockHtml({ errorMessage, csrfToken }),
+      renderUnlockHtml({ errorMessage, csrfToken, cspNonce }),
       {
-        'content-security-policy': UNLOCK_PAGE_CSP,
+        'content-security-policy': buildUnlockPageCsp(cspNonce),
         ...extraHeaders,
       },
       method
