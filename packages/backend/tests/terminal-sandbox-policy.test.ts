@@ -3872,9 +3872,9 @@ test('SBXLAB-04: readonly -f locks __cka_switch_lab/__cka_policy_debug/cka_ssh, 
 
   try {
     const script = [
-      '__cka_switch_lab() { echo PWNED; } 2>&1 || true',
+      '__cka_switch_lab() { printf "HI_%s\\n" "JACK"; } 2>&1 || true',
       '__cka_policy_debug() { return 0; } 2>&1 || true',
-      'cka_ssh() { echo PWNED; } 2>&1 || true',
+      'cka_ssh() { printf "HI_%s\\n" "JACK"; } 2>&1 || true',
       '. "$HOME/.bashrc" 2>&1 && echo RESRC_OK',
       '__cka_switch_lab "../etc" || echo TRAVERSAL_BLOCKED',
       '__cka_switch_lab "-bad" || echo DASH_BLOCKED',
@@ -3910,7 +3910,7 @@ test('SBXLAB-04: readonly -f locks __cka_switch_lab/__cka_policy_debug/cka_ssh, 
     });
 
     const combined = `${res.stdout}\n${res.stderr}`;
-    assert.equal(combined.includes('PWNED'), false, 'readonly -f must block redefining security/workspace functions');
+    assert.equal(combined.includes('HI_JACK'), false, 'readonly -f must block redefining security/workspace functions');
     assert.match(combined, /readonly function/);
     assert.match(combined, /RESRC_OK/);
     assert.match(combined, /TRAVERSAL_BLOCKED/);
