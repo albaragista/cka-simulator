@@ -43,7 +43,7 @@ export const GATE_RETENTION_MS = 24 * 60 * 60_000;
 export const MAX_CONSUMED_NONCES = 500;
 export const MAX_LATENCY_SAMPLES = 200;
 export const DEFAULT_JENKINS_REQUEST_TIMEOUT_MS = 4500;
-export const DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS = 4500;
+export const DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_CALLBACK_QUESTION_WAIT_MS = 4000;
 export const DEFAULT_CALLBACK_QUESTION_POLL_INTERVAL_MS = 450;
 export const DEFAULT_PENDING_GATE_SYNC_INTERVAL_MS = 5000;
@@ -1434,8 +1434,43 @@ export function createJenkinsInteractiveClient({
 
 export const DEFAULT_TELEGRAM_METHOD_MAX_RETRIES = 2;
 export const DEFAULT_TELEGRAM_RETRY_BASE_DELAY_MS = 250;
-const RETRYABLE_TELEGRAM_METHODS = new Set(['answerCallbackQuery', 'sendMessage', 'editMessageText']);
+const IDEMPOTENT_RETRYABLE_TELEGRAM_METHODS = new Set(['answerCallbackQuery', 'editMessageText']);
+const PRE_WRITE_ONLY_RETRYABLE_TELEGRAM_METHODS = new Set(['sendMessage']);
 const RETRYABLE_TELEGRAM_HTTP_STATUSES = new Set([502, 503, 504]);
+
+const PRE_WRITE_CONNECT_ERROR_CODES = new Set([
+  'UND_ERR_CONNECT_TIMEOUT',
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+]);
+
+const PRE_WRITE_CONNECT_MESSAGE_PATTERNS = [
+  /Connect Timeout Error/i,
+  /\bUND_ERR_CONNECT_TIMEOUT\b/,
+  /\b(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH)\b/,
+  /Client network socket disconnected before secure TLS connection was established/i,
+];
+
+const INDETERMINATE_POST_CONNECT_ERROR_NAMES = new Set([
+  'TimeoutError',
+  'AbortError',
+]);
+
+const INDETERMINATE_POST_CONNECT_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'UND_ERR_SOCKET',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'ABORT_ERR',
+]);
+
+const INDETERMINATE_POST_CONNECT_MESSAGE_PATTERNS = [
+  /The operation was aborted due to timeout/i,
+  /\b(?:TimeoutError|AbortError|ECONNRESET|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)\b/,
+];
 
 function defaultTelegramRetryDelay(ms, signal) {
   return new Promise((resolve) => {
@@ -1466,17 +1501,97 @@ function isNonRetryableFetchError(error) {
   );
 }
 
+function hasIndeterminateErrorSignal(error, visited = new Set(), depth = 0) {
+  if (!error || typeof error !== 'object' || visited.has(error) || depth > 8) {
+    return false;
+  }
+  visited.add(error);
+  if (error.isIndeterminateDeliveryError === true) {
+    return true;
+  }
+  if (
+    Number.isInteger(error.statusCode) &&
+    (RETRYABLE_TELEGRAM_HTTP_STATUSES.has(error.statusCode) || error.statusCode >= 500)
+  ) {
+    return true;
+  }
+  if (INDETERMINATE_POST_CONNECT_ERROR_NAMES.has(String(error.name || ''))) {
+    return true;
+  }
+  if (INDETERMINATE_POST_CONNECT_ERROR_CODES.has(String(error.code || ''))) {
+    return true;
+  }
+  const msg = String(error.message || '');
+  if (INDETERMINATE_POST_CONNECT_MESSAGE_PATTERNS.some((pattern) => pattern.test(msg))) {
+    return true;
+  }
+  if (error.cause && hasIndeterminateErrorSignal(error.cause, visited, depth + 1)) {
+    return true;
+  }
+  if (Array.isArray(error.errors) && error.errors.some((sub) => hasIndeterminateErrorSignal(sub, visited, depth + 1))) {
+    return true;
+  }
+  return false;
+}
+
+function hasPreWriteConnectErrorSignal(error, visited = new Set(), depth = 0) {
+  if (!error || typeof error !== 'object' || visited.has(error) || depth > 8) {
+    return false;
+  }
+  visited.add(error);
+  if (Number.isInteger(error.statusCode)) {
+    return false;
+  }
+  if (PRE_WRITE_CONNECT_ERROR_CODES.has(String(error.code || ''))) {
+    return true;
+  }
+  const msg = String(error.message || '');
+  if (PRE_WRITE_CONNECT_MESSAGE_PATTERNS.some((pattern) => pattern.test(msg))) {
+    return true;
+  }
+  if (error.cause && hasPreWriteConnectErrorSignal(error.cause, visited, depth + 1)) {
+    return true;
+  }
+  if (Array.isArray(error.errors) && error.errors.length > 0) {
+    return error.errors.every((sub) => isProvablyPreWriteConnectError(sub));
+  }
+  return false;
+}
+
+export function isProvablyPreWriteConnectError(error) {
+  if (!error || typeof error !== 'object') return false;
+  if (isNonRetryableFetchError(error)) return false;
+  if (Number.isInteger(error.statusCode)) return false;
+  if (hasIndeterminateErrorSignal(error)) return false;
+  if (error.isPreWriteConnectError === true) return true;
+  return hasPreWriteConnectErrorSignal(error);
+}
+
+export function isIndeterminatePostConnectError(error) {
+  if (!error || typeof error !== 'object') return false;
+  if (isNonRetryableFetchError(error)) return false;
+  if (hasIndeterminateErrorSignal(error)) return true;
+  if (Number.isInteger(error.statusCode)) {
+    return error.statusCode >= 500;
+  }
+  return !isProvablyPreWriteConnectError(error);
+}
+
 export function createTelegramApiClient({
   botToken,
   telegramApiBase = DEFAULT_TELEGRAM_API_BASE,
   fetchImpl = fetch,
   secretsToRedact = [],
+  requestTimeoutMs = DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS,
   maxRetries = DEFAULT_TELEGRAM_METHOD_MAX_RETRIES,
   retryBaseDelayMs = DEFAULT_TELEGRAM_RETRY_BASE_DELAY_MS,
   retryDelay = defaultTelegramRetryDelay,
 }) {
   const apiBase = validateTelegramApiBase(telegramApiBase);
   const allSecrets = [...secretsToRedact, botToken];
+  const configuredRequestTimeoutMs = Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0
+    ? requestTimeoutMs
+    : DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS;
   const configuredMaxRetries = Number.isInteger(maxRetries) && maxRetries >= 0
     ? maxRetries
     : DEFAULT_TELEGRAM_METHOD_MAX_RETRIES;
@@ -1488,11 +1603,13 @@ export function createTelegramApiClient({
   async function callMethod(
     method,
     payload,
-    { timeoutMs = DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS, signal, maxRetries: callMaxRetries } = {}
+    { timeoutMs = configuredRequestTimeoutMs, signal, maxRetries: callMaxRetries } = {}
   ) {
     const url = `${apiBase}/bot${botToken}/${method}`;
     const bodyStr = JSON.stringify(payload);
-    const effectiveMaxRetries = RETRYABLE_TELEGRAM_METHODS.has(method)
+    const isIdempotentMethod = IDEMPOTENT_RETRYABLE_TELEGRAM_METHODS.has(method);
+    const isPreWriteOnlyMethod = PRE_WRITE_ONLY_RETRYABLE_TELEGRAM_METHODS.has(method);
+    const effectiveMaxRetries = (isIdempotentMethod || isPreWriteOnlyMethod)
       ? Math.max(0, Number.isInteger(callMaxRetries) ? callMaxRetries : configuredMaxRetries)
       : 0;
 
@@ -1520,10 +1637,15 @@ export function createTelegramApiClient({
         const wrapped = new Error(`Telegram ${method} network error: ${safe}`);
         wrapped.cause = error;
         wrapped.isAbort = error?.name === 'AbortError' || error?.name === 'TimeoutError';
+        const nonRetryable = isNonRetryableFetchError(error);
+        const preWriteConnectError = !nonRetryable && isProvablyPreWriteConnectError(error);
+        wrapped.isPreWriteConnectError = preWriteConnectError;
+        wrapped.isIndeterminateDeliveryError = !nonRetryable && !preWriteConnectError;
         const canRetry =
           attempt < effectiveMaxRetries &&
           !signal?.aborted &&
-          !isNonRetryableFetchError(error);
+          !nonRetryable &&
+          (isIdempotentMethod || (isPreWriteOnlyMethod && preWriteConnectError));
         if (canRetry) {
           await delayFn(configuredRetryBaseDelayMs * Math.pow(2, attempt), signal);
           if (signal?.aborted) {
@@ -1551,7 +1673,11 @@ export function createTelegramApiClient({
         err.retryAfterSeconds = Number.isFinite(Number(json?.parameters?.retry_after))
           ? Number(json.parameters.retry_after)
           : null;
+        err.isPreWriteConnectError = false;
+        err.isIndeterminateDeliveryError =
+          RETRYABLE_TELEGRAM_HTTP_STATUSES.has(response.status) || response.status >= 500;
         const canRetryStatus =
+          isIdempotentMethod &&
           attempt < effectiveMaxRetries &&
           !signal?.aborted &&
           RETRYABLE_TELEGRAM_HTTP_STATUSES.has(response.status);
@@ -1596,8 +1722,12 @@ export function createTelegramApiClient({
     try {
       return await callMethod('editMessageText', body);
     } catch (error) {
-      if (typeof error?.telegramDescription === 'string' && error.telegramDescription.includes('message is not modified')) {
-        return null;
+      if (
+        (error?.statusCode === undefined || error?.statusCode === 400) &&
+        typeof error?.telegramDescription === 'string' &&
+        /message is not modified/i.test(error.telegramDescription)
+      ) {
+        return { message_id: messageId, notModified: true };
       }
       throw error;
     }
@@ -1728,6 +1858,7 @@ export function createTelegramJenkinsBridge(options = {}) {
     telegramApiBase,
     fetchImpl,
     secretsToRedact: allSecrets,
+    requestTimeoutMs: options.telegramRequestTimeoutMs,
     maxRetries: options.telegramMaxRetries,
     retryBaseDelayMs: options.telegramRetryBaseDelayMs,
     retryDelay: options.telegramRetryDelay,
@@ -1810,6 +1941,8 @@ export function createTelegramJenkinsBridge(options = {}) {
   let pendingGateSyncInFlight = false;
   const activeQuestionWatchers = new Map();
   const gateCardUpdateQueues = new Map();
+  const gateCardSendInFlight = new Map();
+  const gateEventInFlight = new Map();
   const latencySamples = [];
 
   let cachedJenkinsHealth = { checkedAtMs: -Infinity, reachable: true };
@@ -1961,75 +2094,142 @@ export function createTelegramJenkinsBridge(options = {}) {
   }
 
   async function sendApprovalCardForGate(gate, statusNote = '', { isInitializingNote = false } = {}) {
-    return enqueueGateCardUpdate(gate, async () => {
-      if (gate.consumed || gate.buttonsLocked) return null;
-      if (!gate.cloudflareTunnelUrl && !gate.tunnelFallbackAttempted && !gate.messageId && localPreviewHealthzUrl) {
-        gate.tunnelFallbackAttempted = true;
-        const discoveredTunnelUrl = await fetchActivePreviewTunnelUrl({
-          healthzUrl: localPreviewHealthzUrl,
-          expectedHeadSha: gate.headSha,
-          fetchImpl,
-          timeoutMs: localPreviewHealthzTimeoutMs,
-        });
-        if (discoveredTunnelUrl) {
-          gate.cloudflareTunnelUrl = discoveredTunnelUrl;
-        }
-        persistState();
-        if (gate.consumed || gate.buttonsLocked) return null;
+    const key = String(gate.buildNumber);
+
+    // Single-flight initial card send lock across handleEvent and pollForInteractiveQuestion:
+    // concurrent callers never fire parallel sendMessage calls for the same gate.
+    if (!gate.messageId) {
+      if (gate.consumed || gate.buttonsLocked || gate.cardSendIndeterminate) {
+        return null;
       }
-      // If questionId was already discovered while this card update was queued, clear stale initializing note.
+      const inFlightSend = gateCardSendInFlight.get(key);
+      if (inFlightSend) {
+        const existingMessageId = await inFlightSend;
+        if (!existingMessageId || gate.consumed || gate.buttonsLocked || gate.cardSendIndeterminate) {
+          return existingMessageId;
+        }
+        // Only fall through to editMessageText if the initial card showed an initializing note
+        // and we now have a non-initializing update (e.g. questionId arrived).
+        if (!gate.initializingNoteShown || isInitializingNote) {
+          return existingMessageId;
+        }
+      }
+    }
+
+    if (!gate.messageId) {
+      let initialSendPromise;
+      initialSendPromise = enqueueGateCardUpdate(gate, async () => {
+        try {
+          if (gate.consumed || gate.buttonsLocked || gate.cardSendIndeterminate) return null;
+          if (!gate.cloudflareTunnelUrl && !gate.tunnelFallbackAttempted && !gate.messageId && localPreviewHealthzUrl) {
+            gate.tunnelFallbackAttempted = true;
+            const discoveredTunnelUrl = await fetchActivePreviewTunnelUrl({
+              healthzUrl: localPreviewHealthzUrl,
+              expectedHeadSha: gate.headSha,
+              fetchImpl,
+              timeoutMs: localPreviewHealthzTimeoutMs,
+            });
+            if (discoveredTunnelUrl) {
+              gate.cloudflareTunnelUrl = discoveredTunnelUrl;
+            }
+            persistState();
+            if (gate.consumed || gate.buttonsLocked || gate.cardSendIndeterminate) return null;
+          }
+          // If questionId was already discovered while this card update was queued, clear stale initializing note.
+          const effectiveIsInitNote = isInitializingNote && !gate.questionId;
+          const effectiveStatusNote = effectiveIsInitNote ? statusNote : (isInitializingNote ? '' : statusNote);
+          const card = formatApprovalCardMessage(gate, {
+            secret: secrets.callbackSigningSecret,
+            statusNote: effectiveStatusNote,
+            // Always render signed action buttons for unconsumed gates: callback handlers
+            // resolve questionId on-demand if Jenkins askInteractive registered late.
+            includeActionButtons: true,
+          });
+          if (gate.messageId) {
+            await telegramClient.editMessageText({
+              chatId: telegramChatId,
+              messageId: gate.messageId,
+              text: card.text,
+              replyMarkup: card.replyMarkup,
+            });
+            gate.initializingNoteShown = effectiveIsInitNote;
+            persistState();
+            return gate.messageId;
+          }
+          let sent;
+          try {
+            sent = await telegramClient.sendMessage({
+              chatId: telegramChatId,
+              text: card.text,
+              replyMarkup: card.replyMarkup,
+            });
+          } catch (sendError) {
+            if (isIndeterminatePostConnectError(sendError)) {
+              gate.cardSendIndeterminate = true;
+              persistState();
+              logSafe(
+                'warn',
+                `Initial approval card sendMessage for ${gate.job}#${gate.buildNumber} failed with indeterminate post-connect error (suppressing duplicate retries): ${sendError?.message || sendError}`
+              );
+            }
+            throw sendError;
+          }
+          gate.messageId = sent?.message_id ?? null;
+          gate.cardSendIndeterminate = false;
+          gate.initializingNoteShown = effectiveIsInitNote;
+          persistState();
+          // If questionId arrived while sendMessage was in flight, immediately edit out the initializing banner.
+          if (
+            effectiveIsInitNote &&
+            gate.questionId &&
+            gate.messageId &&
+            !gate.consumed &&
+            !gate.buttonsLocked &&
+            !gate.mainConfirmArmed &&
+            !gate.pendingForceReplyMessageId
+          ) {
+            const readyCard = formatApprovalCardMessage(gate, {
+              secret: secrets.callbackSigningSecret,
+              statusNote: '',
+              includeActionButtons: true,
+            });
+            await telegramClient.editMessageText({
+              chatId: telegramChatId,
+              messageId: gate.messageId,
+              text: readyCard.text,
+              replyMarkup: readyCard.replyMarkup,
+            });
+            gate.initializingNoteShown = false;
+            persistState();
+          }
+          return gate.messageId;
+        } finally {
+          if (gateCardSendInFlight.get(key) === initialSendPromise) {
+            gateCardSendInFlight.delete(key);
+          }
+        }
+      });
+      gateCardSendInFlight.set(key, initialSendPromise);
+      return initialSendPromise;
+    }
+
+    return enqueueGateCardUpdate(gate, async () => {
+      if (gate.consumed || gate.buttonsLocked || !gate.messageId) return null;
       const effectiveIsInitNote = isInitializingNote && !gate.questionId;
       const effectiveStatusNote = effectiveIsInitNote ? statusNote : (isInitializingNote ? '' : statusNote);
       const card = formatApprovalCardMessage(gate, {
         secret: secrets.callbackSigningSecret,
         statusNote: effectiveStatusNote,
-        // Always render signed action buttons for unconsumed gates: callback handlers
-        // resolve questionId on-demand if Jenkins askInteractive registered late.
         includeActionButtons: true,
       });
-      if (gate.messageId) {
-        await telegramClient.editMessageText({
-          chatId: telegramChatId,
-          messageId: gate.messageId,
-          text: card.text,
-          replyMarkup: card.replyMarkup,
-        });
-        gate.initializingNoteShown = effectiveIsInitNote;
-        persistState();
-        return gate.messageId;
-      }
-      const sent = await telegramClient.sendMessage({
+      await telegramClient.editMessageText({
         chatId: telegramChatId,
+        messageId: gate.messageId,
         text: card.text,
         replyMarkup: card.replyMarkup,
       });
-      gate.messageId = sent?.message_id ?? null;
       gate.initializingNoteShown = effectiveIsInitNote;
       persistState();
-      // If questionId arrived while sendMessage was in flight, immediately edit out the initializing banner.
-      if (
-        effectiveIsInitNote &&
-        gate.questionId &&
-        gate.messageId &&
-        !gate.consumed &&
-        !gate.buttonsLocked &&
-        !gate.mainConfirmArmed &&
-        !gate.pendingForceReplyMessageId
-      ) {
-        const readyCard = formatApprovalCardMessage(gate, {
-          secret: secrets.callbackSigningSecret,
-          statusNote: '',
-          includeActionButtons: true,
-        });
-        await telegramClient.editMessageText({
-          chatId: telegramChatId,
-          messageId: gate.messageId,
-          text: readyCard.text,
-          replyMarkup: readyCard.replyMarkup,
-        });
-        gate.initializingNoteShown = false;
-        persistState();
-      }
       return gate.messageId;
     });
   }
@@ -2046,34 +2246,58 @@ export function createTelegramJenkinsBridge(options = {}) {
   async function pollForInteractiveQuestion(gate, controller) {
     const deadline = now() + questionPollTimeoutMs;
     let attempt = 0;
-    while (!controller.signal.aborted && !gate.consumed && now() < deadline) {
+    while (!controller.signal.aborted && !gate.consumed && !gate.cardSendIndeterminate && now() < deadline) {
       const waitMs = questionPollIntervalsMs[Math.min(attempt, questionPollIntervalsMs.length - 1)];
       attempt += 1;
       await sleep(waitMs, controller.signal);
-      if (controller.signal.aborted || gate.consumed) return;
+      if (controller.signal.aborted || gate.consumed || gate.cardSendIndeterminate) return;
+
+      let lookup;
       try {
-        const { active, latest } = await lookupQuestionsForGate(gate);
-        if (controller.signal.aborted || gate.consumed) return;
-        if (active?.id) {
-          gate.questionId = active.id;
-          gate.initializingNoteShown = false;
-          persistState();
+        lookup = await lookupQuestionsForGate(gate);
+      } catch (error) {
+        logSafe('warn', `Question poll attempt ${attempt} for ${gate.job}#${gate.buildNumber} failed: ${error?.message || error}`);
+        continue;
+      }
+
+      if (controller.signal.aborted || gate.consumed || gate.cardSendIndeterminate) return;
+      const { active, latest } = lookup;
+      if (active?.id) {
+        gate.questionId = active.id;
+        gate.initializingNoteShown = false;
+        persistState();
+        try {
           await sendApprovalCardForGate(gate);
           return;
+        } catch (sendError) {
+          if (gate.cardSendIndeterminate || !isProvablyPreWriteConnectError(sendError)) {
+            logSafe(
+              'warn',
+              `Stopping question poll for ${gate.job}#${gate.buildNumber} after indeterminate/non-pre-write sendMessage failure: ${sendError?.message || sendError}`
+            );
+            return;
+          }
+          logSafe(
+            'warn',
+            `Question poll attempt ${attempt} initial card send for ${gate.job}#${gate.buildNumber} failed pre-write (will retry): ${sendError?.message || sendError}`
+          );
+          continue;
         }
-        if (latest && !isActiveQuestionStatus(latest.status)) {
+      }
+      if (latest && !isActiveQuestionStatus(latest.status)) {
+        try {
           const buildStatus = await safeGetBuildStatusForGate(gate);
           const inactive = classifyInactiveGateState({ gate, latestQuestion: latest, buildStatus });
           if (inactive.resolvedVia) {
             await finalizeInactiveGate(gate, inactive);
             return;
           }
+        } catch (error) {
+          logSafe('warn', `Question poll attempt ${attempt} for ${gate.job}#${gate.buildNumber} failed: ${error?.message || error}`);
         }
-      } catch (error) {
-        logSafe('warn', `Question poll attempt ${attempt} for ${gate.job}#${gate.buildNumber} failed: ${error?.message || error}`);
       }
     }
-    if (!controller.signal.aborted && !gate.consumed && !gate.messageId) {
+    if (!controller.signal.aborted && !gate.consumed && !gate.messageId && !gate.cardSendIndeterminate) {
       const buildStatus = await safeGetBuildStatusForGate(gate);
       const inactive = classifyInactiveGateState({ gate, latestQuestion: null, buildStatus });
       if (inactive.resolvedVia) {
@@ -2218,83 +2442,255 @@ export function createTelegramJenkinsBridge(options = {}) {
 
     if (payload.event === 'approval_requested') {
       const key = String(payload.buildNumber);
+      const existingGate = state.gates[key];
+      const payloadTunnelUrl = validateTryCloudflareUrl(payload.cloudflareTunnelUrl) || '';
+
+      if (existingGate && existingGate.job === payload.job && existingGate.buildNumber === payload.buildNumber) {
+        let updated = false;
+        if (payload.questionId && !existingGate.questionId) {
+          existingGate.questionId = payload.questionId;
+          updated = true;
+        }
+        if (payloadTunnelUrl && !existingGate.cloudflareTunnelUrl) {
+          existingGate.cloudflareTunnelUrl = payloadTunnelUrl;
+          updated = true;
+        }
+        if (updated) {
+          persistState();
+        }
+
+        if (existingGate.consumed) {
+          return {
+            ok: true,
+            event: 'approval_requested',
+            queued: false,
+            deduplicated: true,
+            alreadyResolved: true,
+            questionId: existingGate.questionId,
+            messageId: existingGate.messageId ?? null,
+          };
+        }
+        if (existingGate.messageId) {
+          return {
+            ok: true,
+            event: 'approval_requested',
+            queued: false,
+            deduplicated: true,
+            questionId: existingGate.questionId,
+            messageId: existingGate.messageId,
+          };
+        }
+        if (existingGate.cardSendIndeterminate) {
+          return {
+            ok: true,
+            event: 'approval_requested',
+            queued: false,
+            deduplicated: true,
+            indeterminate: true,
+            questionId: existingGate.questionId,
+            messageId: null,
+          };
+        }
+        const inFlightSend = gateCardSendInFlight.get(key);
+        if (inFlightSend) {
+          const messageId = await inFlightSend;
+          return {
+            ok: true,
+            event: 'approval_requested',
+            queued: false,
+            deduplicated: true,
+            questionId: existingGate.questionId,
+            messageId,
+          };
+        }
+        const inFlightEvent = gateEventInFlight.get(key);
+        if (inFlightEvent) {
+          return inFlightEvent;
+        }
+        if (activeQuestionWatchers.has(key)) {
+          if (existingGate.questionId) {
+            cancelQuestionWatcher(payload.buildNumber);
+            const messageId = await sendApprovalCardForGate(existingGate);
+            return {
+              ok: true,
+              event: 'approval_requested',
+              queued: false,
+              deduplicated: true,
+              questionId: existingGate.questionId,
+              messageId,
+            };
+          }
+          return {
+            ok: true,
+            event: 'approval_requested',
+            queued: true,
+            deduplicated: true,
+          };
+        }
+      }
+
       cancelQuestionWatcher(payload.buildNumber);
-      const nonce = crypto.randomBytes(8).toString('hex');
+      const reuseGate = Boolean(
+        existingGate &&
+          existingGate.job === payload.job &&
+          existingGate.buildNumber === payload.buildNumber &&
+          !existingGate.consumed &&
+          !existingGate.messageId &&
+          !existingGate.cardSendIndeterminate
+      );
       const createdAtMs = now();
       const expiresAtMs = createdAtMs + Math.min(payload.slaMinutes || MAX_APPROVAL_SLA_MINUTES, MAX_APPROVAL_SLA_MINUTES) * 60_000;
-      const payloadTunnelUrl = validateTryCloudflareUrl(payload.cloudflareTunnelUrl) || '';
-      const shouldProbeTunnelFallback = !payloadTunnelUrl && Boolean(localPreviewHealthzUrl);
-      const discoveredTunnelUrl = shouldProbeTunnelFallback
-        ? await fetchActivePreviewTunnelUrl({
-            healthzUrl: localPreviewHealthzUrl,
-            expectedHeadSha: payload.headSha,
-            fetchImpl,
-            timeoutMs: localPreviewHealthzTimeoutMs,
-          })
-        : null;
-      const gate = {
-        job: payload.job,
-        buildNumber: payload.buildNumber,
-        buildUrl: payload.buildUrl,
-        flowMode: payload.flowMode || 'pr',
-        prNumber: payload.prNumber,
-        prTitle: payload.prTitle,
-        githubPrUrl: payload.githubPrUrl,
-        headBranch: payload.headBranch,
-        baseBranch: payload.baseBranch,
-        headSha: payload.headSha,
-        vercelPreviewUrl: payload.vercelPreviewUrl,
-        localPreviewUrl: payload.localPreviewUrl,
-        cloudflareTunnelUrl: payloadTunnelUrl || discoveredTunnelUrl || '',
-        tunnelFallbackAttempted: shouldProbeTunnelFallback,
-        checksSummary: payload.checksSummary,
-        enableSsmDeploy: payload.enableSsmDeploy,
-        nonce,
-        createdAtMs,
-        expiresAtMs,
-        questionId: payload.questionId || '',
-        messageId: null,
-        initializingNoteShown: false,
-        consumed: false,
-        buttonsLocked: false,
-        mainConfirmArmed: false,
-        pendingForceReplyMessageId: null,
-        forceReplyExpiresAtMs: null,
-        resolvedVia: null,
-        resolvedAtMs: null,
-      };
+      const gate = reuseGate
+        ? existingGate
+        : {
+            job: payload.job,
+            buildNumber: payload.buildNumber,
+            buildUrl: payload.buildUrl,
+            flowMode: payload.flowMode || 'pr',
+            prNumber: payload.prNumber,
+            prTitle: payload.prTitle,
+            githubPrUrl: payload.githubPrUrl,
+            headBranch: payload.headBranch,
+            baseBranch: payload.baseBranch,
+            headSha: payload.headSha,
+            vercelPreviewUrl: payload.vercelPreviewUrl,
+            localPreviewUrl: payload.localPreviewUrl,
+            cloudflareTunnelUrl: payloadTunnelUrl,
+            tunnelFallbackAttempted: false,
+            checksSummary: payload.checksSummary,
+            enableSsmDeploy: payload.enableSsmDeploy,
+            nonce: crypto.randomBytes(8).toString('hex'),
+            createdAtMs,
+            expiresAtMs,
+            questionId: payload.questionId || '',
+            messageId: null,
+            cardSendIndeterminate: false,
+            initializingNoteShown: false,
+            consumed: false,
+            buttonsLocked: false,
+            mainConfirmArmed: false,
+            pendingForceReplyMessageId: null,
+            forceReplyExpiresAtMs: null,
+            resolvedVia: null,
+            resolvedAtMs: null,
+          };
       state.gates[key] = gate;
       persistState();
 
-      if (gate.questionId) {
-        const messageId = await sendApprovalCardForGate(gate);
-        return { ok: true, event: 'approval_requested', queued: false, questionId: gate.questionId, messageId };
-      }
+      let eventPromise;
+      eventPromise = (async () => {
+        try {
+          if (!gate.cloudflareTunnelUrl && !gate.tunnelFallbackAttempted && localPreviewHealthzUrl) {
+            gate.tunnelFallbackAttempted = true;
+            const discoveredTunnelUrl = await fetchActivePreviewTunnelUrl({
+              healthzUrl: localPreviewHealthzUrl,
+              expectedHeadSha: gate.headSha,
+              fetchImpl,
+              timeoutMs: localPreviewHealthzTimeoutMs,
+            });
+            if (discoveredTunnelUrl) {
+              gate.cloudflareTunnelUrl = discoveredTunnelUrl;
+            }
+            persistState();
+          }
 
-      // Fast-path: check if question is already registered in Jenkins QuestionStore
-      try {
-        const { active, latest } = await lookupQuestionsForGate(gate);
-        if (active?.id) {
-          gate.questionId = active.id;
-          persistState();
-          const messageId = await sendApprovalCardForGate(gate);
-          return { ok: true, event: 'approval_requested', queued: false, questionId: gate.questionId, messageId };
-        }
-        if (latest && !isActiveQuestionStatus(latest.status)) {
-          const buildStatus = await safeGetBuildStatusForGate(gate);
-          const inactive = classifyInactiveGateState({ gate, latestQuestion: latest, buildStatus });
-          if (inactive.resolvedVia) {
-            await finalizeInactiveGate(gate, inactive);
-            return { ok: true, event: 'approval_requested', queued: false, alreadyResolved: true };
+          if (gate.consumed) {
+            return {
+              ok: true,
+              event: 'approval_requested',
+              queued: false,
+              alreadyResolved: true,
+              questionId: gate.questionId,
+              messageId: gate.messageId ?? null,
+            };
+          }
+          if (gate.messageId) {
+            return {
+              ok: true,
+              event: 'approval_requested',
+              queued: false,
+              questionId: gate.questionId,
+              messageId: gate.messageId,
+            };
+          }
+          if (gate.cardSendIndeterminate) {
+            return {
+              ok: true,
+              event: 'approval_requested',
+              queued: false,
+              indeterminate: true,
+              questionId: gate.questionId,
+              messageId: null,
+            };
+          }
+
+          if (gate.questionId) {
+            const messageId = await sendApprovalCardForGate(gate);
+            return { ok: true, event: 'approval_requested', queued: false, questionId: gate.questionId, messageId };
+          }
+
+          // Fast-path: check if question is already registered in Jenkins QuestionStore
+          let immediateLookup = null;
+          try {
+            immediateLookup = await lookupQuestionsForGate(gate);
+          } catch (error) {
+            logSafe('warn', `Immediate question lookup failed for ${gate.job}#${gate.buildNumber}: ${error?.message || error}`);
+          }
+
+          if (immediateLookup?.active?.id) {
+            gate.questionId = immediateLookup.active.id;
+            persistState();
+            try {
+              const messageId = await sendApprovalCardForGate(gate);
+              return { ok: true, event: 'approval_requested', queued: false, questionId: gate.questionId, messageId };
+            } catch (sendError) {
+              if (gate.cardSendIndeterminate || !isProvablyPreWriteConnectError(sendError)) {
+                throw sendError;
+              }
+              logSafe(
+                'warn',
+                `Immediate initial card send for ${gate.job}#${gate.buildNumber} failed pre-write (queuing poll retry): ${sendError?.message || sendError}`
+              );
+            }
+          } else if (immediateLookup?.latest && !isActiveQuestionStatus(immediateLookup.latest.status)) {
+            try {
+              const buildStatus = await safeGetBuildStatusForGate(gate);
+              const inactive = classifyInactiveGateState({
+                gate,
+                latestQuestion: immediateLookup.latest,
+                buildStatus,
+              });
+              if (inactive.resolvedVia) {
+                await finalizeInactiveGate(gate, inactive);
+                return { ok: true, event: 'approval_requested', queued: false, alreadyResolved: true };
+              }
+            } catch (error) {
+              logSafe('warn', `Immediate inactive gate check failed for ${gate.job}#${gate.buildNumber}: ${error?.message || error}`);
+            }
+          }
+
+          if (gate.consumed || gate.messageId || gate.cardSendIndeterminate) {
+            return {
+              ok: true,
+              event: 'approval_requested',
+              queued: false,
+              questionId: gate.questionId,
+              messageId: gate.messageId ?? null,
+              indeterminate: Boolean(gate.cardSendIndeterminate),
+            };
+          }
+
+          // Async background poller so Jenkinsfile immediately enters askInteractive() without blocking
+          startQuestionWatcher(gate);
+          return { ok: true, event: 'approval_requested', queued: true };
+        } finally {
+          if (gateEventInFlight.get(key) === eventPromise) {
+            gateEventInFlight.delete(key);
           }
         }
-      } catch (error) {
-        logSafe('warn', `Immediate question lookup failed for ${gate.job}#${gate.buildNumber}: ${error?.message || error}`);
-      }
-
-      // Async background poller so Jenkinsfile immediately enters askInteractive() without blocking
-      startQuestionWatcher(gate);
-      return { ok: true, event: 'approval_requested', queued: true };
+      })();
+      gateEventInFlight.set(key, eventPromise);
+      return eventPromise;
     }
 
     if (payload.event === 'build_verdict') {
