@@ -1904,28 +1904,59 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
     const provPath = path.join(deployDir, 'provenance.json');
     fs.writeFileSync(provPath, JSON.stringify({ artifactDigest, commitSha }), 'utf8');
 
-    const webDistGood = path.join(deployDir, 'web-dist-good');
-    fs.mkdirSync(path.join(webDistGood, 'assets'), { recursive: true });
-    fs.writeFileSync(
-      path.join(webDistGood, 'assets', 'index-abc123.js'),
-      'const cfg={VITE_API_BASE_URL:"https://cka-simulator.duckdns.org",VITE_WS_BASE_URL:"wss://cka-simulator.duckdns.org"};',
-      'utf8',
-    );
+    function makeDistFixture(name, jsContent) {
+      const d = path.join(deployDir, name);
+      fs.mkdirSync(path.join(d, 'assets'), { recursive: true });
+      fs.writeFileSync(path.join(d, 'assets', 'index-test123.js'), jsContent, 'utf8');
+      return d;
+    }
 
-    const webDistVoid0 = path.join(deployDir, 'web-dist-void0');
-    fs.mkdirSync(path.join(webDistVoid0, 'assets'), { recursive: true });
-    fs.writeFileSync(
-      path.join(webDistVoid0, 'assets', 'index-bad123.js'),
-      'const cfg={VITE_API_BASE_URL:void 0,VITE_WS_BASE_URL:void 0};',
-      'utf8',
-    );
+    const hardcodedProdConstants =
+      'const PRODUCTION_ORIGIN="https://cka-simulator.duckdns.org",PRODUCTION_WS_ORIGIN="wss://cka-simulator.duckdns.org";';
 
-    const webDistMissingOrigins = path.join(deployDir, 'web-dist-missing');
-    fs.mkdirSync(path.join(webDistMissingOrigins, 'assets'), { recursive: true });
-    fs.writeFileSync(
-      path.join(webDistMissingOrigins, 'assets', 'index-empty.js'),
-      'console.log("no origins here");',
-      'utf8',
+    const webDistGood = makeDistFixture(
+      'web-dist-good',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://cka-simulator.duckdns.org",VITE_WS_BASE_URL:"wss://cka-simulator.duckdns.org"};`,
+    );
+    const webDistSingleQuoteSlash = makeDistFixture(
+      'web-dist-single-slash',
+      `const cfg={VITE_API_BASE_URL:'https://cka-simulator.duckdns.org/',VITE_WS_BASE_URL:'wss://cka-simulator.duckdns.org/'};`,
+    );
+    const webDistBacktick = makeDistFixture(
+      'web-dist-backtick',
+      'const cfg={VITE_API_BASE_URL:`https://cka-simulator.duckdns.org`,VITE_WS_BASE_URL:`wss://cka-simulator.duckdns.org`};',
+    );
+    const webDistVoid0 = makeDistFixture(
+      'web-dist-void0',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:void 0,VITE_WS_BASE_URL:void 0};`,
+    );
+    const webDistNull = makeDistFixture(
+      'web-dist-null',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:null,VITE_WS_BASE_URL:null};`,
+    );
+    const webDistInsecure = makeDistFixture(
+      'web-dist-insecure',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"http://cka-simulator.duckdns.org",VITE_WS_BASE_URL:"ws://cka-simulator.duckdns.org"};`,
+    );
+    const webDistLoopback = makeDistFixture(
+      'web-dist-loopback',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://localhost:5174",VITE_WS_BASE_URL:"wss://127.0.0.1:5174"};`,
+    );
+    const webDistLoopbackIpv6 = makeDistFixture(
+      'web-dist-loopback-v6',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://0.0.0.0:5174",VITE_WS_BASE_URL:"wss://[::1]:5174"};`,
+    );
+    const webDistWrongOrigin = makeDistFixture(
+      'web-dist-wrong-origin',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://wrong.example.com",VITE_WS_BASE_URL:"wss://wrong.example.com"};`,
+    );
+    const webDistSuffixSpoof = makeDistFixture(
+      'web-dist-suffix-spoof',
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://cka-simulator.duckdns.org.evil.com",VITE_WS_BASE_URL:"wss://cka-simulator.duckdns.org.evil.com"};`,
+    );
+    const webDistMissingOrigins = makeDistFixture(
+      'web-dist-missing',
+      `${hardcodedProdConstants}console.log("no VITE_API_BASE_URL or VITE_WS_BASE_URL property binding");`,
     );
 
     const { keyPath, knownHostsPath } = createMockSshFixtures(deployDir);
@@ -1976,37 +2007,93 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
     });
     assert.equal(badTransportRes.status, 2, 'deploy-ssm.sh must reject unknown SSM_TRANSPORT with exit 2');
 
-    // 10b. Production web build guard rejects void 0 bundle
-    const void0Res = spawnSync('bash', [DEPLOY_SCRIPT], {
-      encoding: 'utf8',
-      env: { ...baseDeployEnv, WEB_DIST_DIR: webDistVoid0 },
-    });
-    assert.equal(void0Res.status, 1, 'deploy-ssm.sh must fail closed on void 0 VITE_API_BASE_URL/VITE_WS_BASE_URL');
-    assert.match(void0Res.stderr, /missing\/void 0 VITE_API_BASE_URL/);
+    // 10b. SRE P1: Bound property regression fixtures (all contain hardcoded PRODUCTION_ORIGIN/PRODUCTION_WS_ORIGIN!)
+    for (const badFixture of [
+      { name: 'void 0 with PRODUCTION_ORIGIN', dir: webDistVoid0, errRe: /VITE_API_BASE_URL/ },
+      { name: 'null with PRODUCTION_ORIGIN', dir: webDistNull, errRe: /VITE_API_BASE_URL/ },
+      { name: 'http:// and ws:// with PRODUCTION_ORIGIN', dir: webDistInsecure, errRe: /VITE_API_BASE_URL/ },
+      { name: 'localhost / 127.0.0.1 with PRODUCTION_ORIGIN', dir: webDistLoopback, errRe: /VITE_API_BASE_URL/ },
+      { name: '0.0.0.0 / [::1] with PRODUCTION_ORIGIN', dir: webDistLoopbackIpv6, errRe: /VITE_API_BASE_URL/ },
+      { name: 'wrong origin binding with PRODUCTION_ORIGIN', dir: webDistWrongOrigin, errRe: /does not bind both configured/ },
+      { name: 'suffix-spoofed origin binding with PRODUCTION_ORIGIN', dir: webDistSuffixSpoof, errRe: /does not bind both configured/ },
+      { name: 'missing property binding with PRODUCTION_ORIGIN', dir: webDistMissingOrigins, errRe: /does not bind both configured/ },
+    ]) {
+      const badRes = spawnSync('bash', [DEPLOY_SCRIPT], {
+        encoding: 'utf8',
+        env: { ...baseDeployEnv, WEB_DIST_DIR: badFixture.dir },
+      });
+      assert.equal(
+        badRes.status,
+        1,
+        `deploy-ssm.sh must fail closed on '${badFixture.name}', got status=${badRes.status} stderr=${badRes.stderr}`,
+      );
+      assert.match(badRes.stderr, badFixture.errRe);
+    }
 
-    // 10c. Production web build guard rejects bundle missing configured origins
-    const missingOriginRes = spawnSync('bash', [DEPLOY_SCRIPT], {
-      encoding: 'utf8',
-      env: { ...baseDeployEnv, WEB_DIST_DIR: webDistMissingOrigins },
-    });
-    assert.equal(missingOriginRes.status, 1, 'deploy-ssm.sh must fail closed when built bundle lacks production origins');
-    assert.match(missingOriginRes.stderr, /does not contain both configured/);
+    // 10c. QA P1-2: Strict validate_origin() negative assertions
+    for (const badOrigin of [
+      { name: 'leading whitespace', env: { VITE_API_BASE_URL: ' https://cka-simulator.duckdns.org' } },
+      { name: 'trailing whitespace', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org ' } },
+      { name: 'embedded whitespace', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org extra' } },
+      { name: 'userinfo in API URL', env: { VITE_API_BASE_URL: 'https://user:pass@cka-simulator.duckdns.org' } },
+      { name: 'query string in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org?a=1' } },
+      { name: 'fragment in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org#frag' } },
+      { name: 'non-empty path in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org/api' } },
+      { name: 'trailing slash path in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org/' } },
+      { name: 'semicolon injection in hostname', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org;id' } },
+      { name: 'port 0', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org:0' } },
+      { name: 'port > 65535', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org:65536' } },
+      { name: 'http scheme for API URL', env: { VITE_API_BASE_URL: 'http://cka-simulator.duckdns.org' } },
+      { name: 'ws scheme for WS URL', env: { VITE_WS_BASE_URL: 'ws://cka-simulator.duckdns.org' } },
+      { name: 'localhost API URL', env: { VITE_API_BASE_URL: 'https://localhost:5174' } },
+      { name: '127.0.0.1 WS URL', env: { VITE_WS_BASE_URL: 'wss://127.0.0.1:5174' } },
+      { name: '0.0.0.0 API URL', env: { VITE_API_BASE_URL: 'https://0.0.0.0' } },
+      { name: '[::1] WS URL', env: { VITE_WS_BASE_URL: 'wss://[::1]:5174' } },
+    ]) {
+      const originRes = spawnSync('bash', [DEPLOY_SCRIPT], {
+        encoding: 'utf8',
+        env: { ...baseDeployEnv, ...badOrigin.env },
+      });
+      assert.equal(
+        originRes.status,
+        1,
+        `deploy-ssm.sh validate_origin must reject '${badOrigin.name}', got ${originRes.status}`,
+      );
+    }
 
-    // 10d. Production web build guard rejects non-https / non-wss / loopback origins
-    const badSchemeRes = spawnSync('bash', [DEPLOY_SCRIPT], {
-      encoding: 'utf8',
-      env: { ...baseDeployEnv, VITE_API_BASE_URL: 'http://cka-simulator.duckdns.org' },
-    });
-    assert.equal(badSchemeRes.status, 1, 'deploy-ssm.sh must require https:// for VITE_API_BASE_URL');
+    // 10d. SRE P1 positive quote styles (single quote + trailing slash, Vite backtick) + QA P1-1 stripped PATH without jq!
+    for (const goodDist of [webDistSingleQuoteSlash, webDistBacktick]) {
+      const attFile = path.join(deployDir, `att-${path.basename(goodDist)}.json`);
+      const noJqRes = spawnSync('/bin/bash', [DEPLOY_SCRIPT], {
+        encoding: 'utf8',
+        env: {
+          ...baseDeployEnv,
+          PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+          SSM_TRANSPORT: 'ssh-session',
+          WEB_DIST_DIR: goodDist,
+          DEPLOY_ATTESTATION_FILE: attFile,
+        },
+      });
+      assert.equal(
+        noJqRes.status,
+        0,
+        `deploy-ssm.sh must succeed without jq for ${path.basename(goodDist)}: ${noJqRes.stderr}`,
+      );
+      const parsedAtt = JSON.parse(fs.readFileSync(attFile, 'utf8'));
+      assert.equal(parsedAtt.transport, 'ssh-session');
+      assert.equal(parsedAtt.commitSha, commitSha);
+      assert.equal(parsedAtt.artifactDigest, artifactDigest);
+    }
 
     // 10e. auto fallback on pre-exec AccessDenied succeeds, redacts secrets, writes bounded attestation
+    const sshCallsBeforeAuto = readSshCalls(sshLog).length;
     const deployOkRes = spawnSync('bash', [DEPLOY_SCRIPT], {
       encoding: 'utf8',
       env: { ...baseDeployEnv, SSM_TRANSPORT: 'auto' },
     });
     assert.equal(deployOkRes.status, 0, `deploy-ssm.sh auto fallback failed: ${deployOkRes.stderr}`);
     assertNoCanaryLeak(`${deployOkRes.stdout}\n${deployOkRes.stderr}`);
-    const sshDeployCalls = readSshCalls(sshLog);
+    const sshDeployCalls = readSshCalls(sshLog).slice(sshCallsBeforeAuto);
     assert.equal(sshDeployCalls.length, 1);
     assertHardenedSshArgv(sshDeployCalls[0].argv, awsPath, 'ap-southeast-2', 'ubuntu', TEST_INSTANCE_ID);
     assert.ok(sshDeployCalls[0].stdin.includes(`exec cka-simulator-deploy --artifact-digest '${artifactDigest}'`));
@@ -2018,6 +2105,44 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
     assert.equal(attestation.artifactDigest, artifactDigest);
     assert.deepEqual(attestation.instanceIds, [TEST_INSTANCE_ID]);
     assert.ok(typeof attestation.commandId === 'string' && attestation.commandId.length > 0);
+
+    // 10e2. SRE P2: Multi-instance --instance-ids array quoting passes separate argv tokens to aws ssm send-command
+    const multiDir = makeTempDir('cka-deploy-multi-');
+    try {
+      const secondInstance = 'i-0fedcba9876543210';
+      const multiTargets = `${TEST_INSTANCE_ID},${secondInstance}`;
+      const multiAws = installMockAwsCli(multiDir, {
+        polls: [
+          { Status: 'Success', ResponseCode: 0, StandardOutputContent: 'ok' },
+          { Status: 'Success', ResponseCode: 0, StandardOutputContent: 'ok' },
+        ],
+      });
+      const multiAtt = path.join(multiDir, 'multi-att.json');
+      const multiRes = spawnSync('/bin/bash', [DEPLOY_SCRIPT], {
+        encoding: 'utf8',
+        env: {
+          ...baseDeployEnv,
+          PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+          SSM_TRANSPORT: 'send-command',
+          ALLOWED_SSM_TARGETS: multiTargets,
+          SSM_INSTANCE_IDS: multiTargets,
+          AWS_CLI_BIN: multiAws.awsPath,
+          DEPLOY_ATTESTATION_FILE: multiAtt,
+        },
+      });
+      assert.equal(multiRes.status, 0, `Multi-instance send-command failed: ${multiRes.stderr}`);
+      const multiCalls = readAwsCalls(multiAws.logPath);
+      const sendCall = multiCalls.find((argv) => argv[0] === 'ssm' && argv[1] === 'send-command');
+      assert.ok(sendCall, 'Expected send-command call for multi-instance deploy');
+      const idIdx = sendCall.indexOf('--instance-ids');
+      assert.notEqual(idIdx, -1);
+      assert.equal(sendCall[idIdx + 1], TEST_INSTANCE_ID);
+      assert.equal(sendCall[idIdx + 2], secondInstance);
+      const multiAttParsed = JSON.parse(fs.readFileSync(multiAtt, 'utf8'));
+      assert.deepEqual(multiAttParsed.instanceIds, [TEST_INSTANCE_ID, secondInstance]);
+    } finally {
+      fs.rmSync(multiDir, { recursive: true, force: true });
+    }
 
     // 10f. deploy-ssm.sh MUST NOT fall back when ExecutionStartDateTime is non-empty
     const startedDir = makeTempDir('cka-deploy-started-');

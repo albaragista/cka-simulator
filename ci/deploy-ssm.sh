@@ -78,13 +78,38 @@ if [[ -n "${APPROVED_DEPLOY_COMMIT_SHA:-}" ]]; then
 fi
 if [[ -n "${APPROVED_ARTIFACT_DIGEST:-}" ]]; then
   [[ "$APPROVED_ARTIFACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'APPROVED_ARTIFACT_DIGEST must be an immutable sha256 digest' >&2; exit 1; }
-  command -v jq >/dev/null 2>&1 || { echo 'jq is required for immutable provenance validation' >&2; exit 1; }
+  command -v python3 >/dev/null 2>&1 || { echo 'python3 is required for immutable provenance validation' >&2; exit 1; }
   [[ -s "$ARTIFACT_PROVENANCE_FILE" ]] || { echo 'immutable artifact provenance is missing' >&2; exit 1; }
-  [[ "$(jq -er 'type == "object" and (keys | sort) == ["artifactDigest","commitSha"]' "$ARTIFACT_PROVENANCE_FILE")" == true ]] || { echo 'provenance must contain exactly artifactDigest and commitSha' >&2; exit 1; }
-  provenance_digest="$(jq -er '.artifactDigest | strings' "$ARTIFACT_PROVENANCE_FILE")" || { echo 'provenance has no artifactDigest' >&2; exit 1; }
-  provenance_sha="$(jq -er '.commitSha | strings' "$ARTIFACT_PROVENANCE_FILE")" || { echo 'provenance has no commitSha' >&2; exit 1; }
-  [[ "$provenance_digest" == "$APPROVED_ARTIFACT_DIGEST" ]] || { echo 'provenance digest does not match approved digest' >&2; exit 1; }
-  [[ "$provenance_sha" =~ ^[0-9a-f]{40}$ && "$provenance_sha" == "$GIT_COMMIT" ]] || { echo 'provenance commit SHA is not bound to GIT_COMMIT' >&2; exit 1; }
+  python3 - "$ARTIFACT_PROVENANCE_FILE" "$APPROVED_ARTIFACT_DIGEST" "$GIT_COMMIT" <<'PY'
+import json, re, sys
+
+prov_path, approved_digest, git_commit = sys.argv[1:4]
+try:
+    with open(prov_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.stderr.write("provenance must contain valid JSON\n")
+    sys.exit(1)
+
+if not isinstance(data, dict) or sorted(data.keys()) != ["artifactDigest", "commitSha"]:
+    sys.stderr.write("provenance must contain exactly artifactDigest and commitSha\n")
+    sys.exit(1)
+
+prov_digest = data.get("artifactDigest")
+prov_sha = data.get("commitSha")
+if not isinstance(prov_digest, str):
+    sys.stderr.write("provenance has no artifactDigest\n")
+    sys.exit(1)
+if not isinstance(prov_sha, str):
+    sys.stderr.write("provenance has no commitSha\n")
+    sys.exit(1)
+if prov_digest != approved_digest:
+    sys.stderr.write("provenance digest does not match approved digest\n")
+    sys.exit(1)
+if not re.fullmatch(r"[0-9a-f]{40}", prov_sha) or prov_sha != git_commit:
+    sys.stderr.write("provenance commit SHA is not bound to GIT_COMMIT\n")
+    sys.exit(1)
+PY
   [[ "$SSM_COMMANDS" == "cka-simulator-deploy --artifact-digest $APPROVED_ARTIFACT_DIGEST" ]] || { echo 'artifact digest is not the approved deploy argument' >&2; exit 1; }
   approved_ref_count=$((approved_ref_count + 1))
 fi
@@ -95,7 +120,8 @@ fi
 
 # Production web build regression guard: verify compile-time VITE_API_BASE_URL (https://...)
 # and VITE_WS_BASE_URL (wss://...) are configured and baked into dist/assets/index-*.js
-# (never void 0 / undefined / empty), preventing LockScreenGate runtime failure.
+# as exact compiled VITE_API_BASE_URL:/VITE_WS_BASE_URL: property values
+# (never void 0 / undefined / null / empty / insecure / loopback), preventing LockScreenGate failure.
 if [[ "$DEPLOY_ENV" == production ]]; then
   : "${VITE_API_BASE_URL:?production requires compile-time VITE_API_BASE_URL (https://...)}"
   : "${VITE_WS_BASE_URL:?production requires compile-time VITE_WS_BASE_URL (wss://...)}"
@@ -107,20 +133,55 @@ from urllib.parse import urlparse
 
 dist_dir, api_url, ws_url = sys.argv[1:4]
 
+RFC1123_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+STRICT_ORIGIN_RE = re.compile(
+    r"^(?P<scheme>https|wss)://(?P<host>[A-Za-z0-9.-]+)(?::(?P<port>[1-9][0-9]{0,4}))?$"
+)
+
+
 def validate_origin(raw, expected_scheme, label):
-    val = (raw or "").strip()
-    if not val or any(c.isspace() for c in val):
-        sys.stderr.write(f"ERROR: {label} must be a non-empty {expected_scheme}:// URL without whitespace.\n")
+    if raw is None or raw == "":
+        sys.stderr.write(f"ERROR: {label} must be a non-empty {expected_scheme}:// origin.\n")
         sys.exit(1)
-    parsed = urlparse(val)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != expected_scheme or not host:
-        sys.stderr.write(f"ERROR: {label} must use {expected_scheme}:// with a valid hostname.\n")
+    # Reject leading/trailing or embedded whitespace BEFORE any stripping.
+    if raw != raw.strip() or any(c.isspace() for c in raw):
+        sys.stderr.write(f"ERROR: {label} must not contain leading, trailing, or embedded whitespace.\n")
         sys.exit(1)
-    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
+    if "@" in raw or "?" in raw or "#" in raw:
+        sys.stderr.write(f"ERROR: {label} must not contain userinfo, query, or fragment.\n")
+        sys.exit(1)
+    m = STRICT_ORIGIN_RE.fullmatch(raw)
+    if not m:
+        sys.stderr.write(
+            f"ERROR: {label} must be a strict {expected_scheme}://<hostname>[:<port>] origin with no path, query, or fragment.\n"
+        )
+        sys.exit(1)
+    scheme = m.group("scheme")
+    host = m.group("host")
+    port_raw = m.group("port")
+    if scheme != expected_scheme:
+        sys.stderr.write(f"ERROR: {label} must use {expected_scheme}://.\n")
+        sys.exit(1)
+    if len(host) > 253 or not RFC1123_HOST_RE.fullmatch(host):
+        sys.stderr.write(f"ERROR: {label} hostname failed strict RFC 1123 validation.\n")
+        sys.exit(1)
+    if port_raw is not None:
+        port_num = int(port_raw)
+        if port_num < 1 or port_num > 65535:
+            sys.stderr.write(f"ERROR: {label} port must be between 1 and 65535.\n")
+            sys.exit(1)
+    parsed = urlparse(raw)
+    if parsed.username is not None or parsed.password is not None or parsed.path or parsed.params or parsed.query or parsed.fragment:
+        sys.stderr.write(f"ERROR: {label} must not contain userinfo, path, query, or fragment.\n")
+        sys.exit(1)
+    host_l = host.lower()
+    if host_l in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host_l.endswith(".localhost") or host_l.startswith("127."):
         sys.stderr.write(f"ERROR: {label} must not point to a loopback host in production.\n")
         sys.exit(1)
-    return val
+    return raw
+
 
 api_url = validate_origin(api_url, "https", "VITE_API_BASE_URL")
 ws_url = validate_origin(ws_url, "wss", "VITE_WS_BASE_URL")
@@ -131,32 +192,61 @@ if not bundles:
     sys.stderr.write(f"ERROR: production web bundle not found at {assets_pattern}.\n")
     sys.exit(1)
 
-bad_api_re = re.compile(r"""VITE_API_BASE_URL\s*:\s*(?:void\s*0|undefined|""|'')""")
-bad_ws_re = re.compile(r"""VITE_WS_BASE_URL\s*:\s*(?:void\s*0|undefined|""|'')""")
+
+def build_bad_prop_re(prop_name):
+    return re.compile(
+        rf"""(?:^|[{{,\s])(?:["'])?{prop_name}(?:["'])?\s*:\s*(?:"""
+        r"""void\s*\(?\s*0\s*\)?"""
+        r"""|undefined\b"""
+        r"""|null\b"""
+        r"""|(?P<eq>["'`])\s*(?P=eq)"""
+        r"""|(?P<sq>["'`])(?:http|ws)://[^"'`]*?(?P=sq)"""
+        r"""|(?P<lq>["'`])(?:https?|wss?)://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[?::1\]?)(?:[:/"'`]|$)"""
+        r""")""",
+        re.IGNORECASE,
+    )
+
+
+def build_good_prop_re(prop_name, origin):
+    return re.compile(
+        rf"""(?:^|[{{,\s])(?:["'])?{prop_name}(?:["'])?\s*:\s*(?P<q>["'`])"""
+        + re.escape(origin)
+        + r"""/?(?P=q)"""
+    )
+
+
+bad_api_re = build_bad_prop_re("VITE_API_BASE_URL")
+bad_ws_re = build_bad_prop_re("VITE_WS_BASE_URL")
+good_api_re = build_good_prop_re("VITE_API_BASE_URL", api_url)
+good_ws_re = build_good_prop_re("VITE_WS_BASE_URL", ws_url)
 
 found_api = False
 found_ws = False
-api_stripped = api_url.rstrip("/")
-ws_stripped = ws_url.rstrip("/")
 
 for bundle_path in bundles:
     with open(bundle_path, "r", encoding="utf-8", errors="replace") as fh:
         content = fh.read()
     if bad_api_re.search(content):
-        sys.stderr.write(f"ERROR: {bundle_path} contains missing/void 0 VITE_API_BASE_URL; rebuild apps/web with VITE_API_BASE_URL exported.\n")
+        sys.stderr.write(
+            f"ERROR: {bundle_path} contains invalid/missing/void 0/null/insecure/loopback VITE_API_BASE_URL; "
+            "rebuild apps/web with VITE_API_BASE_URL exported.\n"
+        )
         sys.exit(1)
     if bad_ws_re.search(content):
-        sys.stderr.write(f"ERROR: {bundle_path} contains missing/void 0 VITE_WS_BASE_URL; rebuild apps/web with VITE_WS_BASE_URL exported.\n")
+        sys.stderr.write(
+            f"ERROR: {bundle_path} contains invalid/missing/void 0/null/insecure/loopback VITE_WS_BASE_URL; "
+            "rebuild apps/web with VITE_WS_BASE_URL exported.\n"
+        )
         sys.exit(1)
-    if api_url in content or api_stripped in content:
+    if good_api_re.search(content):
         found_api = True
-    if ws_url in content or ws_stripped in content:
+    if good_ws_re.search(content):
         found_ws = True
 
 if not found_api or not found_ws:
     sys.stderr.write(
-        "ERROR: built production web bundle dist/assets/index-*.js does not contain both configured "
-        "VITE_API_BASE_URL and VITE_WS_BASE_URL origins.\n"
+        "ERROR: built production web bundle dist/assets/index-*.js does not bind both configured "
+        "VITE_API_BASE_URL and VITE_WS_BASE_URL property values.\n"
     )
     sys.exit(1)
 PY
@@ -167,7 +257,6 @@ timeout_seconds="${SSM_POLL_TIMEOUT_SECONDS:-600}"
 [[ "$poll_seconds" =~ ^[1-9][0-9]*$ && "$timeout_seconds" =~ ^[1-9][0-9]*$ ]] || { echo 'poll intervals must be positive integers' >&2; exit 2; }
 
 command -v python3 >/dev/null 2>&1 || { echo 'python3 is required' >&2; exit 1; }
-command -v jq >/dev/null 2>&1 || { echo 'jq is required for deployment attestation' >&2; exit 1; }
 command -v "$AWS_BIN" >/dev/null 2>&1 || { echo 'AWS CLI is required' >&2; exit 1; }
 
 validate_ssh_key_file() {
@@ -472,7 +561,7 @@ else
   command_id="$("$AWS_BIN" ssm send-command \
     --region "$AWS_REGION" \
     --document-name "$SSM_DOCUMENT_NAME" \
-    --instance-ids "$SSM_INSTANCE_IDS" \
+    --instance-ids "${targets[@]}" \
     --timeout-seconds "$SSM_COMMAND_TIMEOUT_SECONDS" \
     --parameters "commands=$SSM_COMMANDS" \
     --comment "cka-simulator ${BUILD_TAG:-manual}" \
@@ -585,7 +674,17 @@ fi
 # The smoke gate consumes this attestation. It binds the tested release to the
 # exact SSM command, approved instance set, commit, and immutable artifact.
 mkdir -p "$(dirname "$DEPLOY_ATTESTATION_FILE")"
-jq -cn --arg commandId "$command_id" --arg transport "$used_transport" --arg instances "$SSM_INSTANCE_IDS" \
-  --arg commit "$GIT_COMMIT" --arg digest "${APPROVED_ARTIFACT_DIGEST:-}" \
-  '{commandId:$commandId,transport:$transport,instanceIds:($instances|split(",")),commitSha:$commit,artifactDigest:$digest}' \
-  > "$DEPLOY_ATTESTATION_FILE"
+python3 - "$command_id" "$used_transport" "$SSM_INSTANCE_IDS" "$GIT_COMMIT" "${APPROVED_ARTIFACT_DIGEST:-}" "$DEPLOY_ATTESTATION_FILE" <<'PY'
+import json, sys
+
+command_id, transport, instances_csv, commit_sha, artifact_digest, out_path = sys.argv[1:7]
+payload = {
+    "commandId": command_id,
+    "transport": transport,
+    "instanceIds": instances_csv.split(","),
+    "commitSha": commit_sha,
+    "artifactDigest": artifact_digest,
+}
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(payload, separators=(",", ":")) + "\n")
+PY

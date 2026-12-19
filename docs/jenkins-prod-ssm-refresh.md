@@ -84,11 +84,15 @@ EOF
 ### 2. Install AWS Session Manager Plugin (`linux_arm64` / `linux_64bit`) for `ssh-session` & `auto` Fallback
 Required whenever `SSM_TRANSPORT=ssh-session` is selected or `SSM_TRANSPORT=auto` falls back on Org SCP `AccessDenied`. Both `ci/Jenkinsfile.ssm-refresh` and `ci/refresh-prod-ssm.sh` fail fast if `session-manager-plugin` is missing when `ssh-session` is selected or triggered.
 
+> **Supply-chain note (version pinning & SHA-256):** Prefer an explicit, audited release version (e.g., `PLUGIN_VERSION="1.2.936.0"`) rather than floating `/latest/`, and verify the downloaded `.deb` against a pinned `EXPECTED_SHA256` checksum for your target architecture before extracting.
+
 Persist the binary under `/var/jenkins_home/tools/session-manager-plugin/bin` (automatically prepended to `PATH` by `ci/Jenkinsfile.ssm-refresh`):
 
 ```bash
-# Installs linux_arm64 on aarch64 Jenkins containers (Apple Silicon) or linux_64bit on x86_64
-docker exec -u root jenkins-ci-cd bash -euo pipefail -c '
+# Installs pinned linux_arm64 on aarch64 Jenkins containers (Apple Silicon) or linux_64bit on x86_64
+# Set PLUGIN_VERSION and EXPECTED_SHA256 for your architecture before running.
+docker exec -u root -e PLUGIN_VERSION="1.2.936.0" -e EXPECTED_SHA256="<sha256-of-verified-deb>" \
+  jenkins-ci-cd bash -euo pipefail -c '
   arch="$(uname -m)"
   case "$arch" in
     aarch64|arm64) pkg_arch="linux_arm64" ;;
@@ -96,12 +100,18 @@ docker exec -u root jenkins-ci-cd bash -euo pipefail -c '
     *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
   esac
 
+  [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+    echo "ERROR: Set EXPECTED_SHA256 to the verified 64-hex SHA-256 checksum for session-manager-plugin ${PLUGIN_VERSION} (${pkg_arch})." >&2
+    exit 1
+  }
+
   workdir="$(mktemp -d)"
   trap "rm -rf \"$workdir\"" EXIT
   cd "$workdir"
 
-  curl -fsSL "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/${pkg_arch}/session-manager-plugin.deb" \
+  curl -fsSL "https://s3.amazonaws.com/session-manager-downloads/plugin/${PLUGIN_VERSION}/${pkg_arch}/session-manager-plugin.deb" \
     -o session-manager-plugin.deb
+  printf "%s  session-manager-plugin.deb\n" "$EXPECTED_SHA256" | sha256sum -c -
   dpkg-deb -x session-manager-plugin.deb unpack
   install -d -m 0755 -o jenkins -g jenkins /var/jenkins_home/tools/session-manager-plugin/bin
   install -m 0755 -o jenkins -g jenkins \
@@ -166,9 +176,9 @@ npm run build
 When Vite compiles without these variables exported, `import.meta.env.VITE_API_BASE_URL` and `import.meta.env.VITE_WS_BASE_URL` are statically inlined as `void 0`, causing `LockScreenGate` in production to fail closed with `"Missing production API base URL configuration."`.
 
 To prevent regressions on future deployments, `ci/deploy-ssm.sh` enforces a **mandatory fail-closed bundle check** whenever `DEPLOY_ENV=production`:
-1. Requires non-empty, non-loopback `VITE_API_BASE_URL` (`https://...`) and `VITE_WS_BASE_URL` (`wss://...`).
-2. Scans `${WEB_DIST_DIR:-apps/web/dist}/assets/index-*.js` and rejects any bundle containing `VITE_API_BASE_URL:void 0` / `undefined` / `""` or `VITE_WS_BASE_URL:void 0` / `undefined` / `""`.
-3. Verifies both configured `https://` and `wss://` production origins are baked into the built bundle before any SSM command or SSH session is dispatched.
+1. Requires strict RFC 1123 origin values (no leading/trailing whitespace, userinfo, path, query, fragment, or loopback hosts) for `VITE_API_BASE_URL` (`https://<host>[:<port>]`) and `VITE_WS_BASE_URL` (`wss://<host>[:<port>]`).
+2. Scans `${WEB_DIST_DIR:-apps/web/dist}/assets/index-*.js` and rejects any `VITE_API_BASE_URL:` or `VITE_WS_BASE_URL:` property bound to `void 0`, `undefined`, `null`, empty strings, insecure `http://`/`ws://`, or loopback hosts (`localhost`, `127.0.0.1`, `0.0.0.0`, `::1`).
+3. Verifies both `VITE_API_BASE_URL:` and `VITE_WS_BASE_URL:` compiled properties bind directly to the exact configured `https://` and `wss://` production origins (supporting single, double, and Vite backtick quotes with optional trailing slash) — never passing on unrelated hardcoded `PRODUCTION_ORIGIN` constants — before any SSM command or SSH session is dispatched.
 
 ---
 
