@@ -6,6 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { MAX_PR_TLDR_CHARS, redactPotentialSecrets } from './jenkins-github-flow.mjs';
 import { validateTryCloudflareUrl } from './preview-tunnel-proxy.mjs';
 
 export { validateTryCloudflareUrl };
@@ -36,6 +37,7 @@ export const MAX_BODY_BYTES = 32 * 1024;
 export const MAX_APPROVAL_SLA_MINUTES = 60;
 export const FORCE_REPLY_WINDOW_MS = 5 * 60_000;
 export const MAX_CANCEL_REASON_LENGTH = 500;
+export const MAX_PR_TLDR_LENGTH = MAX_PR_TLDR_CHARS;
 export const MAX_CALLBACK_DATA_BYTES = 64;
 export const MAX_TELEGRAM_MESSAGE_CHARS = 4000;
 export const POLL_STALL_THRESHOLD_MS = 90_000;
@@ -133,6 +135,19 @@ export function sanitizeChecksSummary(raw) {
     .replace(/\r\n?/g, '\n')
     .replace(CHECKS_SUMMARY_CONTROL_PATTERN, '')
     .trim();
+}
+
+export function sanitizePrTldr(raw, maxLength = MAX_PR_TLDR_LENGTH) {
+  const cleaned = redactPotentialSecrets(String(raw ?? ''))
+    .replace(ANSI_ESCAPE_PATTERN, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(CHECKS_SUMMARY_CONTROL_PATTERN, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!cleaned) return '';
+  if (!Number.isFinite(maxLength) || maxLength <= 0) return '';
+  if (cleaned.length <= maxLength) return cleaned;
+  return maxLength === 1 ? '…' : `${cleaned.slice(0, maxLength - 1).trimEnd()}…`;
 }
 
 export function redactBridgeSecrets(text, extraSecrets = []) {
@@ -728,7 +743,12 @@ export function validateEventPayload(body, { allowedJobs = ALLOWED_JENKINS_JOBS 
     buildUrl: parseOptionalString(body.buildUrl, 500),
     flowMode: rawFlowMode || (isSsmRefresh ? 'ssm-refresh' : ''),
     prNumber,
-    prTitle: parseOptionalString(body.prTitle, 300),
+    prTitle: redactPotentialSecrets(parseOptionalString(body.prTitle, 300))
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .trim()
+      .slice(0, 300),
+    prTldr: sanitizePrTldr(parseOptionalString(body.prTldr, 1200), MAX_PR_TLDR_LENGTH),
     githubPrUrl: parseOptionalString(body.githubPrUrl ?? body.prUrl, 500),
     headBranch: parseOptionalString(body.headBranch, 160),
     baseBranch: rawBaseBranch,
@@ -1001,6 +1021,23 @@ export function formatApprovalCardMessage(
   lines.push(`<b>Jenkins Build:</b> <code>${escapeTelegramHtmlBounded(formatBuildUrl(gate.buildUrl, gate.job, gate.buildNumber), 300)}</code>`);
 
   const footerLines = statusNote ? ['', statusNote] : [];
+  const baseFixedLength = lines.join('\n').length + (footerLines.length > 0 ? 1 + footerLines.join('\n').length : 0);
+
+  const cleanPrTldr = sanitizePrTldr(gate.prTldr, MAX_PR_TLDR_LENGTH);
+  if (cleanPrTldr) {
+    // Compute exact remaining HTML budget before escaping so <b>TL;DR:</b> and entities are never split.
+    const tldrOverhead = '\n\n<b>TL;DR:</b>\n'.length;
+    const tldrBudget = Math.min(700, MAX_TELEGRAM_MESSAGE_CHARS - baseFixedLength - tldrOverhead);
+    if (tldrBudget > 20) {
+      const displayTldr = cleanPrTldr
+        .split('\n')
+        .map((line) => line.replace(/^\s*-\s+/, '• '))
+        .join('\n');
+      lines.push('');
+      lines.push(`<b>TL;DR:</b>\n${escapeTelegramHtmlBounded(displayTldr, tldrBudget)}`);
+    }
+  }
+
   const fixedLength = lines.join('\n').length + (footerLines.length > 0 ? 1 + footerLines.join('\n').length : 0);
 
   const cleanChecksSummary = sanitizeChecksSummary(gate.checksSummary);
@@ -2681,6 +2718,10 @@ export function createTelegramJenkinsBridge(options = {}) {
           existingGate.cloudflareTunnelUrl = payloadTunnelUrl;
           updated = true;
         }
+        if (payload.prTldr && !existingGate.prTldr) {
+          existingGate.prTldr = payload.prTldr;
+          updated = true;
+        }
         if (updated) {
           persistState();
         }
@@ -2775,6 +2816,7 @@ export function createTelegramJenkinsBridge(options = {}) {
             flowMode: payload.flowMode || (ssmJob ? 'ssm-refresh' : 'pr'),
             prNumber: payload.prNumber,
             prTitle: payload.prTitle,
+            prTldr: payload.prTldr || '',
             githubPrUrl: payload.githubPrUrl,
             headBranch: payload.headBranch,
             baseBranch: payload.baseBranch,

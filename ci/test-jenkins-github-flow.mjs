@@ -5,13 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  decodePrTldrBase64,
   evaluateCommitChecks,
+  extractPrTldrSummary,
   formatChecksReport,
+  formatDiffStatsLine,
   formatInteractiveContextMarkdown,
   formatPipelineModeSummary,
   isVercelIgnoredBuildStatus,
   isVercelQuotaBlockedUrl,
   isVercelQuotaPausedStatus,
+  MAX_PR_TLDR_BULLET_CHARS,
+  MAX_PR_TLDR_BULLETS,
+  MAX_PR_TLDR_CHARS,
   mergePullRequest,
   notifyTelegramBridge,
   parseBooleanParam,
@@ -19,10 +25,12 @@ import {
   PR_OPTIONAL_STATUS_CONTEXTS,
   PR_REQUIRED_CHECK_RUNS,
   PR_REQUIRED_STATUS_CONTEXTS,
+  redactPotentialSecrets,
   redactSecrets,
   reportCancelled,
   resolvePipelineMode,
   resolveTarget,
+  sanitizePrTitle,
   triggerLocalPreview,
   validateBranchName,
   validateDeployEnvParam,
@@ -2277,6 +2285,312 @@ async function runTests() {
 
       // Summary formatter never leaks tokens if present in unrelated env vars
       assert.equal(formatPipelineModeSummary(prodPrSsm).includes(FAKE_TOKEN), false);
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 21. Owner Preview Approval Gate TL;DR overview extraction, secret redaction, clamping & Stage 5 wiring
+  {
+    // Dynamically constructed test tokens so secret scanners never false-positive on test fixtures.
+    const fakeGhPat = ['ghp', '_', 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'].join('');
+    const fakeAwsKey = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const fakeTgBotToken = `987654321:${['AAH', '_sampleTestTokenValue12345678901234'].join('')}`;
+    const fakeJwt = [
+      'eyJhbGciOiJIUzI1NiJ9',
+      'eyJzdWIiOiJ0ZXN0In0',
+      'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+    ].join('.');
+    const fakePemStart = ['-----BEGIN ', 'RSA PRIVATE KEY-----'].join('');
+    const fakePemEnd = ['-----END ', 'RSA PRIVATE KEY-----'].join('');
+    const fakePemBody = 'MIIEowIBAAKCAQEAtestFakeKeyMaterial1234567890abcdef';
+    const fakeBearer = ['Bearer ', 'superSecretBearerTokenValue123456'].join('');
+    const fakeEnvSecret = ['API_KEY', '=', 'mySuperSecretValue987654'].join('');
+
+    // 21a. Summary / Changes / What changed bullet extraction, boilerplate stripping & file/line counts
+    const structuredPrBody = [
+      '<!-- PR template instructions that must be stripped',
+      '- fake bullet inside comment -->',
+      '[![CI](https://img.shields.io/badge/ci-green)](https://github.com/albaragista/cka-simulator)',
+      '![screenshot](https://example.com/preview.png)',
+      '',
+      '## Summary',
+      '- Add compact **TL;DR** overview extraction for `Owner Preview Approval Gate`',
+      '- Surface TL;DR bullets in Jenkins Stage 5 `askInteractive` and Telegram approval cards',
+      '',
+      '### Fixes',
+      '- Fix multiline `.env` corruption using single-line base64 + `.ci/pr-tldr.txt`',
+      '- Shorten overly long URLs like https://github.com/albaragista/cka-simulator/actions/runs/123456789012/job/987654321098',
+      '- Fifth bullet should be capped at 4 bullets total',
+      '',
+      '## Test plan',
+      '- [x] Ran unit tests',
+      '- [ ] Verified locally',
+      '',
+      '```js',
+      `const leaked = "${fakeGhPat}";`,
+      '```',
+    ].join('\n');
+
+    const extracted = extractPrTldrSummary({
+      prTitle: 'feat(ci): add TL;DR overview on Owner Preview Approval Gate',
+      prBody: structuredPrBody,
+      changedFiles: 6,
+      additions: 120,
+      deletions: 15,
+    });
+    assert.equal(extracted.statsLine, '6 files (+120/-15)');
+    assert.equal(extracted.bullets.length, MAX_PR_TLDR_BULLETS);
+    assert.ok(extracted.text.length <= MAX_PR_TLDR_CHARS);
+    assert.match(extracted.text, /^Changes: 6 files \(\+120\/-15\)/);
+    assert.match(extracted.text, /Add compact TL;DR overview extraction/);
+    assert.match(extracted.text, /Surface TL;DR bullets in Jenkins Stage 5/);
+    assert.match(extracted.text, /Fix multiline \.env corruption/);
+    assert.match(extracted.text, /https:\/\/github\.com\/…/);
+    assert.equal(extracted.text.includes('fake bullet inside comment'), false);
+    assert.equal(extracted.text.includes('img.shields.io'), false);
+    assert.equal(extracted.text.includes('Ran unit tests'), false);
+    assert.equal(extracted.text.includes('Fifth bullet'), false);
+    assert.equal(extracted.text.includes(fakeGhPat), false);
+    for (const line of extracted.text.split('\n')) {
+      assert.ok(line.length <= MAX_PR_TLDR_BULLET_CHARS, `Line exceeded ${MAX_PR_TLDR_BULLET_CHARS} chars: ${line.length}`);
+    }
+
+    // 21b. Secret/token/private-key redaction, HTML tag & control-char stripping
+    const hostileBody = [
+      '## What changed',
+      `- Rotated ${fakeGhPat} and ${fakeAwsKey} plus ${fakeTgBotToken}`,
+      `- Fixed auth leak with ${fakeJwt} and ${fakeBearer} and ${fakeEnvSecret}`,
+      `- Stripped <script>alert(1)</script> and \u001b[31mANSI\u001b[0m\u0000\u0007\r\ncontrol chars`,
+      `- Cleaned key block:\n${fakePemStart}\n${fakePemBody}\n${fakePemEnd}`,
+    ].join('\n');
+    const redactedTldr = extractPrTldrSummary({
+      prTitle: `Fix leak ${fakeGhPat} \x00\x07 <b>title</b>`,
+      prBody: hostileBody,
+      changedFiles: 1,
+      additions: 4,
+      deletions: 2,
+      extraSecrets: [FAKE_TOKEN],
+    });
+    assert.equal(redactedTldr.statsLine, '1 file (+4/-2)');
+    for (const secretVal of [fakeGhPat, fakeAwsKey, fakeTgBotToken, fakeJwt, fakePemBody, 'superSecretBearerTokenValue123456', 'mySuperSecretValue987654']) {
+      assert.equal(redactedTldr.text.includes(secretVal), false, `TL;DR leaked secret: ${secretVal.slice(0, 12)}`);
+      assert.equal(redactedTldr.title.includes(secretVal), false, `Title leaked secret: ${secretVal.slice(0, 12)}`);
+    }
+    assert.equal(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(redactedTldr.text), false);
+    assert.equal(redactedTldr.text.includes('<script>'), false);
+    assert.equal(redactedTldr.title.includes('<b>'), false);
+    assert.match(redactedTldr.text, /\[REDACTED_TOKEN\]/);
+    assert.match(redactedTldr.text, /\[REDACTED_AWS_KEY\]/);
+    assert.match(redactedTldr.text, /\[REDACTED_TELEGRAM_TOKEN\]/);
+    assert.match(redactedTldr.text, /\[REDACTED_JWT\]/);
+    // Also verify unclosed PEM block redaction
+    const unclosedPemRedacted = redactPotentialSecrets(`${fakePemStart}\n${fakePemBody}\nnormal text`);
+    assert.equal(unclosedPemRedacted.includes(fakePemBody), false);
+    assert.match(unclosedPemRedacted, /\[REDACTED_PRIVATE_KEY\]/);
+
+    // 21c. Length clamping on oversized bullets & total 550-char budget
+    const giantWord = 'improvements '.repeat(30);
+    const oversizedBody = [
+      '## Changes',
+      `- First ${giantWord}`,
+      `- Second ${giantWord}`,
+      `- Third ${giantWord}`,
+      `- Fourth ${giantWord}`,
+      `- Fifth ${giantWord}`,
+    ].join('\n');
+    const clamped = extractPrTldrSummary({
+      prTitle: 'Massive refactor',
+      prBody: oversizedBody,
+      changedFiles: 42,
+      additions: 999,
+      deletions: 321,
+    });
+    assert.ok(clamped.text.length <= MAX_PR_TLDR_CHARS, `Expected <= ${MAX_PR_TLDR_CHARS}, got ${clamped.text.length}`);
+    assert.ok(clamped.bullets.length <= MAX_PR_TLDR_BULLETS);
+    for (const line of clamped.text.split('\n')) {
+      assert.ok(line.length <= MAX_PR_TLDR_BULLET_CHARS, `Expected line <= ${MAX_PR_TLDR_BULLET_CHARS}, got ${line.length}`);
+    }
+
+    // 21d. Prose-only body, empty body, malformed markdown, commit subjects fallback & title+stats fallback
+    const proseOnly = extractPrTldrSummary({
+      prTitle: 'Fix terminal reconnect',
+      prBody: 'Fixes a race condition when reconnecting WebSockets after pod reset. Also adds regression test coverage.',
+      changedFiles: 2,
+      additions: 30,
+      deletions: 5,
+    });
+    assert.match(proseOnly.text, /Changes: 2 files \(\+30\/-5\)/);
+    assert.match(proseOnly.text, /Fixes a race condition when reconnecting WebSockets/);
+
+    const emptyBodyWithCommits = extractPrTldrSummary({
+      prTitle: 'Fallback title',
+      prBody: '<!-- only comment -->\n- [x] checkbox only\n```sh\nunclosed code block',
+      changedFiles: 3,
+      additions: 25,
+      deletions: 10,
+      commitSubjects: ['Merge branch development into feat/x', 'fix(ci): handle empty PR body', 'test(ci): cover empty fallback'],
+    });
+    assert.match(emptyBodyWithCommits.text, /Changes: 3 files \(\+25\/-10\)/);
+    assert.match(emptyBodyWithCommits.text, /fix\(ci\): handle empty PR body/);
+    assert.match(emptyBodyWithCommits.text, /test\(ci\): cover empty fallback/);
+    assert.equal(emptyBodyWithCommits.text.includes('Merge branch'), false);
+
+    const emptyBodyTitleFallback = extractPrTldrSummary({
+      prTitle: 'chore(ci): update Stage 5 wording',
+      prBody: null,
+      changedFiles: 1,
+      additions: 5,
+      deletions: 1,
+    });
+    assert.equal(emptyBodyTitleFallback.text, 'Changes: 1 file (+5/-1)\n- chore(ci): update Stage 5 wording');
+    assert.equal(formatDiffStatsLine({ changedFiles: 1, additions: 5, deletions: 1 }), '1 file (+5/-1)');
+    assert.equal(sanitizePrTitle('  fix:\x00 ok  '), 'fix: ok');
+
+    // 21e. End-to-end resolveTarget -> waitForChecks -> triggerLocalPreview -> notifyTelegramBridge
+    const stateDir = makeTempStateDir();
+    try {
+      const hookToken = ['tg', 'tldr', 'hook', 'token', '5'.repeat(28)].join('-');
+      const previewHookToken = ['pv', 'tldr', 'hook', 'token', '6'.repeat(28)].join('-');
+      const router = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/81': mockResponse(200, {
+          number: 81,
+          state: 'open',
+          mergeable: true,
+          title: 'feat(ci): add TL;DR overview to approval gate',
+          body: '## Summary\n- Add secret-free TL;DR summary to Jenkins Stage 5\n- Surface TL;DR bullets in Telegram 1-tap approval card\n',
+          changed_files: 5,
+          additions: 240,
+          deletions: 12,
+          html_url: 'https://github.com/albaragista/cka-simulator/pull/81',
+          head: { ref: 'feat/ci-approval-gate-tldr', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
+          base: { ref: 'development' },
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/check-runs?per_page=100`]: mockResponse(200, {
+          check_runs: [
+            { id: 1, name: 'Typecheck, Test & Build', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/1' },
+            { id: 2, name: 'Docker Build & Health Validation', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/2' },
+            { id: 3, name: 'Secret & Token Leak Scan', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/3' },
+            { id: 4, name: 'Dependency & Security Patch Audit', status: 'completed', conclusion: 'success', html_url: 'https://github.com/run/4' },
+          ],
+        }),
+        [`GET /repos/albaragista/cka-simulator/commits/${SHA_A}/status?per_page=100`]: mockResponse(200, {
+          state: 'pending',
+          statuses: [],
+        }),
+        'POST /v1/preview-deploy': () => mockResponse(200, {
+          ok: true,
+          mode: 'pr-preview',
+          sha: SHA_A,
+          localWebUrl: 'http://localhost:5173',
+          localApiHealthUrl: 'http://localhost:5174/api/health',
+        }),
+        'POST /v1/telegram-event': ({ init }) => {
+          assert.equal(init.redirect, 'error');
+          return mockResponse(200, { ok: true, event: 'approval_requested', queued: true });
+        },
+      });
+
+      const resolved81 = await resolveTarget(
+        {
+          CI_STATE_DIR: stateDir,
+          GITHUB_TOKEN: FAKE_TOKEN,
+          PARAM_PR: '81',
+          PARAM_BRANCH_NAME: 'feat/ci-approval-gate-tldr',
+        },
+        { fetchImpl: router.fetchImpl }
+      );
+      assert.match(resolved81.prTldr, /Changes: 5 files \(\+240\/-12\)/);
+      assert.match(resolved81.prTldr, /Add secret-free TL;DR summary/);
+
+      // .ci/resolved-target.env remains strictly single-line key=value with base64-encoded PR_TLDR_B64
+      const envRaw = fs.readFileSync(path.join(stateDir, 'resolved-target.env'), 'utf8');
+      const envMap = {};
+      for (const line of envRaw.trim().split('\n')) {
+        const idx = line.indexOf('=');
+        assert.ok(idx > 0, `Expected key=value line in resolved-target.env, got: ${line}`);
+        envMap[line.slice(0, idx)] = line.slice(idx + 1);
+      }
+      assert.equal(envMap.PR_TITLE, 'feat(ci): add TL;DR overview to approval gate');
+      assert.equal(decodePrTldrBase64(envMap.PR_TLDR_B64), resolved81.prTldr);
+      assert.equal(fs.readFileSync(path.join(stateDir, 'pr-tldr.txt'), 'utf8').trim(), resolved81.prTldr);
+
+      await waitForChecks(
+        { CI_STATE_DIR: stateDir, GITHUB_TOKEN: FAKE_TOKEN, GITHUB_CHECKS_POLL_MS: '0', GITHUB_CHECKS_TIMEOUT_SECONDS: '30' },
+        { fetchImpl: router.fetchImpl, sleep: async () => {} }
+      );
+      const mdAfterChecks = fs.readFileSync(path.join(stateDir, 'interactive-context.md'), 'utf8');
+      assert.match(mdAfterChecks, /#### TL;DR Overview/);
+      assert.match(mdAfterChecks, /`5 files \(\+240\/-12\)`/);
+      assert.match(mdAfterChecks, /- Add secret-free TL;DR summary to Jenkins Stage 5/);
+
+      // Stage 4 local-preview refresh must preserve #### TL;DR Overview in interactive-context.md
+      await triggerLocalPreview(
+        {
+          CI_STATE_DIR: stateDir,
+          LOCAL_PREVIEW_MODE: 'pr-preview',
+          LOCAL_PREVIEW_HOOK_TOKEN: previewHookToken,
+          LOCAL_PREVIEW_HOOK_URL: 'http://127.0.0.1:15175/v1/preview-deploy',
+        },
+        { fetchImpl: router.fetchImpl }
+      );
+      const mdAfterPreview = fs.readFileSync(path.join(stateDir, 'interactive-context.md'), 'utf8');
+      assert.match(mdAfterPreview, /Localhost Preview/);
+      assert.match(mdAfterPreview, /#### TL;DR Overview/);
+      assert.match(mdAfterPreview, /- Surface TL;DR bullets in Telegram 1-tap approval card/);
+
+      // notifyTelegramBridge sends sanitized prTitle & prTldr
+      await notifyTelegramBridge(
+        {
+          CI_STATE_DIR: stateDir,
+          JOB_NAME: 'sample',
+          TELEGRAM_EVENT: 'approval_requested',
+          BUILD_NUMBER: '101',
+          TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+          TELEGRAM_BRIDGE_URL: 'http://127.0.0.1:15176/v1/telegram-event',
+        },
+        { fetchImpl: router.fetchImpl }
+      );
+      const tgCall = router.calls.find((c) => c.pathname === '/v1/telegram-event');
+      assert.ok(tgCall);
+      assert.equal(tgCall.body.prTitle, 'feat(ci): add TL;DR overview to approval gate');
+      assert.equal(tgCall.body.prTldr, resolved81.prTldr);
+
+      // notifyTelegramBridge falls back cleanly to PR_TLDR_B64 when state files are absent
+      const emptyDir = makeTempStateDir();
+      try {
+        await notifyTelegramBridge(
+          {
+            CI_STATE_DIR: emptyDir,
+            JOB_NAME: 'sample',
+            TELEGRAM_EVENT: 'approval_requested',
+            BUILD_NUMBER: '102',
+            PR_NUMBER: '81',
+            PR_TITLE: 'Fallback env title',
+            PR_TLDR_B64: envMap.PR_TLDR_B64,
+            HEAD_BRANCH: 'feat/ci-approval-gate-tldr',
+            BASE_BRANCH: 'development',
+            HEAD_SHA: SHA_A,
+            TELEGRAM_BRIDGE_HOOK_TOKEN: hookToken,
+            TELEGRAM_BRIDGE_URL: 'http://127.0.0.1:15176/v1/telegram-event',
+          },
+          { fetchImpl: router.fetchImpl }
+        );
+        const tgCall2 = router.calls.filter((c) => c.pathname === '/v1/telegram-event').at(-1);
+        assert.equal(tgCall2.body.prTitle, 'Fallback env title');
+        assert.equal(tgCall2.body.prTldr, resolved81.prTldr);
+      } finally {
+        fs.rmSync(emptyDir, { recursive: true, force: true });
+      }
+
+      // 21f. Jenkinsfile static invariants: exact Stage 5 name & TL;DR wiring
+      const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+      const jenkinsfile = fs.readFileSync(path.join(repoRoot, 'Jenkinsfile'), 'utf8');
+      assert.match(jenkinsfile, /stage\('Owner Preview Approval Gate'\)/);
+      assert.match(jenkinsfile, /env\.PR_TITLE = resolved\.get\('PR_TITLE'\)/);
+      assert.match(jenkinsfile, /env\.PR_TLDR_B64 = resolved\.get\('PR_TLDR_B64'\)/);
+      assert.match(jenkinsfile, /fileExists\('\.ci\/pr-tldr\.txt'\)/);
+      assert.match(jenkinsfile, /TL;DR Overview/);
     } finally {
       fs.rmSync(stateDir, { recursive: true, force: true });
     }

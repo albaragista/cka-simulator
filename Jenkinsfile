@@ -75,6 +75,8 @@ pipeline {
           env.FLOW_MODE = resolved.get('FLOW_MODE') ?: ''
           env.PR_NUMBER = resolved.get('PR_NUMBER') ?: ''
           env.PR_URL = resolved.get('PR_URL') ?: ''
+          env.PR_TITLE = resolved.get('PR_TITLE') ?: ''
+          env.PR_TLDR_B64 = resolved.get('PR_TLDR_B64') ?: ''
           env.HEAD_BRANCH = resolved.get('HEAD_BRANCH') ?: ''
           env.BASE_BRANCH = resolved.get('BASE_BRANCH') ?: ''
           env.HEAD_SHA = resolved.get('HEAD_SHA') ?: ''
@@ -229,6 +231,13 @@ pipeline {
           if (fileExists('.ci/github-checks-summary.txt')) {
             summaryText = readFile('.ci/github-checks-summary.txt').trim()
           }
+          def prTldrText = ''
+          if (fileExists('.ci/pr-tldr.txt')) {
+            prTldrText = readFile('.ci/pr-tldr.txt').trim()
+          }
+          if (!prTldrText && env.PR_TITLE) {
+            prTldrText = "- ${env.PR_TITLE}"
+          }
           def localPreviewLine = env.LOCAL_PREVIEW_WEB_URL
             ? "Localhost Preview (./run.sh): ${env.LOCAL_PREVIEW_WEB_URL} (Backend Health 200 OK: http://localhost:5174/api/health)"
             : (env.BASE_BRANCH == 'main'
@@ -238,7 +247,8 @@ pipeline {
             ? "Vercel Cloud Preview: ${env.PREVIEW_URL}"
             : 'Vercel Cloud Preview: (see Vercel inspect link in summary)'
           def deployModeLine = "Target Env: ${env.EFFECTIVE_DEPLOY_ENV ?: 'staging'} | AWS SSM Deploy: ${env.EFFECTIVE_ENABLE_SSM_DEPLOY ?: 'false'} | Post-Deploy Smoke: ${env.EFFECTIVE_POST_DEPLOY_SMOKE ?: 'false'}"
-          def gateMessage = "Owner Preview Approval Gate for PR #${env.PR_NUMBER}\n${deployModeLine}\n${localPreviewLine}\n${previewLine}\n\n${summaryText}\n\nReview the checks and preview links above, then choose Approve & Merge or Cancel Merge."
+          def tldrBlock = prTldrText ? "\n\nTL;DR Overview:\n${prTldrText}" : ''
+          def gateMessage = "Owner Preview Approval Gate for PR #${env.PR_NUMBER}\n${deployModeLine}\n${localPreviewLine}\n${previewLine}${tldrBlock}\n\n${summaryText}\n\nReview the checks and preview links above, then choose Approve & Merge or Cancel Merge."
 
           def contextMd = ''
           if (fileExists('.ci/interactive-context.md')) {
@@ -255,7 +265,13 @@ pipeline {
               mdLines.add("- **Vercel Cloud Preview:** [${env.PREVIEW_URL}](${env.PREVIEW_URL})")
             }
             def prMd = env.PR_URL ? "[PR #${env.PR_NUMBER}](${env.PR_URL})" : "PR #${env.PR_NUMBER}"
-            mdLines.add("- **Pull Request:** ${prMd} (`${env.HEAD_BRANCH}` -> `${env.BASE_BRANCH}`, pinned SHA `${env.HEAD_SHA}`)")
+            def prTitleSuffix = env.PR_TITLE ? " — ${env.PR_TITLE}" : ''
+            mdLines.add("- **Pull Request:** ${prMd}${prTitleSuffix} (`${env.HEAD_BRANCH}` -> `${env.BASE_BRANCH}`, pinned SHA `${env.HEAD_SHA}`)")
+            if (prTldrText) {
+              mdLines.add('')
+              mdLines.add('#### TL;DR Overview')
+              mdLines.add(prTldrText)
+            }
             mdLines.add('')
             mdLines.add('```text')
             mdLines.add(summaryText)

@@ -7,10 +7,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
+  APPROVAL_GATE_STAGE_NAME,
   DEFAULT_JENKINS_REQUEST_TIMEOUT_MS,
   DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS,
   DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS,
   MAX_CALLBACK_DATA_BYTES,
+  MAX_PR_TLDR_LENGTH,
+  MAX_TELEGRAM_MESSAGE_CHARS,
   classifyInactiveGateState,
   createJenkinsInteractiveClient,
   createTelegramApiClient,
@@ -35,6 +38,7 @@ import {
   redactBridgeSecrets,
   sanitizeCancelReason,
   sanitizeChecksSummary,
+  sanitizePrTldr,
   signCallbackData,
   validateBridgeSecrets,
   validateListenHost,
@@ -5047,6 +5051,147 @@ test('21. PR #54 P3 polish (Item 221): bare Telegram /commands ignored in 1:1 DM
       parameters: { DECISION: 'Cancel Merge', CANCEL_REASON: 'Normal cancel prose after verifying preview' },
     });
     assert.equal(bridge.getState().gates['sample:404'].consumed, true);
+  } finally {
+    await bridge.stop();
+    await tg.close();
+    await jk.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('22. Owner Preview Approval Gate TL;DR on Telegram approval card: escaping, secret redaction, 4096-char budget & PR #48/#54/#55/#73 invariants', async () => {
+  const secrets = makeValidSecrets();
+  const fakeGhPat = ['ghp', '_', 'Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2'].join('');
+  const fakeAwsKey = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+
+  // 22a. sanitizePrTldr redacts secrets, strips ANSI & control chars, clamps to MAX_PR_TLDR_LENGTH
+  const sanitized = sanitizePrTldr(
+    `Changes: 4 files (+80/-10)\r\n- Fix leak ${fakeGhPat} & ${fakeAwsKey}\u0000\u0007\u001b[32m ok\u001b[0m\n\n\n- Second bullet`
+  );
+  assert.equal(sanitized.includes(fakeGhPat), false);
+  assert.equal(sanitized.includes(fakeAwsKey), false);
+  assert.match(sanitized, /\[REDACTED_TOKEN\]/);
+  assert.match(sanitized, /\[REDACTED_AWS_KEY\]/);
+  assert.equal(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(sanitized), false);
+  assert.equal(sanitized.includes('\n\n\n'), false);
+  const clamped = sanitizePrTldr('x'.repeat(2000));
+  assert.ok(clamped.length <= MAX_PR_TLDR_LENGTH);
+
+  // 22b. Hostile HTML-expanding prTitle + prTldr + checksSummary stay strictly <= 4000 (< 4096) with balanced tags & zero broken entities
+  const hostileChunk = '"<>&"'.repeat(1000);
+  const hostileCard = formatApprovalCardMessage(
+    {
+      job: 'sample',
+      buildNumber: 520,
+      prNumber: 82,
+      prTitle: hostileChunk,
+      prTldr: `Changes: 6 files (+120/-15)\n- ${hostileChunk}`,
+      headBranch: 'feat/ci-approval-gate-tldr',
+      baseBranch: 'development',
+      headSha: SHA_A,
+      localPreviewUrl: 'http://localhost:5173',
+      buildUrl: 'http://localhost:8080/job/sample/520/',
+      checksSummary: hostileChunk,
+      enableSsmDeploy: false,
+      nonce: '0123456789abcdef',
+      expiresAtMs: Date.now() + 60_000,
+      consumed: false,
+      mainConfirmArmed: false,
+    },
+    { secret: secrets.callbackSigningSecret }
+  );
+  assert.ok(hostileCard.text.length <= MAX_TELEGRAM_MESSAGE_CHARS, `Card exceeded ${MAX_TELEGRAM_MESSAGE_CHARS} chars (${hostileCard.text.length})`);
+  assert.ok(hostileCard.text.length < 4096);
+  assert.match(hostileCard.text, /<b>TL;DR:<\/b>/);
+  for (const tag of ['b', 'code', 'pre']) {
+    const opens = (hostileCard.text.match(new RegExp(`<${tag}>`, 'g')) || []).length;
+    const closes = (hostileCard.text.match(new RegExp(`</${tag}>`, 'g')) || []).length;
+    assert.equal(opens, closes, `Unbalanced <${tag}> tag in approval card with TL;DR`);
+  }
+  assert.equal(/&(?:amp|lt|gt|quot)?$/.test(hostileCard.text), false, 'Broken trailing HTML entity');
+  assert.equal(hostileCard.text.includes('<script>'), false);
+
+  // 22c. End-to-end /v1/telegram-event approval_requested delivers formatted TL;DR on card while preserving 1-tap Cancel Immediately & all invariants
+  const stateDir = makeTempDir();
+  const tg = await startMockTelegramServer();
+  const jk = await startMockJenkinsServer();
+  jk.setQuestion({
+    id: 'q-tldr-521',
+    jobFullName: 'sample',
+    buildNumber: 521,
+    status: 'WAITING',
+    parameters: [
+      { name: 'DECISION', choices: ['Approve & Merge', 'Cancel Merge'] },
+      { name: 'CANCEL_REASON', defaultValue: '' },
+    ],
+  });
+
+  const bridge = createTelegramJenkinsBridge({
+    host: '127.0.0.1',
+    port: 0,
+    allowZeroPort: true,
+    stateDir,
+    telegramChatId: OWNER_ID,
+    telegramAllowedUserId: OWNER_ID,
+    ...secrets,
+    jenkinsBaseUrl: jk.baseUrl,
+    telegramApiBase: tg.baseUrl,
+    localPreviewHealthzUrl: null,
+    pollEnabled: false,
+  });
+
+  try {
+    const addr = await bridge.start();
+    const res = await postEvent(addr.port, secrets.hookToken, {
+      event: 'approval_requested',
+      job: 'sample',
+      buildNumber: 521,
+      prNumber: 82,
+      prTitle: 'feat(ci): add TL;DR overview & <safe> escaping',
+      prTldr: `Changes: 5 files (+140/-10)\n- Add secret-free TL;DR for <Stage 5> & Telegram\n- Redact ${fakeGhPat} cleanly`,
+      headBranch: 'feat/ci-approval-gate-tldr',
+      baseBranch: 'development',
+      headSha: SHA_A,
+      localPreviewUrl: 'http://localhost:5173',
+      githubPrUrl: 'https://github.com/albaragista/cka-simulator/pull/82',
+      checksSummary: 'All 4 required checks passed',
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+
+    const sentCard = tg.calls.find((c) => c.method === 'sendMessage');
+    assert.ok(sentCard);
+    assert.ok(sentCard.body.text.length < 4096);
+    assert.match(sentCard.body.text, /<b>TL;DR:<\/b>/);
+    assert.match(sentCard.body.text, /Changes: 5 files \(\+140\/-10\)/);
+    assert.match(sentCard.body.text, /• Add secret-free TL;DR for &lt;Stage 5&gt; &amp; Telegram/);
+    assert.match(sentCard.body.text, /\[REDACTED_TOKEN\]/);
+    assert.equal(sentCard.body.text.includes(fakeGhPat), false);
+
+    // 1-tap Cancel Immediately button still present alongside Approve & Merge and Cancel (Add Reason)
+    const buttons = sentCard.body.reply_markup.inline_keyboard.flat();
+    assert.ok(buttons.some((b) => b.text.includes('Approve & Merge')));
+    assert.ok(buttons.some((b) => b.text.includes('Cancel (Add Reason)')));
+    assert.ok(buttons.some((b) => b.text.includes('Cancel Immediately')));
+
+    // State persisted with makeGateKey('sample', 521) and prTldr intact
+    const gate = bridge.getState().gates[makeGateKey('sample', 521)];
+    assert.ok(gate);
+    assert.match(gate.prTldr, /Changes: 5 files \(\+140\/-10\)/);
+
+    // Empty prTldr gracefully omits TL;DR section without breaking card
+    const emptyCard = formatApprovalCardMessage(
+      { ...gate, prTldr: '' },
+      { secret: secrets.callbackSigningSecret }
+    );
+    assert.equal(emptyCard.text.includes('<b>TL;DR:</b>'), false);
+
+    // Invariants check: exact Stage 5 name, ipv4first, requestTimeoutMs=30000, bare /command filter
+    assert.equal(APPROVAL_GATE_STAGE_NAME, 'Owner Preview Approval Gate');
+    assert.equal(DEFAULT_TELEGRAM_REQUEST_TIMEOUT_MS, 30_000);
+    assert.equal(dns.getDefaultResultOrder(), 'ipv4first');
+    assert.equal(isBareTelegramCommand('/start'), true);
+    assert.equal(isBareTelegramCommand('/api/health broken'), false);
   } finally {
     await bridge.stop();
     await tg.close();
