@@ -667,7 +667,8 @@ test('US-3: driveSync disables autoSync & persisted errors for Preview Bypass, a
   assert.match(html, /preview-user@cka-simulator\.local/);
   assert.match(html, /Google Drive Sync is disabled in Preview Bypass mode/);
   assert.match(html, /type="button"[^>]*data-testid="preview-bypass-logout-button"/);
-  assert.match(html, /min-h-\[40px\]/);
+  assert.match(html, /min-h-\[44px\]/);
+  assert.match(html, /min-w-\[44px\]/);
   assert.match(html, /End Preview Bypass/);
   assert.equal(html.includes('Connect Google Drive'), false);
   assert.equal(html.includes('Set up Google Drive Sync'), false);

@@ -174,7 +174,7 @@ export function DriveSyncPreviewModal({
             onClick={onClose}
             aria-label="Close Google Drive sync setup"
             data-testid="drive-preview-close-button"
-            className="shrink-0 rounded-md border border-ink-line px-2.5 py-1 text-[12px] text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:opacity-45"
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md border border-ink-line bg-ink-2 px-3 py-2 text-[12.5px] font-medium text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
           >
             Close
           </button>
@@ -201,8 +201,9 @@ export function DriveSyncPreviewModal({
                     <button
                       type="button"
                       disabled={submitting}
+                      data-testid="drive-preview-retry-button"
                       onClick={onRetryPreview}
-                      className="h-8 rounded-md bg-red-700 px-3 text-[12px] font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                      className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md bg-red-700 px-3.5 py-2 text-[12.5px] font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       Retry preview
                     </button>
@@ -214,7 +215,7 @@ export function DriveSyncPreviewModal({
                       aria-busy={submitting}
                       data-testid="drive-preview-upload-local-fallback"
                       onClick={() => onConfirm('upload_local')}
-                      className="h-8 rounded-md bg-green px-3 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                      className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md bg-green px-3.5 py-2 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       {submitting
                         ? 'Uploading local progress…'
@@ -225,8 +226,9 @@ export function DriveSyncPreviewModal({
                     <button
                       type="button"
                       disabled={submitting}
+                      data-testid="drive-preview-reconnect-button"
                       onClick={onReconnectDrive}
-                      className="h-8 rounded-md bg-green px-3 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+                      className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md bg-green px-3.5 py-2 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       Reconnect Google Drive
                     </button>
@@ -244,7 +246,7 @@ export function DriveSyncPreviewModal({
                     <button
                       type="button"
                       onClick={onReconnectDrive}
-                      className="mt-2 h-8 rounded-md bg-green px-3 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90"
+                      className="mt-2 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md bg-green px-3.5 py-2 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green"
                     >
                       Reconnect Google Drive
                     </button>
@@ -294,7 +296,7 @@ export function DriveSyncPreviewModal({
                           <label
                             key={strategy}
                             data-testid={`drive-strategy-option-${strategy}`}
-                            className={`flex cursor-pointer items-start gap-3 rounded-lg border px-3.5 py-3 transition-colors ${
+                            className={`flex min-h-[44px] cursor-pointer items-start gap-3 rounded-lg border px-3.5 py-3 transition-colors ${
                               checked
                                 ? 'border-green bg-green/10'
                                 : 'border-ink-line bg-ink hover:border-inv-muted'
@@ -347,7 +349,7 @@ export function DriveSyncPreviewModal({
                     <button
                       type="button"
                       onClick={onReconnectDrive}
-                      className="mt-2 h-8 rounded-md bg-green px-3 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90"
+                      className="mt-2 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md bg-green px-3.5 py-2 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green"
                     >
                       Reconnect Google Drive
                     </button>
@@ -364,7 +366,7 @@ export function DriveSyncPreviewModal({
             disabled={submitting}
             onClick={onClose}
             data-testid="drive-preview-cancel-button"
-            className="h-9 rounded-md border border-ink-line px-3.5 text-[12.5px] font-medium text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:opacity-45"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-ink-line bg-ink-2 px-4 py-2 text-[12.5px] font-medium text-inv-muted transition-colors hover:bg-surface-hover hover:text-inv focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
           >
             Cancel
           </button>
@@ -374,7 +376,7 @@ export function DriveSyncPreviewModal({
               disabled={submitting}
               onClick={() => onConfirm(effectiveStrategy)}
               data-testid="drive-preview-confirm-button"
-              className="h-9 rounded-md bg-green px-4 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md bg-green px-4 py-2 text-[12.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-45"
             >
               {submitting
                 ? 'Syncing…'
