@@ -592,28 +592,25 @@ export function TerminalPane({
     policyDisconnect,
   });
 
-  // Refit xterm whenever banner content, header override state, disconnect callout,
-  // mobile mode, or tab visibility changes so xterm recalculates rows without clipping the prompt.
+  // Refit xterm on discrete layout transitions (mobile tab becoming visible or banner/mode changes)
+  // via useTerminalSession's single coalesced rAF scheduler instead of stacked double-rAF loops.
+  const prevVisibleRef = useRef(visible);
   useEffect(() => {
-    if (!visible) return;
-    refitTerminal();
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      const rafId = window.requestAnimationFrame(() => refitTerminal());
-      return () => window.cancelAnimationFrame(rafId);
+    if (!visible) {
+      prevVisibleRef.current = false;
+      return;
     }
-    return undefined;
+    const becameVisible = !prevVisibleRef.current;
+    prevVisibleRef.current = true;
+    refitTerminal({ force: becameVisible });
   }, [
     visible,
     isMobileMode,
     showInfoBanner,
     infoBannerExpanded,
     showBanner,
-    policyNotice,
-    noticeDismissed,
-    adminOverride.active,
     effectiveAdminOverride.active,
     policyDisconnect,
-    keyboardOpen,
     refitTerminal,
   ]);
 

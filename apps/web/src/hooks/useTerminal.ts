@@ -13,10 +13,12 @@ import {
 } from '../lib/mobileMode.ts';
 import {
   connectTerminalSession,
+  createTerminalRefitScheduler,
   type TerminalAdminOverrideState,
   type TerminalConnectionHandle,
   type TerminalPolicyDisconnectReason,
   type TerminalPolicyNotice,
+  type TerminalRefitScheduler,
   type TerminalStatus,
 } from '../lib/terminalConnection.ts';
 
@@ -41,7 +43,7 @@ export interface UseTerminalSessionOptions {
 
 export interface TerminalSessionControl {
   focusTerminal: () => void;
-  refitTerminal: () => void;
+  refitTerminal: (options?: { force?: boolean }) => void;
   sendTerminalInput: (data: string) => void;
   keyboardOpen: boolean;
   keyboardSuppressed: boolean;
@@ -122,18 +124,11 @@ export function useTerminalSession(
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const connectionRef = useRef<TerminalConnectionHandle | null>(null);
+  const refitSchedulerRef = useRef<TerminalRefitScheduler | null>(null);
 
-  const refitTerminal = useCallback(() => {
-    const term = termRef.current;
-    const fit = fitRef.current;
-    if (!term || !fit || !canMeasureTerminalHost(host.current)) return;
-    try {
-      fit.fit();
-    } catch {
-      /* pane is mid-layout; the next resize will settle it */
-    }
-    connectionRef.current?.sendResize(term.cols, term.rows);
-  }, [host]);
+  const refitTerminal = useCallback((opts?: { force?: boolean }) => {
+    refitSchedulerRef.current?.scheduleRefit(opts);
+  }, []);
 
   const focusTerminal = useCallback(() => {
     if (
@@ -170,9 +165,6 @@ export function useTerminalSession(
     updateKeyboardState(next);
     applyTerminalKeyboardMode(term?.textarea, false);
     refitTerminal();
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      window.requestAnimationFrame(() => refitTerminal());
-    }
   }, [refitTerminal, updateKeyboardState]);
 
   // If the learner switches out of mobile mode while keyboard was suppressed, restore normal text inputMode.
@@ -211,13 +203,17 @@ export function useTerminalSession(
     termRef.current = term;
     fitRef.current = fit;
 
+    const refitScheduler = createTerminalRefitScheduler({
+      getContainer: () => container,
+      fit: () => fit.fit(),
+      getTerminalSize: () => ({ cols: term.cols, rows: term.rows }),
+      onResize: (cols, rows) => connectionRef.current?.sendResize(cols, rows),
+    });
+    refitSchedulerRef.current = refitScheduler;
+
     const refit = () => {
       if (!canMeasureTerminalHost(container)) return;
-      try {
-        fit.fit();
-      } catch {
-        /* pane is mid-layout; the next resize will settle it */
-      }
+      refitScheduler.refitNow({ force: true, emitResize: false });
     };
     refit();
 
@@ -236,8 +232,7 @@ export function useTerminalSession(
 
     const observer = new ResizeObserver(() => {
       if (!canMeasureTerminalHost(container)) return;
-      refit();
-      connection.sendResize(term.cols, term.rows);
+      refitScheduler.scheduleRefit();
     });
     observer.observe(container);
 
@@ -255,7 +250,9 @@ export function useTerminalSession(
     textarea?.addEventListener('focus', handleTextareaFocus);
     textarea?.addEventListener('blur', handleTextareaBlur);
 
-    // Sync refit + prompt scroll + native OS keyboard dismissal on visualViewport resize.
+    // Sync prompt scroll + native OS keyboard dismissal on visualViewport resize.
+    // Container sizing flows through `--app-vvh` -> ResizeObserver -> coalesced refitScheduler
+    // so visualViewport animation ticks never emit redundant fit/sendResize storms.
     let vvRafId: number | null = null;
     let wasViewportKeyboardOpen = false;
     const handleVisualViewportResize = () => {
@@ -279,9 +276,6 @@ export function useTerminalSession(
         if (!canMeasureTerminalHost(container)) return;
         const buf = term.buffer?.active;
         const nearBottom = !buf || buf.baseY - buf.viewportY <= 2;
-
-        refit();
-        connection.sendResize(term.cols, term.rows);
 
         if (nearBottom || metrics.keyboardLikelyOpen) {
           try {
@@ -309,9 +303,11 @@ export function useTerminalSession(
       textarea?.removeEventListener('focus', handleTextareaFocus);
       textarea?.removeEventListener('blur', handleTextareaBlur);
       observer.disconnect();
+      refitScheduler.dispose();
       inputDisposable.dispose();
       connection.dispose();
       term.dispose();
+      if (refitSchedulerRef.current === refitScheduler) refitSchedulerRef.current = null;
       if (connectionRef.current === connection) connectionRef.current = null;
       if (fitRef.current === fit) fitRef.current = null;
       if (termRef.current === term) termRef.current = null;

@@ -1037,7 +1037,7 @@ test('8. P1-1 regression: Hide Keyboard toggle prevents pointerdown/mousedown bl
   assert.equal(focusCalls.length, 2);
 });
 
-test('9. P1-2 regression: canMeasureTerminalHost rejects 0x0/0px/null containers and guards all four resize paths in useTerminal.ts', () => {
+test('9. P1-2 regression: canMeasureTerminalHost rejects 0x0/0px/null containers and guards every resize path in useTerminal.ts and terminalConnection.ts', () => {
   assert.equal(canMeasureTerminalHost(null), false);
   assert.equal(canMeasureTerminalHost(undefined), false);
   assert.equal(canMeasureTerminalHost({ clientWidth: 0, clientHeight: 0 }), false);
@@ -1047,30 +1047,54 @@ test('9. P1-2 regression: canMeasureTerminalHost rejects 0x0/0px/null containers
   assert.equal(canMeasureTerminalHost({ clientWidth: 390, clientHeight: -1 }), false);
   assert.equal(canMeasureTerminalHost({ clientWidth: 390, clientHeight: 320 }), true);
 
-  // Verify all four resize paths in useTerminal.ts guard before fit.fit() / sendResize(...)
+  // Verify the consolidated refit scheduler in terminalConnection.ts and all resize hooks in useTerminal.ts
+  // guard before fit.fit() / sendResize(...) and do not duplicate sendResize on visualViewport ticks.
   const useTerminalSrc = readFileSync(path.join(WEB_ROOT, 'src/hooks/useTerminal.ts'), 'utf8');
-  const guardCalls = useTerminalSrc.match(/canMeasureTerminalHost\(/g) ?? [];
-  assert.ok(
-    guardCalls.length >= 4,
-    `Expected at least 4 canMeasureTerminalHost guards across refitTerminal, refit, ResizeObserver, and handleVisualViewportResize; found ${guardCalls.length}`,
+  const terminalConnectionSrc = readFileSync(
+    path.join(WEB_ROOT, 'src/lib/terminalConnection.ts'),
+    'utf8',
   );
 
-  // Check each of the 4 specific resize path blocks explicitly
-  const refitTerminalBlock = useTerminalSrc.match(/const refitTerminal = useCallback\([\s\S]*?\}, \[host\]\);/);
-  assert.ok(refitTerminalBlock, 'Expected refitTerminal callback');
-  assert.match(refitTerminalBlock[0], /!canMeasureTerminalHost\(host\.current\)[\s\S]*fit\.fit\(\)[\s\S]*sendResize/);
+  // Shared coalesced refit scheduler enforces canMeasureTerminalHost before calling fit() or onResize()
+  const schedulerBlock = terminalConnectionSrc.match(
+    /export function createTerminalRefitScheduler\([\s\S]*?\n\}/,
+  );
+  assert.ok(schedulerBlock, 'Expected createTerminalRefitScheduler in terminalConnection.ts');
+  assert.match(
+    schedulerBlock[0],
+    /if \(!canMeasureTerminalHost\(container\)\) return false;[\s\S]*fit\(\);[\s\S]*onResize\(/,
+  );
+
+  // useTerminal.ts routes refitTerminal, initial refit, and ResizeObserver through refitScheduler
+  // with canMeasureTerminalHost guards, and does not emit duplicate sendResize inside visualViewport resize.
+  const refitTerminalBlock = useTerminalSrc.match(
+    /const refitTerminal = useCallback\([\s\S]*?\}, \[\]\);/,
+  );
+  assert.ok(refitTerminalBlock, 'Expected consolidated refitTerminal callback');
+  assert.match(refitTerminalBlock[0], /refitSchedulerRef\.current\?\.scheduleRefit\(/);
 
   const refitBlock = useTerminalSrc.match(/const refit = \(\) => \{[\s\S]*?\};/);
   assert.ok(refitBlock, 'Expected inner refit helper');
-  assert.match(refitBlock[0], /if \(!canMeasureTerminalHost\(container\)\) return;[\s\S]*fit\.fit\(\)/);
+  assert.match(
+    refitBlock[0],
+    /if \(!canMeasureTerminalHost\(container\)\) return;[\s\S]*refitScheduler\.refitNow\(/,
+  );
 
-  const observerBlock = useTerminalSrc.match(/const observer = new ResizeObserver\(\(\) => \{[\s\S]*?\}\);/);
+  const observerBlock = useTerminalSrc.match(
+    /const observer = new ResizeObserver\(\(\) => \{[\s\S]*?\}\);/,
+  );
   assert.ok(observerBlock, 'Expected ResizeObserver callback');
-  assert.match(observerBlock[0], /if \(!canMeasureTerminalHost\(container\)\) return;[\s\S]*refit\(\);[\s\S]*sendResize/);
+  assert.match(
+    observerBlock[0],
+    /if \(!canMeasureTerminalHost\(container\)\) return;[\s\S]*refitScheduler\.scheduleRefit\(\)/,
+  );
 
-  const vvBlock = useTerminalSrc.match(/const handleVisualViewportResize = \(\) => \{[\s\S]*?\n    \};/);
+  const vvBlock = useTerminalSrc.match(
+    /const handleVisualViewportResize = \(\) => \{[\s\S]*?\n    \};/,
+  );
   assert.ok(vvBlock, 'Expected handleVisualViewportResize handler');
-  assert.match(vvBlock[0], /if \(!canMeasureTerminalHost\(container\)\) return;[\s\S]*refit\(\);[\s\S]*sendResize/);
+  assert.match(vvBlock[0], /if \(!canMeasureTerminalHost\(container\)\) return;/);
+  assert.doesNotMatch(vvBlock[0], /sendResize\(/);
 });
 
 test('10. P2-1 regression: ExamScreen in desktop mode (< lg override) caps task and reference pane heights so terminal retains usable height below 1024px', () => {

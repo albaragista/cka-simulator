@@ -4,12 +4,14 @@ import assert from 'node:assert/strict';
 import { ApiRequestError } from '../src/lib/api.ts';
 import {
   connectTerminalSession,
+  RESIZE_DEBOUNCE_MS,
   type TerminalAdminOverrideState,
   type TerminalLike,
   type TerminalPolicyDisconnectReason,
   type TerminalPolicyNotice,
   type TerminalSocketLike,
   type TerminalStatus,
+  type TimeoutHandle,
 } from '../src/lib/terminalConnection.ts';
 
 const WS_OPEN = 1;
@@ -68,6 +70,49 @@ async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
 }
 
+function createFakeTimers() {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map<number, { fn: () => void; runAt: number }>();
+
+  const setTimeoutFn = (fn: () => void, ms: number): TimeoutHandle => {
+    const id = nextId++;
+    timers.set(id, { fn, runAt: now + ms });
+    return id as unknown as TimeoutHandle;
+  };
+
+  const clearTimeoutFn = (handle: TimeoutHandle): void => {
+    timers.delete(handle as unknown as number);
+  };
+
+  const advance = (ms: number): void => {
+    const target = now + ms;
+    while (true) {
+      let nextEntry: [number, { fn: () => void; runAt: number }] | null = null;
+      for (const entry of timers.entries()) {
+        if (entry[1].runAt <= target) {
+          if (!nextEntry || entry[1].runAt < nextEntry[1].runAt) {
+            nextEntry = entry;
+          }
+        }
+      }
+      if (!nextEntry) break;
+      const [id, timer] = nextEntry;
+      timers.delete(id);
+      now = timer.runAt;
+      timer.fn();
+    }
+    now = target;
+  };
+
+  return {
+    setTimeoutFn,
+    clearTimeoutFn,
+    advance,
+    activeCount: () => timers.size,
+  };
+}
+
 test('ticketed mode (production & preview) sends ONLY ticket on open, gates resize/input until first server PTY frame, then opens & flushes resize', async () => {
   for (const scenario of [
     {
@@ -94,6 +139,7 @@ test('ticketed mode (production & preview) sends ONLY ticket on open, gates resi
     const term = new FakeTerminal();
     const statuses: TerminalStatus[] = [];
     const sockets: FakeSocket[] = [];
+    const fakeTimers = createFakeTimers();
     let refitCalls = 0;
     let ticketCalls = 0;
 
@@ -117,6 +163,8 @@ test('ticketed mode (production & preview) sends ONLY ticket on open, gates resi
         return ws;
       },
       openReadyState: WS_OPEN,
+      setTimeoutFn: fakeTimers.setTimeoutFn,
+      clearTimeoutFn: fakeTimers.clearTimeoutFn,
     });
 
     assert.deepEqual(statuses, ['connecting']);
@@ -150,12 +198,15 @@ test('ticketed mode (production & preview) sends ONLY ticket on open, gates resi
     assert.equal(ws.sent.length, 2);
     assert.deepEqual(JSON.parse(ws.sent[1]!), { type: 'resize', cols: 132, rows: 40 });
 
-    // Subsequent input and resize frames forward normally.
+    // Subsequent input forwards immediately; subsequent resize change flushes after trailing debounce.
     handle.sendInput('k get po\n');
     handle.sendResize(140, 44);
-    assert.equal(ws.sent.length, 4);
+    assert.equal(ws.sent.length, 3);
     assert.deepEqual(JSON.parse(ws.sent[2]!), { type: 'input', data: 'k get po\n' });
+    fakeTimers.advance(RESIZE_DEBOUNCE_MS);
+    assert.equal(ws.sent.length, 4);
     assert.deepEqual(JSON.parse(ws.sent[3]!), { type: 'resize', cols: 140, rows: 44 });
+    assert.equal(fakeTimers.activeCount(), 0);
 
     ws.triggerMessage('No resources found\r\n');
     assert.deepEqual(term.output, ['root@controlplane:~# ', 'No resources found\r\n']);
