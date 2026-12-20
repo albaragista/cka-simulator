@@ -3738,16 +3738,15 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       // Managed shells announce the first prompt asynchronously.  Do not inject
       // a lab switch into startup or a foreground command before that boundary.
       if (terminalMode === 'host') workstationReady = true;
-      rawWorkstationPty.onData((chunk) => {
-        if (!workstationReady && (chunk.includes('learner@cka-sandbox') || chunk.includes('$ '))) {
-          workstationReady = true;
-          if (latestWorkspaceSwitch && !activeChildNodePty) {
-            const pending = latestWorkspaceSwitch;
-            applyWorkspaceSwitch(pending);
-            latestWorkspaceSwitch = null;
-          }
+      const markWorkstationReady = (): void => {
+        if (cleanedUp || workstationReady) return;
+        workstationReady = true;
+        if (latestWorkspaceSwitch && !activeChildNodePty) {
+          const pending = latestWorkspaceSwitch;
+          applyWorkspaceSwitch(pending);
+          latestWorkspaceSwitch = null;
         }
-      });
+      };
       const applyResizeNow = (cols: number, rows: number, atMs: number): void => {
         if (cleanedUp) return;
         currentCols = cols;
@@ -3780,6 +3779,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         onData(handler) {
           ptyDataSink = handler;
           rawWorkstationPty.onData((chunk) => {
+            if (!workstationReady && (chunk.includes('learner@cka-sandbox') || chunk.includes('$ '))) {
+              markWorkstationReady();
+            }
             if (!activeChildNodePty) {
               handler(chunk);
             }
@@ -3887,19 +3889,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         applyWorkspaceSwitch(pending);
         latestWorkspaceSwitch = null;
       }
-      // PTY adapters deliver their initial prompt on the next microtask.  Give
-      // that prompt a chance to establish readiness before flushing a switch
-      // requested during launch.
-      if (!workstationReady) {
-        queueMicrotask(() => {
-          if (cleanedUp || workstationReady || activeChildNodePty) return;
-          workstationReady = true;
-          if (!latestWorkspaceSwitch) return;
-          const pending = latestWorkspaceSwitch;
-          if (pending) applyWorkspaceSwitch(pending);
-          latestWorkspaceSwitch = null;
-        });
-      }
       const cleanupPty = () => {
         if (cleanedUp) return;
         cleanedUp = true;
@@ -3972,6 +3961,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         onActivity: () => terminalSandboxManager.touchActivity(session.id),
         onDirectSshLine,
       });
+
+      // PTY adapters deliver their initial prompt on the next microtask.  Give
+      // that prompt a chance to establish readiness before flushing a switch
+      // requested during launch.
+      if (!workstationReady) {
+        queueMicrotask(() => {
+          if (cleanedUp || workstationReady || activeChildNodePty) return;
+          markWorkstationReady();
+        });
+      }
 
       // Emit initial `admin_override` status frame immediately after handshake
       // (queued as a microtask so any synchronous/microtask initial PTY prompt
