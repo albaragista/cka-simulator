@@ -3555,6 +3555,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       let workstationPty: PtyProcessLike | null = null;
       let terminalMode: 'container' | 'host' | 'preview' = 'host';
       let pendingWorkspaceSwitch: { workspaceSubpath?: string; hostWorkspaceDir?: string } | null = null;
+      let latestWorkspaceSwitch: { workspaceSubpath?: string; hostWorkspaceDir?: string } | null = null;
+      let workstationReady = false;
       let currentCols = 80;
       let currentRows = 24;
       let lastAppliedCols: number | null = null;
@@ -3584,7 +3586,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         workspaceSubpath?: string;
         hostWorkspaceDir?: string;
       }): void => {
-        if (!workstationPty) return;
+        latestWorkspaceSwitch = params;
+        if (!workstationPty || !workstationReady) return;
         if (activeChildNodePty) {
           pendingWorkspaceSwitch = params;
           return;
@@ -3593,17 +3596,19 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           if (!params.workspaceSubpath) return;
           const safeSubpath = assertValidWorkspaceSubpath(params.workspaceSubpath);
           workstationPty.write(`\x15__cka_switch_lab '${safeSubpath}'\r`);
+          latestWorkspaceSwitch = null;
           return;
         }
         const confined = confineHostWorkspacePath(params.hostWorkspaceDir);
         if (confined) {
           const escaped = confined.replace(/'/g, "'\\''");
           workstationPty.write(`cd '${escaped}'\r`);
+          latestWorkspaceSwitch = null;
         }
       };
 
       const attachInteractiveNodePty = async (containerName: string): Promise<void> => {
-        if (activeChildNodePty) return;
+        if (cleanedUp || activeChildNodePty) return;
         // SEC-40-01 (b): Provision immutable root-owned `/etc/cka-node-policy/{bashrc,bin}`
         // before spawning interactive `docker exec -it <node> /bin/bash --rcfile /etc/cka-node-policy/bashrc -i`.
         await terminalSandboxManager.provisionNodePolicy(containerName);
@@ -3620,6 +3625,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             ...(terminalRuntimeEnv.DOCKER_HOST ? { DOCKER_HOST: terminalRuntimeEnv.DOCKER_HOST } : {}),
           },
         });
+        if (cleanedUp) {
+          try { childPty.kill(); } catch { /* stale attach */ }
+          return;
+        }
         activeChildNodePty = childPty;
         lastChildNodePty = childPty;
         currentContext = 'node';
@@ -3637,10 +3646,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             lastChildAppliedRows = null;
             currentContext = 'workstation';
             ptyDataSink?.('\r\nConnection to node closed.\r\n');
-            if (pendingWorkspaceSwitch) {
-              const pending = pendingWorkspaceSwitch;
+            if (pendingWorkspaceSwitch || latestWorkspaceSwitch) {
+              const pending = pendingWorkspaceSwitch ?? latestWorkspaceSwitch;
               pendingWorkspaceSwitch = null;
-              applyWorkspaceSwitch(pending);
+              if (pending) applyWorkspaceSwitch(pending);
             } else {
               workstationPty?.write('\r');
             }
@@ -3726,6 +3735,19 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
 
       const rawWorkstationPty = workstationPty;
+      // Managed shells announce the first prompt asynchronously.  Do not inject
+      // a lab switch into startup or a foreground command before that boundary.
+      if (terminalMode === 'host') workstationReady = true;
+      rawWorkstationPty.onData((chunk) => {
+        if (!workstationReady && (chunk.includes('learner@cka-sandbox') || chunk.includes('$ '))) {
+          workstationReady = true;
+          if (latestWorkspaceSwitch && !activeChildNodePty) {
+            const pending = latestWorkspaceSwitch;
+            applyWorkspaceSwitch(pending);
+            latestWorkspaceSwitch = null;
+          }
+        }
+      });
       const applyResizeNow = (cols: number, rows: number, atMs: number): void => {
         if (cleanedUp) return;
         currentCols = cols;
@@ -3860,10 +3882,32 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         activePtys.set(session.id, set);
       }
       set.add(activeHandle);
+      if (latestWorkspaceSwitch && workstationReady && !activeChildNodePty) {
+        const pending = latestWorkspaceSwitch;
+        applyWorkspaceSwitch(pending);
+        latestWorkspaceSwitch = null;
+      }
+      // PTY adapters deliver their initial prompt on the next microtask.  Give
+      // that prompt a chance to establish readiness before flushing a switch
+      // requested during launch.
+      if (!workstationReady) {
+        queueMicrotask(() => {
+          if (cleanedUp || workstationReady || activeChildNodePty) return;
+          workstationReady = true;
+          if (!latestWorkspaceSwitch) return;
+          const pending = latestWorkspaceSwitch;
+          if (pending) applyWorkspaceSwitch(pending);
+          latestWorkspaceSwitch = null;
+        });
+      }
       const cleanupPty = () => {
         if (cleanedUp) return;
         cleanedUp = true;
         clearPendingResizeTimer();
+        try { activeChildNodePty?.kill(); } catch { /* best effort */ }
+        activeChildNodePty = null;
+        latestWorkspaceSwitch = null;
+        pendingWorkspaceSwitch = null;
         set?.delete(activeHandle);
         if (set?.size === 0) activePtys.delete(session.id);
         if (launchedSandboxCleanup) {
