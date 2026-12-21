@@ -1509,6 +1509,7 @@ export class TerminalSessionBroker {
     if (srv) {
       await new Promise<void>((resolveClose) => {
         srv.close(() => resolveClose());
+        srv.closeAllConnections?.();
       });
     }
     rmSync(this.socketPath, { force: true });
@@ -1688,6 +1689,7 @@ export interface PreparedSandboxLaunch {
   broker: TerminalSessionBroker;
   artifactDir: string;
   cleanupContainerOnly: () => Promise<void>;
+  clearContainerNameForRetry?: () => Promise<void>;
 }
 
 interface SessionSandboxState {
@@ -1725,6 +1727,8 @@ export class TerminalSandboxManager {
   private readonly reservedContainerSlots = new Set<string>();
   /** Per-session promise mutex serializing overlapping reconnects (`SRE P0-3`). */
   private readonly sessionLaunchChains = new Map<string, Promise<unknown>>();
+  /** Number of queued `prepareLaunch` calls awaiting the per-session mutex so reaps preserve their slot. */
+  private readonly pendingLaunchCounts = new Map<string, number>();
 
   constructor(options: TerminalSandboxManagerOptions = {}) {
     this.runner = options.runner ?? createProcessRunner();
@@ -1782,6 +1786,36 @@ export class TerminalSandboxManager {
 
   async provisionNodePolicy(containerName: string): Promise<void> {
     await provisionNodePolicyInContainer(containerName, this.runner);
+  }
+
+  private async removeContainerAndWait(containerName: string, timeoutMs = 8_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const remainingMs = deadline - Date.now();
+      let res: { code: number; stdout: string; stderr: string };
+      try {
+        res = await this.runner.run('docker', ['rm', '-f', containerName], {
+          timeoutMs: Math.min(5_000, Math.max(1_000, remainingMs)),
+        });
+      } catch {
+        return;
+      }
+      if (res.code === 0 || /no such container|not found/i.test(res.stderr)) {
+        return;
+      }
+      if (
+        Date.now() >= deadline ||
+        !/removal of container .* is already in progress|already in progress|marked for removal|is already in use/i.test(
+          res.stderr,
+        )
+      ) {
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 50);
+        t.unref?.();
+      });
+    }
   }
 
   private runSerializedForSession<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
@@ -2037,8 +2071,22 @@ export class TerminalSandboxManager {
       reservedHere = true;
     }
 
+    this.pendingLaunchCounts.set(
+      params.sessionId,
+      (this.pendingLaunchCounts.get(params.sessionId) ?? 0) + 1,
+    );
+    let decremented = false;
+    const decrementPending = (): void => {
+      if (decremented) return;
+      decremented = true;
+      const next = (this.pendingLaunchCounts.get(params.sessionId) ?? 1) - 1;
+      if (next <= 0) this.pendingLaunchCounts.delete(params.sessionId);
+      else this.pendingLaunchCounts.set(params.sessionId, next);
+    };
+
     try {
       return await this.runSerializedForSession(params.sessionId, async () => {
+        decrementPending();
         let useContainer: boolean;
         if (this.mandatoryContainer || requestedMode === 'container') {
           useContainer = true;
@@ -2219,9 +2267,7 @@ export class TerminalSandboxManager {
             });
 
             // Pre-reap any stale container with the deterministic name before spawn
-            await this.runner
-              .run('docker', ['rm', '-f', state.containerName], { timeoutMs: 5_000 })
-              .catch(() => {});
+            await this.removeContainerAndWait(state.containerName, 5_000);
 
             this.reservedContainerSlots.add(params.sessionId);
             state.active = true;
@@ -2252,6 +2298,8 @@ export class TerminalSandboxManager {
               artifactDir,
               cleanupContainerOnly: () =>
                 this.reapSessionContainer(params.sessionId, launchGeneration),
+              clearContainerNameForRetry: () =>
+                this.removeContainerAndWait(state.containerName, 5_000),
             };
           }
 
@@ -2310,7 +2358,11 @@ export class TerminalSandboxManager {
               this.reapSessionContainer(params.sessionId, launchGeneration),
           };
         } catch (err) {
-          if (state.launchGeneration === launchGeneration && !state.active) {
+          if (
+            state.launchGeneration === launchGeneration &&
+            !state.active &&
+            (this.pendingLaunchCounts.get(params.sessionId) ?? 0) === 0
+          ) {
             this.reservedContainerSlots.delete(params.sessionId);
           }
           state.cachedImage = null;
@@ -2325,10 +2377,17 @@ export class TerminalSandboxManager {
         }
       });
     } catch (err) {
-      if (reservedHere && !this.sessions.get(params.sessionId)?.active) {
+      decrementPending();
+      if (
+        reservedHere &&
+        !this.sessions.get(params.sessionId)?.active &&
+        (this.pendingLaunchCounts.get(params.sessionId) ?? 0) === 0
+      ) {
         this.reservedContainerSlots.delete(params.sessionId);
       }
       throw err;
+    } finally {
+      decrementPending();
     }
   }
 
@@ -2351,9 +2410,13 @@ export class TerminalSandboxManager {
 
     const wasActive = state.active;
     state.active = false;
-    if (!preserveSlot) {
+    const keepSlot = preserveSlot || (this.pendingLaunchCounts.get(sessionId) ?? 0) > 0;
+    if (!keepSlot) {
       this.reservedContainerSlots.delete(sessionId);
     }
+
+    const artifactDir = state.artifactDir;
+    state.artifactDir = null;
 
     const broker = state.broker;
     state.broker = null;
@@ -2362,13 +2425,9 @@ export class TerminalSandboxManager {
     }
 
     if (wasActive) {
-      await this.runner
-        .run('docker', ['rm', '-f', state.containerName], { timeoutMs: 8_000 })
-        .catch(() => {});
+      await this.removeContainerAndWait(state.containerName);
     }
 
-    const artifactDir = state.artifactDir;
-    state.artifactDir = null;
     this.cleanupArtifactDir(artifactDir);
   }
 
@@ -2387,7 +2446,9 @@ export class TerminalSandboxManager {
     ) {
       return;
     }
-    await this.reapSessionContainerInternal(sessionId, expectedGeneration, false);
+    await this.runSerializedForSession(sessionId, async () => {
+      await this.reapSessionContainerInternal(sessionId, expectedGeneration, false);
+    });
   }
 
   /**
@@ -2397,31 +2458,37 @@ export class TerminalSandboxManager {
    *    BEFORE calling `docker network rm` (`SRE` Requirement #2).
    */
   async teardownSessionSandbox(sessionId: string): Promise<void> {
-    const state = this.sessions.get(sessionId);
-    if (!state) {
-      this.reservedContainerSlots.delete(sessionId);
-      return;
-    }
+    await this.runSerializedForSession(sessionId, async () => {
+      const state = this.sessions.get(sessionId);
+      if (!state) {
+        if ((this.pendingLaunchCounts.get(sessionId) ?? 0) === 0) {
+          this.reservedContainerSlots.delete(sessionId);
+        }
+        return;
+      }
 
-    await this.reapSessionContainer(sessionId);
+      await this.reapSessionContainerInternal(sessionId, undefined, false);
 
-    const netName = state.networkName;
-    state.networkName = null;
-    state.cachedImage = null;
-    state.cachedControlPlaneIp = undefined;
-    state.networkConnectedControlPlane = false;
-    this.sessions.delete(sessionId);
-    this.reservedContainerSlots.delete(sessionId);
+      const netName = state.networkName;
+      state.networkName = null;
+      state.cachedImage = null;
+      state.cachedControlPlaneIp = undefined;
+      state.networkConnectedControlPlane = false;
+      this.sessions.delete(sessionId);
+      if ((this.pendingLaunchCounts.get(sessionId) ?? 0) === 0) {
+        this.reservedContainerSlots.delete(sessionId);
+      }
 
-    if (netName) {
-      const cpContainer = `${state.clusterName}-control-plane`;
-      await this.runner
-        .run('docker', ['network', 'disconnect', '-f', netName, cpContainer], { timeoutMs: 8_000 })
-        .catch(() => {});
-      await this.runner
-        .run('docker', ['network', 'rm', netName], { timeoutMs: 8_000 })
-        .catch(() => {});
-    }
+      if (netName) {
+        const cpContainer = `${state.clusterName}-control-plane`;
+        await this.runner
+          .run('docker', ['network', 'disconnect', '-f', netName, cpContainer], { timeoutMs: 8_000 })
+          .catch(() => {});
+        await this.runner
+          .run('docker', ['network', 'rm', netName], { timeoutMs: 8_000 })
+          .catch(() => {});
+      }
+    });
   }
 
   /**
