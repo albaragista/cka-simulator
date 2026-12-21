@@ -25,9 +25,9 @@
     "web:dev": "npm run dev -w @cka/web"
   },
   "devDependencies": {
-    "@playwright/test": "^1.66.0",
+    "@playwright/test": "^1.66.1",
     "@types/node": "^22.10.2",
-    "turbo": "^2.11.16",
+    "turbo": "^2.11.17",
     "typescript": "^5.7.2"
   },
   "allowScripts": {
