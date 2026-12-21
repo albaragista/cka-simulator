@@ -31,6 +31,12 @@ export const RESIZE_DEBOUNCE_MS = 100;
 
 export type TerminalStatus = 'connecting' | 'open' | 'closed' | 'error' | 'policy_locked';
 
+export interface TerminalDisconnectDetail {
+  code: number | null;
+  reason: string;
+  suppressed: boolean;
+}
+
 export interface ResizeDimensions {
   cols: number;
   rows: number;
@@ -66,6 +72,8 @@ export interface TerminalConnectionOptions {
   term: TerminalLike;
   refit: () => void;
   onStatus?: (status: TerminalStatus) => void;
+  onDisconnect?: (detail: TerminalDisconnectDetail) => void;
+  shouldSuppressTransientDisconnect?: () => boolean;
   onLockRequired?: () => void;
   onPolicyNotice?: (notice: TerminalPolicyNotice) => void;
   onAdminOverride?: (state: TerminalAdminOverrideState) => void;
@@ -263,6 +271,8 @@ export function connectTerminalSession(
     term,
     refit,
     onStatus,
+    onDisconnect,
+    shouldSuppressTransientDisconnect,
     onLockRequired = notifyLockscreenRequired,
     onPolicyNotice,
     onAdminOverride,
@@ -476,12 +486,14 @@ export function connectTerminalSession(
       if (cancelled || socket !== ws) return;
       closed = true;
       resetResizeState();
-      if (event?.code === 1008) {
-        const reason = typeof event.reason === 'string' ? event.reason : '';
+      const closeCode = typeof event?.code === 'number' ? event.code : null;
+      const reason = typeof event?.reason === 'string' ? event.reason : '';
+      if (closeCode === 1008) {
         if (reason.includes('LOCKSCREEN_REQUIRED')) {
           cancelled = true;
           handshakeComplete = false;
           socket = null;
+          onDisconnect?.({ code: 1008, reason, suppressed: false });
           onStatus?.('closed');
           onLockRequired();
           return;
@@ -490,6 +502,7 @@ export function connectTerminalSession(
           cancelled = true;
           handshakeComplete = false;
           socket = null;
+          onDisconnect?.({ code: 1008, reason, suppressed: false });
           onPolicyDisconnect?.('policy_violation');
           onStatus?.('policy_locked');
           term.write('\r\n\x1b[31m[terminal disconnected: 5/5 blocked commands]\x1b[0m\r\n');
@@ -499,15 +512,27 @@ export function connectTerminalSession(
           cancelled = true;
           handshakeComplete = false;
           socket = null;
+          onDisconnect?.({ code: 1008, reason, suppressed: false });
           onPolicyDisconnect?.('admin_lockout');
           onStatus?.('policy_locked');
           term.write('\r\n\x1b[31m[terminal disconnected: admin override locked out]\x1b[0m\r\n');
           return;
         }
+        handshakeComplete = false;
+        onDisconnect?.({ code: 1008, reason, suppressed: false });
+        onStatus?.('error');
+        term.write('\r\n\x1b[2m[session closed]\x1b[0m\r\n');
+        return;
       }
       const failedBeforeHandshake = ticket !== null && !handshakeComplete;
       handshakeComplete = false;
-      if (failedBeforeHandshake || event?.code === 1008) {
+      const suppressTransient = Boolean(shouldSuppressTransientDisconnect?.());
+      onDisconnect?.({ code: closeCode, reason, suppressed: suppressTransient });
+      if (suppressTransient) {
+        onStatus?.('closed');
+        return;
+      }
+      if (failedBeforeHandshake) {
         onStatus?.('error');
       } else {
         onStatus?.('closed');
@@ -518,6 +543,9 @@ export function connectTerminalSession(
     ws.onerror = () => {
       if (cancelled || socket !== ws) return;
       clearPendingResizeTimer();
+      if (shouldSuppressTransientDisconnect?.()) {
+        return;
+      }
       onStatus?.('error');
     };
   };
@@ -549,6 +577,10 @@ export function connectTerminalSession(
           onLockRequired();
           return;
         }
+        if (shouldSuppressTransientDisconnect?.()) {
+          onStatus?.('closed');
+          return;
+        }
         onStatus?.('error');
       });
   }
@@ -565,8 +597,15 @@ export function connectTerminalSession(
       closed = true;
       handshakeComplete = false;
       resetResizeState();
-      socket?.close();
+      const activeSocket = socket;
       socket = null;
+      if (activeSocket) {
+        activeSocket.onopen = null;
+        activeSocket.onmessage = null;
+        activeSocket.onclose = null;
+        activeSocket.onerror = null;
+        activeSocket.close();
+      }
     },
   };
 }

@@ -641,9 +641,13 @@ export function listMockExams(): Promise<MockExamSummary[]> {
   return request<MockExamSummary[]>('/api/mock-exams');
 }
 
-export function getMockExam(id: string, options: { withSolutions?: boolean } = {}): Promise<MockExamDetail> {
+export function getMockExam(
+  id: string,
+  options: { withSolutions?: boolean; signal?: AbortSignal } = {},
+): Promise<MockExamDetail> {
   const suffix = options.withSolutions ? '?solutions=1' : '';
-  return request<MockExamDetail>(`/api/mock-exams/${encodeURIComponent(id)}${suffix}`);
+  const path = `/api/mock-exams/${encodeURIComponent(id)}${suffix}`;
+  return options.signal ? request<MockExamDetail>(path, { signal: options.signal }) : request<MockExamDetail>(path);
 }
 
 export function createSession(
@@ -652,8 +656,9 @@ export function createSession(
   return request<SessionView>('/api/sessions', { method: 'POST', body: JSON.stringify(body) });
 }
 
-export function getSession(id: string): Promise<SessionView> {
-  return request<SessionView>(`/api/sessions/${encodeURIComponent(id)}`);
+export function getSession(id: string, options?: { signal?: AbortSignal }): Promise<SessionView> {
+  const path = `/api/sessions/${encodeURIComponent(id)}`;
+  return options?.signal ? request<SessionView>(path, { signal: options.signal }) : request<SessionView>(path);
 }
 
 export interface PrepResponse {
@@ -674,15 +679,19 @@ export function destroySession(id: string): Promise<{ deleted: boolean }> {
 // ---- Durable practice sessions --------------------------------------------
 
 /** All persisted sessions, newest activity first (`GET /api/sessions`). */
-export function listSessions(filter?: {
-  kind?: 'exam' | 'exercise';
-  status?: SessionStatus[];
-}): Promise<SessionListWire> {
+export function listSessions(
+  filter?: {
+    kind?: 'exam' | 'exercise';
+    status?: SessionStatus[];
+  },
+  options?: { signal?: AbortSignal },
+): Promise<SessionListWire> {
   const params = new URLSearchParams();
   if (filter?.kind) params.set('kind', filter.kind);
   if (filter?.status && filter.status.length > 0) params.set('status', filter.status.join(','));
   const query = params.toString();
-  return request<SessionListWire>(query ? `/api/sessions?${query}` : '/api/sessions');
+  const path = query ? `/api/sessions?${query}` : '/api/sessions';
+  return options?.signal ? request<SessionListWire>(path, { signal: options.signal }) : request<SessionListWire>(path);
 }
 
 /** Detach the terminal but keep workloads alive (`POST /api/sessions/:id/pause`). */
@@ -698,8 +707,9 @@ export function pauseSession(id: string): Promise<SessionView> {
 }
 
 /** Re-attach the terminal to the same cluster (`POST /api/sessions/:id/resume`). */
-export function resumeSession(id: string): Promise<SessionView> {
-  return request<SessionView>(`/api/sessions/${encodeURIComponent(id)}/resume`, { method: 'POST' });
+export function resumeSession(id: string, options?: { signal?: AbortSignal }): Promise<SessionView> {
+  const init: RequestInit = options?.signal ? { method: 'POST', signal: options.signal } : { method: 'POST' };
+  return request<SessionView>(`/api/sessions/${encodeURIComponent(id)}/resume`, init);
 }
 
 // ---- Usage, insight & admin reset -----------------------------------------

@@ -1,6 +1,7 @@
+import { isSessionTabPreparing, isSessionTabSelectable } from '../lib/labSwitch.ts';
 import type { SessionStatus, SessionSummaryWire } from '../lib/types.ts';
 
-interface SessionTabsProps {
+export interface SessionTabsProps {
   currentSessionId: string;
   sessions: SessionSummaryWire[];
   exerciseTitles: Record<number, string>;
@@ -80,6 +81,9 @@ export function SessionTabs({
       {activeSessions.map((s) => {
         const isCurrent = s.id === currentSessionId;
         const isSwitching = switchingId === s.id;
+        const isPreparing = isSessionTabPreparing(s);
+        const isDisabled = isSwitching || isPreparing;
+        const selectable = isSessionTabSelectable(s, currentSessionId, switchingId);
         const label = formatTabTitle(s, exerciseTitles);
         const stateText = statusLabel(s.status);
         const sourceTag = sessionSourceTag(s);
@@ -88,23 +92,43 @@ export function SessionTabs({
           <button
             key={s.id}
             type="button"
+            data-testid={`session-tab-${s.id}`}
+            data-status={s.status}
             onClick={() => {
-              if (!isCurrent && !isSwitching) onSelect(s);
+              if (selectable) onSelect(s);
             }}
-            disabled={isSwitching}
+            onKeyDown={(event) => {
+              if (isDisabled && (event.key === 'Enter' || event.key === ' ')) {
+                event.preventDefault();
+              }
+            }}
+            disabled={isDisabled}
+            aria-disabled={isDisabled ? 'true' : undefined}
             aria-current={isCurrent ? 'page' : undefined}
-            title={`${label}${sourceTag ? ` · ${sourceTag.label}` : ''} (${stateText})`}
+            title={`${label}${sourceTag ? ` · ${sourceTag.label}` : ''} (${isPreparing ? 'Preparing — not selectable yet' : stateText})`}
             className={`group flex h-7 max-w-[280px] shrink-0 items-center gap-1.5 rounded-t-md border-x border-t px-2.5 text-[11.5px] font-medium transition-colors ${
               isCurrent
                 ? 'border-ink-line bg-ink text-inv'
-                : 'border-transparent bg-ink-2/60 text-inv-muted hover:border-ink-line/60 hover:bg-ink/50 hover:text-inv'
-            } disabled:cursor-wait disabled:opacity-60`}
+                : isPreparing
+                  ? 'border-ink-line/60 bg-ink-2 text-inv-muted cursor-not-allowed'
+                  : isSwitching
+                    ? 'border-ink-line/60 bg-ink-2 text-inv-muted cursor-wait'
+                    : 'border-transparent bg-ink-2/60 text-inv-muted hover:border-ink-line/60 hover:bg-ink/50 hover:text-inv focus-visible:outline-2 focus-visible:outline-green'
+            }`}
           >
             <span
               aria-hidden
               className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDotClass(s.status)}`}
             />
             <span className="truncate">{isSwitching ? `Switching…` : label}</span>
+            {isPreparing && (
+              <span
+                data-testid={`session-tab-preparing-${s.id}`}
+                className="shrink-0 rounded border border-ink-line bg-ink-3 px-1 py-0.2 text-[9.5px] font-semibold uppercase tracking-wide text-inv"
+              >
+                Preparing
+              </span>
+            )}
             {sourceTag && (
               <span className={`shrink-0 rounded px-1 py-0.2 text-[9.5px] font-semibold uppercase tracking-wide ${sourceTag.className}`}>
                 {sourceTag.label}
