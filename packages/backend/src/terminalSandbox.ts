@@ -1811,10 +1811,7 @@ export class TerminalSandboxManager {
       ) {
         return;
       }
-      await new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, 50);
-        t.unref?.();
-      });
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
     }
   }
 
