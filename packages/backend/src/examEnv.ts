@@ -97,7 +97,17 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       : undefined;
   const lines: string[] = [];
   lines.push('# --- CKA exam environment (generated) ---');
-  if (opts.kubeconfig) lines.push(`export KUBECONFIG=${shellQuote(opts.kubeconfig)}`);
+  if (opts.kubeconfig) {
+    if (opts.sandboxBroker) {
+      lines.push(
+        'if [ -z "${__CKA_SANDBOX_RC_LOADED:-}" ]; then',
+        `  export KUBECONFIG=${shellQuote(opts.kubeconfig)}`,
+        'fi',
+      );
+    } else {
+      lines.push(`export KUBECONFIG=${shellQuote(opts.kubeconfig)}`);
+    }
+  }
   if (opts.kubectlBinary) {
     const dir = kubectlDir(opts.kubectlBinary);
     if (dir) {
@@ -149,6 +159,20 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       `  printf '%s\\n' ${shellQuote(bashrcSeedLine)} > "$HOME/.bashrc" 2>/dev/null || true`,
       'fi',
     );
+    if (opts.kubeconfig) {
+      const quotedKubeconfig = shellQuote(opts.kubeconfig);
+      lines.push(
+        'if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ] && [ ! -L "$HOME/.kube" ] && [ ! -L "$HOME/.kube/config" ]; then',
+        '  if [ ! -e "$HOME/.kube" ]; then (umask 077 && command mkdir -p -- "$HOME/.kube") 2>/dev/null || true; fi',
+        `  if [ -d "$HOME/.kube" ] && [ ! -e "$HOME/.kube/config" ] && [ -f ${quotedKubeconfig} ]; then`,
+        `    (umask 077 && command cp -- ${quotedKubeconfig} "$HOME/.kube/config" && command chmod 600 "$HOME/.kube/config") 2>/dev/null || true`,
+        '  fi',
+        '  if [ -f "$HOME/.kube/config" ] && [ -w "$HOME/.kube/config" ] && [ -z "${__CKA_SANDBOX_RC_LOADED:-}" ]; then',
+        '    export KUBECONFIG="$HOME/.kube/config"',
+        '  fi',
+        'fi',
+      );
+    }
   }
 
   if (opts.sandboxBroker) {

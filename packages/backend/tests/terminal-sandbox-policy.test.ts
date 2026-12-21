@@ -4495,3 +4495,139 @@ test('Live Docker kindest/node E2E (SBXSTAGE-MAC-03): TerminalSandboxManager.pre
     rmSync(kcDir, { recursive: true, force: true });
   }
 });
+
+test('SBXKC-01: exercise labs and mock exams copy read-only kubeconfig to writable 0600 $HOME/.kube/config while preserving :ro mount and symlink guards', () => {
+  // 1. Container run args still mount /etc/cka-sandbox/kubeconfig :ro (TSB-EDGE-01 + SANDBOX_MOUNT_GUARD_SCRIPT)
+  const runArgs = buildSandboxDockerRunArgs({
+    sessionId: 'sess-kc-ro',
+    clusterName: 'cka-kcro01',
+    image: 'kindest/node:v1.31.4',
+    networkName: 'cka-sbx-net-kcro01',
+    sandboxKubeconfigPath: '/tmp/sbx/kubeconfig',
+    rcFilePath: '/tmp/sbx/bashrc',
+    denyShimDir: '/tmp/sbx/bin',
+    hostBrokerSocket: '/tmp/sbx/broker/broker.sock',
+    uid: 1001,
+    gid: 1001,
+  });
+  assert.ok(
+    runArgs.includes(`type=bind,source=/tmp/sbx/kubeconfig,target=${SANDBOX_CONTAINER_KUBECONFIG},readonly`),
+  );
+  assert.equal(runArgs[runArgs.length - 1], SANDBOX_MOUNT_GUARD_SCRIPT);
+
+  // 2. Host-side grader/setup scripts and node contexts must NOT emit $HOME/.kube/config copy logic
+  const graderRc = examShellBootstrap({
+    clusterName: 'cka-kcro01',
+    kubeconfig: '/tmp/grader.kubeconfig',
+  });
+  assert.equal(graderRc.includes('$HOME/.kube/config'), false);
+  const nodeRc = examShellBootstrap({
+    clusterName: 'cka-kcro01',
+    kubeconfig: '/etc/kubernetes/admin.conf',
+    sandboxBroker: {
+      socketPath: SANDBOX_CONTAINER_BROKER_SOCKET,
+      token: 'tok-node-kc',
+      context: 'node',
+    },
+  });
+  assert.equal(nodeRc.includes('$HOME/.kube/config'), false);
+
+  // 3. Both exercise lab and mock exam interactive workstation shells copy :ro kubeconfig
+  //    to writable 0600 $HOME/.kube/config before DEBUG trap, preserve edits across
+  //    re-source & nested bash -i, and never follow symlinks.
+  const cases = [
+    { label: 'exercise-lab', initialWorkspaceSubpath: 'lab-01-pod-basics' },
+    { label: 'mock-exam', initialWorkspaceSubpath: 'mock-exam/mock-1-20261221-120000' },
+  ];
+
+  for (const tc of cases) {
+    const workDir = mkdtempSync(join(tmpdir(), `cka-kc-${tc.label}-`));
+    try {
+      const roKcDir = join(workDir, 'ro');
+      const homeDir = join(workDir, 'home');
+      mkdirSync(roKcDir, { mode: 0o700 });
+      mkdirSync(homeDir, { mode: 0o700 });
+
+      const roKcPath = join(roKcDir, 'kubeconfig');
+      writeFileSync(roKcPath, SAMPLE_HOST_KUBECONFIG, { encoding: 'utf8', mode: 0o444 });
+      chmodSync(roKcPath, 0o444);
+
+      const rcPath = join(workDir, 'bashrc');
+      const rcContent = examShellBootstrap({
+        clusterName: 'cka-kcro01',
+        kubeconfig: roKcPath,
+        rcFilePath: rcPath,
+        initialWorkspaceSubpath: tc.initialWorkspaceSubpath,
+        sandboxBroker: {
+          socketPath: join(workDir, 'missing.sock'),
+          token: 'tok-kc-test',
+          context: 'workstation',
+        },
+      });
+
+      const extdebugIdx = rcContent.indexOf('shopt -s extdebug');
+      const trapIdx = rcContent.indexOf("trap '__cka_policy_debug");
+      const copyIdx = rcContent.indexOf('"$HOME/.kube/config"');
+      assert.ok(copyIdx > 0 && copyIdx < extdebugIdx && copyIdx < trapIdx, `${tc.label}: copy block must run before extdebug/DEBUG trap`);
+      assert.ok(rcContent.includes('[ ! -L "$HOME/.kube" ] && [ ! -L "$HOME/.kube/config" ]'), `${tc.label}: copy block must guard against symlinks`);
+
+      writeFileSync(rcPath, `${rcContent}\n`, { encoding: 'utf8', mode: 0o600 });
+
+      const baseEnv = {
+        PATH: '/usr/local/bin:/usr/bin:/bin',
+        HOME: homeDir,
+        TERM: 'xterm-256color',
+        LANG: 'C.UTF-8',
+        KUBECONFIG: roKcPath,
+        CKA_CLUSTER: 'cka-kcro01',
+        ETCDCTL_API: '3',
+      };
+
+      // Simulate `kn exercise-01` creating a lock file + modifying $HOME/.kube/config,
+      // then re-sourcing ~/.bashrc and launching a nested bash -i subshell.
+      const out = execFileSync(
+        '/bin/bash',
+        [
+          '-c',
+          [
+            `source ${JSON.stringify(rcPath)}`,
+            'printf "KC1=%s\\n" "$KUBECONFIG"',
+            'test -w "$KUBECONFIG" && printf "WRITABLE=1\\n"',
+            'touch "$KUBECONFIG.lock" && rm -f "$KUBECONFIG.lock"',
+            'printf "# namespace: exercise-01\\n" >> "$KUBECONFIG"',
+            `source ${JSON.stringify(rcPath)}`,
+            'printf "KC2=%s\\n" "$KUBECONFIG"',
+            'bash --rcfile "$HOME/.bashrc" -c \'printf "KC3=%s\\n" "$KUBECONFIG"\'',
+          ].join('\n'),
+        ],
+        { env: baseEnv, encoding: 'utf8' },
+      );
+
+      const expectedKc = join(homeDir, '.kube', 'config');
+      assert.ok(out.includes(`KC1=${expectedKc}`), `${tc.label}: KUBECONFIG must point to $HOME/.kube/config (got: ${out})`);
+      assert.ok(out.includes('WRITABLE=1'), `${tc.label}: $HOME/.kube/config must be writable`);
+      assert.ok(out.includes(`KC2=${expectedKc}`), `${tc.label}: re-sourcing must keep KUBECONFIG at $HOME/.kube/config`);
+      assert.ok(out.includes(`KC3=${expectedKc}`), `${tc.label}: nested bash must keep KUBECONFIG at $HOME/.kube/config`);
+      assert.equal(statSync(expectedKc).mode & 0o777, 0o600, `${tc.label}: $HOME/.kube/config must have mode 0600`);
+      assert.ok(readFileSync(expectedKc, 'utf8').includes('# namespace: exercise-01'), `${tc.label}: edits must persist across re-source`);
+      assert.equal(readFileSync(roKcPath, 'utf8'), SAMPLE_HOST_KUBECONFIG, `${tc.label}: source :ro kubeconfig must remain untouched`);
+
+      // Symlink guard: pre-existing $HOME/.kube/config symlink must not be overwritten or exported
+      const symHome = join(workDir, 'sym-home');
+      const victimPath = join(workDir, 'victim.txt');
+      writeFileSync(victimPath, 'DO_NOT_OVERWRITE', 'utf8');
+      mkdirSync(join(symHome, '.kube'), { recursive: true, mode: 0o700 });
+      symlinkSync(victimPath, join(symHome, '.kube', 'config'));
+
+      const symOut = execFileSync(
+        '/bin/bash',
+        ['-c', `source ${JSON.stringify(rcPath)}; printf "SYMKC=%s\\n" "$KUBECONFIG"`],
+        { env: { ...baseEnv, HOME: symHome }, encoding: 'utf8' },
+      );
+      assert.ok(symOut.includes(`SYMKC=${roKcPath}`), `${tc.label}: symlinked $HOME/.kube/config must not hijack KUBECONFIG`);
+      assert.equal(readFileSync(victimPath, 'utf8'), 'DO_NOT_OVERWRITE', `${tc.label}: symlink target must remain untouched`);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+});
