@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#14171c" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
+    <meta name="description" content="Terms of Service for CKA Simulator, including CNCF non-affiliation disclaimer and sandbox acceptable-use rules." />
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <link rel="icon" type="image/png" sizes="120x120" href="/logo-120.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <title>Terms of Service — CKA Simulator</title>
+    <style>
+      :root {
+        --bg: #14171c;
+        --surface: #1b1f26;
+        --line: #2b313d;
+        --fg: #e6ebf2;
+        --muted: #9aa4b5;
+        --accent: #2fb36d;
+        --accent-2: #38c77b;
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f6f7f9;
+          --surface: #ffffff;
+          --line: #dce0e8;
+          --fg: #1c2026;
+          --muted: #525b6a;
+          --accent: #15803d;
+          --accent-2: #166534;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+        line-height: 1.65;
+        -webkit-font-smoothing: antialiased;
+      }
+      .wrap {
+        max-width: 760px;
+        margin: 0 auto;
+        padding: 32px 20px 56px;
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding-bottom: 20px;
+        border-bottom: 1px solid var(--line);
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        color: var(--fg);
+        text-decoration: none;
+        font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+      }
+      .back {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 0 12px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        color: var(--fg);
+        text-decoration: none;
+        font-size: 13px;
+      }
+      .back:hover { border-color: var(--accent); }
+      h1 {
+        margin: 28px 0 8px;
+        font-size: 28px;
+        line-height: 1.2;
+        letter-spacing: -0.02em;
+      }
+      .meta {
+        margin: 0 0 28px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      section {
+        margin: 24px 0;
+        padding: 20px 22px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+      }
+      h2 {
+        margin: 0 0 10px;
+        font-size: 17px;
+        line-height: 1.3;
+      }
+      p, li {
+        margin: 0 0 10px;
+        font-size: 14.5px;
+      }
+      p:last-child, ul:last-child, li:last-child { margin-bottom: 0; }
+      ul {
+        margin: 8px 0 0;
+        padding-left: 20px;
+      }
+      code {
+        font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+        font-size: 12.5px;
+        padding: 2px 5px;
+        border-radius: 4px;
+        background: var(--bg);
+        border: 1px solid var(--line);
+      }
+      a { color: var(--accent-2); }
+      .callout {
+        border-left: 3px solid var(--accent);
+        padding: 12px 14px;
+        background: var(--bg);
+        border-radius: 6px;
+        font-size: 14px;
+      }
+      footer {
+        margin-top: 32px;
+        padding-top: 18px;
+        border-top: 1px solid var(--line);
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      footer nav {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+      }
+      footer a {
+        color: var(--muted);
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+      footer a:hover { color: var(--fg); }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <a class="brand" href="/">
+          <svg width="28" height="28" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <rect width="64" height="64" rx="14" fill="#14171c" stroke="#2fb36d" stroke-opacity="0.45" stroke-width="2" />
+            <polygon points="32,10 51,21 51,43 32,54 13,43 13,21" stroke="#2fb36d" stroke-width="4" stroke-linejoin="round" />
+            <circle cx="32" cy="10" r="2.8" fill="#38c77b" />
+            <path d="M22 25.5 30.5 32 22 38.5" stroke="#e6ebf2" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M33.5 38.5h9" stroke="#38c77b" stroke-width="4" stroke-linecap="round" />
+          </svg>
+          <span>CKA SIMULATOR</span>
+        </a>
+        <a class="back" href="/">← Back to app</a>
+      </header>
+
+      <main>
+        <h1>Terms of Service</h1>
+        <p class="meta">Product: CKA Simulator · Effective date: December 22, 2026 · Zero-JavaScript static legal page</p>
+
+        <section>
+          <h2>1. Acceptance of Terms</h2>
+          <p>
+            By accessing or using CKA Simulator — including the read-only curriculum preview, sign-in features, study progress sync, or live lab environments — you agree to these Terms of Service and acknowledge the <a href="/ref/policy">Privacy Policy</a>.
+          </p>
+        </section>
+
+        <section>
+          <h2>2. CNCF Non-Affiliation Disclaimer</h2>
+          <div class="callout">
+            CKA Simulator is an <strong>independent educational practice tool</strong> and is <strong>not affiliated with, endorsed by, sponsored by, or certified by</strong> the Cloud Native Computing Foundation (CNCF), the Linux Foundation, or the Kubernetes project.
+          </div>
+          <p style="margin-top: 10px;">
+            Kubernetes, Certified Kubernetes Administrator (CKA), and CNCF are trademarks or registered trademarks of The Linux Foundation. Practice exams and scoring forecasts are for study purposes only and do not represent official exam content, grading rubrics, or certification guarantees.
+          </p>
+        </section>
+
+        <section>
+          <h2>3. Access Modes &amp; Lab Approval</h2>
+          <ul>
+            <li><strong>Read-only curriculum preview:</strong> When public preview is enabled, visitors may browse lab descriptions, mock exam metadata, study paths, and changelog notes without creating an account.</li>
+            <li><strong>Authenticated accounts:</strong> Signing in with a verified Google account (including via Neon Auth) allows access to personal study features when enabled on the deployment.</li>
+            <li><strong>Live lab approval:</strong> Provisioning live Kubernetes clusters, running graders, and opening interactive terminals require explicit owner approval (allowlist membership or approved role). Accounts pending approval may continue browsing read-only curriculum materials.</li>
+            <li><strong>Suspension or ban:</strong> Accounts that violate these terms may be suspended or banned immediately without prior notice.</li>
+          </ul>
+        </section>
+
+        <section>
+          <h2>4. Sandbox Acceptable-Use Policy</h2>
+          <p>Live lab environments run inside restricted, disposable sandboxes intended strictly for Kubernetes exam practice. You agree <strong>not</strong> to:</p>
+          <ul>
+            <li>Attempt to escape the terminal sandbox, bypass restricted command shims, access host filesystems, or probe internal cloud metadata or private network endpoints.</li>
+            <li>Run cryptocurrency miners, botnets, malware, denial-of-service tools, network scanners, or outbound attacks from any lab cluster or terminal session.</li>
+            <li>Circumvent authentication, rate limits, session locks, approval gates, or CSRF/origin protections, or attempt to access another learner's session, cluster, or Drive backup.</li>
+            <li>Use automated scraping or excessive requests to exhaust compute, database, or cluster quotas.</li>
+            <li>Store sensitive production credentials, personal secrets, or illegal content inside ephemeral lab clusters or workspace notes.</li>
+          </ul>
+        </section>
+
+        <section>
+          <h2>5. Content Attribution &amp; Intellectual Property</h2>
+          <p>
+            Lab exercises and grading rubrics incorporate material from the MIT-licensed
+            <a href="https://github.com/theplatformlab/CKA-Certified-Kubernetes-Administrator" target="_blank" rel="noreferrer">
+              theplatformlab/CKA-Certified-Kubernetes-Administrator
+            </a>
+            repository. You retain ownership of your personal notes and Google Drive backup data.
+          </p>
+        </section>
+
+        <section>
+          <h2>6. Disclaimers &amp; Availability</h2>
+          <p>
+            CKA Simulator is provided on an <strong>"as is" and "as available"</strong> basis without warranties of uninterrupted uptime, data durability of ephemeral lab clusters, or accuracy of exam readiness estimates. Lab clusters are disposable and may be reset or torn down automatically.
+          </p>
+        </section>
+
+        <section>
+          <h2>7. Contact</h2>
+          <p>
+            For questions about these Terms, lab access approval, or reporting abuse on CKA Simulator, contact
+            <a href="mailto:agista.albar1@gmail.com">agista.albar1@gmail.com</a>.
+          </p>
+        </section>
+      </main>
+
+      <footer>
+        <span>© 2026 CKA Simulator</span>
+        <nav aria-label="Legal">
+          <a href="/ref/policy">Privacy Policy</a>
+          <a href="/ref/terms">Terms of Service</a>
+          <a href="/">Home</a>
+        </nav>
+      </footer>
+    </div>
+  </body>
+</html>
