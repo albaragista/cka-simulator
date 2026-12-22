@@ -1187,6 +1187,7 @@ export function resolveLokiShipperConfig(
     'CKA_METRICS_BEARER_TOKEN',
     'CKA_PREVIEW_METRICS_BEARER_TOKEN',
     'CKA_PRODUCTION_METRICS_BEARER_TOKEN',
+    'CKA_RELEASE_IDENTITY_TOKEN',
     'CKA_RUNNER_SIGNING_SECRET',
     'CKA_CALLBACK_SIGNING_SECRET',
     'CKA_PREVIEW_RUNNER_SIGNING_SECRET',
@@ -1254,6 +1255,8 @@ const SENSITIVE_KEYS_NORMALIZED = new Set([
   'unlocktoken',
   'csrftoken',
   'upstashtoken',
+  'releaseidentitytoken',
+  'ckareleaseidentitytoken',
   'terminalticket',
   'ticket',
   'code',
@@ -1314,7 +1317,7 @@ const COOKIE_SUBSTRING_RE = /\b(cka_unlock|cka_session)=[^;\s"',&}\]]+/gi;
 const SCRYPT_HASH_SUBSTRING_RE = /scrypt\$[^\s"'<>]+/gi;
 const POSTGRES_DSN_RE = /\bpostgres(?:ql)?:\/\/(?:[^\s"'<>/@]*@)?[^\s"',;<>}\]]+/gi;
 const QUERY_PARAM_SECRET_RE =
-  /(^|[?&\s,;])(code|access_token|refresh_token|id_token|token|passphrase|client_secret)=([^&\s"',;}\]]*)/gi;
+  /(^|[?&\s,;])(code|access_token|refresh_token|id_token|token|passphrase|client_secret|cka_release_identity_token)=([^&\s"',;}\]]*)/gi;
 const JSON_STRING_FIELD_RE = /"([A-Za-z0-9_.-]{1,80})"\s*:\s*"(?:[^"\\]|\\.)*"/g;
 
 export function redactStringForLoki(

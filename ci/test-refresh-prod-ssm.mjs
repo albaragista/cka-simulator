@@ -229,7 +229,14 @@ function readSshCalls(logPath) {
     .map((line) => JSON.parse(line));
 }
 
-function assertHardenedSshArgv(argv, expectedAwsPath, expectedRegion, expectedUser, expectedInstanceId) {
+function assertHardenedSshArgv(
+  argv,
+  expectedAwsPath,
+  expectedRegion,
+  expectedUser,
+  expectedInstanceId,
+  { expectRemoteSubstring = 'sudo -n /bin/bash -s --' } = {},
+) {
   const joined = argv.join(' ');
   assert.ok(!joined.includes('StrictHostKeyChecking=no'), 'Must NEVER pass StrictHostKeyChecking=no');
   assert.ok(!joined.includes('StrictHostKeyChecking=accept-new'), 'Must NEVER pass StrictHostKeyChecking=accept-new');
@@ -277,7 +284,7 @@ function assertHardenedSshArgv(argv, expectedAwsPath, expectedRegion, expectedUs
   assert.notEqual(ddIdx, -1, 'Expected -- separator before user@instance');
   assert.equal(argv[ddIdx + 1], `${expectedUser}@${expectedInstanceId}`);
   const remoteCmd = argv[ddIdx + 2];
-  assert.ok(remoteCmd && remoteCmd.includes('sudo -n /bin/bash -s --'), 'Expected sudo -n /bin/bash -s -- remote command');
+  assert.ok(remoteCmd && remoteCmd.includes(expectRemoteSubstring), `Expected ${expectRemoteSubstring} remote command`);
 }
 
 function extractRemoteCommandsFromSendCall(calls) {
@@ -1912,19 +1919,19 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
     }
 
     const hardcodedProdConstants =
-      'const PRODUCTION_ORIGIN="https://cka-simulator.duckdns.org",PRODUCTION_WS_ORIGIN="wss://cka-simulator.duckdns.org";';
+      'const PRODUCTION_ORIGIN="https://cka-simulator.just-abay.com",PRODUCTION_WS_ORIGIN="wss://cka-simulator.just-abay.com";';
 
     const webDistGood = makeDistFixture(
       'web-dist-good',
-      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://cka-simulator.duckdns.org",VITE_WS_BASE_URL:"wss://cka-simulator.duckdns.org"};`,
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://cka-simulator.just-abay.com",VITE_WS_BASE_URL:"wss://cka-simulator.just-abay.com"};`,
     );
     const webDistSingleQuoteSlash = makeDistFixture(
       'web-dist-single-slash',
-      `const cfg={VITE_API_BASE_URL:'https://cka-simulator.duckdns.org/',VITE_WS_BASE_URL:'wss://cka-simulator.duckdns.org/'};`,
+      `const cfg={VITE_API_BASE_URL:'https://cka-simulator.just-abay.com/',VITE_WS_BASE_URL:'wss://cka-simulator.just-abay.com/'};`,
     );
     const webDistBacktick = makeDistFixture(
       'web-dist-backtick',
-      'const cfg={VITE_API_BASE_URL:`https://cka-simulator.duckdns.org`,VITE_WS_BASE_URL:`wss://cka-simulator.duckdns.org`};',
+      'const cfg={VITE_API_BASE_URL:`https://cka-simulator.just-abay.com`,VITE_WS_BASE_URL:`wss://cka-simulator.just-abay.com`};',
     );
     const webDistVoid0 = makeDistFixture(
       'web-dist-void0',
@@ -1936,7 +1943,7 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
     );
     const webDistInsecure = makeDistFixture(
       'web-dist-insecure',
-      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"http://cka-simulator.duckdns.org",VITE_WS_BASE_URL:"ws://cka-simulator.duckdns.org"};`,
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"http://cka-simulator.just-abay.com",VITE_WS_BASE_URL:"ws://cka-simulator.just-abay.com"};`,
     );
     const webDistLoopback = makeDistFixture(
       'web-dist-loopback',
@@ -1952,7 +1959,7 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
     );
     const webDistSuffixSpoof = makeDistFixture(
       'web-dist-suffix-spoof',
-      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://cka-simulator.duckdns.org.evil.com",VITE_WS_BASE_URL:"wss://cka-simulator.duckdns.org.evil.com"};`,
+      `${hardcodedProdConstants}const cfg={VITE_API_BASE_URL:"https://cka-simulator.just-abay.com.evil.com",VITE_WS_BASE_URL:"wss://cka-simulator.just-abay.com.evil.com"};`,
     );
     const webDistMissingOrigins = makeDistFixture(
       'web-dist-missing',
@@ -1987,8 +1994,8 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
       GIT_COMMIT: commitSha,
       APPROVED_ARTIFACT_DIGEST: artifactDigest,
       DEPLOY_ENV: 'production',
-      VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org',
-      VITE_WS_BASE_URL: 'wss://cka-simulator.duckdns.org',
+      VITE_API_BASE_URL: 'https://cka-simulator.just-abay.com',
+      VITE_WS_BASE_URL: 'wss://cka-simulator.just-abay.com',
       WEB_DIST_DIR: webDistGood,
       DEPLOY_ATTESTATION_FILE: path.join(deployDir, 'attestation.json'),
       SSM_POLL_SECONDS: '1',
@@ -2032,19 +2039,19 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
 
     // 10c. QA P1-2: Strict validate_origin() negative assertions
     for (const badOrigin of [
-      { name: 'leading whitespace', env: { VITE_API_BASE_URL: ' https://cka-simulator.duckdns.org' } },
-      { name: 'trailing whitespace', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org ' } },
-      { name: 'embedded whitespace', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org extra' } },
-      { name: 'userinfo in API URL', env: { VITE_API_BASE_URL: 'https://user:pass@cka-simulator.duckdns.org' } },
-      { name: 'query string in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org?a=1' } },
-      { name: 'fragment in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org#frag' } },
-      { name: 'non-empty path in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org/api' } },
-      { name: 'trailing slash path in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org/' } },
-      { name: 'semicolon injection in hostname', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org;id' } },
-      { name: 'port 0', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org:0' } },
-      { name: 'port > 65535', env: { VITE_API_BASE_URL: 'https://cka-simulator.duckdns.org:65536' } },
-      { name: 'http scheme for API URL', env: { VITE_API_BASE_URL: 'http://cka-simulator.duckdns.org' } },
-      { name: 'ws scheme for WS URL', env: { VITE_WS_BASE_URL: 'ws://cka-simulator.duckdns.org' } },
+      { name: 'leading whitespace', env: { VITE_API_BASE_URL: ' https://cka-simulator.just-abay.com' } },
+      { name: 'trailing whitespace', env: { VITE_API_BASE_URL: 'https://cka-simulator.just-abay.com ' } },
+      { name: 'embedded whitespace', env: { VITE_API_BASE_URL: 'https://cka-simulator.just-abay.com extra' } },
+      { name: 'userinfo in API URL', env: { VITE_API_BASE_URL: 'https://user:pass@cka-simulator.just-abay.com' } },
+      { name: 'query string in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.just-abay.com?a=1' } },
+      { name: 'fragment in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.just-abay.com#frag' } },
+      { name: 'non-empty path in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.just-abay.com/api' } },
+      { name: 'trailing slash path in API URL', env: { VITE_API_BASE_URL: 'https://cka-simulator.just-abay.com/' } },
+      { name: 'semicolon injection in hostname', env: { VITE_API_BASE_URL: 'https://cka-simulator.just-abay.com;id' } },
+      { name: 'port 0', env: { VITE_API_BASE_URL: 'https://cka-simulator.just-abay.com:0' } },
+      { name: 'port > 65535', env: { VITE_API_BASE_URL: 'https://cka-simulator.just-abay.com:65536' } },
+      { name: 'http scheme for API URL', env: { VITE_API_BASE_URL: 'http://cka-simulator.just-abay.com' } },
+      { name: 'ws scheme for WS URL', env: { VITE_WS_BASE_URL: 'ws://cka-simulator.just-abay.com' } },
       { name: 'localhost API URL', env: { VITE_API_BASE_URL: 'https://localhost:5174' } },
       { name: '127.0.0.1 WS URL', env: { VITE_WS_BASE_URL: 'wss://127.0.0.1:5174' } },
       { name: '0.0.0.0 API URL', env: { VITE_API_BASE_URL: 'https://0.0.0.0' } },
@@ -2095,8 +2102,13 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
     assertNoCanaryLeak(`${deployOkRes.stdout}\n${deployOkRes.stderr}`);
     const sshDeployCalls = readSshCalls(sshLog).slice(sshCallsBeforeAuto);
     assert.equal(sshDeployCalls.length, 1);
-    assertHardenedSshArgv(sshDeployCalls[0].argv, awsPath, 'ap-southeast-2', 'ubuntu', TEST_INSTANCE_ID);
-    assert.ok(sshDeployCalls[0].stdin.includes(`exec cka-simulator-deploy --artifact-digest '${artifactDigest}'`));
+    assertHardenedSshArgv(sshDeployCalls[0].argv, awsPath, 'ap-southeast-2', 'ubuntu', TEST_INSTANCE_ID, {
+      expectRemoteSubstring: `exec sudo -n /usr/local/sbin/cka-simulator-deploy --artifact-digest '${artifactDigest}'`,
+    });
+    const remoteExecCmd = sshDeployCalls[0].argv.at(-1) || '';
+    assert.ok(remoteExecCmd.includes(`exec sudo -n /usr/local/sbin/cka-simulator-deploy --artifact-digest '${artifactDigest}'`));
+    assert.equal(remoteExecCmd.includes('/bin/bash'), false, 'deploy-ssm.sh must invoke cka-simulator-deploy directly without sudo /bin/bash');
+    assert.equal(sshDeployCalls[0].stdin, '', 'deploy-ssm.sh ssh-session must not pipe a remote shell script on stdin');
     assert.equal(fs.existsSync(sshDeployCalls[0].keyFile), false, 'deploy-ssm.sh must shred/unlink staged key on EXIT');
 
     const attestation = JSON.parse(fs.readFileSync(baseDeployEnv.DEPLOY_ATTESTATION_FILE, 'utf8'));

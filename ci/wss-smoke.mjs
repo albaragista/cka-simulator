@@ -1,8 +1,11 @@
 import WebSocket from 'ws';
 
-const { WSS_SMOKE_URL, WSS_ORIGIN, WSS_REFERER, WSS_SESSION_COOKIE, WSS_FRAME } = process.env;
+const { WSS_SMOKE_URL, WSS_ORIGIN, WSS_REFERER, WSS_SESSION_COOKIE, WSS_UNLOCK_COOKIE, WSS_FRAME } = process.env;
+const cookieHeader = WSS_UNLOCK_COOKIE
+  ? `cka_unlock=${WSS_UNLOCK_COOKIE}; cka_session=${WSS_SESSION_COOKIE}`
+  : `cka_session=${WSS_SESSION_COOKIE}`;
 const ws = new WebSocket(WSS_SMOKE_URL, {
-  headers: { Origin: WSS_ORIGIN, Referer: WSS_REFERER, Cookie: `cka_session=${WSS_SESSION_COOKIE}` },
+  headers: { Origin: WSS_ORIGIN, Referer: WSS_REFERER, Cookie: cookieHeader },
 });
 const timer = setTimeout(() => { ws.terminate(); process.exit(1); }, 10000);
 ws.once('open', () => ws.send(WSS_FRAME));

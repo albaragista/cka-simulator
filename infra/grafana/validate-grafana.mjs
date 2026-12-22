@@ -261,12 +261,13 @@ function runRedactionTestSuite(relPath, stages, { includeNginx = false, nginxSta
       expected: '[REDACTED_TELEGRAM_TOKEN]',
     },
     {
-      name: 'Explicit ENV_KEY=value dumps (including Telegram & Jenkins bridge secrets, SRE P2-2)',
+      name: 'Explicit ENV_KEY=value dumps (including Telegram, Jenkins & release-identity secrets, SRE P2-2)',
       input:
-        `GRAFANA_API_KEY=gkey999 CKA_METRICS_BEARER_TOKEN=mtok888 NEON_DATABASE_URL_PRODUCTION=neonval777 UPSTASH_REDIS_REST_TOKEN_PREVIEW=upval666 GOOGLE_CLIENT_SECRET=gcs555 LOCAL_PREVIEW_HOOK_TOKEN=hook444 TELEGRAM_BOT_TOKEN=${telegramTrailingHyphenToken} TELEGRAM_BRIDGE_HOOK_TOKEN=tghook333 TELEGRAM_CALLBACK_SIGNING_SECRET=tgsign222 JENKINS_APPROVAL_API_TOKEN=jktok111 JENKINS_API_TOKEN=jkapi000 JENKINS_TOKEN=jkgen999`,
+        `GRAFANA_API_KEY=gkey999 CKA_METRICS_BEARER_TOKEN=mtok888 CKA_RELEASE_IDENTITY_TOKEN=ridtok777 NEON_DATABASE_URL_PRODUCTION=neonval777 UPSTASH_REDIS_REST_TOKEN_PREVIEW=upval666 GOOGLE_CLIENT_SECRET=gcs555 LOCAL_PREVIEW_HOOK_TOKEN=hook444 TELEGRAM_BOT_TOKEN=${telegramTrailingHyphenToken} TELEGRAM_BRIDGE_HOOK_TOKEN=tghook333 TELEGRAM_CALLBACK_SIGNING_SECRET=tgsign222 JENKINS_APPROVAL_API_TOKEN=jktok111 JENKINS_API_TOKEN=jkapi000 JENKINS_TOKEN=jkgen999`,
       forbidden: [
         'gkey999',
         'mtok888',
+        'ridtok777',
         'neonval777',
         'upval666',
         'gcs555',
@@ -279,7 +280,7 @@ function runRedactionTestSuite(relPath, stages, { includeNginx = false, nginxSta
         'jkgen999',
         '[REDACTED]]',
       ],
-      expected: 'TELEGRAM_BOT_TOKEN=[REDACTED] TELEGRAM_BRIDGE_HOOK_TOKEN=[REDACTED] TELEGRAM_CALLBACK_SIGNING_SECRET=[REDACTED] JENKINS_APPROVAL_API_TOKEN=[REDACTED] JENKINS_API_TOKEN=[REDACTED] JENKINS_TOKEN=[REDACTED]',
+      expected: 'CKA_RELEASE_IDENTITY_TOKEN=[REDACTED]',
     },
   ];
 
@@ -652,6 +653,11 @@ function assertCommonAlloyHardening(relPath, raw) {
   const stages = extractReplaceStages(raw, 'sanitize_and_drop_stale');
   const nginxStages = extractReplaceStages(raw, 'anonymize_nginx_ip');
   runRedactionTestSuite(relPath, stages, { includeNginx: true, nginxStages });
+  {
+    const outRid = applyAlloyReplaceStages('RELEASE_IDENTITY_TOKEN=ridraw999 ok', stages);
+    assert.ok(!outRid.includes('ridraw999'), `alloy-production.alloy failed to redact RELEASE_IDENTITY_TOKEN: ${outRid}`);
+    assert.equal(outRid, 'RELEASE_IDENTITY_TOKEN=[REDACTED] ok');
+  }
 
   assert.ok(raw.includes('loki.source.journal'), 'alloy-production.alloy must tail systemd journal');
   assert.ok(

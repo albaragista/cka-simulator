@@ -35,6 +35,7 @@ import { SessionManager } from '../src/sessions.ts';
 import type { CommandRunner } from '../src/shell.ts';
 import { openStore } from '../src/store.ts';
 import {
+  LEGACY_PROD_ORIGIN,
   PROD_ORIGIN,
   TopologyFakeNeonPgPool,
   buildBoundaryEnv,
@@ -233,8 +234,14 @@ test('US-4 request-time predicate: hard-disabled on Production, DuckDNS hostname
     false,
   );
 
-  // Any header resolving to cka-simulator.duckdns.org -> false even when preview flag is set
+  // Any header resolving to primary cka-simulator.just-abay.com OR legacy cka-simulator.duckdns.org -> false even when preview flag is set
   for (const headers of [
+    { host: 'cka-simulator.just-abay.com' },
+    { host: 'CKA-SIMULATOR.JUST-ABAY.COM:443' },
+    { 'x-forwarded-host': 'cka-simulator.just-abay.com' },
+    { 'x-forwarded-host': 'proxy.internal, cka-simulator.just-abay.com:443' },
+    { origin: 'https://cka-simulator.just-abay.com' },
+    { referer: 'https://cka-simulator.just-abay.com/settings' },
     { host: 'cka-simulator.duckdns.org' },
     { host: 'CKA-SIMULATOR.DUCKDNS.ORG:443' },
     { 'x-forwarded-host': 'cka-simulator.duckdns.org' },
@@ -245,7 +252,7 @@ test('US-4 request-time predicate: hard-disabled on Production, DuckDNS hostname
     assert.equal(
       isPreviewAuthBypassAvailable({ headers }, { CKA_ENVIRONMENT: 'preview', CKA_PREVIEW_AUTH_BYPASS: 'true' }),
       false,
-      `DuckDNS header ${JSON.stringify(headers)} must force previewBypassAvailable=false`,
+      `Production header ${JSON.stringify(headers)} must force previewBypassAvailable=false`,
     );
   }
 
@@ -372,14 +379,19 @@ test('PBG-EDGE-01: strict Origin, Host, and Sec-Fetch-Site validation blocks Ref
       assert.equal(res.json().error, 'CSRF_FORBIDDEN', `Expected CSRF_FORBIDDEN for ${tc.name}`);
     }
 
-    // DuckDNS Production hostname fails with PREVIEW_BYPASS_DISABLED (403)
-    const duckRes = await h.app.inject({
-      method: 'POST',
-      url: '/api/auth/preview-bypass',
-      headers: { host: 'cka-simulator.duckdns.org', origin: PROD_ORIGIN },
-    });
-    assert.equal(duckRes.statusCode, 403);
-    assert.equal(duckRes.json().error, 'PREVIEW_BYPASS_DISABLED');
+    // Primary and legacy Production hostnames fail with PREVIEW_BYPASS_DISABLED (403)
+    for (const prodHeaders of [
+      { host: 'cka-simulator.just-abay.com', origin: PROD_ORIGIN },
+      { host: 'cka-simulator.duckdns.org', origin: LEGACY_PROD_ORIGIN },
+    ]) {
+      const prodRes = await h.app.inject({
+        method: 'POST',
+        url: '/api/auth/preview-bypass',
+        headers: prodHeaders,
+      });
+      assert.equal(prodRes.statusCode, 403);
+      assert.equal(prodRes.json().error, 'PREVIEW_BYPASS_DISABLED');
+    }
 
     // Valid loopback (Stage 4 proxy): plain HTTP -> no Secure attribute, Max-Age=7200
     const loopbackRes = await h.app.inject({
@@ -1017,25 +1029,32 @@ test('US-4 + PBG-EDGE-02 Production Neon isolation: preview bypass disabled (0 S
   });
 
   try {
-    // 1. GET /api/auth/session -> previewBypassAvailable: false, 0 SQL
-    const sessRes = await srv.app.inject({
-      method: 'GET',
-      url: '/api/auth/session',
-      headers: { host: 'cka-simulator.duckdns.org' },
-    });
-    assert.equal(sessRes.statusCode, 200);
-    assert.equal(sessRes.json().previewBypassAvailable, false);
-    assert.equal(sessRes.json().isPreviewBypass, false);
+    // 1. GET /api/auth/session -> previewBypassAvailable: false, 0 SQL (primary + legacy host)
+    for (const prodHost of ['cka-simulator.just-abay.com', 'cka-simulator.duckdns.org']) {
+      const sessRes = await srv.app.inject({
+        method: 'GET',
+        url: '/api/auth/session',
+        headers: { host: prodHost },
+      });
+      assert.equal(sessRes.statusCode, 200);
+      assert.equal(sessRes.json().previewBypassAvailable, false);
+      assert.equal(sessRes.json().isPreviewBypass, false);
+    }
     assert.equal(pool.queries.length, 0);
 
-    // 2. POST /api/auth/preview-bypass -> 403 PREVIEW_BYPASS_DISABLED, 0 SQL
-    const bypassRes = await srv.app.inject({
-      method: 'POST',
-      url: '/api/auth/preview-bypass',
-      headers: { host: 'cka-simulator.duckdns.org', origin: PROD_ORIGIN },
-    });
-    assert.equal(bypassRes.statusCode, 403);
-    assert.equal(bypassRes.json().error, 'PREVIEW_BYPASS_DISABLED');
+    // 2. POST /api/auth/preview-bypass -> 403 PREVIEW_BYPASS_DISABLED, 0 SQL (primary + legacy)
+    for (const prodHeaders of [
+      { host: 'cka-simulator.just-abay.com', origin: PROD_ORIGIN },
+      { host: 'cka-simulator.duckdns.org', origin: LEGACY_PROD_ORIGIN },
+    ]) {
+      const bypassRes = await srv.app.inject({
+        method: 'POST',
+        url: '/api/auth/preview-bypass',
+        headers: prodHeaders,
+      });
+      assert.equal(bypassRes.statusCode, 403);
+      assert.equal(bypassRes.json().error, 'PREVIEW_BYPASS_DISABLED');
+    }
     assert.equal(pool.queries.length, 0);
 
     // 3. Seed a forged/pre-existing provider='preview' account + session directly into Neon cka_production
@@ -1065,29 +1084,39 @@ test('US-4 + PBG-EDGE-02 Production Neon isolation: preview bypass disabled (0 S
       return { cookie: `cka_session=${rawToken}`, hash };
     };
 
-    // 3a. GET /api/auth/session rejects & deletes preview session in Neon
-    const tokA = await seedPreviewToken('prod-preview-token-A');
-    const prodSessA = await srv.app.inject({
-      method: 'GET',
-      url: '/api/auth/session',
-      headers: { host: 'cka-simulator.duckdns.org', cookie: tokA.cookie },
-    });
-    assert.equal(prodSessA.statusCode, 200);
-    assert.equal(prodSessA.json().authenticated, false);
-    assert.equal(prodSessA.json().isPreviewBypass, false);
-    const rowsAfterA = await pool.query('SELECT * FROM "cka_production"."auth_sessions"');
-    assert.equal(rowsAfterA.rows.some((r) => r.id === tokA.hash), false, 'Neon auth_sessions row must be deleted');
+    // 3a. GET /api/auth/session rejects & deletes preview session in Neon (primary + legacy host)
+    for (const [suffix, prodHost] of [
+      ['A', 'cka-simulator.just-abay.com'],
+      ['A-legacy', 'cka-simulator.duckdns.org'],
+    ] as const) {
+      const tokA = await seedPreviewToken(`prod-preview-token-${suffix}`);
+      const prodSessA = await srv.app.inject({
+        method: 'GET',
+        url: '/api/auth/session',
+        headers: { host: prodHost, cookie: tokA.cookie },
+      });
+      assert.equal(prodSessA.statusCode, 200);
+      assert.equal(prodSessA.json().authenticated, false);
+      assert.equal(prodSessA.json().isPreviewBypass, false);
+      const rowsAfterA = await pool.query('SELECT * FROM "cka_production"."auth_sessions"');
+      assert.equal(rowsAfterA.rows.some((r) => r.id === tokA.hash), false, 'Neon auth_sessions row must be deleted');
+    }
 
-    // 3b. Protected HTTP GET /api/sessions rejects 401 & deletes preview session in Neon
-    const tokB = await seedPreviewToken('prod-preview-token-B');
-    const prodApiB = await srv.app.inject({
-      method: 'GET',
-      url: '/api/sessions',
-      headers: { host: 'cka-simulator.duckdns.org', cookie: tokB.cookie },
-    });
-    assert.equal(prodApiB.statusCode, 401);
-    const rowsAfterB = await pool.query('SELECT * FROM "cka_production"."auth_sessions"');
-    assert.equal(rowsAfterB.rows.some((r) => r.id === tokB.hash), false);
+    // 3b. Protected HTTP GET /api/sessions rejects 401 & deletes preview session in Neon (primary + legacy host)
+    for (const [suffix, prodHost] of [
+      ['B', 'cka-simulator.just-abay.com'],
+      ['B-legacy', 'cka-simulator.duckdns.org'],
+    ] as const) {
+      const tokB = await seedPreviewToken(`prod-preview-token-${suffix}`);
+      const prodApiB = await srv.app.inject({
+        method: 'GET',
+        url: '/api/sessions',
+        headers: { host: prodHost, cookie: tokB.cookie },
+      });
+      assert.equal(prodApiB.statusCode, 401);
+      const rowsAfterB = await pool.query('SELECT * FROM "cka_production"."auth_sessions"');
+      assert.equal(rowsAfterB.rows.some((r) => r.id === tokB.hash), false);
+    }
 
     // 3c. POST /api/production/sessions/:id/terminal-ticket rejects 401 & deletes preview session in Neon
     const liveSess = await srv.sessions.create({ exerciseNumber: 1, accountId: previewAcct.id });
@@ -1096,7 +1125,7 @@ test('US-4 + PBG-EDGE-02 Production Neon isolation: preview bypass disabled (0 S
     const prodTicketC = await srv.app.inject({
       method: 'POST',
       url: `/api/production/sessions/${liveSess.id}/terminal-ticket`,
-      headers: { host: 'cka-simulator.duckdns.org', origin: PROD_ORIGIN, cookie: tokC.cookie },
+      headers: { host: 'cka-simulator.just-abay.com', origin: PROD_ORIGIN, cookie: tokC.cookie },
       payload: {},
     });
     assert.equal(prodTicketC.statusCode, 401);
@@ -1109,7 +1138,7 @@ test('US-4 + PBG-EDGE-02 Production Neon isolation: preview bypass disabled (0 S
     const addr = srv.app.server.address();
     assert.ok(addr && typeof addr === 'object');
     await expectWsUpgradeRejected(`ws://127.0.0.1:${addr.port}/ws/terminal?session=${liveSess.id}`, {
-      host: 'cka-simulator.duckdns.org',
+      host: 'cka-simulator.just-abay.com',
       origin: PROD_ORIGIN,
       cookie: tokD.cookie,
     });
