@@ -338,8 +338,8 @@ export function buildGoogleAuthorizationUrl(params: {
   url.searchParams.set('code_challenge', sha256Base64Url(params.codeVerifier));
   url.searchParams.set('code_challenge_method', 'S256');
   url.searchParams.set('access_type', 'offline');
+  url.searchParams.set('include_granted_scopes', 'true');
   if (params.requestedScope === 'drive') {
-    url.searchParams.set('include_granted_scopes', 'true');
     url.searchParams.set('prompt', 'consent');
   } else {
     url.searchParams.set('prompt', 'select_account');

@@ -182,10 +182,12 @@ else
   echo "Keeping existing ${WEB_LINK} -> $(readlink "$WEB_LINK")"
 fi
 
-# 6. Install systemd drop-in deploy-current.conf (preserving kind.conf and ssm-tmpfs.conf)
+# 6. Install systemd drop-in zz-deploy-current.conf (sorts after kind.conf & ssm-tmpfs.conf)
 DROPIN_DIR="${SYSTEMD_DIR%/}/cka-simulator.service.d"
-DROPIN_FILE="${DROPIN_DIR}/deploy-current.conf"
+DROPIN_FILE="${DROPIN_DIR}/zz-deploy-current.conf"
+LEGACY_DROPIN_FILE="${DROPIN_DIR}/deploy-current.conf"
 mkdir -p "$DROPIN_DIR"
+rm -f -- "$LEGACY_DROPIN_FILE"
 if [[ "$IS_TEST_MODE" == "1" ]]; then
   install -m 0644 "${SCRIPT_DIR}/cka-simulator-deploy.conf" "$DROPIN_FILE"
 else
@@ -199,7 +201,7 @@ if ! (
   systemctl is-active --quiet cka-simulator.service &&
   wait_for_health_200
 ); then
-  echo "ERROR: cka-simulator.service failed health verification after bootstrap; reverting deploy-current.conf..." >&2
+  echo "ERROR: cka-simulator.service failed health verification after bootstrap; reverting zz-deploy-current.conf..." >&2
   rm -f -- "$DROPIN_FILE"
   if [[ -n "$WEB_BACKUP_DIR" && -d "$WEB_BACKUP_DIR" ]]; then
     rm -f -- "$WEB_LINK" || true
