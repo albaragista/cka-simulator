@@ -168,8 +168,8 @@ test('US-1 & PBG-EDGE-05: *.trycloudflare.com single-label preview origin valida
 
   const prodEnvWithUrls = {
     PROD: true,
-    VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
-    VITE_WS_BASE_URL: 'wss://ws.cka-simulator.duckdns.org',
+    VITE_API_BASE_URL: 'https://api.cka-simulator.just-abay.com',
+    VITE_WS_BASE_URL: 'wss://ws.cka-simulator.just-abay.com',
   };
 
   for (const origin of validOrigins) {
@@ -216,8 +216,9 @@ test('US-1 & PBG-EDGE-05: *.trycloudflare.com single-label preview origin valida
     );
   }
 
-  // Production and Local remain strictly separated
-  assert.equal(runtimeEnvironment('https://cka-simulator.duckdns.org', { PROD: true }), 'production');
+  // Production and Local remain strictly separated; legacy duckdns origin stays rejected
+  assert.equal(runtimeEnvironment('https://cka-simulator.just-abay.com', { PROD: true }), 'production');
+  assert.throws(() => runtimeEnvironment('https://cka-simulator.duckdns.org', { PROD: true }), /Unsupported frontend origin/);
   assert.equal(runtimeEnvironment('http://localhost:5173', { PROD: true }), 'local');
   assert.equal(runtimeEnvironment('http://127.0.0.1:5173', { PROD: true }), 'local');
   assert.equal(runtimeEnvironment('http://[::1]:5173', { PROD: true }), 'local');
@@ -225,7 +226,7 @@ test('US-1 & PBG-EDGE-05: *.trycloudflare.com single-label preview origin valida
   // Production API/WS base URLs cannot target a *.trycloudflare.com preview origin
   assert.throws(
     () =>
-      apiUrl('/api/sessions', 'https://cka-simulator.duckdns.org', {
+      apiUrl('/api/sessions', 'https://cka-simulator.just-abay.com', {
         PROD: true,
         VITE_API_BASE_URL: 'https://demo-preview.trycloudflare.com',
       }),
@@ -233,7 +234,7 @@ test('US-1 & PBG-EDGE-05: *.trycloudflare.com single-label preview origin valida
   );
   assert.throws(
     () =>
-      terminalUrl('s1', 'https://cka-simulator.duckdns.org', {
+      terminalUrl('s1', 'https://cka-simulator.just-abay.com', {
         PROD: true,
         VITE_WS_BASE_URL: 'wss://demo-preview.trycloudflare.com',
       }),
@@ -311,11 +312,11 @@ test('Stage 4 same-origin *.trycloudflare.com connects WS directly while Vercel/
     },
     {
       name: 'Production',
-      origin: 'https://cka-simulator.duckdns.org',
+      origin: 'https://cka-simulator.just-abay.com',
       env: {
         PROD: true,
-        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
-        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.duckdns.org',
+        VITE_API_BASE_URL: 'https://api.cka-simulator.just-abay.com',
+        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.just-abay.com',
       },
     },
   ];
@@ -359,7 +360,7 @@ test('Stage 4 same-origin *.trycloudflare.com connects WS directly while Vercel/
 
 test('US-2, US-4 & PBG-EDGE-05: initial AuthGate gating, strict dual-gated bypass rendering, and 0% Production/Local surface', () => {
   // Initial AuthGate required on Production and Preview, never on Local or invalid origins
-  assert.equal(shouldRequireInitialAuthGate('https://cka-simulator.duckdns.org', { PROD: true }), true);
+  assert.equal(shouldRequireInitialAuthGate('https://cka-simulator.just-abay.com', { PROD: true }), true);
   assert.equal(shouldRequireInitialAuthGate('https://cka-sigma.vercel.app', { PROD: true }), true);
   assert.equal(shouldRequireInitialAuthGate('https://demo-preview.trycloudflare.com', { PROD: true }), true);
   assert.equal(shouldRequireInitialAuthGate('http://localhost:5173', {}), false);
@@ -393,10 +394,10 @@ test('US-2, US-4 & PBG-EDGE-05: initial AuthGate gating, strict dual-gated bypas
   assert.equal(
     canShowPreviewAuthBypass({
       authSession: bypassAvailableSession,
-      currentOrigin: 'https://cka-simulator.duckdns.org',
+      currentOrigin: 'https://cka-simulator.just-abay.com',
       env: {
         PROD: true,
-        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
+        VITE_API_BASE_URL: 'https://api.cka-simulator.just-abay.com',
       },
     }),
     false,
@@ -499,8 +500,8 @@ test('US-2, US-4 & PBG-EDGE-05: initial AuthGate gating, strict dual-gated bypas
       {
         authSession: bypassAvailableSession,
         authLoading: false,
-        currentOrigin: 'https://cka-simulator.duckdns.org',
-        env: { PROD: true, VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org' },
+        currentOrigin: 'https://cka-simulator.just-abay.com',
+        env: { PROD: true, VITE_API_BASE_URL: 'https://api.cka-simulator.just-abay.com' },
       },
     ],
     [
@@ -573,9 +574,9 @@ test('bypassPreviewGoogleAuth sends body-less POST with credentials: include on 
   try {
     // 1. Production throws client-side with 0 fetch calls
     await assert.rejects(
-      bypassPreviewGoogleAuth('https://cka-simulator.duckdns.org', {
+      bypassPreviewGoogleAuth('https://cka-simulator.just-abay.com', {
         PROD: true,
-        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
+        VITE_API_BASE_URL: 'https://api.cka-simulator.just-abay.com',
       }),
       /Preview Google sign-in bypass is only available in preview mode\./,
     );

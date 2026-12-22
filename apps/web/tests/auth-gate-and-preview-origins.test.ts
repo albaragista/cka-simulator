@@ -88,7 +88,7 @@ function makeUnauthSession(configured = true): AuthSessionWire {
 
 test('Fix 3: frontend resolveRuntime reads <meta name="cka-preview-origins"> without weakening Production or accepting arbitrary *.vercel.app', () => {
   const dynamicPreviewOrigin = 'https://cka-git-development-arubaru007-7388.vercel.app';
-  const prodOrigin = 'https://cka-simulator.duckdns.org';
+  const prodOrigin = 'https://cka-simulator.just-abay.com';
 
   withPreviewMetaDocument(`${dynamicPreviewOrigin},https://cka-sigma.vercel.app`, () => {
     // Dynamic Preview origin injected by backend is accepted in Preview mode
@@ -126,15 +126,16 @@ test('Fix 3: frontend resolveRuntime reads <meta name="cka-preview-origins"> wit
     assert.equal(
       apiUrl('/api/sessions', prodOrigin, {
         PROD: true,
-        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
+        VITE_API_BASE_URL: 'https://api.cka-simulator.just-abay.com',
       }),
-      'https://api.cka-simulator.duckdns.org/api/sessions',
+      'https://api.cka-simulator.just-abay.com/api/sessions',
     );
   });
 
   // Malicious or invalid values in <meta name="cka-preview-origins"> fail closed
   for (const badMeta of [
     'https://*.vercel.app',
+    'https://cka-simulator.just-abay.com',
     'https://cka-simulator.duckdns.org',
     'http://localhost:5173',
     'http://cka-preview.vercel.app',
@@ -158,7 +159,8 @@ test('Fix 6: AuthGate renders clean Google Sign-In gate on 401 and keeps local a
 
   // Production and Preview initially activate AuthGate so PrerequisiteChecklist never mounts/polls
   // unauthenticated; local anonymous mode remains non-blocking until a 401 occurs.
-  assert.equal(shouldRequireInitialAuthGate('https://cka-simulator.duckdns.org', { PROD: true }), true);
+  assert.equal(shouldRequireInitialAuthGate('https://cka-simulator.just-abay.com', { PROD: true }), true);
+  assert.equal(shouldRequireInitialAuthGate('https://cka-simulator.duckdns.org', { PROD: true }), false);
   assert.equal(shouldRequireInitialAuthGate('https://cka-sigma.vercel.app', { PROD: true }), true);
   assert.equal(shouldRequireInitialAuthGate('https://demo-preview.trycloudflare.com', { PROD: true }), true);
   assert.equal(shouldRequireInitialAuthGate('http://localhost:5173', {}), false);
