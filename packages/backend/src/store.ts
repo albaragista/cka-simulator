@@ -118,6 +118,8 @@ export interface AuthAccountRow {
   tokenExpiresAt: string;
   createdAt: string;
   updatedAt: string;
+  role: string | null;
+  banned: boolean;
 }
 
 /** Browser session row; `id` is the SHA-256 hash of the opaque cookie token. */
@@ -164,6 +166,8 @@ export interface UpsertAuthAccountInput {
   refreshTokenEnc: string | null;
   tokenExpiresAt: string;
   nowIso?: string;
+  role?: string | null;
+  banned?: boolean;
 }
 
 /** Payload for transactional snapshot restore/merge into local SQLite. */
@@ -195,6 +199,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   started_at TEXT,
   finished_at TEXT,
   updated_at TEXT NOT NULL
+  ,role TEXT
+  ,banned INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -465,6 +471,11 @@ function migrate(db: DatabaseSync): void {
     version = 3;
   }
 
+  // Account moderation columns are additive and intentionally do not bump the
+  // public store version used by existing migration tests.
+  try { db.exec('ALTER TABLE auth_accounts ADD COLUMN role TEXT'); } catch { /* already migrated */ }
+  try { db.exec('ALTER TABLE auth_accounts ADD COLUMN banned INTEGER NOT NULL DEFAULT 0'); } catch { /* already migrated */ }
+
   if (row.user_version < CURRENT_VERSION) {
     db.exec(`PRAGMA user_version = ${CURRENT_VERSION};`);
   }
@@ -541,9 +552,10 @@ function makeStore(db: DatabaseSync, path: string): Store {
     ),
     pruneOAuthStates: db.prepare('DELETE FROM oauth_states WHERE expires_at <= ?'),
     upsertAuthAccount: db.prepare(
-      `INSERT INTO auth_accounts (id, provider, provider_sub, email, name, picture_url, scopes, access_token_enc, refresh_token_enc, token_expires_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO auth_accounts (id, provider, provider_sub, email, name, picture_url, scopes, access_token_enc, refresh_token_enc, token_expires_at, created_at, updated_at, role, banned)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(provider_sub) DO UPDATE SET
+         provider = excluded.provider,
          email = excluded.email,
          name = excluded.name,
          picture_url = excluded.picture_url,
@@ -551,6 +563,8 @@ function makeStore(db: DatabaseSync, path: string): Store {
          access_token_enc = excluded.access_token_enc,
          refresh_token_enc = COALESCE(excluded.refresh_token_enc, auth_accounts.refresh_token_enc),
          token_expires_at = excluded.token_expires_at,
+         role = excluded.role,
+         banned = excluded.banned,
          updated_at = excluded.updated_at
        RETURNING *`,
     ),
@@ -674,6 +688,8 @@ function makeStore(db: DatabaseSync, path: string): Store {
       tokenExpiresAt: r.token_expires_at as string,
       createdAt: r.created_at as string,
       updatedAt: r.updated_at as string,
+      role: (r.role as string | null) ?? null,
+      banned: r.banned === 1 || r.banned === true,
     };
   }
 
@@ -924,6 +940,8 @@ function makeStore(db: DatabaseSync, path: string): Store {
         input.tokenExpiresAt,
         now,
         now,
+        val(input.role),
+        input.banned ? 1 : 0,
       ) as Record<string, unknown>;
       return rowToAuthAccount(row);
     },

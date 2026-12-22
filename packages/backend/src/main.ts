@@ -34,6 +34,7 @@ import {
 } from './previewMockRunner.ts';
 import {
   createNeonEnvironmentAdapter,
+  createNeonAuthUserLookup,
   type NeonEnvironmentAdapter,
   type PgPoolLike,
 } from './neonBoundary.ts';
@@ -459,6 +460,7 @@ export function createMainServer(options: MainServerOptions = {}) {
     terminalSandboxRunner: options.terminalSandboxRunner,
     terminalPolicyAuditLog: options.terminalPolicyAuditLog,
     terminalAuditStdout: options.terminalAuditStdout,
+    neonAuthUserLookup: neonAdapter ? createNeonAuthUserLookup(neonAdapter.pool) : undefined,
   });
 
   app.addHook('onClose', async () => {

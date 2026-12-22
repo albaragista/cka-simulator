@@ -6,7 +6,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createPublicKey, verify as verifySignature } from 'node:crypto';
 
-import { decryptToken, encryptToken, randomToken, sha256Hex } from '../crypto.ts';
+import { decryptToken, encryptToken, parseEncryptionKey, randomToken, sha256Hex } from '../crypto.ts';
 import type { AuthAccountRow, OAuthStateRow, Store, SyncStateRow } from '../store.ts';
 import {
   buildClearSessionCookie,
@@ -459,12 +459,12 @@ function formatUserView(account: AuthAccountRow) {
 function formatLabAccessView(account: AuthAccountRow | null, config: AuthConfig, env: AuthEnvInput) {
   const neonAuthConfigured = Boolean(env.NEON_AUTH_BASE_URL && env.NEON_AUTH_JWKS_URL);
   if (!account) return { authMode: 'none', neonAuthConfigured, labAccessApproved: false, labAccessReason: 'unauthenticated' };
-  const approved = config.allowedEmails.has(account.email.trim().toLowerCase());
+  const approved = !account.banned && (config.allowedEmails.has(account.email.trim().toLowerCase()) || account.role === 'admin' || account.role === 'lab_approved');
   return {
     authMode: account.provider === 'neon_auth' ? 'neon_auth' : 'google',
     neonAuthConfigured,
     labAccessApproved: approved,
-    labAccessReason: approved ? 'allowlisted_email' : 'pending_approval',
+    labAccessReason: account.banned ? 'banned' : approved ? (config.allowedEmails.has(account.email.trim().toLowerCase()) ? 'allowlisted_email' : 'role_approved') : 'pending_approval',
   };
 }
 
@@ -976,9 +976,11 @@ export function registerAuthAndSyncRoutes(
       return reply.code(429).send({ error: 'RATE_LIMITED' });
     }
     const rawToken = request.body?.token ?? request.body?.idToken ?? request.body?.accessToken;
-    if (!deps.store || !config.configured || typeof rawToken !== 'string' || !rawToken) {
+    const encryptionKey = config.configured ? config.encryptionKey : parseEncryptionKey(env.CKA_TOKEN_ENCRYPTION_KEY);
+    if (!deps.store || !encryptionKey || typeof rawToken !== 'string' || !rawToken) {
       return reply.code(503).send({ error: 'NEON_AUTH_NOT_CONFIGURED' });
     }
+    await deps.ensureStoreHydrated?.();
     const identity = await verifyNeonAuthJwt(rawToken, env, fetchFn);
     if (!identity || !deps.neonAuthUserLookup) return reply.code(401).send({ error: 'UNAUTHORIZED' });
     const liveUser = await deps.neonAuthUserLookup(identity.sub, identity.email);
@@ -986,17 +988,22 @@ export function registerAuthAndSyncRoutes(
     if (liveUser.banned === true) return reply.code(403).send({ error: 'ACCOUNT_BANNED' });
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
+    const linked = deps.store.db
+      .prepare('SELECT provider_sub AS providerSub FROM auth_accounts WHERE provider_sub = ? OR lower(email) = lower(?) LIMIT 1')
+      .get(identity.sub, identity.email) as { providerSub?: string } | undefined;
     const account = deps.store.upsertAuthAccount({
       provider: 'neon_auth',
-      providerSub: identity.sub,
+      providerSub: linked?.providerSub ?? identity.sub,
       email: identity.email,
       name: null,
       pictureUrl: null,
       scopes: 'profile',
-      accessTokenEnc: encryptToken(rawToken, config.encryptionKey),
+      accessTokenEnc: encryptToken(rawToken, encryptionKey),
       refreshTokenEnc: null,
       tokenExpiresAt: new Date(nowMs + SESSION_MAX_AGE_SECONDS * 1000).toISOString(),
       nowIso,
+      role: liveUser.role ?? null,
+      banned: false,
     });
     const rawSessionToken = randomToken();
     deps.store.createAuthSession({

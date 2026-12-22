@@ -1251,7 +1251,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     ) {
       return;
     }
-    if (canonicalPath.startsWith('/api/auth/')) return;
+    if (canonicalPath.startsWith('/api/auth/') && canonicalPath !== '/api/auth/neon/session') return;
 
     // Zero-DB pre-checks before touching Neon: enforce CSRF Origin on all
     // mutating `/api/*` requests and reject unauthenticated requests (missing
@@ -1272,7 +1272,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
 
     const publicCurriculumRead = !lockscreenConfig.enabled && isNonDbReadPath(request.method, canonicalPath);
-    if ((publicBind && !publicCurriculumRead) || (deps.neonStoreSync && deps.store && requiresSessionCookieBeforeDb(canonicalPath))) {
+    if (canonicalPath !== '/api/auth/neon/session' && ((publicBind && !publicCurriculumRead) || (deps.neonStoreSync && deps.store && requiresSessionCookieBeforeDb(canonicalPath)))) {
       const rawToken = parseCookies(request.headers.cookie)[SESSION_COOKIE_NAME];
       if (!rawToken) {
         return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
@@ -1521,6 +1521,26 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const auth = resolveSessionAuth(request);
     if (!auth || !isAllowedAuthenticatedAccount(request, auth.account)) return null;
     return auth.account;
+  }
+
+  function isLabApprovedAccount(account: import('./store.ts').AuthAccountRow): boolean {
+    if (account.provider !== 'neon_auth') return true;
+    const config = resolveAuthConfig(deps.authEnv ?? process.env);
+    return !account.banned && (config.allowedEmails.has(account.email.trim().toLowerCase()) || account.role === 'admin' || account.role === 'lab_approved');
+  }
+
+  function enforceLabAccess(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply): boolean {
+    const account = resolveOptionalStudyAccount(request);
+    if (!account || account.provider !== 'neon_auth') return true;
+    if (account.banned) {
+      reply.code(403).send({ error: 'ACCOUNT_BANNED', message: 'This account is banned.' });
+      return false;
+    }
+    if (!isLabApprovedAccount(account)) {
+      reply.code(403).send({ error: 'LAB_ACCESS_PENDING_APPROVAL', message: 'Lab access is pending approval.' });
+      return false;
+    }
+    return true;
   }
 
   function scopedOrLocalStore(request: import('fastify').FastifyRequest): Store | undefined {
@@ -2779,6 +2799,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Body: { examId?: string; durationMinutes?: number; exerciseNumber?: number; resumeOnly?: boolean; planPath?: number[] } }>(
     '/api/sessions',
     async (request, reply) => {
+      if (!enforceLabAccess(request, reply)) return reply;
       const callerAccount = resolveOptionalStudyAccount(request);
       const matchesCallerOwnership = (candidateId: string, candidateSession?: Session | null): boolean => {
         const ownerId = resolveSessionOwnerId(candidateId, candidateSession);
@@ -3003,7 +3024,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return sessionView(paused, deps.sessions.now().getTime());
   };
 
-  const handleResume = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
+  const handleResume = async (request: import('fastify').FastifyRequest<{ Params: { id: string } }>, reply: import('fastify').FastifyReply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const resumed = await deps.sessions.resume(request.params.id);
     if (!resumed) return reply.code(404).send({ error: 'session not found' });
     return sessionView(resumed, deps.sessions.now().getTime());
@@ -4736,6 +4758,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           !requireAuth ||
           (Boolean(resolvedAuth) &&
             isAllowedAuthenticatedAccount(request, resolvedAuth!.account) &&
+            isLabApprovedAccount(resolvedAuth!.account) &&
             isOwnedSession({ accountId: owner }, resolvedAuth!.account.id));
         if (deps.neonStoreSync?.isDirty()) {
           try {
@@ -4766,6 +4789,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (socket.destroyed || !upgradeAuth.authOk) {
         if (!upgradeAuth.authOk) {
           metrics.recordWsRejection('unauthorized');
+        }
+        if (upgradeAuth.auth && upgradeAuth.auth.account.provider === 'neon_auth' && !isLabApprovedAccount(upgradeAuth.auth.account)) {
+          wss.handleUpgrade(request, socket, head, (ws) => {
+            ws.close(1008, upgradeAuth.auth!.account.banned ? 'ACCOUNT_BANNED' : 'LAB_ACCESS_PENDING_APPROVAL');
+          });
+          return;
         }
         socket.destroy();
         return;
