@@ -16,6 +16,7 @@ import {
   terminalUrl,
 } from '../src/lib/api.ts';
 import { formatAuthErrorReason } from '../src/lib/driveSync.ts';
+import { canFetchPersonalWorkspaceData, canLaunchLiveLab, resolveAppAccessMode } from '../src/lib/readOnlyPreview.ts';
 import type { AuthSessionWire } from '../src/lib/types.ts';
 
 registerHooks({
@@ -198,13 +199,31 @@ test('Fix 6: AuthGate renders clean Google Sign-In gate on 401 and keeps local a
     }),
   );
   assert.match(gateHtml, /data-testid="auth-sign-in-gate"/);
+  assert.match(gateHtml, /Hands-on CKA practice, in your browser/);
+  assert.match(gateHtml, /Certified Kubernetes Administrator preparation/);
   assert.match(gateHtml, /data-testid="auth-gate-google-signin"/);
+  assert.match(gateHtml, /data-testid="auth-gate-google-signup"/);
+  assert.match(gateHtml, /data-testid="legal-link-privacy"/);
+  assert.match(gateHtml, /href="\/ref\/policy"/);
+  assert.match(gateHtml, /data-testid="legal-link-terms"/);
+  assert.match(gateHtml, /href="\/ref\/terms"/);
   assert.match(gateHtml, /Sign in with Google/);
   assert.match(
     gateHtml,
     /href="https:\/\/cka-sigma\.vercel\.app\/api\/auth\/google\/start\?scope=profile&amp;returnTo=%2F"/,
   );
   assert.equal(gateHtml.includes('127.0.0.1:5174'), false);
+
+  // The public landing surface is still the protected access mode: no personal
+  // workspace fetches or live lab launches are enabled until authentication.
+  const loggedOutMode = resolveAppAccessMode({
+    authRequired: true,
+    authSession: makeUnauthSession(true),
+    previewRequested: false,
+  });
+  assert.equal(loggedOutMode, 'auth_gate');
+  assert.equal(canFetchPersonalWorkspaceData(loggedOutMode), false);
+  assert.equal(canLaunchLiveLab(loggedOutMode), false);
 
   // 3. AuthGate renders OAuth errors cleanly (including not_allowed & rate_limited)
   const notAllowedMsg = formatAuthErrorReason('not_allowed');
