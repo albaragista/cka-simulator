@@ -7,7 +7,7 @@
  * - Hard fail-closed at request time on Production env, Production boundary,
  *   non-preview public mode, explicit kill-switch (`CKA_PREVIEW_AUTH_BYPASS=false`),
  *   or any `Host` / `X-Forwarded-Host` / `Origin` / `Referer` resolving to
- *   `cka-simulator.duckdns.org`.
+ *   `cka-simulator.just-abay.com` (or legacy `cka-simulator.duckdns.org`).
  * - Strict CSRF validation (`PBG-EDGE-01`): requires explicit `Origin` (zero
  *   `Referer` fallback), rejects `Origin: "null"` and `Sec-Fetch-Site` in
  *   `{"cross-site", "same-site"}`, requires loopback `Host` for loopback
@@ -30,14 +30,19 @@ export const PREVIEW_BYPASS_SESSION_MAX_AGE_SECONDS = 7200; // 2 hours
 export const PREVIEW_BYPASS_SESSION_TTL_MS = PREVIEW_BYPASS_SESSION_MAX_AGE_SECONDS * 1000;
 export const PREVIEW_BYPASS_RATE_LIMIT = 20;
 
-export const PRODUCTION_HOSTNAME = 'cka-simulator.duckdns.org';
+export const PRODUCTION_HOSTNAME = 'cka-simulator.just-abay.com';
+export const LEGACY_PRODUCTION_HOSTNAMES = ['cka-simulator.duckdns.org'] as const;
+const PRODUCTION_HOSTNAMES = new Set<string>([
+  PRODUCTION_HOSTNAME,
+  ...LEGACY_PRODUCTION_HOSTNAMES,
+]);
 
 const TRYCLOUDFLARE_PREVIEW_ORIGIN_RE =
   /^https:\/\/(?!api\.trycloudflare\.com$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$/;
 const VERCEL_PREVIEW_ORIGIN_RE =
   /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.vercel\.app$/;
 const PRODUCTION_HOST_FALLBACK_RE =
-  /(?:^|[\s,/@])cka-simulator\.duckdns\.org\.?(?::\d+)?(?:$|[\s,/?#])/i;
+  /(?:^|[\s,/@])(?:cka-simulator\.just-abay\.com|cka-simulator\.duckdns\.org)\.?(?::\d+)?(?:$|[\s,/?#])/i;
 
 export interface PreviewBypassEnvInput {
   CKA_PREVIEW_AUTH_BYPASS?: string;
@@ -169,11 +174,11 @@ function isProductionHostValue(raw: string): boolean {
     const trimmed = part.trim();
     if (!trimmed) continue;
     const parsed = parseHostHeaderEntry(trimmed);
-    if (parsed && parsed.hostname === PRODUCTION_HOSTNAME) {
+    if (parsed && PRODUCTION_HOSTNAMES.has(parsed.hostname)) {
       return true;
     }
     const stripped = normalizeHostname(trimmed.replace(/:\d+$/, ''));
-    if (stripped === PRODUCTION_HOSTNAME || PRODUCTION_HOST_FALLBACK_RE.test(trimmed)) {
+    if (PRODUCTION_HOSTNAMES.has(stripped) || PRODUCTION_HOST_FALLBACK_RE.test(trimmed)) {
       return true;
     }
   }
@@ -185,7 +190,7 @@ function isProductionUrlValue(raw: string): boolean {
   if (!trimmed) return false;
   try {
     const parsed = new URL(trimmed);
-    if (normalizeHostname(parsed.hostname) === PRODUCTION_HOSTNAME) {
+    if (PRODUCTION_HOSTNAMES.has(normalizeHostname(parsed.hostname))) {
       return true;
     }
   } catch {
@@ -196,7 +201,8 @@ function isProductionUrlValue(raw: string): boolean {
 
 /**
  * Returns `true` if `Host`, `X-Forwarded-Host`, `Origin`, or `Referer`
- * resolves to the Production hostname (`cka-simulator.duckdns.org`).
+ * resolves to a Production hostname (`cka-simulator.just-abay.com` or legacy
+ * `cka-simulator.duckdns.org`).
  */
 export function hasProductionHostname(headers: IncomingHttpHeaders): boolean {
   for (const v of headerValues(headers.host)) {
@@ -217,8 +223,9 @@ export function hasProductionHostname(headers: IncomingHttpHeaders): boolean {
 /**
  * Request-time predicate determining whether Preview Google Sign-In Bypass is
  * available for the current request. Always fails closed in Production, on
- * `cka-simulator.duckdns.org`, on normal local `post-merge`, and when explicitly
- * disabled via `CKA_PREVIEW_AUTH_BYPASS=false`.
+ * `cka-simulator.just-abay.com` (and legacy `cka-simulator.duckdns.org`), on
+ * normal local `post-merge`, and when explicitly disabled via
+ * `CKA_PREVIEW_AUTH_BYPASS=false`.
  */
 export function isPreviewAuthBypassAvailable(
   request: { headers: IncomingHttpHeaders },
@@ -276,7 +283,7 @@ function parseStrictHttpsOrigin(raw: string): string | null {
       return null;
     }
     const hostname = normalizeHostname(parsed.hostname);
-    if (!hostname || hostname === PRODUCTION_HOSTNAME || isLoopbackHostname(hostname)) {
+    if (!hostname || PRODUCTION_HOSTNAMES.has(hostname) || isLoopbackHostname(hostname)) {
       return null;
     }
     return parsed.origin;
@@ -345,7 +352,7 @@ function hasForbiddenSecFetchSite(headers: IncomingHttpHeaders): boolean {
  * preview origins (`PBG-EDGE-01`):
  * - Rejects missing `Origin` (zero `Referer` fallback) and `Origin: "null"`.
  * - Rejects `Sec-Fetch-Site` in `{"cross-site", "same-site"}`.
- * - Rejects any `cka-simulator.duckdns.org` host/origin.
+ * - Rejects any `cka-simulator.just-abay.com` (or legacy `cka-simulator.duckdns.org`) host/origin.
  * - Accepts ONLY:
  *   (a) Loopback `http://127.0.0.1:*` / `http://localhost:*` / `http://[::1]:*`
  *       `Origin` WHEN incoming `Host` is ALSO loopback (blocks DNS rebinding), OR
@@ -384,7 +391,7 @@ export function isAllowedPreviewBypassOrigin(
   if (parsedOrigin.origin !== trimmedOrigin) {
     return false;
   }
-  if (normalizeHostname(parsedOrigin.hostname) === PRODUCTION_HOSTNAME) {
+  if (PRODUCTION_HOSTNAMES.has(normalizeHostname(parsedOrigin.hostname))) {
     return false;
   }
 

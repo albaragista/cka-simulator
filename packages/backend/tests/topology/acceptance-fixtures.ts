@@ -7,9 +7,10 @@ import type { Store } from '../../src/store.ts';
 import type { PtyProcessLike } from '../../src/terminal.ts';
 import { getSharedTestSandboxRuntimeDir } from '../helpers/sandboxRuntimeDir.ts';
 
-export const PROD_ORIGIN = 'https://cka-simulator.duckdns.org';
-export const PROD_API_BASE = 'https://api.cka-simulator.duckdns.org';
-export const PROD_WS_BASE = 'wss://ws.cka-simulator.duckdns.org';
+export const PROD_ORIGIN = 'https://cka-simulator.just-abay.com';
+export const PROD_API_BASE = 'https://api.cka-simulator.just-abay.com';
+export const PROD_WS_BASE = 'wss://ws.cka-simulator.just-abay.com';
+export const LEGACY_PROD_ORIGIN = 'https://cka-simulator.duckdns.org';
 
 export const PREVIEW_ORIGIN = 'https://cka-sigma.vercel.app';
 export const PREVIEW_ALT_ORIGIN = 'https://v0-cka-simulator.vercel.app';

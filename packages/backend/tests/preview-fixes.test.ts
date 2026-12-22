@@ -17,6 +17,7 @@ import { createMainServer } from '../src/main.ts';
 import { createPreviewMockPty } from '../src/previewMockRunner.ts';
 import type { CommandRunner } from '../src/shell.ts';
 import {
+  LEGACY_PROD_ORIGIN,
   PREVIEW_ORIGIN,
   PROD_ORIGIN,
   TopologyFakeNeonPgPool,
@@ -327,6 +328,7 @@ test('Fix 4: Preview allowedOrigins includes strictly validated VERCEL_URL and V
     'localhost',
     'foo.localhost',
     '127.0.0.1',
+    'cka-simulator.just-abay.com',
     'cka-simulator.duckdns.org',
     'cka.vercel.app?x=1',
     'cka.vercel.app#h',
@@ -336,15 +338,24 @@ test('Fix 4: Preview allowedOrigins includes strictly validated VERCEL_URL and V
     assert.equal(parseVercelPreviewOrigin(badHost), null, `must reject invalid VERCEL_URL host: ${badHost}`);
   }
 
-  // resolveSanitizedPreviewOrigins excludes Production, localhost, and wildcards even from CKA_ALLOWED_ORIGINS
+  // resolveSanitizedPreviewOrigins excludes primary & legacy Production, localhost, and wildcards even from CKA_ALLOWED_ORIGINS
   const sanitized = resolveSanitizedPreviewOrigins({
     CKA_ENVIRONMENT: 'preview',
     VERCEL_ENV: 'preview',
-    CKA_ALLOWED_ORIGINS: `${PREVIEW_ORIGIN},${PROD_ORIGIN},http://localhost:5173,https://*.vercel.app`,
+    CKA_ALLOWED_ORIGINS: `${PREVIEW_ORIGIN},${PROD_ORIGIN},${LEGACY_PROD_ORIGIN},http://localhost:5173,https://*.vercel.app`,
+    VERCEL_URL: dynamicDeploy,
+    VERCEL_BRANCH_URL: 'cka-simulator.just-abay.com',
+  });
+  assert.deepEqual(sanitized, [`https://${dynamicDeploy}`, PREVIEW_ORIGIN]);
+
+  const sanitizedLegacyBranch = resolveSanitizedPreviewOrigins({
+    CKA_ENVIRONMENT: 'preview',
+    VERCEL_ENV: 'preview',
+    CKA_ALLOWED_ORIGINS: `${PREVIEW_ORIGIN},${LEGACY_PROD_ORIGIN}`,
     VERCEL_URL: dynamicDeploy,
     VERCEL_BRANCH_URL: 'cka-simulator.duckdns.org',
   });
-  assert.deepEqual(sanitized, [`https://${dynamicDeploy}`, PREVIEW_ORIGIN]);
+  assert.deepEqual(sanitizedLegacyBranch, [`https://${dynamicDeploy}`, PREVIEW_ORIGIN]);
 });
 
 // ---------------------------------------------------------------------------

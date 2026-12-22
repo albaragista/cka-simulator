@@ -119,13 +119,13 @@ test('ticketed mode (production & preview) sends ONLY ticket on open, gates resi
   for (const scenario of [
     {
       name: 'production',
-      origin: 'https://cka-simulator.duckdns.org',
+      origin: 'https://cka-simulator.just-abay.com',
       env: {
         PROD: true,
-        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
-        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.duckdns.org',
+        VITE_API_BASE_URL: 'https://api.cka-simulator.just-abay.com',
+        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.just-abay.com',
       },
-      expectedWsUrl: 'wss://ws.cka-simulator.duckdns.org/ws/terminal?session=sess-1',
+      expectedWsUrl: 'wss://ws.cka-simulator.just-abay.com/ws/terminal?session=sess-1',
     },
     {
       name: 'preview',
@@ -231,11 +231,11 @@ test('ticketed mode fails closed with error and no WS fallback when ticket reque
       term,
       refit: () => {},
       onStatus: (status) => statuses.push(status),
-      currentOrigin: 'https://cka-simulator.duckdns.org',
+      currentOrigin: 'https://cka-simulator.just-abay.com',
       env: {
         PROD: true,
-        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
-        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.duckdns.org',
+        VITE_API_BASE_URL: 'https://api.cka-simulator.just-abay.com',
+        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.just-abay.com',
       },
       requestTicket: async () => {
         throw new Error('CSRF_FORBIDDEN');
@@ -291,11 +291,11 @@ test('ticketed mode fails closed with error and no WS fallback when ticket reque
       term,
       refit: () => {},
       onStatus: (status) => statuses.push(status),
-      currentOrigin: 'https://cka-simulator.duckdns.org',
+      currentOrigin: 'https://cka-simulator.just-abay.com',
       env: {
         PROD: true,
-        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
-        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.duckdns.org',
+        VITE_API_BASE_URL: 'https://api.cka-simulator.just-abay.com',
+        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.just-abay.com',
       },
       requestTicket: async () => ({ ticket: 'expired-ticket' }),
       createWebSocket: (url) => {
