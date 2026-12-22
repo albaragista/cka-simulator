@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 
+import { BrandLogo } from './BrandLogo.tsx';
 import {
   advanceLabPrepSnapshot,
   computeLabPrepSnapshot,
@@ -170,12 +171,7 @@ export function LabPrepDialog({
       <div className="w-full max-w-sm rounded-xl border border-ink-line bg-ink-2 p-3.5 shadow-lift sm:p-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
-            <span
-              aria-hidden="true"
-              className="grid h-5 w-5 shrink-0 place-items-center rounded bg-green text-[10px] font-bold leading-none text-ink"
-            >
-              K8s
-            </span>
+            <BrandLogo size="sm" variant="mark" />
             <h2
               id="lab-prep-dialog-title"
               className="truncate text-sm font-semibold text-inv"

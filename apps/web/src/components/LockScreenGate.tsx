@@ -1,4 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { BrandLogo } from './BrandLogo.tsx';
+import { LegalFooter } from './LegalFooter.tsx';
 import {
   canSubmitLockscreenPassphrase,
   executePassphraseSubmit,
@@ -82,15 +84,7 @@ export function LockScreenGate({
     >
       <div className="w-full max-w-md rounded-2xl border border-ink-line bg-ink-2 p-7 shadow-lift">
         <div className="flex items-center gap-2.5">
-          <span
-            aria-hidden
-            className="grid h-7 w-7 place-items-center rounded-md bg-green text-[12px] font-bold text-ink"
-          >
-            K8s
-          </span>
-          <span className="font-mono text-[11px] font-semibold tracking-[0.16em] text-inv">
-            CKA SIMULATOR
-          </span>
+          <BrandLogo size="md" variant="full" />
         </div>
 
         <h1 className="mt-5 text-[22px] font-semibold tracking-tight text-inv">
@@ -212,6 +206,8 @@ export function LockScreenGate({
                 : 'Unlock'}
           </button>
         </form>
+
+        <LegalFooter compact />
       </div>
     </main>
   );

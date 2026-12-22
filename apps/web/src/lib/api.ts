@@ -107,6 +107,23 @@ export function isLockscreenRequiredError(error: unknown): boolean {
   );
 }
 
+/** True when an error represents an HTTP 403 / `ACCOUNT_BANNED` rejection. */
+export function isAccountBannedError(error: unknown): boolean {
+  return (
+    error instanceof ApiRequestError &&
+    (error.code === 'ACCOUNT_BANNED' || (error.status === 403 && error.code === 'ACCOUNT_BANNED'))
+  );
+}
+
+/** True when an error represents an HTTP 403 / `LAB_ACCESS_PENDING_APPROVAL` rejection. */
+export function isLabAccessPendingApprovalError(error: unknown): boolean {
+  return (
+    error instanceof ApiRequestError &&
+    error.status === 403 &&
+    error.code === 'LAB_ACCESS_PENDING_APPROVAL'
+  );
+}
+
 function parsePositiveRetryAfterSeconds(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     return Math.ceil(value);
@@ -227,6 +244,7 @@ export interface RuntimeEnv {
   VITE_ALLOWED_PREVIEW_ORIGINS?: string;
   VITE_VERCEL_URL?: string;
   VITE_VERCEL_BRANCH_URL?: string;
+  VITE_NEON_AUTH_URL?: string;
   /** Optional override for `<meta name="cka-preview-origins" content="...">` in tests. */
   META_ALLOWED_PREVIEW_ORIGINS?: string;
 }
@@ -448,6 +466,7 @@ function runtimeEnv(): RuntimeEnv {
     VITE_ALLOWED_PREVIEW_ORIGINS: import.meta.env.VITE_ALLOWED_PREVIEW_ORIGINS,
     VITE_VERCEL_URL: import.meta.env.VITE_VERCEL_URL,
     VITE_VERCEL_BRANCH_URL: import.meta.env.VITE_VERCEL_BRANCH_URL,
+    VITE_NEON_AUTH_URL: import.meta.env.VITE_NEON_AUTH_URL,
   };
 }
 
@@ -1152,6 +1171,31 @@ export function startGoogleAuth(scope: GoogleAuthScope, returnTo?: string): void
 
 export function getAuthSession(): Promise<AuthSessionWire> {
   return request<AuthSessionWire>('/api/auth/session');
+}
+
+/**
+ * Exchange a verified Neon Auth Ed25519 JWT for the server-minted `cka_session`
+ * cookie (`HttpOnly`, `Secure`, `SameSite=Lax`). The JWT is sent solely in the
+ * POST body and is never stored in browser storage, cookies, or URLs.
+ */
+export function exchangeNeonAuthSession(
+  token: string,
+  currentOrigin = browserOrigin(),
+  env: RuntimeEnv = runtimeEnv(),
+): Promise<AuthSessionWire> {
+  const trimmed = token.trim();
+  if (!trimmed) {
+    throw new Error('Neon Auth session token is required.');
+  }
+  return request<AuthSessionWire>(
+    '/api/auth/neon/session',
+    {
+      method: 'POST',
+      body: JSON.stringify({ token: trimmed }),
+    },
+    currentOrigin,
+    env,
+  );
 }
 
 /**

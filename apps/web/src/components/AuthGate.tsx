@@ -8,8 +8,12 @@ import {
   type RuntimeEnv,
   type WebRuntime,
 } from '../lib/api.ts';
+import { buildNeonAuthRedirectUrl, type AuthCallbackViewState } from '../lib/neonAuth.ts';
 import type { AuthSessionWire } from '../lib/types.ts';
+import { AuthCallbackBanner } from './AuthCallbackBanner.tsx';
+import { BrandLogo } from './BrandLogo.tsx';
 import type { AuthNoticeBanner } from './GoogleDriveSyncCard.tsx';
+import { LegalFooter } from './LegalFooter.tsx';
 import { LockButton } from './LockScreenGate.tsx';
 
 export interface AuthGateProps {
@@ -17,9 +21,13 @@ export interface AuthGateProps {
   authLoading: boolean;
   authNotice?: AuthNoticeBanner | null;
   authSessionError?: string | null;
+  callbackState?: AuthCallbackViewState | null;
+  onDismissCallback?: () => void;
+  onRetryCallback?: () => void;
   onDismissAuthNotice?: () => void;
   onPreviewBypass?: () => Promise<void> | void;
   previewBypassing?: boolean;
+  onEnterPreview?: () => void;
   onAuthSessionChange?: (next: AuthSessionWire) => void;
   onLock?: () => void;
   locking?: boolean;
@@ -93,9 +101,13 @@ export function AuthGate({
   authLoading,
   authNotice,
   authSessionError,
+  callbackState = null,
+  onDismissCallback,
+  onRetryCallback,
   onDismissAuthNotice,
   onPreviewBypass,
   previewBypassing,
+  onEnterPreview,
   onAuthSessionChange,
   onLock,
   locking = false,
@@ -114,9 +126,39 @@ export function AuthGate({
     originConfigError = err instanceof Error ? err.message : 'Unable to determine sign-in URL.';
   }
 
+  const effectiveOrigin =
+    currentOrigin ?? (typeof window !== 'undefined' ? window.location.origin : undefined);
+  const neonBaseUrl =
+    env?.VITE_NEON_AUTH_URL ??
+    (typeof import.meta !== 'undefined'
+      ? (import.meta as ImportMeta & { env?: RuntimeEnv }).env?.VITE_NEON_AUTH_URL
+      : undefined);
+
+  const useNeonAuth = Boolean(authSession?.neonAuthConfigured && neonBaseUrl && effectiveOrigin);
+  const neonSignInHref = useNeonAuth && effectiveOrigin
+    ? buildNeonAuthRedirectUrl({
+        baseUrl: neonBaseUrl,
+        mode: 'signin',
+        callbackUrl: `${effectiveOrigin}/?neon_auth=ok&mode=signin`,
+      })
+    : null;
+  const neonSignUpHref = useNeonAuth && effectiveOrigin
+    ? buildNeonAuthRedirectUrl({
+        baseUrl: neonBaseUrl,
+        mode: 'signup',
+        callbackUrl: `${effectiveOrigin}/?neon_auth=signup_ok&mode=signup`,
+      })
+    : null;
+
+  const activeSignInHref = neonSignInHref ?? signInHref;
+  const showCallbackBanner = Boolean(callbackState && callbackState.kind !== 'idle');
+
   const bypassing = previewBypassing ?? internalBypassing;
   const showPreviewBypass = canShowPreviewAuthBypass({ authSession, currentOrigin, env });
-  const oauthUnconfigured = !authLoading && authSession?.configured === false;
+  const oauthUnconfigured =
+    !authLoading &&
+    authSession?.configured === false &&
+    authSession?.neonAuthConfigured !== true;
   const displayError =
     bypassError ??
     (authNotice?.tone === 'error'
@@ -164,15 +206,7 @@ export function AuthGate({
     >
       <div className="w-full max-w-md rounded-2xl border border-ink-line bg-ink-2 p-7 shadow-lift">
         <div className="flex items-center gap-2.5">
-          <span
-            aria-hidden
-            className="grid h-7 w-7 place-items-center rounded-md bg-green text-[12px] font-bold text-ink"
-          >
-            K8s
-          </span>
-          <span className="font-mono text-[11px] font-semibold tracking-[0.16em] text-inv">
-            CKA SIMULATOR
-          </span>
+          <BrandLogo size="md" variant="full" />
           {onLock ? <LockButton onLock={onLock} locking={locking} className="ml-auto" /> : null}
         </div>
 
@@ -180,10 +214,17 @@ export function AuthGate({
           Sign in to continue
         </h1>
         <p className="mt-2 text-[13px] leading-relaxed text-inv-muted">
-          This CKA Simulator environment requires Google sign-in with an allowlisted account before loading labs, mock exams, or terminal sessions.
+          This CKA Simulator environment requires Google sign-in with an allowlisted or approved account before launching live labs, mock exams, or terminal sessions.
         </p>
 
-        {displayError ? (
+        {showCallbackBanner && callbackState ? (
+          <AuthCallbackBanner
+            state={callbackState}
+            onDismiss={onDismissCallback}
+            onRetry={onRetryCallback}
+            className="mt-4"
+          />
+        ) : displayError ? (
           <div
             role="alert"
             data-testid="auth-gate-error"
@@ -226,14 +267,36 @@ export function AuthGate({
             >
               Google OAuth is not configured on this server. Contact the deployment administrator to finish configuring Google sign-in.
             </div>
-          ) : signInHref ? (
-            <a
-              href={signInHref}
-              data-testid="auth-gate-google-signin"
-              className="flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2.5 rounded-lg bg-green px-4 py-2.5 text-[14px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green"
+          ) : activeSignInHref ? (
+            <>
+              <a
+                href={activeSignInHref}
+                data-testid="auth-gate-google-signin"
+                className="flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2.5 rounded-lg bg-green px-4 py-2.5 text-[14px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green"
+              >
+                Sign in with Google
+              </a>
+              {neonSignUpHref ? (
+                <a
+                  href={neonSignUpHref}
+                  data-testid="auth-gate-google-signup"
+                  className="flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2.5 rounded-lg border border-ink-line bg-ink-3 px-4 py-2.5 text-[14px] font-semibold text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                >
+                  Sign up with Google
+                </a>
+              ) : null}
+            </>
+          ) : null}
+
+          {onEnterPreview ? (
+            <button
+              type="button"
+              data-testid="auth-gate-preview-curriculum"
+              onClick={onEnterPreview}
+              className="flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2 rounded-lg border border-ink-line bg-ink px-4 py-2.5 text-[13px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             >
-              Sign in with Google
-            </a>
+              Browse curriculum (read-only)
+            </button>
           ) : null}
 
           {showPreviewBypass ? (
@@ -254,6 +317,8 @@ export function AuthGate({
             </div>
           ) : null}
         </div>
+
+        <LegalFooter compact />
       </div>
     </main>
   );

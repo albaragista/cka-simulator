@@ -533,6 +533,11 @@ export interface AuthSessionWire {
   drive: DriveSyncStateWire;
   previewBypassAvailable?: boolean;
   isPreviewBypass?: boolean;
+  /** Track B locked session fields (optional for backwards compatibility). */
+  authMode?: 'google' | 'neon' | 'preview' | 'anonymous' | 'local';
+  neonAuthConfigured?: boolean;
+  labAccessApproved?: boolean;
+  labAccessReason?: string | null;
 }
 
 export interface DriveLocalSummaryWire {
