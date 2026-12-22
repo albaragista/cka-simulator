@@ -1,4 +1,6 @@
 import { defineConfig } from 'vite';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
@@ -19,12 +21,32 @@ const previewDefine: Record<string, string> = {};
 if (previewVercelUrl) {
   previewDefine['import.meta.env.VITE_VERCEL_URL'] = JSON.stringify(previewVercelUrl);
 }
+
+function legalRoutePlugin() {
+  return {
+    name: 'cka-legal-route-index',
+    configureServer(server: { middlewares: { use: (handler: (req: any, res: any, next: () => void) => void) => void } }) {
+      server.middlewares.use((req, res, next) => {
+        const pathname = req.url?.split('?', 1)[0];
+        const file = pathname === '/ref/policy'
+          ? resolve(process.cwd(), 'public/ref/policy/index.html')
+          : pathname === '/ref/terms'
+            ? resolve(process.cwd(), 'public/ref/terms/index.html')
+            : null;
+        if (!file) return next();
+        res.statusCode = 200;
+        res.setHeader('content-type', 'text/html; charset=utf-8');
+        res.end(readFileSync(file));
+      });
+    },
+  };
+}
 if (previewVercelBranchUrl) {
   previewDefine['import.meta.env.VITE_VERCEL_BRANCH_URL'] = JSON.stringify(previewVercelBranchUrl);
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [legalRoutePlugin(), react(), tailwindcss()],
   define: previewDefine,
   server: {
     port: 5173,
