@@ -156,8 +156,9 @@ test('2. ci/build-release-bundle.sh: deterministic platform-independent tarball,
     fs.writeFileSync(path.join(repo, 'apps/web/package.json'), '{"name":"@cka/web"}\n');
     fs.writeFileSync(
       path.join(repo, 'apps/web/dist/assets/index-abc.js'),
-      'const c={VITE_API_BASE_URL:"https://cka-simulator.duckdns.org",VITE_WS_BASE_URL:"wss://cka-simulator.duckdns.org"};\n'
+      'const c={VITE_API_BASE_URL:"https://cka-simulator.just-abay.com",VITE_WS_BASE_URL:"wss://cka-simulator.just-abay.com"};\n'
     );
+    fs.writeFileSync(path.join(repo, 'packages/backend/.env.example'), 'EXAMPLE=1\n');
     fs.writeFileSync(path.join(repo, 'node_modules/fake/index.js'), 'should-not-pack');
     fs.writeFileSync(path.join(repo, '.git/HEAD'), 'ref: refs/heads/main\n');
 
@@ -204,6 +205,7 @@ test('2. ci/build-release-bundle.sh: deterministic platform-independent tarball,
     assert.equal(tarList.status, 0);
     assert.equal(tarList.stdout.includes('node_modules/'), false, 'Tarball must never include host node_modules');
     assert.equal(tarList.stdout.includes('.git/'), false, 'Tarball must never include .git');
+    assert.equal(tarList.stdout.includes('.env'), false, 'Tarball must exclude all .env* files including nested .env.example');
     assert.equal(tarList.stdout.includes('.ci/commit-sha.txt'), true, 'Tarball must include .ci/commit-sha.txt');
 
     // Rejects workspace containing .env file
@@ -485,4 +487,16 @@ test('5. Jenkinsfile SSM-DEPLOY-02..06 invariants: branch=main 2-tap gate, post-
   assert.match(stage7Block, /\.\/ci\/build-release-bundle\.sh/);
   assert.match(stage7Block, /\.\/ci\/stage-release-artifact\.sh/);
   assert.match(stage7Block, /\.\/ci\/deploy-ssm\.sh/);
+
+  // Security hardening checks (#67): --proto-redir '=https' on curl & zero sudo /bin/bash in ci/deploy-ssm.sh
+  const installScript = fs.readFileSync(INSTALL_TOOLS_SCRIPT, 'utf8');
+  const curlLines = installScript.split('\n').filter((l) => l.trim().startsWith('curl '));
+  assert.ok(curlLines.length >= 3, 'Expected >= 3 curl downloads in install-jenkins-ssm-tools.sh');
+  for (const line of curlLines) {
+    assert.ok(line.includes("--proto '=https'"), `curl line missing --proto '=https': ${line}`);
+    assert.ok(line.includes("--proto-redir '=https'"), `curl line missing --proto-redir '=https': ${line}`);
+  }
+  const deployScript = fs.readFileSync(path.join(ROOT_DIR, 'ci/deploy-ssm.sh'), 'utf8');
+  assert.equal(deployScript.includes('sudo -n /bin/bash'), false, 'ci/deploy-ssm.sh must not invoke sudo -n /bin/bash');
+  assert.ok(deployScript.includes('exec sudo -n /usr/local/sbin/cka-simulator-deploy --artifact-digest'), 'ci/deploy-ssm.sh must invoke cka-simulator-deploy directly');
 });

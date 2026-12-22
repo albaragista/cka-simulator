@@ -68,7 +68,7 @@ collected = []
 def should_skip_name(name):
     if name in (".git", ".gitmodules", "node_modules", ".DS_Store"):
         return True
-    if name.startswith(".env") and name != ".env.example":
+    if name.lower().startswith(".env"):
         return True
     return False
 

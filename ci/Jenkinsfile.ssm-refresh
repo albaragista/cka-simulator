@@ -34,7 +34,7 @@ pipeline {
   environment {
     AWS_REGION = 'ap-southeast-2'
     SSM_PATH = '/cka-simulator/production'
-    PROD_HEALTH_URL = 'https://cka-simulator.duckdns.org/api/health'
+    PROD_HEALTH_URL = 'https://cka-simulator.just-abay.com/api/health'
     AWS_CREDENTIALS_ID = 'aws-prod-ssm-refresh'
     EC2_INSTANCE_CREDENTIAL_ID = 'prod-ec2-instance-id'
     AWS_ACCOUNT_CREDENTIAL_ID = 'prod-aws-account-id'

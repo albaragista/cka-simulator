@@ -462,14 +462,6 @@ def sanitize_output(text):
 ) = sys.argv[1:14]
 command_timeout = int(command_timeout_raw)
 
-remote_script = "\n".join([
-    "#!/usr/bin/env bash",
-    "set +x",
-    "set -euo pipefail",
-    "umask 077",
-    f"exec cka-simulator-deploy --artifact-digest '{artifact_digest}'",
-]) + "\n"
-
 proxy_cmd = (
     f"{aws_bin} ssm start-session "
     "--target %h "
@@ -479,9 +471,8 @@ proxy_cmd = (
 )
 
 remote_exec = (
-    'if [ "$(id -u)" -eq 0 ]; then exec /bin/bash -s --; '
-    'else sudo -n true || { echo "ERROR: passwordless sudo (-n) is required for ssh-session transport." >&2; exit 1; }; '
-    'exec sudo -n /bin/bash -s --; fi'
+    f'if [ "$(id -u)" -eq 0 ]; then exec /usr/local/sbin/cka-simulator-deploy --artifact-digest \'{artifact_digest}\'; '
+    f'else exec sudo -n /usr/local/sbin/cka-simulator-deploy --artifact-digest \'{artifact_digest}\'; fi'
 )
 
 argv = [
@@ -514,7 +505,7 @@ argv = [
 try:
     proc = subprocess.run(
         argv,
-        input=remote_script,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=command_timeout,

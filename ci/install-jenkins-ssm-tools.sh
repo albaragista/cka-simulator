@@ -175,8 +175,8 @@ if ! grep -qx "$AWS_CLI_GPG_FINGERPRINT" <<<"$FOUND_FPR"; then
 fi
 
 # 2. Download, SHA-256 check, GPG-verify, and install AWS CLI v2
-curl --fail --silent --show-error --proto '=https' --tlsv1.2 --location "$AWS_ZIP_URL" -o "${WORKDIR}/awscliv2.zip"
-curl --fail --silent --show-error --proto '=https' --tlsv1.2 --location "$AWS_SIG_URL" -o "${WORKDIR}/awscliv2.zip.sig"
+curl --fail --silent --show-error --proto '=https' --proto-redir '=https' --tlsv1.2 --location "$AWS_ZIP_URL" -o "${WORKDIR}/awscliv2.zip"
+curl --fail --silent --show-error --proto '=https' --proto-redir '=https' --tlsv1.2 --location "$AWS_SIG_URL" -o "${WORKDIR}/awscliv2.zip.sig"
 verify_sha256 "${WORKDIR}/awscliv2.zip" "$AWS_CLI_SHA256"
 GNUPGHOME="$GNUPG_TMP" gpg --batch --verify "${WORKDIR}/awscliv2.zip.sig" "${WORKDIR}/awscliv2.zip"
 
@@ -186,7 +186,7 @@ install -d -m 0755 "$TOOLS_ROOT" "$AWS_INSTALL_DIR" "$AWS_BIN_DIR"
 "${WORKDIR}/aws-unpack/aws/install" --install-dir "$AWS_INSTALL_DIR" --bin-dir "$AWS_BIN_DIR" --update
 
 # 3. Download, SHA-256 check, and install Session Manager Plugin
-curl --fail --silent --show-error --proto '=https' --tlsv1.2 --location "$SSM_DEB_URL" -o "${WORKDIR}/session-manager-plugin.deb"
+curl --fail --silent --show-error --proto '=https' --proto-redir '=https' --tlsv1.2 --location "$SSM_DEB_URL" -o "${WORKDIR}/session-manager-plugin.deb"
 verify_sha256 "${WORKDIR}/session-manager-plugin.deb" "$SSM_PLUGIN_SHA256"
 mkdir -p "${WORKDIR}/ssm-unpack"
 dpkg-deb -x "${WORKDIR}/session-manager-plugin.deb" "${WORKDIR}/ssm-unpack"

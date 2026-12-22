@@ -533,8 +533,8 @@ pipeline {
       steps {
         script {
           env.LAST_STAGE = env.STAGE_NAME
-          def prodOrigin = env.PROD_APP_BASE_URL ?: 'https://cka-simulator.duckdns.org'
-          def prodWsOrigin = env.PROD_WS_BASE_URL ?: 'wss://cka-simulator.duckdns.org'
+          def prodOrigin = env.PROD_APP_BASE_URL ?: 'https://cka-simulator.just-abay.com'
+          def prodWsOrigin = env.PROD_WS_BASE_URL ?: 'wss://cka-simulator.just-abay.com'
           def awsRegion = env.PROD_AWS_REGION ?: 'ap-southeast-2'
           def ssmTransport = env.PROD_SSM_TRANSPORT ?: 'ssh-session'
           def extraPath = '/var/jenkins_home/tools/aws-cli/bin:/var/jenkins_home/tools/aws-cli/v2/current/bin:/var/jenkins_home/tools/session-manager-plugin/bin:/usr/local/bin'
@@ -648,8 +648,8 @@ pipeline {
       steps {
         script {
           env.LAST_STAGE = env.STAGE_NAME
-          def prodOrigin = env.PROD_APP_BASE_URL ?: 'https://cka-simulator.duckdns.org'
-          def prodWsOrigin = env.PROD_WS_BASE_URL ?: 'wss://cka-simulator.duckdns.org'
+          def prodOrigin = env.PROD_APP_BASE_URL ?: 'https://cka-simulator.just-abay.com'
+          def prodWsOrigin = env.PROD_WS_BASE_URL ?: 'wss://cka-simulator.just-abay.com'
           def smokeFlag = (env.EFFECTIVE_POST_DEPLOY_SMOKE == 'true' || (env.SSM_DEPLOYED == 'true' && env.EFFECTIVE_DEPLOY_ENV == 'production'))
             ? 'true'
             : 'false'
