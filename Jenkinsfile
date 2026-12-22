@@ -579,11 +579,12 @@ pipeline {
           def knownHostsCredId = env.SSM_SSH_KNOWN_HOSTS_CREDENTIAL_ID ?: 'prod-ec2-ssm-known-hosts'
 
           withCredentials([
-            amazonWebServices(
+            [
+              $class: 'AmazonWebServicesCredentialsBinding',
               credentialsId: awsCredId,
               accessKeyVariable: 'AWS_ACCESS_KEY_ID',
               secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
-            ),
+            ],
             string(credentialsId: ec2CredId, variable: 'PROD_EC2_INSTANCE_ID'),
             string(credentialsId: accountCredId, variable: 'PROD_AWS_ACCOUNT_ID'),
             sshUserPrivateKey(
