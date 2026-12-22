@@ -4968,10 +4968,21 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         return reply.code(404).send({ error: 'Not Found' });
       }
 
-      if (existsSync(candidate)) {
+      // Resolve directory indexes before the SPA fallback. This keeps direct
+      // extensionless links to static documents (for example /ref/policy)
+      // from being mistaken for client-side application routes.
+      let staticCandidate = candidate;
+      if (existsSync(candidate) && statSync(candidate).isDirectory()) {
+        const directoryIndex = resolve(candidate, 'index.html');
+        if (directoryIndex.startsWith(`${candidate}${sep}`) && existsSync(directoryIndex)) {
+          staticCandidate = directoryIndex;
+        }
+      }
+
+      if (existsSync(staticCandidate)) {
         let realTarget: string;
         try {
-          realTarget = realpathSync(candidate);
+          realTarget = realpathSync(staticCandidate);
         } catch {
           return reply.code(404).send({ error: 'Not Found' });
         }
