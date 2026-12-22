@@ -14,6 +14,13 @@ GitHub Actions is the single authoritative runner for heavy CI validation (shell
 
 `Jenkinsfile` is intended for a private/local Jenkins controller (`agent any` with `tools { nodejs 'NodeJS' }`, no `docker`/`jq`/`gh` required) and orchestrates dynamic parameterized (`PR`, `BRANCH_NAME`) preflight, GitHub/Vercel check verification, owner preview approval, and SHA-locked merging via `ci/jenkins-github-flow.mjs`:
 
+For CI-only localhost preview recovery, set `FORCE_PREVIEW_SHA=true` and provide
+`PREVIEW_SHA` as a full 40-character lowercase commit SHA. The requested SHA is
+used only by the localhost preview checkout, is logged alongside the checked-out
+SHA, and the owner-gate/merge/post-merge substitution path is disabled. Missing
+or malformed `PREVIEW_SHA` fails closed; leave the flag false for normal open-PR
+behavior.
+
 1. **Resolve PR / BRANCH_NAME & Pin SHA**: validates `PR` and `BRANCH_NAME` (failing closed if both are provided and mismatch `headRefName`), resolves open PRs or standalone branch commits via the GitHub API using the `github-pat-cka` Jenkins Secret Text credential (overridable via `GITHUB_CREDENTIAL_ID`), checks out the exact pinned 40-char `HEAD_SHA`, and initializes the content submodule.
 2. **Jenkins-First Preflight & Preview Smoke**: verifies Node runtime, content submodule fixture, `./ci/validate-shell-config.sh`, and opt-in `./ci/preview-mock-runner-smoke.sh` (zero duplicate `npm ci` / Gitleaks / Docker builds).
 3. **Verify GitHub CI & Vercel Preview Checks**: polls GitHub Check Runs (`Typecheck, Test & Build`, `Docker Build & Health Validation`, `Secret & Token Leak Scan`, `Dependency & Security Patch Audit`) and Vercel status contexts (`Vercel`, `Vercel CI`) on exact `HEAD_SHA`, failing fast on check failures, merge conflicts, or SHA drift.
