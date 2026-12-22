@@ -4,6 +4,7 @@
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { createPublicKey, verify as verifySignature } from 'node:crypto';
 
 import { decryptToken, encryptToken, randomToken, sha256Hex } from '../crypto.ts';
 import type { AuthAccountRow, OAuthStateRow, Store, SyncStateRow } from '../store.ts';
@@ -64,6 +65,7 @@ import {
   extractLocalSnapshotData,
   hasMeaningfulData,
   mergeSnapshotData,
+  LEGACY_DRIVE_SNAPSHOT_FILENAME,
   SnapshotCorruptError,
   SnapshotTooLargeError,
   summarizeSnapshotData,
@@ -108,6 +110,39 @@ export interface AuthSyncRouteDeps {
   productionBoundary?: PreviewBypassBoundaryContext;
   /** Optional observability hooks for Prometheus metrics & redacted Loki audit logs. */
   observability?: AuthSyncObservabilityHooks;
+  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ role?: string | null; banned?: boolean } | null>;
+}
+
+function decodeJwtPart(value: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch { return null; }
+}
+
+async function verifyNeonAuthJwt(token: string, env: AuthEnvInput, fetchFn: FetchLike): Promise<{ sub: string; email: string } | null> {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const header = decodeJwtPart(parts[0]!);
+  const claims = decodeJwtPart(parts[1]!);
+  if (!header || !claims || header.alg !== 'EdDSA' || typeof header.kid !== 'string') return null;
+  const base = env.NEON_AUTH_BASE_URL;
+  const jwksUrl = env.NEON_AUTH_JWKS_URL;
+  if (!base || !jwksUrl) return null;
+  if (claims.iss !== base || typeof claims.exp !== 'number' || claims.exp <= Math.floor(Date.now() / 1000)) return null;
+  if (typeof claims.sub !== 'string' || !claims.sub || typeof claims.email !== 'string' || !claims.email || claims.email_verified !== true) return null;
+  try {
+    const response = await fetchFn(jwksUrl, { method: 'GET' });
+    if (!response.ok) return null;
+    const body = (await response.json()) as { keys?: unknown };
+    const key = Array.isArray(body.keys)
+      ? body.keys.find((candidate) => candidate && typeof candidate === 'object' && (candidate as Record<string, unknown>).kid === header.kid)
+      : null;
+    if (!key || typeof (key as Record<string, unknown>).x !== 'string') return null;
+    const publicKey = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: (key as Record<string, string>).x }, format: 'jwk' });
+    if (!verifySignature(null, Buffer.from(`${parts[0]}.${parts[1]}`), publicKey, Buffer.from(parts[2]!, 'base64url'))) return null;
+    return { sub: claims.sub, email: claims.email.trim().toLowerCase() };
+  } catch { return null; }
 }
 
 export const OAUTH_START_LIMIT = 10;
@@ -421,6 +456,18 @@ function formatUserView(account: AuthAccountRow) {
   };
 }
 
+function formatLabAccessView(account: AuthAccountRow | null, config: AuthConfig, env: AuthEnvInput) {
+  const neonAuthConfigured = Boolean(env.NEON_AUTH_BASE_URL && env.NEON_AUTH_JWKS_URL);
+  if (!account) return { authMode: 'none', neonAuthConfigured, labAccessApproved: false, labAccessReason: 'unauthenticated' };
+  const approved = config.allowedEmails.has(account.email.trim().toLowerCase());
+  return {
+    authMode: account.provider === 'neon_auth' ? 'neon_auth' : 'google',
+    neonAuthConfigured,
+    labAccessApproved: approved,
+    labAccessReason: approved ? 'allowlisted_email' : 'pending_approval',
+  };
+}
+
 export interface ResolveAuthenticatedAccountOptions {
   allowPreviewBypass?: boolean;
 }
@@ -669,9 +716,14 @@ function selectCanonicalDriveFile(files: readonly DriveFileMeta[]): {
   };
 }
 
+function canonicalUploadFileId(file: DriveFileMeta | null | undefined): string | null {
+  return file && file.name === LEGACY_DRIVE_SNAPSHOT_FILENAME ? null : file?.id ?? null;
+}
+
 interface CoalescedRemoteSnapshots {
   primaryFile: DriveFileMeta;
   duplicateFileIds: string[];
+  legacyFileIds: string[];
   data: SyncSnapshotData;
   exportedAt: string;
   checksumSha256: string;
@@ -733,6 +785,7 @@ async function loadAndCoalesceRemoteSnapshots(params: {
   return {
     primaryFile: primary.file,
     duplicateFileIds: loaded.slice(1).map((entry) => entry.file.id),
+    legacyFileIds: loaded.filter((entry) => entry.file.name === LEGACY_DRIVE_SNAPSHOT_FILENAME).map((entry) => entry.file.id),
     data: coalescedData,
     exportedAt: latestExportedAt,
     checksumSha256: primary.checksumSha256,
@@ -774,6 +827,7 @@ export function registerAuthAndSyncRoutes(
   const getConfig = (): AuthConfig => resolveAuthConfig(getEnv());
   const oauthLimiter = new FixedWindowLimiter();
   const previewBypassLimiter = new FixedWindowLimiter();
+  const neonSessionLimiter = new FixedWindowLimiter();
 
   function enforceCsrf(request: FastifyRequest, reply: FastifyReply, config: AuthConfig): boolean {
     const env = getEnv();
@@ -859,6 +913,7 @@ export function registerAuthAndSyncRoutes(
         isPreviewBypass: false,
         user: null,
         drive: formatDriveView(null, null, config.syncDebounceMs),
+        ...formatLabAccessView(null, config, env),
       };
     }
 
@@ -871,6 +926,7 @@ export function registerAuthAndSyncRoutes(
         isPreviewBypass: false,
         user: null,
         drive: formatDriveView(null, null, config.syncDebounceMs),
+        ...formatLabAccessView(null, config, env),
       };
     }
 
@@ -889,6 +945,7 @@ export function registerAuthAndSyncRoutes(
         isPreviewBypass: false,
         user: null,
         drive: formatDriveView(null, null, config.syncDebounceMs),
+        ...formatLabAccessView(null, config, env),
       };
     }
 
@@ -900,6 +957,63 @@ export function registerAuthAndSyncRoutes(
       isPreviewBypass,
       user: formatUserView(auth.account),
       drive: formatDriveView(auth.account, syncState, config.syncDebounceMs),
+      ...formatLabAccessView(auth.account, config, env),
+    };
+  });
+
+  app.post<{ Body?: { token?: unknown; idToken?: unknown; accessToken?: unknown } }>('/api/auth/neon/session', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const config = getConfig();
+    const env = getEnv();
+    if (!enforceCsrf(request, reply, config)) return reply;
+    const limit = neonSessionLimiter.consume(
+      `neon-session:${resolveClientIp({ headers: request.headers, socket: request.raw.socket }, env as NodeJS.ProcessEnv)}`,
+      10,
+      getNow().getTime(),
+    );
+    if (!limit.allowed) {
+      reply.header('retry-after', String(limit.retryAfterSeconds));
+      return reply.code(429).send({ error: 'RATE_LIMITED' });
+    }
+    const rawToken = request.body?.token ?? request.body?.idToken ?? request.body?.accessToken;
+    if (!deps.store || !config.configured || typeof rawToken !== 'string' || !rawToken) {
+      return reply.code(503).send({ error: 'NEON_AUTH_NOT_CONFIGURED' });
+    }
+    const identity = await verifyNeonAuthJwt(rawToken, env, fetchFn);
+    if (!identity || !deps.neonAuthUserLookup) return reply.code(401).send({ error: 'UNAUTHORIZED' });
+    const liveUser = await deps.neonAuthUserLookup(identity.sub, identity.email);
+    if (!liveUser) return reply.code(401).send({ error: 'UNAUTHORIZED' });
+    if (liveUser.banned === true) return reply.code(403).send({ error: 'ACCOUNT_BANNED' });
+    const nowMs = getNow().getTime();
+    const nowIso = new Date(nowMs).toISOString();
+    const account = deps.store.upsertAuthAccount({
+      provider: 'neon_auth',
+      providerSub: identity.sub,
+      email: identity.email,
+      name: null,
+      pictureUrl: null,
+      scopes: 'profile',
+      accessTokenEnc: encryptToken(rawToken, config.encryptionKey),
+      refreshTokenEnc: null,
+      tokenExpiresAt: new Date(nowMs + SESSION_MAX_AGE_SECONDS * 1000).toISOString(),
+      nowIso,
+    });
+    const rawSessionToken = randomToken();
+    deps.store.createAuthSession({
+      id: sha256Hex(rawSessionToken),
+      accountId: account.id,
+      expiresAt: new Date(nowMs + SESSION_MAX_AGE_SECONDS * 1000).toISOString(),
+      createdAt: nowIso,
+      lastSeenAt: nowIso,
+    });
+    const approved = config.allowedEmails.has(identity.email) || liveUser.role === 'admin' || liveUser.role === 'lab_approved';
+    reply.header('set-cookie', buildSessionCookie(rawSessionToken, isHttpsRequest(request.protocol, request.headers)));
+    return {
+      authenticated: true,
+      user: formatUserView(account),
+      ...formatLabAccessView(account, config, env),
+      labAccessApproved: approved,
+      labAccessReason: approved ? 'approved' : 'pending_approval',
     };
   });
 
@@ -1390,6 +1504,9 @@ export function registerAuthAndSyncRoutes(
               timeoutMs: driveTimeoutMs,
             });
             const { primaryFile, duplicateFileIds } = selectCanonicalDriveFile(listedFiles);
+            const legacyFileIds = listedFiles
+              .filter((file) => file.name === LEGACY_DRIVE_SNAPSHOT_FILENAME)
+              .map((file) => file.id);
             const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id, {
               includeUnownedLocal: canAdoptLocal,
               snapshotAccountId: ownerKey,
@@ -1397,7 +1514,7 @@ export function registerAuthAndSyncRoutes(
             const snapshot = buildSnapshot(localData, nowIso);
             const uploaded = await uploadDriveSnapshot({
               accessToken,
-              fileId: primaryFile?.id ?? null,
+              fileId: canonicalUploadFileId(primaryFile),
               snapshot,
               fetchFn,
               timeoutMs: driveTimeoutMs,
@@ -1407,7 +1524,7 @@ export function registerAuthAndSyncRoutes(
             }
             await bestEffortDeleteDuplicateFiles({
               accessToken,
-              duplicateFileIds,
+              duplicateFileIds: [...new Set([...duplicateFileIds, ...legacyFileIds])],
               keepFileId: uploaded.id,
               fetchFn,
               timeoutMs: driveTimeoutMs,
@@ -1435,14 +1552,14 @@ export function registerAuthAndSyncRoutes(
             let targetFileId = coalesced.primaryFile.id;
             let finalChecksum = coalesced.checksumSha256;
             let finalData = coalesced.data;
-            if (coalesced.duplicateFileIds.length > 0) {
+            if (coalesced.duplicateFileIds.length > 0 || coalesced.legacyFileIds.length > 0) {
               finalData = stampSnapshotOwner(coalesced.data, ownerKey);
               assertSnapshotReferentialIntegrity(finalData);
               assertNoLocalForeignAccountConflict(ctx.store, finalData, ctx.account.id, canAdoptLocal);
               const consolidatedSnapshot = buildSnapshot(finalData, nowIso);
               const uploaded = await uploadDriveSnapshot({
                 accessToken,
-                fileId: coalesced.primaryFile.id,
+                fileId: canonicalUploadFileId(coalesced.primaryFile),
                 snapshot: consolidatedSnapshot,
                 fetchFn,
                 timeoutMs: driveTimeoutMs,
@@ -1458,7 +1575,7 @@ export function registerAuthAndSyncRoutes(
             if (coalesced.duplicateFileIds.length > 0) {
               await bestEffortDeleteDuplicateFiles({
                 accessToken,
-                duplicateFileIds: coalesced.duplicateFileIds,
+                duplicateFileIds: [...new Set([...coalesced.duplicateFileIds, ...coalesced.legacyFileIds])],
                 keepFileId: targetFileId,
                 fetchFn,
                 timeoutMs: driveTimeoutMs,
@@ -1487,7 +1604,7 @@ export function registerAuthAndSyncRoutes(
           const mergedSnapshot = buildSnapshot(mergedData, nowIso);
           const uploaded = await uploadDriveSnapshot({
             accessToken,
-            fileId: coalesced?.primaryFile.id ?? null,
+            fileId: canonicalUploadFileId(coalesced?.primaryFile),
             snapshot: mergedSnapshot,
             fetchFn,
             timeoutMs: driveTimeoutMs,
@@ -1500,10 +1617,10 @@ export function registerAuthAndSyncRoutes(
           if (canAdoptLocal) {
             ctx.store.adoptUnownedLocalData?.(ctx.account.id);
           }
-          if (coalesced && coalesced.duplicateFileIds.length > 0) {
+          if (coalesced && (coalesced.duplicateFileIds.length > 0 || coalesced.legacyFileIds.length > 0)) {
             await bestEffortDeleteDuplicateFiles({
               accessToken,
-              duplicateFileIds: coalesced.duplicateFileIds,
+              duplicateFileIds: [...new Set([...coalesced.duplicateFileIds, ...coalesced.legacyFileIds])],
               keepFileId: uploaded.id,
               fetchFn,
               timeoutMs: driveTimeoutMs,
@@ -1610,6 +1727,9 @@ export function registerAuthAndSyncRoutes(
               timeoutMs: driveTimeoutMs,
             });
             const { primaryFile, duplicateFileIds } = selectCanonicalDriveFile(listedFiles);
+            const legacyFileIds = listedFiles
+              .filter((file) => file.name === LEGACY_DRIVE_SNAPSHOT_FILENAME)
+              .map((file) => file.id);
             const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id, {
               includeUnownedLocal: canAdoptLocal,
               snapshotAccountId: ownerKey,
@@ -1617,7 +1737,7 @@ export function registerAuthAndSyncRoutes(
             const snapshot = buildSnapshot(localData, nowIso);
             const uploaded = await uploadDriveSnapshot({
               accessToken,
-              fileId: primaryFile?.id ?? null,
+              fileId: canonicalUploadFileId(primaryFile),
               snapshot,
               fetchFn,
               timeoutMs: driveTimeoutMs,
@@ -1627,7 +1747,7 @@ export function registerAuthAndSyncRoutes(
             }
             await bestEffortDeleteDuplicateFiles({
               accessToken,
-              duplicateFileIds,
+              duplicateFileIds: [...new Set([...duplicateFileIds, ...legacyFileIds])],
               keepFileId: uploaded.id,
               fetchFn,
               timeoutMs: driveTimeoutMs,
@@ -1653,14 +1773,14 @@ export function registerAuthAndSyncRoutes(
             let targetFileId = coalesced.primaryFile.id;
             let finalChecksum = coalesced.checksumSha256;
             let finalData = coalesced.data;
-            if (coalesced.duplicateFileIds.length > 0) {
+            if (coalesced.duplicateFileIds.length > 0 || coalesced.legacyFileIds.length > 0) {
               finalData = stampSnapshotOwner(coalesced.data, ownerKey);
               assertSnapshotReferentialIntegrity(finalData);
               assertNoLocalForeignAccountConflict(ctx.store, finalData, ctx.account.id, canAdoptLocal);
               const consolidatedSnapshot = buildSnapshot(finalData, nowIso);
               const uploaded = await uploadDriveSnapshot({
                 accessToken,
-                fileId: coalesced.primaryFile.id,
+                fileId: canonicalUploadFileId(coalesced.primaryFile),
                 snapshot: consolidatedSnapshot,
                 fetchFn,
                 timeoutMs: driveTimeoutMs,
@@ -1676,7 +1796,7 @@ export function registerAuthAndSyncRoutes(
             if (coalesced.duplicateFileIds.length > 0) {
               await bestEffortDeleteDuplicateFiles({
                 accessToken,
-                duplicateFileIds: coalesced.duplicateFileIds,
+                duplicateFileIds: [...new Set([...coalesced.duplicateFileIds, ...coalesced.legacyFileIds])],
                 keepFileId: targetFileId,
                 fetchFn,
                 timeoutMs: driveTimeoutMs,
@@ -1705,7 +1825,7 @@ export function registerAuthAndSyncRoutes(
           const mergedSnapshot = buildSnapshot(mergedData, nowIso);
           const uploaded = await uploadDriveSnapshot({
             accessToken,
-            fileId: coalesced?.primaryFile.id ?? null,
+            fileId: canonicalUploadFileId(coalesced?.primaryFile),
             snapshot: mergedSnapshot,
             fetchFn,
             timeoutMs: driveTimeoutMs,
@@ -1718,10 +1838,10 @@ export function registerAuthAndSyncRoutes(
           if (canAdoptLocal) {
             ctx.store.adoptUnownedLocalData?.(ctx.account.id);
           }
-          if (coalesced && coalesced.duplicateFileIds.length > 0) {
+          if (coalesced && (coalesced.duplicateFileIds.length > 0 || coalesced.legacyFileIds.length > 0)) {
             await bestEffortDeleteDuplicateFiles({
               accessToken,
-              duplicateFileIds: coalesced.duplicateFileIds,
+              duplicateFileIds: [...new Set([...coalesced.duplicateFileIds, ...coalesced.legacyFileIds])],
               keepFileId: uploaded.id,
               fetchFn,
               timeoutMs: driveTimeoutMs,

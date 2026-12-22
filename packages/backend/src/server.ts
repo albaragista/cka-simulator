@@ -236,6 +236,8 @@ export interface ServerDeps {
   metricsEnv?: NodeJS.ProcessEnv;
   /** Optional runtime env override for `GET /api/release-identity` (`SSM-DEPLOY-05`). */
   releaseIdentityEnv?: NodeJS.ProcessEnv;
+  /** Live Neon Auth user lookup for the Neon session exchange. */
+  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ role?: string | null; banned?: boolean } | null>;
   /** Optional pre-resolved metrics configuration (typically supplied by `createMainServer`). */
   metricsConfig?: MetricsConfig;
   /** Optional shared Prometheus metrics registry override for tests. */
@@ -668,7 +670,6 @@ function isNonDbReadPath(method: string, pathname: string): boolean {
   if (upper === 'GET' && pathname === '/api/release-identity') return true;
   if (upper !== 'GET' && upper !== 'HEAD') return false;
   return (
-    pathname === '/api/prerequisites' ||
     pathname === '/api/exercises' ||
     pathname === '/api/mock-exams' ||
     pathname.startsWith('/api/mock-exams/') ||
@@ -1270,7 +1271,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
     }
 
-    if (publicBind || (deps.neonStoreSync && deps.store && requiresSessionCookieBeforeDb(canonicalPath))) {
+    const publicCurriculumRead = !lockscreenConfig.enabled && isNonDbReadPath(request.method, canonicalPath);
+    if ((publicBind && !publicCurriculumRead) || (deps.neonStoreSync && deps.store && requiresSessionCookieBeforeDb(canonicalPath))) {
       const rawToken = parseCookies(request.headers.cookie)[SESSION_COOKIE_NAME];
       if (!rawToken) {
         return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
@@ -1279,7 +1281,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
     // Non-DB read routes never need Neon hydration when no public-mode session
     // validation against the DB is required.
-    if (!publicBind && isNonDbReadPath(request.method, canonicalPath)) return;
+    if (isNonDbReadPath(request.method, canonicalPath) && (!publicBind || publicCurriculumRead)) return;
 
     if (deps.neonStoreSync) {
       const ctx = requestContexts.get(request);
@@ -1959,6 +1961,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       recordStorageError: (adapter, operation) => metrics.recordStorageError(adapter, operation),
       emitAuditLog: (record) => emitLokiAudit(record),
     },
+    neonAuthUserLookup: deps.neonAuthUserLookup,
   });
 
   // ---- History (store-backed; survives restart) ---------------------------
@@ -4960,6 +4963,29 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       if (decoded === '/' || decoded === '/index.html') {
         return sendIndexHtml(reply);
+      }
+
+      // Legal pages are explicit static routes. Never use the SPA fallback or
+      // follow a symlink for these policy documents.
+      if (decoded === '/ref/policy' || decoded === '/ref/policy/' || decoded === '/ref/terms' || decoded === '/ref/terms/') {
+        const section = decoded.startsWith('/ref/policy') ? 'policy' : 'terms';
+        const directory = resolve(webDistRoot, 'ref', section);
+        const indexPath = resolve(directory, 'index.html');
+        try {
+          const dirStat = lstatSync(directory);
+          const indexStat = lstatSync(indexPath);
+          if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || indexStat.isSymbolicLink() || !indexStat.isFile()) {
+            return reply.code(404).send({ error: 'Not Found' });
+          }
+          const realTarget = realpathSync(indexPath);
+          if (!realTarget.startsWith(`${webDistRoot}${sep}`)) {
+            return reply.code(404).send({ error: 'Not Found' });
+          }
+          reply.header('cache-control', 'no-cache');
+          return reply.code(200).type('text/html; charset=utf-8').send(readFileSync(realTarget));
+        } catch {
+          return reply.code(404).send({ error: 'Not Found' });
+        }
       }
 
       const rel = decoded.replace(/^\/+/, '');

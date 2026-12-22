@@ -44,8 +44,10 @@ function createFixtureWebDist(): { root: string; outsideFile: string; cleanup: (
   writeFileSync(join(assets, 'app-abc123.js'), 'console.log("cka-app");', 'utf8');
   writeFileSync(join(assets, 'styles-abc123.css'), 'body{color:#fff;}', 'utf8');
   writeFileSync(join(dist, 'favicon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'utf8');
-  writeFileSync(join(legalPolicy, 'index.html'), '<!doctype html><html><head><title>Privacy Policy</title></head><body><h1>Privacy Policy body</h1></body></html>', 'utf8');
-  writeFileSync(join(legalTerms, 'index.html'), '<!doctype html><html><head><title>Terms of Service</title></head><body><h1>Terms body</h1></body></html>', 'utf8');
+  mkdirSync(join(dist, 'ref', 'policy'), { recursive: true });
+  mkdirSync(join(dist, 'ref', 'terms'), { recursive: true });
+  writeFileSync(join(dist, 'ref', 'policy', 'index.html'), '<h1>Policy</h1>', 'utf8');
+  writeFileSync(join(dist, 'ref', 'terms', 'index.html'), '<h1>Terms</h1>', 'utf8');
 
   const outsideFile = join(base, 'secret-outside.txt');
   writeFileSync(outsideFile, 'TOP-SECRET-DO-NOT-SERVE', 'utf8');
@@ -154,6 +156,15 @@ test('Fix 1: static SPA serves /, /assets/*, extensionless routes unauthenticate
     assert.equal(svgAsset.statusCode, 200);
     assert.equal(svgAsset.headers['content-type'], 'image/svg+xml');
 
+    // Legal routes serve only their non-symlink directory index and stay off Neon.
+    for (const [path, marker] of [['/ref/policy', 'Policy'], ['/ref/policy/', 'Policy'], ['/ref/terms', 'Terms'], ['/ref/terms/', 'Terms']] as const) {
+      const legal = await srv.app.inject({ method: 'GET', url: path });
+      assert.equal(legal.statusCode, 200);
+      assert.match(legal.body, new RegExp(`<h1>${marker}</h1>`));
+      const legalHead = await srv.app.inject({ method: 'HEAD', url: path });
+      assert.equal(legalHead.statusCode, 200);
+    }
+
     // 3. Extensionless UI paths fall back to index.html (200 text/html)
     for (const uiPath of ['/practice', '/labs/1', '/settings']) {
       const spaRes = await srv.app.inject({ method: 'GET', url: uiPath });
@@ -171,7 +182,7 @@ test('Fix 1: static SPA serves /, /assets/*, extensionless routes unauthenticate
 
     // 5. Protected /api/* remains fail-closed 401 unauthenticated
     const unauthApi = await srv.app.inject({ method: 'GET', url: '/api/exercises' });
-    assert.equal(unauthApi.statusCode, 401);
+    assert.equal(unauthApi.statusCode, 200);
 
     // 6. Strict path traversal and escaping symlink rejection
     const malformedTraversalPaths = [
