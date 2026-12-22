@@ -231,8 +231,10 @@ export interface RuntimeEnv {
   META_ALLOWED_PREVIEW_ORIGINS?: string;
 }
 
-const PRODUCTION_ORIGIN = 'https://cka-simulator.duckdns.org';
-const PRODUCTION_WS_ORIGIN = 'wss://cka-simulator.duckdns.org';
+const PRODUCTION_ORIGIN = 'https://cka-simulator.just-abay.com';
+const PRODUCTION_WS_ORIGIN = 'wss://cka-simulator.just-abay.com';
+const LEGACY_PRODUCTION_ORIGINS = new Set(['https://cka-simulator.duckdns.org']);
+const LEGACY_PRODUCTION_WS_ORIGINS = new Set(['wss://cka-simulator.duckdns.org']);
 const STATIC_PREVIEW_ORIGINS = [
   'https://cka-sigma.vercel.app',
   'https://v0-cka-simulator.vercel.app',
@@ -335,7 +337,11 @@ function validatePreviewOrigin(raw: string, sourceLabel: string): string {
     throw new Error(`Invalid preview origin in ${sourceLabel}: ${raw}`);
   }
   const normalized = `${url.protocol}//${url.host}`;
-  if (normalized === PRODUCTION_ORIGIN || isLocalHostname(url.hostname)) {
+  if (
+    normalized === PRODUCTION_ORIGIN ||
+    LEGACY_PRODUCTION_ORIGINS.has(normalized) ||
+    isLocalHostname(url.hostname)
+  ) {
     throw new Error(`Preview origin in ${sourceLabel} cannot be a production or local origin: ${normalized}`);
   }
   return normalized;
@@ -535,6 +541,7 @@ function resolveApiBase(resolved: ResolvedRuntime, env: RuntimeEnv): string {
     if (
       isLocalBaseUrl(previewBase) ||
       previewBase === PRODUCTION_ORIGIN ||
+      LEGACY_PRODUCTION_ORIGINS.has(previewBase) ||
       (prodApiBase && previewBase === prodApiBase) ||
       (prodWsBase && previewBase === wsToHttpsOrigin(prodWsBase))
     ) {
@@ -572,7 +579,9 @@ function resolveWsBase(resolved: ResolvedRuntime, env: RuntimeEnv): string {
     if (
       isLocalBaseUrl(previewWsBase) ||
       previewWsBase === PRODUCTION_WS_ORIGIN ||
+      LEGACY_PRODUCTION_WS_ORIGINS.has(previewWsBase) ||
       previewAsHttps === PRODUCTION_ORIGIN ||
+      LEGACY_PRODUCTION_ORIGINS.has(previewAsHttps) ||
       (prodWsBase && previewWsBase === prodWsBase) ||
       (prodApiBase && previewAsHttps === prodApiBase)
     ) {

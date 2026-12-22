@@ -216,11 +216,11 @@ test('1. Initial connect sends resize once immediately in both local and tickete
       term,
       refit: () => {},
       onStatus: (s) => statuses.push(s),
-      currentOrigin: 'https://cka-simulator.duckdns.org',
+      currentOrigin: 'https://cka-simulator.just-abay.com',
       env: {
         PROD: true,
-        VITE_API_BASE_URL: 'https://api.cka-simulator.duckdns.org',
-        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.duckdns.org',
+        VITE_API_BASE_URL: 'https://api.cka-simulator.just-abay.com',
+        VITE_WS_BASE_URL: 'wss://ws.cka-simulator.just-abay.com',
       },
       requestTicket: async () => ({ ticket: 'sec-15-01-ticket' }),
       createWebSocket: (url) => {
