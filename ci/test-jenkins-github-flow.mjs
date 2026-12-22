@@ -2276,12 +2276,12 @@ async function runTests() {
       // Stage 5 exact name preserved for Telegram bridge
       assert.match(jenkinsfile, /stage\('Owner Preview Approval Gate'\)/);
 
-      // Stage 7 gated on EFFECTIVE_ENABLE_SSM_DEPLOY == 'true' AND main branch or approved main PR
+      // Stage 7 gated on EFFECTIVE_ENABLE_SSM_DEPLOY == 'true', OWNER_DEPLOY_APPROVED == 'true', AND main branch or approved main PR
       assert.match(
         jenkinsfile,
-        /stage\('AWS SSM deploy from main \(explicit opt-in\)'\)\s*\{\s*when\s*\{\s*allOf\s*\{[\s\S]*?env\.EFFECTIVE_ENABLE_SSM_DEPLOY == 'true'[\s\S]*?\(env\.FLOW_MODE == 'branch' && env\.HEAD_BRANCH == 'main'\)\s*\|\|\s*\(env\.FLOW_MODE == 'pr' && env\.MERGE_APPROVED == 'true' && env\.BASE_BRANCH == 'main'\)/
+        /stage\('AWS SSM deploy from main \(explicit opt-in\)'\)\s*\{\s*when\s*\{\s*allOf\s*\{[\s\S]*?env\.EFFECTIVE_ENABLE_SSM_DEPLOY == 'true'[\s\S]*?env\.OWNER_DEPLOY_APPROVED == 'true'[\s\S]*?\(env\.FLOW_MODE == 'branch' && env\.HEAD_BRANCH == 'main'\)\s*\|\|\s*\(env\.FLOW_MODE == 'pr' && env\.MERGE_APPROVED == 'true' && env\.BASE_BRANCH == 'main'\)/
       );
-      assert.match(jenkinsfile, /"DEPLOY_ENV=\$\{env\.EFFECTIVE_DEPLOY_ENV\}"[\s\S]*?sh '\.\/ci\/deploy-ssm\.sh'/);
+      assert.match(jenkinsfile, /"DEPLOY_ENV=\$\{env\.EFFECTIVE_DEPLOY_ENV\}"[\s\S]*?\.\/ci\/deploy-ssm\.sh/);
 
       // Stage 8 gated on EFFECTIVE_POST_DEPLOY_SMOKE or prod SSM_DEPLOYED, and binds resolved DEPLOY_ENV & POST_DEPLOY_SMOKE
       assert.match(

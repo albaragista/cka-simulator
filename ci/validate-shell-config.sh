@@ -8,6 +8,12 @@ bash -n ci/vercel-ignore-build.sh
 test -x ci/vercel-ignore-build.sh
 bash -n ci/refresh-prod-ssm.sh
 test -x ci/refresh-prod-ssm.sh
+bash -n ci/install-jenkins-ssm-tools.sh
+test -x ci/install-jenkins-ssm-tools.sh
+bash -n ci/stage-release-artifact.sh
+test -x ci/stage-release-artifact.sh
+bash -n ci/build-release-bundle.sh
+test -x ci/build-release-bundle.sh
 ./ci/test-deploy-policy.sh
 node ./ci/test-local-preview-daemon.mjs
 node ./ci/test-preview-tunnel-proxy.mjs
