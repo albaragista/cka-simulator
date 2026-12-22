@@ -21,6 +21,16 @@ pipeline {
       defaultValue: 'development',
       description: 'Git branch matching PR head branch (e.g. feat/... for dev PRs, development for dev->main PRs, or main for branch-only checks).'
     )
+    string(
+      name: 'PREVIEW_BRANCH',
+      defaultValue: '',
+      description: 'Explicit post-merge localhost preview branch label; requires PREVIEW_SHA and PR empty or closed (no merge).'
+    )
+    string(
+      name: 'PREVIEW_SHA',
+      defaultValue: '',
+      description: 'Exact 40-character commit SHA for post-merge localhost preview; requires PREVIEW_BRANCH and PR empty or closed (no merge).'
+    )
     booleanParam(
       name: 'DEPLOY_LOCALHOST_PREVIEW',
       defaultValue: true,
@@ -54,7 +64,9 @@ pipeline {
           def githubCredId = env.GITHUB_CREDENTIAL_ID ?: 'github-pat-cka'
           withEnv([
             "PARAM_PR=${params.PR ?: ''}",
-            "PARAM_BRANCH_NAME=${params.BRANCH_NAME ?: ''}"
+            "PARAM_BRANCH_NAME=${params.BRANCH_NAME ?: ''}",
+            "PARAM_PREVIEW_BRANCH=${params.PREVIEW_BRANCH ?: ''}",
+            "PARAM_PREVIEW_SHA=${params.PREVIEW_SHA ?: ''}"
           ]) {
             withCredentials([string(credentialsId: githubCredId, variable: 'GITHUB_TOKEN')]) {
               sh '''
@@ -153,6 +165,9 @@ pipeline {
     }
 
     stage('Verify GitHub CI & Vercel Preview Checks') {
+      when {
+        expression { env.FLOW_MODE != 'preview' }
+      }
       steps {
         script {
           env.LAST_STAGE = env.STAGE_NAME
@@ -182,8 +197,13 @@ pipeline {
     stage('Deploy Localhost Preview & Health Check (dev PR only)') {
       when {
         allOf {
-          expression { env.FLOW_MODE == 'pr' }
-          expression { env.BASE_BRANCH == 'development' }
+          anyOf {
+            allOf {
+              expression { env.FLOW_MODE == 'pr' }
+              expression { env.BASE_BRANCH == 'development' }
+            }
+            expression { env.FLOW_MODE == 'preview' }
+          }
           expression { env.EFFECTIVE_LOCALHOST_PREVIEW == 'true' }
         }
       }
@@ -196,7 +216,7 @@ pipeline {
               env.LOCAL_PREVIEW_ACTIVE = 'true'
               sh '''
                 set -eu
-                LOCAL_PREVIEW_MODE=pr-preview node ./ci/jenkins-github-flow.mjs local-preview
+                LOCAL_PREVIEW_MODE=pr-preview LOCAL_PREVIEW_SHA="$HEAD_SHA" node ./ci/jenkins-github-flow.mjs local-preview
               '''
               env.LOCAL_PREVIEW_STATUS = 'pr_preview_healthy'
               env.LOCAL_PREVIEW_WEB_URL = 'http://localhost:5173'
