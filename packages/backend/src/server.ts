@@ -4968,14 +4968,15 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         return reply.code(404).send({ error: 'Not Found' });
       }
 
+      // Resolve directory indexes before the SPA fallback. This keeps direct
+      // extensionless links to static documents (for example /ref/policy)
+      // from being mistaken for client-side application routes.
       let staticCandidate = candidate;
-      // Directory-style static pages (for example `/ref/policy` backed by
-      // `public/ref/policy/index.html`) must win over the SPA fallback. This
-      // preserves extensionless application routes while allowing legal pages
-      // to be served directly at their exact public URLs.
       if (existsSync(candidate) && statSync(candidate).isDirectory()) {
         const directoryIndex = resolve(candidate, 'index.html');
-        if (existsSync(directoryIndex)) staticCandidate = directoryIndex;
+        if (directoryIndex.startsWith(`${candidate}${sep}`) && existsSync(directoryIndex)) {
+          staticCandidate = directoryIndex;
+        }
       }
 
       if (existsSync(staticCandidate)) {
