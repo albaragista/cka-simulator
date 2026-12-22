@@ -56,7 +56,7 @@ export interface TerminalSocketLike {
   onclose: ((event: { code?: number; reason?: string }) => void) | null;
   onerror: ((event: unknown) => void) | null;
   send(data: string): void;
-  close(): void;
+  close(code?: number, reason?: string): void;
 }
 
 export interface TerminalLike {
@@ -604,7 +604,7 @@ export function connectTerminalSession(
         activeSocket.onmessage = null;
         activeSocket.onclose = null;
         activeSocket.onerror = null;
-        activeSocket.close();
+        activeSocket.close(1000, 'client_dispose');
       }
     },
   };
