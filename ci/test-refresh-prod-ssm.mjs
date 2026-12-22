@@ -1135,6 +1135,97 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
       `Every sh ''' block must start at line 1 col 1 with #!/usr/bin/env bash (found: ${JSON.stringify(match[1])})`,
     );
   }
+
+  // Groovy slashy-regex parse regression guard (ci/Jenkinsfile.ssm-refresh:69)
+  assert.ok(
+    jf.includes("!(reasonText ==~ '^[A-Za-z0-9 ._:/@-]{0,120}$')"),
+    'ci/Jenkinsfile.ssm-refresh must validate REASON with single-quoted regex string (not slashy literal)',
+  );
+  assert.equal(
+    jf.includes('==~ /^[A-Za-z0-9 ._:/@-]{0,120}$/'),
+    false,
+    'ci/Jenkinsfile.ssm-refresh must not contain unescaped slash inside Groovy slashy regex literal',
+  );
+
+  function assertNoBrokenGroovySlashyRegex(sourceText, fileLabel) {
+    const lines = sourceText.split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx];
+      const opMatch = /(?:==~|=~)\s*\//.exec(line);
+      if (!opMatch) continue;
+      const openSlashIdx = opMatch.index + opMatch[0].length - 1;
+      let closeSlashIdx = -1;
+      let escaped = false;
+      for (let i = openSlashIdx + 1; i < line.length; i += 1) {
+        const ch = line[i];
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (ch === '\\') {
+          escaped = true;
+          continue;
+        }
+        if (ch === '/') {
+          closeSlashIdx = i;
+          break;
+        }
+      }
+      assert.notEqual(
+        closeSlashIdx,
+        -1,
+        `${fileLabel}:${idx + 1}: unterminated Groovy slashy regex literal`,
+      );
+      const body = line.slice(openSlashIdx + 1, closeSlashIdx);
+      const after = line.slice(closeSlashIdx + 1);
+      // Unescaped '/' inside regex body prematurely closes the slashy literal, leaving another '/' or non-delimiter tokens behind
+      assert.match(
+        after,
+        /^\s*(?:$|\)|;|&&|\|\||\{|,|\?|:|\/\/)/,
+        `${fileLabel}:${idx + 1}: Groovy slashy regex appears prematurely terminated by unescaped '/' (remainder: ${JSON.stringify(after)})`,
+      );
+      const afterCode = after.replace(/\/\/.*$/, '');
+      assert.equal(
+        /(?<!\\)\//.test(afterCode),
+        false,
+        `${fileLabel}:${idx + 1}: trailing unescaped '/' after Groovy slashy regex indicates unescaped '/' inside pattern`,
+      );
+      // Ensure no unclosed character class caused by premature '/' inside [...]
+      let inClass = false;
+      let classEsc = false;
+      for (const ch of body) {
+        if (classEsc) {
+          classEsc = false;
+          continue;
+        }
+        if (ch === '\\') {
+          classEsc = true;
+          continue;
+        }
+        if (ch === '[' && !inClass) inClass = true;
+        else if (ch === ']' && inClass) inClass = false;
+      }
+      assert.equal(
+        inClass,
+        false,
+        `${fileLabel}:${idx + 1}: Groovy slashy regex body has unclosed '[' character class (premature '/' termination)`,
+      );
+    }
+  }
+
+  assertNoBrokenGroovySlashyRegex(jf, 'ci/Jenkinsfile.ssm-refresh');
+  const mainJenkinsfile = fs.readFileSync(path.join(ROOT_DIR, 'Jenkinsfile'), 'utf8');
+  assertNoBrokenGroovySlashyRegex(mainJenkinsfile, 'Jenkinsfile');
+  // Negative self-checks proving the guard catches unescaped '/' inside Groovy slashy regexes
+  assert.throws(
+    () => assertNoBrokenGroovySlashyRegex("if (!(reasonText ==~ /^[A-Za-z0-9 ._:/@-]{0,120}$/)) {", 'synthetic'),
+    /prematurely terminated|unclosed/,
+  );
+  assert.throws(
+    () => assertNoBrokenGroovySlashyRegex('if (p ==~ /^/api/health$/) {', 'synthetic'),
+    /prematurely terminated|trailing unescaped/,
+  );
+  assertNoBrokenGroovySlashyRegex('if (p ==~ /^\\/api\\/health$/) {', 'synthetic-valid');
 }
 
 // ===========================================================================
