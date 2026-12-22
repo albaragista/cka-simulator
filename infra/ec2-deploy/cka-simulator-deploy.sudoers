@@ -1,0 +1,9 @@
+# Least-privilege sudoers drop-in for /etc/sudoers.d/cka-deploy (mode 0440 root:root).
+# Allows the ubuntu deploy SSH session to invoke ONLY /usr/local/sbin/cka-simulator-deploy
+# with an exact `--artifact-digest sha256:<64-hex>` argument, locked secure_path, and !setenv.
+# Validated with `visudo -cf` during installation (SSM-DEPLOY-03).
+
+Defaults:ubuntu !requiretty, !setenv, env_reset
+Defaults:ubuntu secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+ubuntu ALL=(root) NOPASSWD: /usr/local/sbin/cka-simulator-deploy --artifact-digest sha256\:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]
