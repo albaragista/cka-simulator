@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 No unreleased changes yet.
 
+## [2026-12-22] — Production Domain Migration (`cka-simulator.just-abay.com`) & Jenkins-Native SSM Deploy
+
+Prepared `development` release refresh ahead of `development` to `main` Production promotion, covering PRs #95, #96, #97, and #99 (following `d6ad6bc8`).
+
+### Added
+- **Authenticated Zero-DB `GET /api/release-identity` Endpoint** (`server.ts`, `observability.ts`, `release-identity.test.ts`, PR #95): added canonical `GET /api/release-identity` (`exposeHeadRoute: false`) evaluated before the Lock Screen `423` gate and `neonStoreSync` hydration (`0` PostgreSQL queries), authenticated via SHA-256 `timingSafeEqual` Bearer token against `CKA_RELEASE_IDENTITY_TOKEN`, reading `.release-identity.json` with `lstatSync` + `O_NOFOLLOW` + bounded `<= 1024 B` read, projecting exact 2-key JSON (`artifactDigest`, `commitSha`), and adding `CKA_RELEASE_IDENTITY_TOKEN` redaction across backend and Loki shippers.
+- **Hardened EC2 Atomic Deploy Wrapper, Least-Privilege Sudoers & Systemd Drop-In** (`infra/ec2-deploy/*`, `infra/grafana/ec2/alloy-production.alloy`, `infra/grafana/validate-grafana.mjs`, PR #96): added `cka-simulator-deploy` (`0750 root:root`, exclusive `flock`, strict `--artifact-digest sha256:<64-hex>`, single-pass `O_RDONLY | O_NOFOLLOW` copy into root-owned `0700` dir eliminating staging TOCTOU, SHA-256 verification before Python `tarfile` extraction rejecting traversal/links/`.env*`/setuid, `just-abay.com` Vite bundle guard, `node_modules` lockfile reuse / `npm ci --omit=dev` as `cka`, atomic symlink swap + automatic health rollback, 3-release pruning), `visudo`-checked `cka-simulator-deploy.sudoers`, `cka-simulator-deploy.conf` drop-in, idempotent `install-ec2-deploy.sh`, and `RELEASE_IDENTITY_TOKEN` pre-egress Alloy redaction.
+- **Jenkins-Native `AWS-StartSSHSession` Deploy Pipeline & Lock Screen Smoke** (`Jenkinsfile`, `ci/install-jenkins-ssm-tools.sh`, `ci/build-release-bundle.sh`, `ci/stage-release-artifact.sh`, `ci/deploy-ssm.sh`, `ci/post-deploy-smoke.sh`, `ci/Jenkinsfile.ssm-refresh`, `docs/jenkins-prod-ssm-refresh.md`, PR #97): added version-pinned `aarch64` AWS CLI v2 (GPG + SHA-256, `--proto-redir '=https'`) and `session-manager-plugin` installer, deterministic PAX release bundle builder (skipping all `.env*` files), ED25519-pinned `AWS-StartSSHSession` artifact staging, closed the `branch == main` 2-tap Owner Production Confirmation gate gap, bound all AWS/SSH credentials strictly post-gate, switched `ci/deploy-ssm.sh` to direct `exec sudo -n /usr/local/sbin/cka-simulator-deploy --artifact-digest`, and updated `ci/post-deploy-smoke.sh` to verify zero-DB `/api/health`, Bearer `/api/release-identity`, and fail-closed HTTP `423` on `/api/sessions` when `EXPECT_LOCKSCREEN_423=true`.
+
+### Changed
+- **Production Origin Migration (`cka-simulator.duckdns.org` → `cka-simulator.just-abay.com`)** (`packages/backend/src/auth/google.ts`, `packages/backend/src/auth/previewBypass.ts`, `apps/web/src/lib/api.ts`, backend/frontend tests, PR #99): updated canonical Production origin to `https://cka-simulator.just-abay.com` / `wss://cka-simulator.just-abay.com` while retaining defense-in-depth fail-closed Preview Auth Bypass and preview origin/API/WS blocking on legacy `cka-simulator.duckdns.org` (`PBG-EDGE-01..05`).
+
 ## [2026-12-22] — P0 Terminal Rate-Limiting & Lifecycle Fixes, HTTP/2 Preview Tunnel Readiness & Wave 5 Supply-Chain Updates
 
 Prepared `development` release refresh ahead of `development` to `main` Production promotion, covering Wave 5 and P0 PRs #60, #61, #63, #64, #65, #66, #67, #83, #84, #85, #86, #87, #89, #90, #91, and #92 (following PR #82).
