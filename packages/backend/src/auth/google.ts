@@ -82,7 +82,8 @@ function parseSyncDebounceMs(raw: string | undefined): number {
   return n;
 }
 
-const PRODUCTION_ORIGIN = 'https://cka-simulator.duckdns.org';
+const PRODUCTION_ORIGIN = 'https://cka-simulator.just-abay.com';
+const LEGACY_PRODUCTION_ORIGINS = new Set(['https://cka-simulator.duckdns.org']);
 const STRICT_DNS_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 const IPV4_LITERAL_RE = /^\d+(?:\.\d+)+$/;
 
@@ -180,7 +181,8 @@ export function parseVercelPreviewOrigin(raw: string | undefined): string | null
     url.hash !== '' ||
     url.hostname !== lower ||
     isLoopbackOrLocalHost(url.hostname) ||
-    url.origin === PRODUCTION_ORIGIN
+    url.origin === PRODUCTION_ORIGIN ||
+    LEGACY_PRODUCTION_ORIGINS.has(url.origin)
   ) {
     return null;
   }
@@ -198,7 +200,13 @@ function parseStrictHttpsPreviewOrigin(raw: string): string | null {
   const parsed = parseHttpUrl(trimmed);
   if (!parsed || parsed.protocol !== 'https:') return null;
   if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return null;
-  if (isLoopbackOrLocalHost(parsed.hostname) || parsed.origin === PRODUCTION_ORIGIN) return null;
+  if (
+    isLoopbackOrLocalHost(parsed.hostname) ||
+    parsed.origin === PRODUCTION_ORIGIN ||
+    LEGACY_PRODUCTION_ORIGINS.has(parsed.origin)
+  ) {
+    return null;
+  }
   return parsed.origin;
 }
 
