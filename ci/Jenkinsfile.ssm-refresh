@@ -259,11 +259,12 @@ pipeline {
             "REFRESH_REASON=${reasonText}"
           ]) {
             withCredentials([
-              amazonWebServices(
+              [
+                $class: 'AmazonWebServicesCredentialsBinding',
                 credentialsId: awsCredId,
                 accessKeyVariable: 'AWS_ACCESS_KEY_ID',
                 secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
-              ),
+              ],
               string(
                 credentialsId: ec2CredId,
                 variable: 'EC2_INSTANCE_ID'

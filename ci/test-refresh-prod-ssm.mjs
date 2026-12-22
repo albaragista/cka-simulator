@@ -1095,7 +1095,7 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
     "submitterFilter: 'cka-simulator-owners'",
     "stage('Pre-Validate SSM & Restart EC2 Service(s)')",
     "stage('External HTTPS Smoke Check')",
-    'amazonWebServices(',
+    "AmazonWebServicesCredentialsBinding",
     'sshUserPrivateKey(',
     'session-manager-plugin',
     'prod-ec2-ssm-ssh-key',
@@ -1116,10 +1116,11 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
   // SSMSSH-05: Production AWS & SSH withCredentials must be scoped strictly AFTER Owner Production Refresh Confirmation
   const gateStageIdx = jf.indexOf("stage('Owner Production Refresh Confirmation')");
   const execStageIdx = jf.indexOf("stage('Pre-Validate SSM & Restart EC2 Service(s)')");
-  const awsCredBindIdx = jf.indexOf('amazonWebServices(');
+  const awsCredBindIdx = jf.indexOf('AmazonWebServicesCredentialsBinding');
   const sshCredBindIdx = jf.indexOf('sshUserPrivateKey(');
   assert.ok(gateStageIdx > 0 && execStageIdx > gateStageIdx, 'Confirmation gate must precede execution stage');
-  assert.ok(awsCredBindIdx > execStageIdx, 'amazonWebServices withCredentials must appear strictly AFTER 2-tap gate');
+  assert.ok(awsCredBindIdx > execStageIdx, 'AmazonWebServicesCredentialsBinding withCredentials must appear strictly AFTER 2-tap gate');
+  assert.equal(jf.includes('amazonWebServices('), false, 'Must not use unsupported amazonWebServices() DSL step');
   assert.ok(sshCredBindIdx > execStageIdx, 'sshUserPrivateKey withCredentials must appear strictly AFTER 2-tap gate');
   const preGateSlice = jf.slice(0, gateStageIdx);
   assert.ok(!preGateSlice.includes('withCredentials('), 'Stage 1 must not bind production credentials before 2-tap gate');
