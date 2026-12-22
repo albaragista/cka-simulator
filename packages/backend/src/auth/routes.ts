@@ -77,6 +77,7 @@ import {
 
 import type {
   AuthLoginResult,
+  DriveCleanupFailureKind,
   DriveSyncResult,
   DriveSyncStrategy,
   StorageAdapterLabel,
@@ -86,6 +87,7 @@ import type {
 export interface AuthSyncObservabilityHooks {
   recordAuthLogin?: (result: AuthLoginResult) => void;
   recordDriveSync?: (strategy: DriveSyncStrategy, result: DriveSyncResult) => void;
+  recordDriveCleanupFailure?: (kind: DriveCleanupFailureKind) => void;
   recordStorageError?: (adapter: StorageAdapterLabel, operation: StorageOperationLabel) => void;
   emitAuditLog?: (record: Record<string, unknown>) => void;
 }
@@ -798,7 +800,10 @@ async function bestEffortDeleteDuplicateFiles(params: {
   keepFileId: string;
   fetchFn: FetchLike;
   timeoutMs?: number;
+  legacyFileIds?: readonly string[];
+  onDeleteFailure?: (kind: DriveCleanupFailureKind) => void;
 }): Promise<void> {
+  const legacyIds = new Set(params.legacyFileIds ?? []);
   for (const dupId of params.duplicateFileIds) {
     if (!dupId || dupId === params.keepFileId) continue;
     try {
@@ -811,6 +816,7 @@ async function bestEffortDeleteDuplicateFiles(params: {
     } catch {
       // Best-effort cleanup strictly AFTER upload succeeded: never fail an
       // already-committed sync because a duplicate delete failed transiently.
+      params.onDeleteFailure?.(legacyIds.has(dupId) ? 'legacy' : 'duplicate');
     }
   }
 }
@@ -828,6 +834,14 @@ export function registerAuthAndSyncRoutes(
   const oauthLimiter = new FixedWindowLimiter();
   const previewBypassLimiter = new FixedWindowLimiter();
   const neonSessionLimiter = new FixedWindowLimiter();
+  const recordDriveCleanupFailure = (kind: DriveCleanupFailureKind): void => {
+    deps.observability?.recordDriveCleanupFailure?.(kind);
+    deps.observability?.emitAuditLog?.({
+      event: 'drive_snapshot_cleanup_failed',
+      level: 'warn',
+      fileKind: kind,
+    });
+  };
 
   function enforceCsrf(request: FastifyRequest, reply: FastifyReply, config: AuthConfig): boolean {
     const env = getEnv();
@@ -1535,6 +1549,8 @@ export function registerAuthAndSyncRoutes(
               keepFileId: uploaded.id,
               fetchFn,
               timeoutMs: driveTimeoutMs,
+              legacyFileIds,
+              onDeleteFailure: recordDriveCleanupFailure,
             });
             return {
               driveFileId: uploaded.id,
@@ -1586,6 +1602,8 @@ export function registerAuthAndSyncRoutes(
                 keepFileId: targetFileId,
                 fetchFn,
                 timeoutMs: driveTimeoutMs,
+                legacyFileIds: coalesced.legacyFileIds,
+                onDeleteFailure: recordDriveCleanupFailure,
               });
             }
             return {
@@ -1631,6 +1649,8 @@ export function registerAuthAndSyncRoutes(
               keepFileId: uploaded.id,
               fetchFn,
               timeoutMs: driveTimeoutMs,
+              legacyFileIds: coalesced?.legacyFileIds,
+              onDeleteFailure: recordDriveCleanupFailure,
             });
           }
           return {
@@ -1758,6 +1778,8 @@ export function registerAuthAndSyncRoutes(
               keepFileId: uploaded.id,
               fetchFn,
               timeoutMs: driveTimeoutMs,
+              legacyFileIds,
+              onDeleteFailure: recordDriveCleanupFailure,
             });
             return {
               driveFileId: uploaded.id,
@@ -1807,6 +1829,8 @@ export function registerAuthAndSyncRoutes(
                 keepFileId: targetFileId,
                 fetchFn,
                 timeoutMs: driveTimeoutMs,
+                legacyFileIds: coalesced.legacyFileIds,
+                onDeleteFailure: recordDriveCleanupFailure,
               });
             }
             return {
@@ -1852,6 +1876,8 @@ export function registerAuthAndSyncRoutes(
               keepFileId: uploaded.id,
               fetchFn,
               timeoutMs: driveTimeoutMs,
+              legacyFileIds: coalesced?.legacyFileIds,
+              onDeleteFailure: recordDriveCleanupFailure,
             });
           }
           return {

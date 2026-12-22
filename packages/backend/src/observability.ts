@@ -123,6 +123,8 @@ export type DriveSyncResult =
   | 'upstream_error'
   | 'error';
 
+export type DriveCleanupFailureKind = 'legacy' | 'duplicate';
+
 export type LockscreenUnlockResult =
   | 'success'
   | 'invalid_401'
@@ -727,6 +729,7 @@ export class MetricsRegistry {
   private readonly labProvisionDuration = new BoundedHistogram(LAB_PROVISION_DURATION_BUCKETS);
   private readonly examGrades = new BoundedCounter();
   private readonly driveSyncs = new BoundedCounter();
+  private readonly driveCleanupFailures = new BoundedCounter();
   private readonly lockscreenUnlocks = new BoundedCounter();
   private readonly authLogins = new BoundedCounter();
   private readonly storageErrors = new BoundedCounter();
@@ -826,6 +829,10 @@ export class MetricsRegistry {
       ['strategy', strategy],
       ['result', result],
     ]);
+  }
+
+  recordDriveCleanupFailure(kind: DriveCleanupFailureKind): void {
+    this.driveCleanupFailures.inc(kind, [['kind', kind]]);
   }
 
   recordLockscreenUnlock(result: LockscreenUnlockResult): void {
@@ -973,6 +980,12 @@ export class MetricsRegistry {
       'counter',
       'cka_drive_sync_total',
       this.driveSyncs.renderLines('cka_drive_sync_total'),
+    );
+    pushFamily(
+      'Total Google Drive snapshot cleanup failures by bounded file kind.',
+      'counter',
+      'cka_drive_cleanup_failures_total',
+      this.driveCleanupFailures.renderLines('cka_drive_cleanup_failures_total'),
     );
     pushFamily(
       'Total Admin Passphrase Lock Screen unlock attempts by outcome.',

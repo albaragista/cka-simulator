@@ -1978,6 +1978,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     observability: {
       recordAuthLogin: (result) => metrics.recordAuthLogin(result),
       recordDriveSync: (strategy, result) => metrics.recordDriveSync(strategy, result),
+      recordDriveCleanupFailure: (kind) => metrics.recordDriveCleanupFailure(kind),
       recordStorageError: (adapter, operation) => metrics.recordStorageError(adapter, operation),
       emitAuditLog: (record) => emitLokiAudit(record),
     },
