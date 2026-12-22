@@ -54,8 +54,9 @@ import {
   deleteDriveFile,
   DriveApiError,
   downloadDriveSnapshot,
-  findDriveSnapshotFile,
+  listDriveSnapshotFiles,
   uploadDriveSnapshot,
+  type DriveFileMeta,
 } from '../sync/drive.ts';
 import {
   buildSnapshot,
@@ -650,6 +651,117 @@ function sendSyncError(
   return reply.code(500).send({ error: 'SYNC_INTERNAL_ERROR', message: safeMsg });
 }
 
+function compareDriveFileId(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function selectCanonicalDriveFile(files: readonly DriveFileMeta[]): {
+  primaryFile: DriveFileMeta | null;
+  duplicateFileIds: string[];
+} {
+  if (files.length === 0) {
+    return { primaryFile: null, duplicateFileIds: [] };
+  }
+  const sorted = [...files].sort((a, b) => compareDriveFileId(a.id, b.id));
+  return {
+    primaryFile: sorted[0]!,
+    duplicateFileIds: sorted.slice(1).map((f) => f.id),
+  };
+}
+
+interface CoalescedRemoteSnapshots {
+  primaryFile: DriveFileMeta;
+  duplicateFileIds: string[];
+  data: SyncSnapshotData;
+  exportedAt: string;
+  checksumSha256: string;
+}
+
+async function loadAndCoalesceRemoteSnapshots(params: {
+  accessToken: string;
+  preferredFileId: string | null;
+  accountId: string;
+  ownerKey: string;
+  fetchFn: FetchLike;
+  timeoutMs?: number;
+}): Promise<CoalescedRemoteSnapshots | null> {
+  const candidates = await listDriveSnapshotFiles({
+    accessToken: params.accessToken,
+    preferredFileId: params.preferredFileId,
+    fetchFn: params.fetchFn,
+    timeoutMs: params.timeoutMs,
+  });
+  if (candidates.length === 0) return null;
+
+  const sortedCandidates = [...candidates].sort((a, b) => compareDriveFileId(a.id, b.id));
+  const loaded: Array<{ file: DriveFileMeta; data: SyncSnapshotData; exportedAt: string; checksumSha256: string }> = [];
+
+  for (const file of sortedCandidates) {
+    const snapshot = await downloadDriveSnapshot({
+      accessToken: params.accessToken,
+      fileId: file.id,
+      fetchFn: params.fetchFn,
+      timeoutMs: params.timeoutMs,
+    });
+    if (!snapshot) continue;
+    assertSnapshotReferentialIntegrity(snapshot.data);
+    assertSnapshotOwnedByAccount(snapshot.data, params.accountId, params.ownerKey);
+    loaded.push({
+      file,
+      data: snapshot.data,
+      exportedAt: snapshot.exportedAt,
+      checksumSha256: snapshot.checksumSha256,
+    });
+  }
+
+  if (loaded.length === 0) return null;
+
+  const primary = loaded[0]!;
+  let coalescedData = primary.data;
+  let latestExportedAt = primary.exportedAt;
+  for (let i = 1; i < loaded.length; i += 1) {
+    const next = loaded[i]!;
+    coalescedData = mergeSnapshotData(coalescedData, next.data);
+    if (next.exportedAt > latestExportedAt) {
+      latestExportedAt = next.exportedAt;
+    }
+  }
+  if (loaded.length > 1) {
+    assertSnapshotReferentialIntegrity(coalescedData);
+  }
+
+  return {
+    primaryFile: primary.file,
+    duplicateFileIds: loaded.slice(1).map((entry) => entry.file.id),
+    data: coalescedData,
+    exportedAt: latestExportedAt,
+    checksumSha256: primary.checksumSha256,
+  };
+}
+
+async function bestEffortDeleteDuplicateFiles(params: {
+  accessToken: string;
+  duplicateFileIds: readonly string[];
+  keepFileId: string;
+  fetchFn: FetchLike;
+  timeoutMs?: number;
+}): Promise<void> {
+  for (const dupId of params.duplicateFileIds) {
+    if (!dupId || dupId === params.keepFileId) continue;
+    try {
+      await deleteDriveFile({
+        accessToken: params.accessToken,
+        fileId: dupId,
+        fetchFn: params.fetchFn,
+        timeoutMs: params.timeoutMs,
+      });
+    } catch {
+      // Best-effort cleanup strictly AFTER upload succeeded: never fail an
+      // already-committed sync because a duplicate delete failed transiently.
+    }
+  }
+}
+
 export function registerAuthAndSyncRoutes(
   app: FastifyInstance,
   deps: AuthSyncRouteDeps,
@@ -1184,33 +1296,23 @@ export function registerAuthAndSyncRoutes(
         config: ctx.config,
         fetchFn,
         nowMs,
-        fn: async (accessToken) => {
-          const file = await findDriveSnapshotFile({
+        fn: async (accessToken) =>
+          loadAndCoalesceRemoteSnapshots({
             accessToken,
             preferredFileId: syncState.driveFileId,
+            accountId: ctx.account.id,
+            ownerKey: portableOwnerId(ctx.account),
             fetchFn,
             timeoutMs: driveTimeoutMs,
-          });
-          if (!file) return null;
-          const snapshot = await downloadDriveSnapshot({
-            accessToken,
-            fileId: file.id,
-            fetchFn,
-            timeoutMs: driveTimeoutMs,
-          });
-          if (!snapshot) return null;
-          assertSnapshotReferentialIntegrity(snapshot.data);
-          assertSnapshotOwnedByAccount(snapshot.data, ctx.account.id, portableOwnerId(ctx.account));
-          return { file, snapshot };
-        },
+          }),
       });
 
       const hasRemoteData = remoteResult !== null;
       const remoteSummary = remoteResult
         ? {
-            driveFileId: remoteResult.file.id,
-            exportedAt: remoteResult.snapshot.exportedAt,
-            ...summarizeSnapshotData(remoteResult.snapshot.data, remoteResult.snapshot.exportedAt),
+            driveFileId: remoteResult.primaryFile.id,
+            exportedAt: remoteResult.exportedAt,
+            ...summarizeSnapshotData(remoteResult.data, remoteResult.exportedAt),
           }
         : null;
       const conflict = hasLocalData && hasRemoteData;
@@ -1280,14 +1382,14 @@ export function registerAuthAndSyncRoutes(
         fetchFn,
         nowMs,
         fn: async (accessToken) => {
-          const existingFile = await findDriveSnapshotFile({
-            accessToken,
-            preferredFileId: syncState.driveFileId,
-            fetchFn,
-            timeoutMs: driveTimeoutMs,
-          });
-
           if (strategy === 'upload_local') {
+            const listedFiles = await listDriveSnapshotFiles({
+              accessToken,
+              preferredFileId: syncState.driveFileId,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
+            const { primaryFile, duplicateFileIds } = selectCanonicalDriveFile(listedFiles);
             const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id, {
               includeUnownedLocal: canAdoptLocal,
               snapshotAccountId: ownerKey,
@@ -1295,7 +1397,7 @@ export function registerAuthAndSyncRoutes(
             const snapshot = buildSnapshot(localData, nowIso);
             const uploaded = await uploadDriveSnapshot({
               accessToken,
-              fileId: existingFile?.id ?? null,
+              fileId: primaryFile?.id ?? null,
               snapshot,
               fetchFn,
               timeoutMs: driveTimeoutMs,
@@ -1303,6 +1405,13 @@ export function registerAuthAndSyncRoutes(
             if (canAdoptLocal) {
               ctx.store.adoptUnownedLocalData?.(ctx.account.id);
             }
+            await bestEffortDeleteDuplicateFiles({
+              accessToken,
+              duplicateFileIds,
+              keepFileId: uploaded.id,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
             return {
               driveFileId: uploaded.id,
               checksumSha256: snapshot.checksumSha256,
@@ -1310,27 +1419,55 @@ export function registerAuthAndSyncRoutes(
             };
           }
 
+          const coalesced = await loadAndCoalesceRemoteSnapshots({
+            accessToken,
+            preferredFileId: syncState.driveFileId,
+            accountId: ctx.account.id,
+            ownerKey,
+            fetchFn,
+            timeoutMs: driveTimeoutMs,
+          });
+
           if (strategy === 'restore_drive') {
-            if (!existingFile) {
+            if (!coalesced) {
               return null;
             }
-            const remoteSnapshot = await downloadDriveSnapshot({
-              accessToken,
-              fileId: existingFile.id,
-              fetchFn,
-              timeoutMs: driveTimeoutMs,
-            });
-            if (!remoteSnapshot) {
-              return null;
+            let targetFileId = coalesced.primaryFile.id;
+            let finalChecksum = coalesced.checksumSha256;
+            let finalData = coalesced.data;
+            if (coalesced.duplicateFileIds.length > 0) {
+              finalData = stampSnapshotOwner(coalesced.data, ownerKey);
+              assertSnapshotReferentialIntegrity(finalData);
+              assertNoLocalForeignAccountConflict(ctx.store, finalData, ctx.account.id, canAdoptLocal);
+              const consolidatedSnapshot = buildSnapshot(finalData, nowIso);
+              const uploaded = await uploadDriveSnapshot({
+                accessToken,
+                fileId: coalesced.primaryFile.id,
+                snapshot: consolidatedSnapshot,
+                fetchFn,
+                timeoutMs: driveTimeoutMs,
+              });
+              targetFileId = uploaded.id;
+              finalChecksum = consolidatedSnapshot.checksumSha256;
+              finalData = consolidatedSnapshot.data;
             }
-            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data, ctx.account.id, {
+            applySnapshotToStore(ctx.store, 'replace', finalData, ctx.account.id, {
               ownerKey,
               adoptUnownedLocal: canAdoptLocal,
             });
+            if (coalesced.duplicateFileIds.length > 0) {
+              await bestEffortDeleteDuplicateFiles({
+                accessToken,
+                duplicateFileIds: coalesced.duplicateFileIds,
+                keepFileId: targetFileId,
+                fetchFn,
+                timeoutMs: driveTimeoutMs,
+              });
+            }
             return {
-              driveFileId: existingFile.id,
-              checksumSha256: remoteSnapshot.checksumSha256,
-              data: remoteSnapshot.data,
+              driveFileId: targetFileId,
+              checksumSha256: finalChecksum,
+              data: finalData,
             };
           }
 
@@ -1339,19 +1476,9 @@ export function registerAuthAndSyncRoutes(
             includeUnownedLocal: canAdoptLocal,
             snapshotAccountId: ownerKey,
           });
-          let mergedData: SyncSnapshotData = localData;
-          if (existingFile) {
-            const remoteSnapshot = await downloadDriveSnapshot({
-              accessToken,
-              fileId: existingFile.id,
-              fetchFn,
-              timeoutMs: driveTimeoutMs,
-            });
-            if (remoteSnapshot) {
-              assertSnapshotOwnedByAccount(remoteSnapshot.data, ctx.account.id, ownerKey);
-              mergedData = mergeSnapshotData(localData, remoteSnapshot.data);
-            }
-          }
+          let mergedData: SyncSnapshotData = coalesced
+            ? mergeSnapshotData(localData, coalesced.data)
+            : localData;
 
           mergedData = stampSnapshotOwner(mergedData, ownerKey);
           assertSnapshotReferentialIntegrity(mergedData);
@@ -1360,7 +1487,7 @@ export function registerAuthAndSyncRoutes(
           const mergedSnapshot = buildSnapshot(mergedData, nowIso);
           const uploaded = await uploadDriveSnapshot({
             accessToken,
-            fileId: existingFile?.id ?? null,
+            fileId: coalesced?.primaryFile.id ?? null,
             snapshot: mergedSnapshot,
             fetchFn,
             timeoutMs: driveTimeoutMs,
@@ -1372,6 +1499,15 @@ export function registerAuthAndSyncRoutes(
           });
           if (canAdoptLocal) {
             ctx.store.adoptUnownedLocalData?.(ctx.account.id);
+          }
+          if (coalesced && coalesced.duplicateFileIds.length > 0) {
+            await bestEffortDeleteDuplicateFiles({
+              accessToken,
+              duplicateFileIds: coalesced.duplicateFileIds,
+              keepFileId: uploaded.id,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
           }
           return {
             driveFileId: uploaded.id,
@@ -1466,14 +1602,14 @@ export function registerAuthAndSyncRoutes(
         fetchFn,
         nowMs,
         fn: async (accessToken) => {
-          const existingFile = await findDriveSnapshotFile({
-            accessToken,
-            preferredFileId: syncState.driveFileId,
-            fetchFn,
-            timeoutMs: driveTimeoutMs,
-          });
-
           if (direction === 'push') {
+            const listedFiles = await listDriveSnapshotFiles({
+              accessToken,
+              preferredFileId: syncState.driveFileId,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
+            const { primaryFile, duplicateFileIds } = selectCanonicalDriveFile(listedFiles);
             const localData = extractLocalSnapshotData(ctx.store, clientLocalStorage, ctx.account.id, {
               includeUnownedLocal: canAdoptLocal,
               snapshotAccountId: ownerKey,
@@ -1481,7 +1617,7 @@ export function registerAuthAndSyncRoutes(
             const snapshot = buildSnapshot(localData, nowIso);
             const uploaded = await uploadDriveSnapshot({
               accessToken,
-              fileId: existingFile?.id ?? null,
+              fileId: primaryFile?.id ?? null,
               snapshot,
               fetchFn,
               timeoutMs: driveTimeoutMs,
@@ -1489,6 +1625,13 @@ export function registerAuthAndSyncRoutes(
             if (canAdoptLocal) {
               ctx.store.adoptUnownedLocalData?.(ctx.account.id);
             }
+            await bestEffortDeleteDuplicateFiles({
+              accessToken,
+              duplicateFileIds,
+              keepFileId: uploaded.id,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
             return {
               driveFileId: uploaded.id,
               checksumSha256: snapshot.checksumSha256,
@@ -1496,23 +1639,53 @@ export function registerAuthAndSyncRoutes(
             };
           }
 
+          const coalesced = await loadAndCoalesceRemoteSnapshots({
+            accessToken,
+            preferredFileId: syncState.driveFileId,
+            accountId: ctx.account.id,
+            ownerKey,
+            fetchFn,
+            timeoutMs: driveTimeoutMs,
+          });
+
           if (direction === 'pull') {
-            if (!existingFile) return null;
-            const remoteSnapshot = await downloadDriveSnapshot({
-              accessToken,
-              fileId: existingFile.id,
-              fetchFn,
-              timeoutMs: driveTimeoutMs,
-            });
-            if (!remoteSnapshot) return null;
-            applySnapshotToStore(ctx.store, 'replace', remoteSnapshot.data, ctx.account.id, {
+            if (!coalesced) return null;
+            let targetFileId = coalesced.primaryFile.id;
+            let finalChecksum = coalesced.checksumSha256;
+            let finalData = coalesced.data;
+            if (coalesced.duplicateFileIds.length > 0) {
+              finalData = stampSnapshotOwner(coalesced.data, ownerKey);
+              assertSnapshotReferentialIntegrity(finalData);
+              assertNoLocalForeignAccountConflict(ctx.store, finalData, ctx.account.id, canAdoptLocal);
+              const consolidatedSnapshot = buildSnapshot(finalData, nowIso);
+              const uploaded = await uploadDriveSnapshot({
+                accessToken,
+                fileId: coalesced.primaryFile.id,
+                snapshot: consolidatedSnapshot,
+                fetchFn,
+                timeoutMs: driveTimeoutMs,
+              });
+              targetFileId = uploaded.id;
+              finalChecksum = consolidatedSnapshot.checksumSha256;
+              finalData = consolidatedSnapshot.data;
+            }
+            applySnapshotToStore(ctx.store, 'replace', finalData, ctx.account.id, {
               ownerKey,
               adoptUnownedLocal: canAdoptLocal,
             });
+            if (coalesced.duplicateFileIds.length > 0) {
+              await bestEffortDeleteDuplicateFiles({
+                accessToken,
+                duplicateFileIds: coalesced.duplicateFileIds,
+                keepFileId: targetFileId,
+                fetchFn,
+                timeoutMs: driveTimeoutMs,
+              });
+            }
             return {
-              driveFileId: existingFile.id,
-              checksumSha256: remoteSnapshot.checksumSha256,
-              data: remoteSnapshot.data,
+              driveFileId: targetFileId,
+              checksumSha256: finalChecksum,
+              data: finalData,
             };
           }
 
@@ -1521,19 +1694,9 @@ export function registerAuthAndSyncRoutes(
             includeUnownedLocal: canAdoptLocal,
             snapshotAccountId: ownerKey,
           });
-          let mergedData: SyncSnapshotData = localData;
-          if (existingFile) {
-            const remoteSnapshot = await downloadDriveSnapshot({
-              accessToken,
-              fileId: existingFile.id,
-              fetchFn,
-              timeoutMs: driveTimeoutMs,
-            });
-            if (remoteSnapshot) {
-              assertSnapshotOwnedByAccount(remoteSnapshot.data, ctx.account.id, ownerKey);
-              mergedData = mergeSnapshotData(localData, remoteSnapshot.data);
-            }
-          }
+          let mergedData: SyncSnapshotData = coalesced
+            ? mergeSnapshotData(localData, coalesced.data)
+            : localData;
 
           mergedData = stampSnapshotOwner(mergedData, ownerKey);
           assertSnapshotReferentialIntegrity(mergedData);
@@ -1542,7 +1705,7 @@ export function registerAuthAndSyncRoutes(
           const mergedSnapshot = buildSnapshot(mergedData, nowIso);
           const uploaded = await uploadDriveSnapshot({
             accessToken,
-            fileId: existingFile?.id ?? null,
+            fileId: coalesced?.primaryFile.id ?? null,
             snapshot: mergedSnapshot,
             fetchFn,
             timeoutMs: driveTimeoutMs,
@@ -1554,6 +1717,15 @@ export function registerAuthAndSyncRoutes(
           });
           if (canAdoptLocal) {
             ctx.store.adoptUnownedLocalData?.(ctx.account.id);
+          }
+          if (coalesced && coalesced.duplicateFileIds.length > 0) {
+            await bestEffortDeleteDuplicateFiles({
+              accessToken,
+              duplicateFileIds: coalesced.duplicateFileIds,
+              keepFileId: uploaded.id,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
           }
           return {
             driveFileId: uploaded.id,
@@ -1674,19 +1846,24 @@ export function registerAuthAndSyncRoutes(
         fetchFn,
         nowMs,
         fn: async (accessToken) => {
-          const existingFile = await findDriveSnapshotFile({
+          const existingFiles = await listDriveSnapshotFiles({
             accessToken,
             preferredFileId: syncState.driveFileId,
             fetchFn,
             timeoutMs: driveTimeoutMs,
           });
-          if (!existingFile) return false;
-          return await deleteDriveFile({
-            accessToken,
-            fileId: existingFile.id,
-            fetchFn,
-            timeoutMs: driveTimeoutMs,
-          });
+          if (existingFiles.length === 0) return false;
+          let anyDeleted = false;
+          for (const file of existingFiles) {
+            const removed = await deleteDriveFile({
+              accessToken,
+              fileId: file.id,
+              fetchFn,
+              timeoutMs: driveTimeoutMs,
+            });
+            if (removed) anyDeleted = true;
+          }
+          return anyDeleted;
         },
       });
 

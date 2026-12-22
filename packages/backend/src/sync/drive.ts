@@ -52,7 +52,92 @@ function authHeaders(accessToken: string): Record<string, string> {
 }
 
 /**
- * Locate `cka-simulator-progress.v1.json` in `appDataFolder`.
+ * List ALL non-trashed `cka-simulator-progress.v2.json` snapshot files in
+ * `appDataFolder` (`orderBy=modifiedTime desc`, `pageSize=20`), also checking
+ * `preferredFileId` if non-empty and not already in the list (handling
+ * `404`/`trashed` cleanly while rethrowing `401` and non-404 errors),
+ * deduplicated by file `id`.
+ */
+export async function listDriveSnapshotFiles(params: {
+  accessToken: string;
+  preferredFileId?: string | null;
+  fetchFn?: FetchLike;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<DriveFileMeta[]> {
+  const fetchFn = params.fetchFn ?? fetch;
+
+  const listUrl = new URL(`${DRIVE_API_BASE}/files`);
+  listUrl.searchParams.set('spaces', 'appDataFolder');
+  listUrl.searchParams.set('q', `name='${DRIVE_SNAPSHOT_FILENAME}' and trashed=false`);
+  listUrl.searchParams.set('fields', 'files(id,name,modifiedTime,size)');
+  listUrl.searchParams.set('orderBy', 'modifiedTime desc');
+  listUrl.searchParams.set('pageSize', '20');
+
+  const res = await fetchFn(listUrl.toString(), {
+    method: 'GET',
+    headers: authHeaders(params.accessToken),
+    signal: createDriveRequestSignal(params.timeoutMs, params.signal),
+  });
+  if (!res.ok) {
+    throw new DriveApiError(res.status, `Google Drive list failed (${res.status})`);
+  }
+
+  const json = (await res.json()) as { files?: unknown };
+  const files = Array.isArray(json.files) ? json.files : [];
+  const byId = new Map<string, DriveFileMeta>();
+  for (const item of files) {
+    if (
+      typeof item === 'object' &&
+      item !== null &&
+      typeof (item as Record<string, unknown>).id === 'string'
+    ) {
+      const f = item as Record<string, unknown>;
+      const id = (f.id as string).trim();
+      if (!id || byId.has(id)) continue;
+      byId.set(id, {
+        id,
+        name: typeof f.name === 'string' ? f.name : DRIVE_SNAPSHOT_FILENAME,
+        modifiedTime: typeof f.modifiedTime === 'string' ? f.modifiedTime : null,
+        size: f.size !== undefined && f.size !== null ? Number(f.size) : null,
+      });
+    }
+  }
+
+  const preferredId = typeof params.preferredFileId === 'string' ? params.preferredFileId.trim() : '';
+  if (preferredId && !byId.has(preferredId)) {
+    const metaUrl = `${DRIVE_API_BASE}/files/${encodeURIComponent(preferredId)}?fields=id,name,modifiedTime,size,trashed`;
+    const metaRes = await fetchFn(metaUrl, {
+      method: 'GET',
+      headers: authHeaders(params.accessToken),
+      signal: createDriveRequestSignal(params.timeoutMs, params.signal),
+    });
+    if (metaRes.status === 401) {
+      throw new DriveApiError(401, 'Google Drive access token rejected');
+    }
+    if (metaRes.ok) {
+      const metaJson = (await metaRes.json()) as Record<string, unknown>;
+      if (typeof metaJson.id === 'string' && metaJson.id.trim() && metaJson.trashed !== true) {
+        const id = metaJson.id.trim();
+        if (!byId.has(id)) {
+          byId.set(id, {
+            id,
+            name: typeof metaJson.name === 'string' ? metaJson.name : DRIVE_SNAPSHOT_FILENAME,
+            modifiedTime: typeof metaJson.modifiedTime === 'string' ? metaJson.modifiedTime : null,
+            size: metaJson.size !== undefined && metaJson.size !== null ? Number(metaJson.size) : null,
+          });
+        }
+      }
+    } else if (metaRes.status !== 404) {
+      throw new DriveApiError(metaRes.status, `Google Drive file lookup failed (${metaRes.status})`);
+    }
+  }
+
+  return [...byId.values()];
+}
+
+/**
+ * Locate `cka-simulator-progress.v2.json` in `appDataFolder`.
  * Checks `preferredFileId` first if provided, falling back to `files.list`.
  */
 export async function findDriveSnapshotFile(params: {

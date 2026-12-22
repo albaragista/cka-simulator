@@ -504,10 +504,12 @@ test('OAuth 2.0 + PKCE + OIDC sign-in encrypts tokens, hashes session cookie, pr
       'x-forwarded-proto': 'https',
     });
 
-    // Least privilege: profile sign-in requests ONLY openid email profile
+    // Least privilege: profile sign-in requests ONLY openid email profile while
+    // preserving previously granted scopes (e.g. drive.appdata) via incremental auth.
     assert.equal(startLocation.searchParams.get('scope'), PROFILE_SCOPES);
     assert.equal(startLocation.searchParams.get('code_challenge_method'), 'S256');
-    assert.equal(startLocation.searchParams.get('include_granted_scopes'), null);
+    assert.equal(startLocation.searchParams.get('include_granted_scopes'), 'true');
+    assert.equal(startLocation.searchParams.get('prompt'), 'select_account');
 
     // Callback redirects to /settings?auth=ok and sets hardened cookie
     assert.equal(cbRes.statusCode, 302);
