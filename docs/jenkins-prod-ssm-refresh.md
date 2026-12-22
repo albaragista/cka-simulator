@@ -41,7 +41,7 @@ Dedicated, fail-closed Jenkins Pipeline (`ci/Jenkinsfile.ssm-refresh`) and runne
      - **Phase B (Systemd Restart):** Runs `systemctl reset-failed <service> || true` (protecting against `StartLimitBurst`) and `systemctl restart --job-mode=ignore-dependencies <service>` so Phase A's pre-validated atomic render is used directly without triggering redundant `PartOf=` SSM fetches during downtime.
      - **Phase C (Verify + Automatic Rollback):** Verifies `systemctl is-active` (including `cka-imds-isolation.service` for `cka-simulator`), `0700 root:root` `tmpfs` dir, non-empty `0400 root:root` env file (logging only metadata and key count), and deadline-bounded (`60s` wall-clock cap) localhost health (`http://127.0.0.1:5174/api/health` requiring both HTTP `200` and `"ok":true`, and/or `http://127.0.0.1:12345/-/ready` HTTP `200`). If any check fails, `rollback_service` atomically restores `.prev.$$`, verifies `tmpfs` + permissions, runs `systemctl reset-failed` + `systemctl restart --job-mode=ignore-dependencies <service>`, re-verifies `is-active` + `cka-imds-isolation.service` + health, shreds `.prev.$$`, and exits non-zero.
 4. **External HTTPS Smoke Check**
-   - When `TARGET` includes `cka-simulator`, verifies `https://cka-simulator.duckdns.org/api/health` (or `PROD_HEALTH_URL`) returns HTTP `200`.
+   - When `TARGET` includes `cka-simulator`, verifies `https://cka-simulator.just-abay.com/api/health` (or `PROD_HEALTH_URL`) returns HTTP `200`.
 5. **Post-Build Verdict**
    - Emits `build_verdict` to the Telegram bridge (automatically locking the approval card if still open) and cleans up the workspace via `deleteDir()`.
 
@@ -168,8 +168,8 @@ In **Manage Jenkins -> Credentials -> System -> Global credentials**:
 Production `apps/web` builds **must** export both compile-time Vite origins before running `npm run build` (and when building Docker web images via `--build-arg`):
 
 ```bash
-export VITE_API_BASE_URL="https://cka-simulator.duckdns.org"
-export VITE_WS_BASE_URL="wss://cka-simulator.duckdns.org"
+export VITE_API_BASE_URL="https://cka-simulator.just-abay.com"
+export VITE_WS_BASE_URL="wss://cka-simulator.just-abay.com"
 npm run build
 ```
 

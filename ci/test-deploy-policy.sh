@@ -154,4 +154,5 @@ test_jenkinsfile_ci_guards
 "$root_dir/ci/test-wss-policy.sh"
 node "$root_dir/ci/test-runtime-policy.mjs"
 node "$root_dir/ci/test-jenkins-github-flow.mjs"
+node --test "$root_dir/ci/test-jenkins-ssm-deploy.mjs"
 echo 'Deployment policy negative fixtures passed.'

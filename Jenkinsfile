@@ -121,8 +121,10 @@ pipeline {
           env.PIPELINE_WORKFLOW = modeEnv.get('PIPELINE_WORKFLOW') ?: ''
 
           env.MERGE_APPROVED = 'false'
+          env.OWNER_DEPLOY_APPROVED = 'false'
           env.MERGE_COMPLETED = 'false'
           env.SSM_DEPLOYED = 'false'
+          env.APPROVED_ARTIFACT_DIGEST = ''
           env.LOCAL_PREVIEW_ACTIVE = 'false'
           env.LOCAL_PREVIEW_SYNCED = 'false'
           env.LOCAL_PREVIEW_STATUS = 'not_enabled'
@@ -222,12 +224,24 @@ pipeline {
 
     stage('Owner Preview Approval Gate') {
       when {
-        expression { env.FLOW_MODE == 'pr' }
+        anyOf {
+          expression { env.FLOW_MODE == 'pr' }
+          allOf {
+            expression { env.FLOW_MODE == 'branch' }
+            expression { env.HEAD_BRANCH == 'main' }
+            expression { env.EFFECTIVE_ENABLE_SSM_DEPLOY == 'true' }
+          }
+        }
       }
       steps {
         script {
           env.LAST_STAGE = env.STAGE_NAME
-          def summaryText = "PR #${env.PR_NUMBER} (${env.HEAD_BRANCH} -> ${env.BASE_BRANCH}) @ ${env.HEAD_SHA}"
+          def isBranchProdDeploy = (env.FLOW_MODE == 'branch' && env.HEAD_BRANCH == 'main' && env.EFFECTIVE_ENABLE_SSM_DEPLOY == 'true')
+          def approveChoice = isBranchProdDeploy ? 'Approve & Deploy' : 'Approve & Merge'
+          def cancelChoice = isBranchProdDeploy ? 'Cancel Deploy' : 'Cancel Merge'
+          def summaryText = isBranchProdDeploy
+            ? "Branch main @ ${env.HEAD_SHA} -> AWS EC2 Production deploy (ENABLE_SSM_DEPLOY=true)"
+            : "PR #${env.PR_NUMBER} (${env.HEAD_BRANCH} -> ${env.BASE_BRANCH}) @ ${env.HEAD_SHA}"
           if (fileExists('.ci/github-checks-summary.txt')) {
             summaryText = readFile('.ci/github-checks-summary.txt').trim()
           }
@@ -320,10 +334,16 @@ pipeline {
             contextMd = mdLines.join('\n')
           }
 
-          def decision = 'Cancel Merge'
+          def decision = cancelChoice
           def cancelReason = ''
           def decidedBy = ''
           def abortedByException = false
+          def gatePrompt = isBranchProdDeploy
+            ? "Approve & Deploy main (${env.HEAD_SHA}) to AWS EC2 Production?"
+            : "Approve & Merge PR #${env.PR_NUMBER} (${env.HEAD_BRANCH} -> ${env.BASE_BRANCH})?"
+          def decisionDesc = isBranchProdDeploy
+            ? 'Confirm live AWS EC2 Production deploy from main via AWS-StartSSHSession (2-tap Production gate)'
+            : 'Review http://localhost:5173 and Vercel Preview above, then choose'
 
           notifyTelegram('approval_requested')
 
@@ -332,15 +352,15 @@ pipeline {
             def useFallbackInput = false
             try {
               response = askInteractive(
-                prompt: "Approve & Merge PR #${env.PR_NUMBER} (${env.HEAD_BRANCH} -> ${env.BASE_BRANCH})?",
+                prompt: gatePrompt,
                 contextMarkdown: contextMd,
                 slaMinutes: 60,
                 submitterFilter: 'cka-simulator-owners',
                 parameters: [
                   choice(
                     name: 'DECISION',
-                    choices: ['Approve & Merge', 'Cancel Merge'],
-                    description: 'Review http://localhost:5173 and Vercel Preview above, then choose'
+                    choices: [approveChoice, cancelChoice],
+                    description: decisionDesc
                   ),
                   string(
                     name: 'CANCEL_REASON',
@@ -366,8 +386,8 @@ pipeline {
                 parameters: [
                   choice(
                     name: 'DECISION',
-                    choices: ['Approve & Merge', 'Cancel Merge'],
-                    description: 'Review http://localhost:5173 and Vercel Preview above, then choose'
+                    choices: [approveChoice, cancelChoice],
+                    description: decisionDesc
                   ),
                   string(
                     name: 'CANCEL_REASON',
@@ -379,30 +399,34 @@ pipeline {
             }
 
             if (response instanceof Map) {
-              decision = response['DECISION'] ?: 'Cancel Merge'
+              decision = response['DECISION'] ?: cancelChoice
               cancelReason = response['CANCEL_REASON'] ?: ''
               decidedBy = response['APPROVED_BY'] ?: ''
             } else {
-              decision = 'Cancel Merge'
+              decision = cancelChoice
             }
           } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException ignored) {
             abortedByException = true
-            decision = 'Cancel Merge'
+            decision = cancelChoice
             cancelReason = ''
             echo 'Owner Preview Approval Gate was aborted or denied.'
           } catch (java.util.concurrent.TimeoutException ignored) {
             abortedByException = true
-            decision = 'Cancel Merge'
+            decision = cancelChoice
             cancelReason = ''
-            echo 'Owner Preview Approval Gate timed out (SLA expired); failing closed to Cancel Merge.'
+            echo 'Owner Preview Approval Gate timed out (SLA expired); failing closed to Cancel.'
           }
 
-          if (decision == 'Approve & Merge' && !abortedByException) {
-            env.MERGE_APPROVED = 'true'
+          if (decision == approveChoice && !abortedByException) {
+            env.OWNER_DEPLOY_APPROVED = 'true'
+            if (env.FLOW_MODE == 'pr') {
+              env.MERGE_APPROVED = 'true'
+            }
             env.APPROVED_BY = decidedBy
             env.DECIDED_BY = decidedBy
-            echo "Owner preview gate approved by '${decidedBy ?: 'owner'}' for PR #${env.PR_NUMBER} @ ${env.HEAD_SHA}."
+            echo "Owner gate approved by '${decidedBy ?: 'owner'}' (${approveChoice}) @ ${env.HEAD_SHA}."
           } else {
+            env.OWNER_DEPLOY_APPROVED = 'false'
             env.MERGE_APPROVED = 'false'
             env.DECIDED_BY = decidedBy
             env.CANCEL_REASON_LAST = cancelReason
@@ -421,25 +445,27 @@ pipeline {
                 echo "Localhost rollback warning: ${err.message ?: err}"
               }
             }
-            def githubCredId = env.GITHUB_CREDENTIAL_ID ?: 'github-pat-cka'
-            def webhookCredId = env.ORCA_WEBHOOK_CREDENTIAL_ID ?: 'orca-webhook-url'
-            withEnv([
-              "CANCEL_REASON=${cancelReason}",
-              "CANCELLED_BY=${decidedBy}"
-            ]) {
-              withCredentials([string(credentialsId: githubCredId, variable: 'GITHUB_TOKEN')]) {
-                try {
-                  withCredentials([string(credentialsId: webhookCredId, variable: 'ORCA_WEBHOOK_URL')]) {
+            if (env.FLOW_MODE == 'pr') {
+              def githubCredId = env.GITHUB_CREDENTIAL_ID ?: 'github-pat-cka'
+              def webhookCredId = env.ORCA_WEBHOOK_CREDENTIAL_ID ?: 'orca-webhook-url'
+              withEnv([
+                "CANCEL_REASON=${cancelReason}",
+                "CANCELLED_BY=${decidedBy}"
+              ]) {
+                withCredentials([string(credentialsId: githubCredId, variable: 'GITHUB_TOKEN')]) {
+                  try {
+                    withCredentials([string(credentialsId: webhookCredId, variable: 'ORCA_WEBHOOK_URL')]) {
+                      sh '''
+                        set -eu
+                        node ./ci/jenkins-github-flow.mjs report-cancelled
+                      '''
+                    }
+                  } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException ignored) {
                     sh '''
                       set -eu
                       node ./ci/jenkins-github-flow.mjs report-cancelled
                     '''
                   }
-                } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException ignored) {
-                  sh '''
-                    set -eu
-                    node ./ci/jenkins-github-flow.mjs report-cancelled
-                  '''
                 }
               }
             }
@@ -497,6 +523,7 @@ pipeline {
       when {
         allOf {
           expression { env.EFFECTIVE_ENABLE_SSM_DEPLOY == 'true' }
+          expression { env.OWNER_DEPLOY_APPROVED == 'true' }
           expression {
             (env.FLOW_MODE == 'branch' && env.HEAD_BRANCH == 'main') ||
               (env.FLOW_MODE == 'pr' && env.MERGE_APPROVED == 'true' && env.BASE_BRANCH == 'main')
@@ -506,13 +533,98 @@ pipeline {
       steps {
         script {
           env.LAST_STAGE = env.STAGE_NAME
-          // Fail-closed SSM deploy policy checks remain enforced in ./ci/deploy-ssm.sh.
-          // Note: EC2 Production AWS-RunShellScript AccessDenied operational status is
-          // documented in docs/telegram-jenkins-setup.md and docs/jenkins-prod-ssm-refresh.md.
+          def prodOrigin = env.PROD_APP_BASE_URL ?: 'https://cka-simulator.just-abay.com'
+          def prodWsOrigin = env.PROD_WS_BASE_URL ?: 'wss://cka-simulator.just-abay.com'
+          def awsRegion = env.PROD_AWS_REGION ?: 'ap-southeast-2'
+          def ssmTransport = env.PROD_SSM_TRANSPORT ?: 'ssh-session'
+          def extraPath = '/var/jenkins_home/tools/aws-cli/bin:/var/jenkins_home/tools/aws-cli/v2/current/bin:/var/jenkins_home/tools/session-manager-plugin/bin:/usr/local/bin'
+
+          // 1. Build immutable platform-independent release bundle + provenance BEFORE binding AWS/SSH creds (SSM-DEPLOY-04)
           withEnv([
-            "DEPLOY_ENV=${env.EFFECTIVE_DEPLOY_ENV}"
+            "GIT_COMMIT=${env.GIT_COMMIT}",
+            "VITE_API_BASE_URL=${prodOrigin}",
+            "VITE_WS_BASE_URL=${prodWsOrigin}",
+            'RELEASE_BUNDLE_FILE=.ci/release-bundle.tar.gz',
+            'ARTIFACT_PROVENANCE_FILE=.ci/release-provenance.json'
           ]) {
-            sh './ci/deploy-ssm.sh'
+            sh '''#!/usr/bin/env bash
+              set +x
+              set -euo pipefail
+              git submodule update --init --recursive
+              node ./ci/check-lockfile-hygiene.mjs
+              npm ci
+              npm run build
+              ./ci/build-release-bundle.sh
+            '''
+          }
+
+          def provDigest = sh(
+            script: '''#!/usr/bin/env bash
+              set +x
+              set -euo pipefail
+              python3 -c 'import json; print(json.load(open(".ci/release-provenance.json"))["artifactDigest"])'
+            ''',
+            returnStdout: true
+          ).trim()
+          if (!(provDigest ==~ /^sha256:[0-9a-f]{64}$/)) {
+            error("Invalid artifactDigest in .ci/release-provenance.json: '${provDigest}'")
+          }
+          env.APPROVED_ARTIFACT_DIGEST = provDigest
+
+          // 2. Bind Production AWS & SSH credentials strictly post-2-tap-gate (SSM-DEPLOY-02 / SSMSSH-05)
+          def awsCredId = env.AWS_CREDENTIALS_ID ?: 'aws-prod-ssm-refresh'
+          def ec2CredId = env.EC2_INSTANCE_CREDENTIAL_ID ?: 'prod-ec2-instance-id'
+          def accountCredId = env.AWS_ACCOUNT_CREDENTIAL_ID ?: 'prod-aws-account-id'
+          def sshKeyCredId = env.SSM_SSH_KEY_CREDENTIAL_ID ?: 'prod-ec2-ssm-ssh-key'
+          def knownHostsCredId = env.SSM_SSH_KNOWN_HOSTS_CREDENTIAL_ID ?: 'prod-ec2-ssm-known-hosts'
+
+          withCredentials([
+            amazonWebServices(
+              credentialsId: awsCredId,
+              accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+              secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+            ),
+            string(credentialsId: ec2CredId, variable: 'PROD_EC2_INSTANCE_ID'),
+            string(credentialsId: accountCredId, variable: 'PROD_AWS_ACCOUNT_ID'),
+            sshUserPrivateKey(
+              credentialsId: sshKeyCredId,
+              keyFileVariable: 'SSM_SSH_KEY_FILE',
+              usernameVariable: 'SSM_SSH_USER'
+            ),
+            file(credentialsId: knownHostsCredId, variable: 'SSM_SSH_KNOWN_HOSTS_FILE')
+          ]) {
+            withEnv([
+              "PATH=${extraPath}:${env.PATH}",
+              "DEPLOY_ENV=${env.EFFECTIVE_DEPLOY_ENV}",
+              "SSM_TRANSPORT=${ssmTransport}",
+              'ALLOWED_SSM_DOCUMENT=AWS-RunShellScript',
+              'SSM_DOCUMENT_NAME=AWS-RunShellScript',
+              "ALLOWED_AWS_REGION=${awsRegion}",
+              "AWS_REGION=${awsRegion}",
+              "VITE_API_BASE_URL=${prodOrigin}",
+              "VITE_WS_BASE_URL=${prodWsOrigin}",
+              'RELEASE_BUNDLE_FILE=.ci/release-bundle.tar.gz',
+              'ARTIFACT_PROVENANCE_FILE=.ci/release-provenance.json',
+              'DEPLOY_ATTESTATION_FILE=.ci/deployed-release.json',
+              "APPROVED_DEPLOY_COMMIT_SHA=${env.GIT_COMMIT}",
+              "APPROVED_ARTIFACT_DIGEST=${env.APPROVED_ARTIFACT_DIGEST}",
+              "SSM_COMMANDS=cka-simulator-deploy --artifact-digest ${env.APPROVED_ARTIFACT_DIGEST}"
+            ]) {
+              // Fail-closed SSM deploy policy checks remain enforced verbatim in ./ci/deploy-ssm.sh.
+              // Keep credential bindings purely inside bash env (never Groovy string interpolation).
+              sh '''#!/usr/bin/env bash
+                set +x
+                set -euo pipefail
+                export ALLOWED_AWS_ACCOUNT_ID="$PROD_AWS_ACCOUNT_ID"
+                export AWS_ACCOUNT_ID="$PROD_AWS_ACCOUNT_ID"
+                export ALLOWED_SSM_TARGETS="$PROD_EC2_INSTANCE_ID"
+                export SSM_INSTANCE_IDS="$PROD_EC2_INSTANCE_ID"
+                caller_acct="$(aws sts get-caller-identity --query 'Account' --output text | tr -d '[:space:]')"
+                [[ "$caller_acct" == "$AWS_ACCOUNT_ID" ]] || { echo 'ERROR: AWS caller account does not match approved AWS_ACCOUNT_ID.' >&2; exit 1; }
+                ./ci/stage-release-artifact.sh
+                ./ci/deploy-ssm.sh
+              '''
+            }
           }
           env.SSM_DEPLOYED = 'true'
         }
@@ -528,7 +640,7 @@ pipeline {
           }
           expression {
             env.SSM_DEPLOYED == 'true' ||
-              (env.FLOW_MODE == 'branch' && env.HEAD_BRANCH == 'main') ||
+              (env.OWNER_DEPLOY_APPROVED == 'true' && env.FLOW_MODE == 'branch' && env.HEAD_BRANCH == 'main') ||
               (env.FLOW_MODE == 'pr' && env.MERGE_APPROVED == 'true' && env.BASE_BRANCH == 'main')
           }
         }
@@ -536,19 +648,34 @@ pipeline {
       steps {
         script {
           env.LAST_STAGE = env.STAGE_NAME
+          def prodOrigin = env.PROD_APP_BASE_URL ?: 'https://cka-simulator.just-abay.com'
+          def prodWsOrigin = env.PROD_WS_BASE_URL ?: 'wss://cka-simulator.just-abay.com'
           def smokeFlag = (env.EFFECTIVE_POST_DEPLOY_SMOKE == 'true' || (env.SSM_DEPLOYED == 'true' && env.EFFECTIVE_DEPLOY_ENV == 'production'))
             ? 'true'
             : 'false'
+          def expectLockscreen423 = (env.EXPECT_LOCKSCREEN_423 ?: (env.EFFECTIVE_DEPLOY_ENV == 'production' ? 'true' : 'false'))
           withEnv([
             "DEPLOY_ENV=${env.EFFECTIVE_DEPLOY_ENV}",
-            "POST_DEPLOY_SMOKE=${smokeFlag}"
+            "POST_DEPLOY_SMOKE=${smokeFlag}",
+            "APP_BASE_URL=${prodOrigin}",
+            "RELEASE_IDENTITY_URL=${prodOrigin}/api/release-identity",
+            "AUTH_SMOKE_URL=${prodOrigin}/api/lockscreen/status",
+            "JOB_SMOKE_URL=${prodOrigin}/api/health",
+            "WSS_TICKET_URL=${prodOrigin}/api/sessions/smoke/terminal-ticket",
+            "WSS_SMOKE_URL=${prodWsOrigin}/ws/terminal",
+            "WSS_ORIGIN=${prodOrigin}",
+            "WSS_REFERER=${prodOrigin}/",
+            "APPROVED_ARTIFACT_DIGEST=${env.APPROVED_ARTIFACT_DIGEST ?: ''}",
+            "EXPECT_LOCKSCREEN_423=${expectLockscreen423}",
+            'DEPLOY_ATTESTATION_FILE=.ci/deployed-release.json'
           ]) {
             // Stored in Jenkins; never put the token in the repository or a command argument.
             withCredentials([
-              string(credentialsId: 'release-identity-token', variable: 'RELEASE_IDENTITY_TOKEN'),
-              string(credentialsId: 'wss-session-cookie', variable: 'WSS_SESSION_COOKIE')
+              string(credentialsId: 'release-identity-token', variable: 'RELEASE_IDENTITY_TOKEN')
             ]) {
-              sh './ci/post-deploy-smoke.sh'
+              runWithOptionalSmokeCookies {
+                sh './ci/post-deploy-smoke.sh'
+              }
             }
           }
         }
@@ -586,6 +713,26 @@ pipeline {
       }
       deleteDir()
     }
+  }
+}
+
+def runWithOptionalSmokeCookies(Closure body) {
+  try {
+    withCredentials([
+      string(credentialsId: 'wss-session-cookie', variable: 'WSS_SESSION_COOKIE')
+    ]) {
+      try {
+        withCredentials([
+          string(credentialsId: 'wss-unlock-cookie', variable: 'WSS_UNLOCK_COOKIE')
+        ]) {
+          body()
+        }
+      } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException ignored) {
+        body()
+      }
+    }
+  } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException ignored) {
+    body()
   }
 }
 
