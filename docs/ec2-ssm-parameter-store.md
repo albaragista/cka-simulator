@@ -22,7 +22,7 @@ network-online.target
    │       └─► /usr/local/sbin/render-ssm-env.sh --target cka-simulator
    │             ├─► Verifies /run/cka-simulator is tmpfs (0700 root:root)
    │             ├─► Fetches /cka-simulator/production/ (--with-decryption, handles --next-token)
-   │             ├─► Validates 22 required keys + 7 Production safety invariants + strict ^[A-Z_][A-Z0-9_]*$ + no CR/LF/NUL + SecureString for secrets
+   │             ├─► Validates 24 required keys + 7 Production safety invariants + strict ^[A-Z_][A-Z0-9_]*$ + no CR/LF/NUL + SecureString for secrets
    │             └─► Atomically writes /run/cka-simulator/cka.env (0400 root:root; excludes GRAFANA_*)
    │       └─► Requires/After cka-ssm-secrets.service & cka-imds-isolation.service ──► cka-simulator.service (drop-in ssm-tmpfs.conf; kind.conf preserved)
    └──► cka-alloy-ssm-secrets.service (Type=oneshot, RemainAfterExit=yes, User=root)
@@ -47,8 +47,8 @@ Systemd reads non-optional `EnvironmentFile=/run/...` **before** running `ExecSt
 
 Store **all** parameters as `Type=SecureString` in `ap-southeast-2` (sensitive keys are strictly enforced to be `SecureString` by `render-ssm-env.sh`).
 
-### `cka-simulator.service` (22 Required Production Keys)
-`render-ssm-env.sh` enforces all 22 keys below **and** asserts the 7 Production safety invariants marked in bold (`CKA_ENVIRONMENT=production`, `CKA_PRODUCTION_BOUNDARY=true`, `CKA_PUBLIC_MODE=true`, `CKA_STORAGE_ADAPTER=neon`, `NODE_ENV=production`, `CKA_LOCKSCREEN_ENABLED=true`, `HOST=127.0.0.1`):
+### `cka-simulator.service` (24 Required Production Keys)
+`render-ssm-env.sh` enforces all 24 keys below **and** asserts the 7 Production safety invariants marked in bold (`CKA_ENVIRONMENT=production`, `CKA_PRODUCTION_BOUNDARY=true`, `CKA_PUBLIC_MODE=true`, `CKA_STORAGE_ADAPTER=neon`, `NODE_ENV=production`, `CKA_LOCKSCREEN_ENABLED=true`, `HOST=127.0.0.1`):
 
 | Parameter Path | Required | Enforced Invariant / Notes |
 |---|---|---|
@@ -71,7 +71,9 @@ Store **all** parameters as `Type=SecureString` in `ap-southeast-2` (sensitive k
 | `/cka-simulator/production/GOOGLE_CLIENT_SECRET` | Yes (`SecureString`) | Google OAuth client secret |
 | `/cka-simulator/production/GOOGLE_REDIRECT_URI` | Yes | Production OAuth callback URL |
 | `/cka-simulator/production/HOST` | Yes | **Must equal `127.0.0.1`** |
+| `/cka-simulator/production/NEON_AUTH_BASE_URL` | Yes | Neon Auth issuer/base URL |
 | `/cka-simulator/production/NEON_DATABASE_URL_PRODUCTION` | Yes (`SecureString`) | Neon PostgreSQL DSN |
+| `/cka-simulator/production/NEON_AUTH_JWKS_URL` | Yes | Neon Auth JWKS endpoint URL |
 | `/cka-simulator/production/NODE_ENV` | Yes | **Must equal `production`** |
 | `/cka-simulator/production/PORT` | Yes | Backend port (`5174`) |
 
@@ -97,7 +99,7 @@ Additional optional backend parameters under `/cka-simulator/production/*` are a
 ## Step-by-Step Production Cutover
 
 ### Step 1 — Seed `/cka-simulator/production/*` in AWS SSM Parameter Store
-Seed all 22 `cka-simulator` keys (and the 6 Alloy keys if deploying `cka-alloy.service`) as `SecureString` in `ap-southeast-2` via `--cli-input-json file:///dev/stdin` so **zero secret values ever appear in `/proc/<pid>/cmdline`, shell history, stdout, or SSM output**, and AWS CLI `cli_follow_urlparam` never attempts to fetch `https://` values (such as `CKA_ALLOWED_ORIGINS` or `GOOGLE_REDIRECT_URI`).
+Seed all 24 `cka-simulator` keys (and the 6 Alloy keys if deploying `cka-alloy.service`) as `SecureString` in `ap-southeast-2` via `--cli-input-json file:///dev/stdin` so **zero secret values ever appear in `/proc/<pid>/cmdline`, shell history, stdout, or SSM output**, and AWS CLI `cli_follow_urlparam` never attempts to fetch `https://` values (such as `CKA_ALLOWED_ORIGINS` or `GOOGLE_REDIRECT_URI`).
 
 Example (run directly on EC2 as `root` via interactive SSM Session Manager before removing `/etc/cka-simulator/api.env`, or from an operator workstation reading a local encrypted source):
 
