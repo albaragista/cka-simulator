@@ -6,7 +6,18 @@
  * and open an interactive terminal over `/ws/terminal`.
  */
 
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import { extname, posix, resolve, sep } from 'node:path';
 
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -169,6 +180,7 @@ import {
   redactForLoki,
   resolveLokiShipperConfigSafe,
   resolveMetricsConfigSafe,
+  verifyMetricsBearerAuth,
   type MetricsConfig,
   type StorageAdapterLabel,
   type StorageOperationLabel,
@@ -222,6 +234,8 @@ export interface ServerDeps {
   lockscreenAuditLog?: LockscreenAuditLogger;
   /** Optional runtime env override for metrics & Loki shipper configuration. */
   metricsEnv?: NodeJS.ProcessEnv;
+  /** Optional runtime env override for `GET /api/release-identity` (`SSM-DEPLOY-05`). */
+  releaseIdentityEnv?: NodeJS.ProcessEnv;
   /** Optional pre-resolved metrics configuration (typically supplied by `createMainServer`). */
   metricsConfig?: MetricsConfig;
   /** Optional shared Prometheus metrics registry override for tests. */
@@ -651,6 +665,7 @@ function isHealthPath(rawUrl: string): boolean {
 
 function isNonDbReadPath(method: string, pathname: string): boolean {
   const upper = method.toUpperCase();
+  if (upper === 'GET' && pathname === '/api/release-identity') return true;
   if (upper !== 'GET' && upper !== 'HEAD') return false;
   return (
     pathname === '/api/prerequisites' ||
@@ -741,9 +756,96 @@ function hasPathTraversalAttempt(rawPathname: string): boolean {
 }
 
 const MAX_LOGGED_HTTP_PATH_LENGTH = 256;
+const DEFAULT_RELEASE_IDENTITY_FILE = '/opt/cka-simulator/current/.release-identity.json';
+const MAX_RELEASE_IDENTITY_BYTES = 1024;
+const RELEASE_ARTIFACT_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const RELEASE_COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+
+interface ReleaseIdentityPayload {
+  artifactDigest: string;
+  commitSha: string;
+}
 
 function isMetricsTarget(canonicalPath: string, routeUrl: string | undefined): boolean {
   return canonicalPath === '/api/metrics' || routeUrl === '/api/metrics';
+}
+
+function isReleaseIdentityGetRequest(method: string, canonicalPath: string): boolean {
+  return method.toUpperCase() === 'GET' && canonicalPath === '/api/release-identity';
+}
+
+function resolveReleaseIdentityToken(env: NodeJS.ProcessEnv): string | null {
+  const raw = env.CKA_RELEASE_IDENTITY_TOKEN;
+  if (typeof raw !== 'string' || raw.length === 0 || /[\x00-\x20\x7f]/.test(raw)) {
+    return null;
+  }
+  return raw;
+}
+
+function readReleaseIdentityFile(filePath: string): ReleaseIdentityPayload | null {
+  if (typeof filePath !== 'string' || filePath.length === 0 || filePath.includes('\0')) {
+    return null;
+  }
+  let fd: number | null = null;
+  try {
+    const lstat = lstatSync(filePath);
+    if (
+      lstat.isSymbolicLink() ||
+      !lstat.isFile() ||
+      lstat.size <= 0 ||
+      lstat.size > MAX_RELEASE_IDENTITY_BYTES
+    ) {
+      return null;
+    }
+    const openFlags =
+      fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
+    fd = openSync(filePath, openFlags);
+    const fstat = fstatSync(fd);
+    if (!fstat.isFile() || fstat.size <= 0 || fstat.size > MAX_RELEASE_IDENTITY_BYTES) {
+      return null;
+    }
+    const buf = Buffer.alloc(MAX_RELEASE_IDENTITY_BYTES + 1);
+    let totalRead = 0;
+    while (totalRead < buf.length) {
+      const n = readSync(fd, buf, totalRead, buf.length - totalRead, null);
+      if (n === 0) break;
+      totalRead += n;
+    }
+    if (totalRead === 0 || totalRead > MAX_RELEASE_IDENTITY_BYTES) {
+      return null;
+    }
+    const parsed: unknown = JSON.parse(buf.subarray(0, totalRead).toString('utf8'));
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      Object.getPrototypeOf(parsed) !== Object.prototype
+    ) {
+      return null;
+    }
+    const record = parsed as Record<string, unknown>;
+    const artifactDigest = record.artifactDigest;
+    const commitSha = record.commitSha;
+    if (
+      typeof artifactDigest !== 'string' ||
+      !RELEASE_ARTIFACT_DIGEST_RE.test(artifactDigest) ||
+      typeof commitSha !== 'string' ||
+      !RELEASE_COMMIT_SHA_RE.test(commitSha)
+    ) {
+      return null;
+    }
+    return { artifactDigest, commitSha };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors on release identity fd.
+      }
+    }
+  }
 }
 
 function isApiTarget(canonicalPath: string, routeUrl: string | undefined): boolean {
@@ -824,19 +926,26 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       previewMockRunner: Boolean(deps.previewMockRunner),
       tempBaseDir: deps.sandboxRuntimeDir,
     });
+  const releaseIdentityEnv: NodeJS.ProcessEnv =
+    deps.releaseIdentityEnv ??
+    deps.metricsEnv ??
+    deps.lockscreenEnv ??
+    (deps.authEnv as NodeJS.ProcessEnv | undefined) ??
+    process.env;
   const extraRedactionSecrets: string[] = [];
   for (const secretKey of [
     'CKA_TERMINAL_ADMIN_PASSPHRASE_HASH',
     'CKA_LOCKSCREEN_PASSPHRASE_HASH',
     'CKA_LOCKSCREEN_SIGNING_SECRET',
     'CKA_METRICS_BEARER_TOKEN',
+    'CKA_RELEASE_IDENTITY_TOKEN',
     'CKA_RUNNER_SIGNING_SECRET',
     'CKA_CALLBACK_SIGNING_SECRET',
     'CKA_TOKEN_ENCRYPTION_KEY',
     'GOOGLE_CLIENT_SECRET',
     'GRAFANA_API_KEY',
   ] as const) {
-    const val = terminalRuntimeEnv[secretKey] ?? process.env[secretKey];
+    const val = releaseIdentityEnv[secretKey] ?? terminalRuntimeEnv[secretKey] ?? process.env[secretKey];
     if (typeof val === 'string' && val.length >= 8) {
       extraRedactionSecrets.push(val);
     }
@@ -996,7 +1105,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (
         canonicalPath === null ||
         isHealthPath(canonicalPath) ||
-        isMetricsTarget(canonicalPath, routeUrl)
+        isMetricsTarget(canonicalPath, routeUrl) ||
+        isReleaseIdentityGetRequest(request.method, canonicalPath)
       ) {
         done();
         return;
@@ -1070,6 +1180,22 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (upperMethod !== 'GET' && upperMethod !== 'HEAD') {
         reply.header('allow', 'GET, HEAD');
         return reply.code(405).send({ error: 'METHOD_NOT_ALLOWED' });
+      }
+      return;
+    }
+
+    // `GET /api/release-identity` (`SSM-DEPLOY-05`) MUST be evaluated BEFORE the
+    // Lock Screen 423 browser-cookie gate and BEFORE `neonStoreSync.ensureHydrated()`
+    // (0 SQL queries, 0 Neon pool init). Strictly scoped to exact canonical `GET`.
+    if (isReleaseIdentityGetRequest(request.method, canonicalPath)) {
+      reply.header('cache-control', 'no-store');
+      const configuredToken = resolveReleaseIdentityToken(releaseIdentityEnv);
+      if (!configuredToken) {
+        return reply.code(404).send({ error: 'Not Found' });
+      }
+      if (!verifyMetricsBearerAuth(request.headers.authorization, configuredToken)) {
+        reply.header('www-authenticate', 'Bearer');
+        return reply.code(401).send({ error: 'UNAUTHORIZED' });
       }
       return;
     }
@@ -2551,6 +2677,28 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
     reply.type(PROMETHEUS_CONTENT_TYPE);
     return metrics.renderPrometheusText();
+  });
+
+  app.get('/api/release-identity', { exposeHeadRoute: false }, async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const configuredToken = resolveReleaseIdentityToken(releaseIdentityEnv);
+    if (!configuredToken) {
+      return reply.code(404).send({ error: 'Not Found' });
+    }
+    if (!verifyMetricsBearerAuth(request.headers.authorization, configuredToken)) {
+      reply.header('www-authenticate', 'Bearer');
+      return reply.code(401).send({ error: 'UNAUTHORIZED' });
+    }
+    const rawFilePath = releaseIdentityEnv.CKA_RELEASE_IDENTITY_FILE;
+    const filePath =
+      typeof rawFilePath === 'string' && rawFilePath.trim().length > 0
+        ? rawFilePath.trim()
+        : DEFAULT_RELEASE_IDENTITY_FILE;
+    const identity = readReleaseIdentityFile(filePath);
+    if (!identity) {
+      return reply.code(503).send({ error: 'RELEASE_IDENTITY_UNAVAILABLE' });
+    }
+    return identity;
   });
 
   app.get('/api/prerequisites', async () => {
