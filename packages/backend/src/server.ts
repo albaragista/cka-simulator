@@ -2038,13 +2038,18 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           ...deps.store.listSessions({ status: ['paused', 'running', 'preparing'] }).filter((s) => ownedSessionIds.has(s.id)).map((s) => s.id),
         ]);
         for (const id of ids) {
+          deletingSessions.add(id);
           try {
             terminalAdminController.clearSession(id);
             sessionStrikes.delete(id);
+            await closeActiveSessionTerminals(id, 1000, 'SESSION_DELETED');
             await terminalSandboxManager.teardownSessionSandbox(id);
             await deps.sessions.destroy(id);
           } catch (err) {
             warnings.push(`failed to destroy session ${id}: ${err instanceof Error ? err.message : String(err)}`);
+          } finally {
+            sessionOpenSeq.delete(id);
+            deletingSessions.delete(id);
           }
         }
       }
@@ -2071,6 +2076,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/stop', async (request) => {
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
+        await closeActiveSessionTerminals(s.id, 1000, 'SESSION_PAUSED');
         await terminalSandboxManager.reapSessionContainer(s.id);
       }
     }
@@ -2086,9 +2092,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/delete', async (request) => {
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
-        terminalAdminController.clearSession(s.id);
-        sessionStrikes.delete(s.id);
-        await terminalSandboxManager.teardownSessionSandbox(s.id);
+        deletingSessions.add(s.id);
+        try {
+          terminalAdminController.clearSession(s.id);
+          sessionStrikes.delete(s.id);
+          await closeActiveSessionTerminals(s.id, 1000, 'SESSION_DELETED');
+          await terminalSandboxManager.teardownSessionSandbox(s.id);
+        } finally {
+          sessionOpenSeq.delete(s.id);
+          deletingSessions.delete(s.id);
+        }
       }
     }
     return deps.sessions.cleanupOrphanedClusters('', [request.params.name]);
@@ -2104,9 +2117,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (names) {
       for (const s of deps.sessions.list()) {
         if (s.cluster?.name && names.includes(s.cluster.name)) {
-          terminalAdminController.clearSession(s.id);
-          sessionStrikes.delete(s.id);
-          await terminalSandboxManager.teardownSessionSandbox(s.id);
+          deletingSessions.add(s.id);
+          try {
+            terminalAdminController.clearSession(s.id);
+            sessionStrikes.delete(s.id);
+            await closeActiveSessionTerminals(s.id, 1000, 'SESSION_DELETED');
+            await terminalSandboxManager.teardownSessionSandbox(s.id);
+          } finally {
+            sessionOpenSeq.delete(s.id);
+            deletingSessions.delete(s.id);
+          }
         }
       }
     }
@@ -2117,6 +2137,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post('/api/admin/pause-all', async () => {
     for (const s of deps.sessions.list()) {
       if (s.status === 'running' || s.status === 'preparing') {
+        await closeActiveSessionTerminals(s.id, 1000, 'SESSION_PAUSED');
         await terminalSandboxManager.reapSessionContainer(s.id);
       }
     }
@@ -2886,14 +2907,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   const handleDelete = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
-    terminalAdminController.clearSession(request.params.id);
-    sessionStrikes.delete(request.params.id);
-    await closeActiveSessionTerminals(request.params.id, 1000, 'SESSION_DELETED');
-    await terminalSandboxManager.teardownSessionSandbox(request.params.id);
-    sessionOpenSeq.delete(request.params.id);
-    const removed = await deps.sessions.destroy(request.params.id);
-    if (!removed) return reply.code(404).send({ error: 'session not found' });
-    return { deleted: true };
+    const sessionId = request.params.id;
+    deletingSessions.add(sessionId);
+    try {
+      terminalAdminController.clearSession(sessionId);
+      sessionStrikes.delete(sessionId);
+      await closeActiveSessionTerminals(sessionId, 1000, 'SESSION_DELETED');
+      await terminalSandboxManager.teardownSessionSandbox(sessionId);
+      const removed = await deps.sessions.destroy(sessionId);
+      if (!removed) return reply.code(404).send({ error: 'session not found' });
+      return { deleted: true };
+    } finally {
+      sessionOpenSeq.delete(sessionId);
+      deletingSessions.delete(sessionId);
+    }
   };
   app.delete<{ Params: { id: string } }>('/api/sessions/:id', handleDelete);
   app.delete<{ Params: { id: string } }>('/api/session/:id', handleDelete);
@@ -3294,8 +3321,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   // ---- Terminal WebSocket -------------------------------------------------
   const wss = new WebSocketServer({ noServer: true, maxPayload: TERMINAL_MAX_PAYLOAD_BYTES });
   const activePtys = new Map<string, Set<ActiveTerminalHandle>>();
+  const pendingPtyCleanups = new Map<string, Set<Promise<void>>>();
   const sessionOpenSeq = new Map<string, number>();
   const sessionOpenChains = new Map<string, Promise<void>>();
+  const deletingSessions = new Set<string>();
   const activeTerminalConnections = new Map<string, number>();
   const sessionStrikes = new Map<string, number>();
 
@@ -3315,31 +3344,63 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return next;
   };
 
+  const drainPendingPtyCleanups = async (sessionId: string): Promise<void> => {
+    while (true) {
+      const cleanups = pendingPtyCleanups.get(sessionId);
+      if (!cleanups || cleanups.size === 0) break;
+      const snapshot = [...cleanups];
+      await Promise.all(snapshot.map((p) => p.catch(() => {})));
+      const remaining = pendingPtyCleanups.get(sessionId);
+      if (!remaining || snapshot.every((p) => !remaining.has(p))) {
+        if (!remaining || remaining.size === 0) break;
+      } else {
+        break;
+      }
+    }
+  };
+
   const closeActiveSessionTerminals = async (
     sessionId: string,
     code: number,
     reason: string,
   ): Promise<void> => {
-    if (sessionOpenSeq.has(sessionId)) {
-      sessionOpenSeq.set(sessionId, (sessionOpenSeq.get(sessionId) ?? 0) + 1);
-    }
-    const handles = activePtys.get(sessionId);
-    if (handles) {
-      await Promise.all(
-        [...handles].map((handle) => handle.closeAndCleanup(code, reason).catch(() => {})),
-      );
-    }
-    const sockets = activeTerminalSockets.get(sessionId);
-    if (sockets) {
-      for (const entry of [...sockets]) {
-        try {
-          if (entry.ws.readyState === entry.ws.OPEN || entry.ws.readyState === entry.ws.CONNECTING) {
-            entry.ws.close(code, reason);
+    // Supersede any in-flight or queued WS open for this sessionId immediately.
+    sessionOpenSeq.set(sessionId, (sessionOpenSeq.get(sessionId) ?? 0) + 1);
+
+    const closeAttached = async (): Promise<void> => {
+      const handles = activePtys.get(sessionId);
+      if (handles) {
+        await Promise.all(
+          [...handles].map((handle) => handle.closeAndCleanup(code, reason).catch(() => {})),
+        );
+      }
+      const sockets = activeTerminalSockets.get(sessionId);
+      if (sockets) {
+        for (const entry of [...sockets]) {
+          try {
+            if (entry.ws.readyState === entry.ws.OPEN || entry.ws.readyState === entry.ws.CONNECTING) {
+              entry.ws.close(code, reason);
+            }
+          } catch {
+            // Ignore close errors on already-closing sockets.
           }
-        } catch {
-          // Ignore close errors on already-closing sockets.
         }
       }
+      await drainPendingPtyCleanups(sessionId);
+    };
+
+    await closeAttached();
+
+    // Serialize teardown against any in-flight `sessionOpenChains` (e.g., an
+    // open currently awaiting `prepareLaunch` / `docker create` / `createPty`)
+    // so it observes the bumped sequence / deletion state, aborts cleanly, and
+    // reaps any container it created BEFORE `teardownSessionSandbox` runs.
+    while (true) {
+      const inFlightOpen = sessionOpenChains.get(sessionId);
+      if (!inFlightOpen) break;
+      await inFlightOpen.catch(() => {});
+      await closeAttached();
+      if (sessionOpenChains.get(sessionId) === inFlightOpen) break;
     }
   };
 
@@ -3880,7 +3941,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           pendingWorkspaceSwitch = null;
           set?.delete(activeHandle);
           if (set?.size === 0) activePtys.delete(session.id);
-          cleanupPromise = (async () => {
+          const pending = (async () => {
             if (terminalMode === 'container' && !deps.createPty) {
               await Promise.race([
                 ptyExited,
@@ -3894,6 +3955,19 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               await launchedSandboxCleanup().catch(() => {});
             }
           })();
+          let sessionCleanups = pendingPtyCleanups.get(session.id);
+          if (!sessionCleanups) {
+            sessionCleanups = new Set();
+            pendingPtyCleanups.set(session.id, sessionCleanups);
+          }
+          sessionCleanups.add(pending);
+          void pending.finally(() => {
+            sessionCleanups?.delete(pending);
+            if (sessionCleanups?.size === 0) {
+              pendingPtyCleanups.delete(session.id);
+            }
+          });
+          cleanupPromise = pending;
           return cleanupPromise;
         };
 
@@ -4036,24 +4110,39 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
         attachAndWire();
       } else if (useManagedSandbox) {
+        const isSessionGone = (): boolean =>
+          deletingSessions.has(session.id) || deps.sessions.get(session.id) !== session;
+        if (isSessionGone()) {
+          if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
+            socket.close(1000, 'SESSION_DELETED');
+          }
+          return;
+        }
         const myOpenSeq = (sessionOpenSeq.get(session.id) ?? 0) + 1;
         sessionOpenSeq.set(session.id, myOpenSeq);
         const isSuperseded = (): boolean => sessionOpenSeq.get(session.id) !== myOpenSeq;
         const isAbortedOrSuperseded = (): boolean =>
-          socketClosedBeforeAttach || socket.readyState !== socket.OPEN || isSuperseded();
+          socketClosedBeforeAttach ||
+          socket.readyState !== socket.OPEN ||
+          isSuperseded() ||
+          isSessionGone();
+        const closeIfSupersededOrGone = (): void => {
+          if (
+            (isSuperseded() || isSessionGone()) &&
+            (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING)
+          ) {
+            socket.close(1000, isSessionGone() ? 'SESSION_DELETED' : 'SESSION_REPLACED');
+          }
+        };
 
         await runSerializedSessionOpen(session.id, async () => {
           if (isAbortedOrSuperseded()) {
-            if (
-              isSuperseded() &&
-              (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING)
-            ) {
-              socket.close(1000, 'SESSION_REPLACED');
-            }
+            closeIfSupersededOrGone();
             return;
           }
 
-          // 1-container-per-session replacement: cleanly close & reap any prior PTY handle before launching.
+          // 1-container-per-session replacement: cleanly close & reap any prior PTY handle
+          // and drain any in-flight prior PTY cleanup before launching.
           const priorHandles = activePtys.get(session.id);
           if (priorHandles) {
             await Promise.all(
@@ -4062,13 +4151,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               ),
             );
           }
+          await drainPendingPtyCleanups(session.id);
           if (isAbortedOrSuperseded()) {
-            if (
-              isSuperseded() &&
-              (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING)
-            ) {
-              socket.close(1000, 'SESSION_REPLACED');
-            }
+            closeIfSupersededOrGone();
             return;
           }
 
@@ -4092,12 +4177,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           });
           if (isAbortedOrSuperseded()) {
             await launch.cleanupContainerOnly().catch(() => {});
-            if (
-              isSuperseded() &&
-              (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING)
-            ) {
-              socket.close(1000, 'SESSION_REPLACED');
-            }
+            closeIfSupersededOrGone();
             return;
           }
 
@@ -4106,12 +4186,34 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           activeLaunchGeneration = launch.launchGeneration;
           activeBroker = launch.broker;
           try {
-            const ptyShell: TerminalShell = {
-              shell: launch.shell,
-              args: launch.args,
-              env: launch.env,
-              cwd: launch.cwd,
-            };
+            let ptyShell: TerminalShell;
+            if (launch.mode === 'container' && !deps.createPty && launch.createContainer) {
+              // Atomically create the container via awaited `docker create --rm ...`
+              // BEFORE spawning `docker start -ai <id>` inside the PTY. Because
+              // `docker create` is never killed mid-request, `dockerd` cannot finish
+              // an orphaned `Status: created` container after teardown or collide
+              // with 409 name conflicts on rapid mid-launch tab switching.
+              const created = await launch.createContainer();
+              if (!created || isAbortedOrSuperseded()) {
+                await launch.cleanupContainerOnly().catch(() => {});
+                closeIfSupersededOrGone();
+                return;
+              }
+              ptyShell = {
+                shell: launch.shell,
+                args: created.startArgs,
+                env: launch.env,
+                cwd: launch.cwd,
+              };
+            } else {
+              ptyShell = {
+                shell: launch.shell,
+                args: launch.args,
+                env: launch.env,
+                cwd: launch.cwd,
+              };
+            }
+
             const firstPty = await createPty(ptyShell);
             if (
               launch.mode === 'container' &&
@@ -4120,7 +4222,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               !publicBind &&
               !boundary
             ) {
-              const DOCKER_ERR_PREFIX = 'docker: Error response from daemon:';
+              const DOCKER_ERR_PREFIXES = [
+                'docker: Error response from daemon:',
+                'Error response from daemon:',
+              ];
               const DARWIN_SOCKET_MNT_RACE_RE =
                 /failed to fulfil mount request:.*\/socket_mnt\/.*no such file or directory/i;
               let activePty: PtyProcessLike = firstPty;
@@ -4161,9 +4266,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
                   const couldBeDockerErr =
                     startupBuf.length < 4096 &&
                     (trimmed.length === 0 ||
-                      (trimmed.length < DOCKER_ERR_PREFIX.length
-                        ? DOCKER_ERR_PREFIX.startsWith(trimmed)
-                        : trimmed.startsWith(DOCKER_ERR_PREFIX)));
+                      DOCKER_ERR_PREFIXES.some((prefix) =>
+                        trimmed.length < prefix.length
+                          ? prefix.startsWith(trimmed)
+                          : trimmed.startsWith(prefix),
+                      ));
                   if (couldBeDockerErr) return;
                   promoted = true;
                   if (dataHandler) {
@@ -4204,9 +4311,26 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
                         emitExit(ev);
                         return;
                       }
+                      let retryShell = ptyShell;
+                      if (launch.createContainer) {
+                        const recreated = await launch.createContainer().catch(() => null);
+                        if (!recreated || killed || isAbortedOrSuperseded()) {
+                          if (recreated) {
+                            await launch.clearContainerNameForRetry?.().catch(() => {});
+                          }
+                          emitExit(ev);
+                          return;
+                        }
+                        retryShell = {
+                          shell: launch.shell,
+                          args: recreated.startArgs,
+                          env: launch.env,
+                          cwd: launch.cwd,
+                        };
+                      }
                       let retried: PtyProcessLike;
                       try {
-                        retried = await createPty(ptyShell);
+                        retried = await createPty(retryShell);
                       } catch {
                         emitExit(ev);
                         return;
@@ -4278,6 +4402,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           } catch (ptyErr) {
             terminalSandboxManager.invalidateSessionCache(session.id);
             await launch.cleanupContainerOnly().catch(() => {});
+            if (isAbortedOrSuperseded()) {
+              closeIfSupersededOrGone();
+              return;
+            }
             throw ptyErr;
           }
           if (isAbortedOrSuperseded()) {
@@ -4299,12 +4427,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               ]);
             }
             await launch.cleanupContainerOnly().catch(() => {});
-            if (
-              isSuperseded() &&
-              (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING)
-            ) {
-              socket.close(1000, 'SESSION_REPLACED');
-            }
+            closeIfSupersededOrGone();
             return;
           }
 
@@ -4767,6 +4890,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
     }
     wss.close();
+    const openChains = [...sessionOpenChains.values()];
+    if (openChains.length > 0) {
+      await Promise.all(openChains.map((p) => p.catch(() => {})));
+    }
+    const pendingCleanups = [...pendingPtyCleanups.values()].flatMap((s) => [...s]);
+    if (pendingCleanups.length > 0) {
+      await Promise.all(pendingCleanups.map((p) => p.catch(() => {})));
+    }
     if (ownsSandboxManager) {
       await terminalSandboxManager.close();
     }

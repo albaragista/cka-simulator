@@ -138,6 +138,24 @@ function listDockerContainersByExactName(name: string): string[] {
   return out ? out.split(/\r?\n/).filter(Boolean) : [];
 }
 
+function listDockerContainersBySessionLabel(sessionId: string): string[] {
+  const out = execFileSync(
+    'docker',
+    [
+      'ps',
+      '-a',
+      '--filter',
+      'label=cka.sandbox=terminal',
+      '--filter',
+      `label=cka.session=${sessionId}`,
+      '--format',
+      '{{.ID}} {{.Names}} {{.State}} {{.Status}}',
+    ],
+    { encoding: 'utf8', timeout: 5_000 },
+  ).trim();
+  return out ? out.split(/\r?\n/).filter(Boolean) : [];
+}
+
 function listDockerNetworksByExactName(name: string): string[] {
   const out = execFileSync(
     'docker',
@@ -781,3 +799,477 @@ test('Before/after recordWsRejection and cka_ws_terminal_rejections_total delta 
     rt.cleanup();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 4. Deterministic Unit Regression: Unconditional teardown reap & network rm retry
+// ---------------------------------------------------------------------------
+
+test('TerminalSandboxManager unconditionally reaps containers when wasActive is false, retries docker network rm on active endpoints, and retries docker create on transient 409', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cka-sbx-td-'));
+  const rt = createTestSandboxRuntimeDir('sbxtd-');
+  const hostKc = join(dir, 'kc.yaml');
+  writeFileSync(hostKc, MINIMAL_KUBECONFIG, 'utf8');
+
+  const sessionId = 'sess-uncond-reap-01';
+  const ctrName = sandboxContainerNameFor(sessionId);
+  const netName = sandboxNetworkNameFor(sessionId);
+  const dockerLog: string[][] = [];
+  let createAttempts = 0;
+  let netRmFailuresLeft = 2;
+
+  const runner: CommandRunner = {
+    async run(_cmd, args): Promise<CommandResult> {
+      dockerLog.push([...args]);
+      if (args[0] === 'inspect' && args[2] === '{{.Config.Image}}') {
+        return { code: 0, stdout: 'kindest/node:v1.35.1\n', stderr: '' };
+      }
+      if (args[0] === 'inspect' && args[2]?.includes('IPAddress')) {
+        return { code: 0, stdout: '172.27.0.3\n', stderr: '' };
+      }
+      if (args[0] === 'network' && args[1] === 'inspect' && args[2] === '--format' && args[3] === '{{.Id}}') {
+        return { code: 1, stdout: '', stderr: 'not found' };
+      }
+      if (args[0] === 'network' && args[1] === 'inspect' && args[3]?.includes('.Containers')) {
+        return { code: 0, stdout: 'deadbeef1234\n', stderr: '' };
+      }
+      if (args[0] === 'network' && args[1] === 'rm' && args[2] === netName) {
+        if (netRmFailuresLeft > 0) {
+          netRmFailuresLeft -= 1;
+          return {
+            code: 1,
+            stdout: '',
+            stderr: `Error response from daemon: error while removing network: network ${netName} has active endpoints`,
+          };
+        }
+        return { code: 0, stdout: `${netName}\n`, stderr: '' };
+      }
+      if (args[0] === 'create') {
+        createAttempts += 1;
+        if (createAttempts === 1) {
+          return {
+            code: 1,
+            stdout: '',
+            stderr: `Error response from daemon: Conflict. The container name "/${ctrName}" is already in use`,
+          };
+        }
+        return { code: 0, stdout: 'cid-created-01\n', stderr: '' };
+      }
+      if (args[0] === 'ps' && args[1] === '-aq') {
+        return { code: 0, stdout: 'cid-orphan-created\n', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+
+  const mgr = new TerminalSandboxManager({
+    runner,
+    env: {
+      CKA_PUBLIC_MODE: 'true',
+      CKA_TERMINAL_MAX_SANDBOXES: '2',
+      CKA_SANDBOX_RUNTIME_DIR: rt.dir,
+    },
+    publicMode: true,
+  });
+
+  try {
+    const launch = await mgr.prepareLaunch({
+      sessionId,
+      clusterName: 'cka-td01',
+      kubeconfig: hostKc,
+      isAdminOverrideActive: () => false,
+      onPolicyEvent: () => {},
+    });
+    assert.ok(launch.createContainer, 'container launch must expose atomic createContainer');
+    const created = await launch.createContainer();
+    assert.deepEqual(created, {
+      containerId: 'cid-created-01',
+      startArgs: ['start', '-ai', 'cid-created-01'],
+    });
+    assert.equal(createAttempts, 2, 'createContainer must pre-reap and retry once on transient 409');
+
+    // First reap sets state.active = false (`wasActive === false` on subsequent teardown).
+    await launch.cleanupContainerOnly();
+    assert.equal(mgr.hasActiveContainer(sessionId), false);
+
+    // Teardown MUST STILL reap both deterministic name and labeled orphan containers,
+    // and retry `docker network rm` until `has active endpoints` clears.
+    const logIdxBeforeTeardown = dockerLog.length;
+    await mgr.teardownSessionSandbox(sessionId);
+    const teardownOps = dockerLog.slice(logIdxBeforeTeardown);
+
+    assert.ok(
+      teardownOps.some((a) => a[0] === 'rm' && a[1] === '-f' && a[2] === ctrName),
+      'teardownSessionSandbox must unconditionally docker rm -f container even when wasActive === false',
+    );
+    assert.ok(
+      teardownOps.some((a) => a[0] === 'rm' && a[1] === '-f' && a[2] === 'cid-orphan-created'),
+      'teardownSessionSandbox must reap labeled session containers',
+    );
+    assert.equal(
+      teardownOps.filter((a) => a[0] === 'network' && a[1] === 'rm' && a[2] === netName).length,
+      3,
+      'teardownSessionSandbox must retry docker network rm on transient active endpoints',
+    );
+    assert.equal(mgr.activeContainerCount(), 0);
+  } finally {
+    await mgr.close();
+    rmSync(dir, { recursive: true, force: true });
+    rt.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. Real-Docker DELETE vs WS Open Mid-Launch Race (100-140ms) Regression
+// ---------------------------------------------------------------------------
+
+test(
+  'Real-Docker DELETE /api/sessions/:id racing 100-140ms after WS open leaves zero orphaned Status:created containers and zero leftover networks immediately after HTTP 200',
+  { timeout: 120_000 },
+  async (t) => {
+    const kindestImage = findLocalKindestImage();
+    if (!kindestImage) {
+      t.skip('Docker daemon or local kindest/node:* image unavailable on this host');
+      return;
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'cka-docker-delrace-'));
+    const rt = createTestSandboxRuntimeDir('delr-');
+    const hostKc = join(dir, 'kc.yaml');
+    writeFileSync(hostKc, MINIMAL_KUBECONFIG, 'utf8');
+
+    const clusterName = `cka-dr${process.pid % 10000}`;
+    const cpName = `${clusterName}-control-plane`;
+    const createdSessionIds: string[] = [];
+    let iterSeq = 0;
+
+    const realRunner = createProcessRunner();
+    const hybridRunner: CommandRunner = {
+      async run(cmd, args, opts): Promise<CommandResult> {
+        if (cmd === 'docker') {
+          if (args[0] === 'inspect' && args[args.length - 1] === cpName) {
+            if (args[2] === '{{.Config.Image}}') {
+              return { code: 0, stdout: `${kindestImage}\n`, stderr: '' };
+            }
+            if (args[2] === '{{.State.Running}}') {
+              return { code: 0, stdout: 'true\n', stderr: '' };
+            }
+            if (args[2]?.includes('IPAddress')) {
+              return { code: 0, stdout: '', stderr: '' };
+            }
+          }
+          if (
+            args[0] === 'network' &&
+            (args[1] === 'connect' || args[1] === 'disconnect') &&
+            args[args.length - 1] === cpName
+          ) {
+            return { code: 0, stdout: '', stderr: '' };
+          }
+        }
+        return realRunner.run(cmd, args, opts);
+      },
+    };
+
+    const content = loadContent();
+    const sessions = new SessionManager({
+      clusters: {
+        create: async () => ({ name: clusterName, context: `kind-${clusterName}`, kubeconfig: hostKc }),
+        delete: async () => {},
+        exists: async () => true,
+        list: async () => [clusterName],
+        contextFor: (n) => `kind-${n}`,
+        kubeconfigFor: () => hostKc,
+        stop: async () => {},
+        start: async () => {},
+      },
+      content,
+      makeClient: () => ({
+        kubectl: async () => ({ code: 0, stdout: '', stderr: '' }),
+        shell: async () => ({ code: 0, stdout: '', stderr: '' }),
+      }),
+      newId: () => {
+        const sid = `delrace-${process.pid}-${++iterSeq}`;
+        createdSessionIds.push(sid);
+        return sid;
+      },
+      sandboxWorkspaceOnly: true,
+    });
+
+    const mgr = new TerminalSandboxManager({
+      runner: hybridRunner,
+      env: { CKA_TERMINAL_SANDBOX_MODE: 'container', CKA_SANDBOX_RUNTIME_DIR: rt.dir },
+    });
+    const metricsRegistry = new MetricsRegistry({ environment: 'local' });
+    const spy = attachRejectionSpy(metricsRegistry);
+
+    const app = buildServer({
+      content,
+      sessions,
+      terminalSandboxManager: mgr,
+      terminalEnv: { CKA_TERMINAL_SANDBOX_MODE: 'container', CKA_SANDBOX_RUNTIME_DIR: rt.dir },
+      metricsRegistry,
+    });
+
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const addr = app.server.address();
+    assert.ok(addr && typeof addr !== 'string');
+
+    try {
+      const raceDelaysMs = [100, 115, 120, 130, 140];
+      await spy.assertZeroDelta('DELETE racing 100-140ms after WS open', async () => {
+        for (const raceDelayMs of raceDelaysMs) {
+          const session = await sessions.create({ exerciseNumber: 8 });
+          const sid = session.id;
+          const ctrName = sandboxContainerNameFor(sid);
+          const netName = sandboxNetworkNameFor(sid);
+
+          const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws/terminal?session=${sid}`);
+          const closedPromise = new Promise<{ code: number; reason: string }>((resolve) => {
+            ws.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }));
+          });
+          await new Promise<void>((resolve, reject) => {
+            ws.once('open', () => resolve());
+            ws.once('error', reject);
+          });
+
+          await delay(raceDelayMs);
+          const delRes = await app.inject({ method: 'DELETE', url: `/api/sessions/${sid}` });
+          assert.equal(delRes.statusCode, 200, `DELETE (${raceDelayMs}ms) must succeed`);
+
+          // IMMEDIATELY after HTTP 200 (zero polling): zero containers (including Status: created) and zero networks.
+          assert.deepEqual(
+            listDockerContainersByExactName(ctrName),
+            [],
+            `Expected 0 containers by name immediately after DELETE (${raceDelayMs}ms)`,
+          );
+          assert.deepEqual(
+            listDockerContainersBySessionLabel(sid),
+            [],
+            `Expected 0 labeled containers (including Status: created) immediately after DELETE (${raceDelayMs}ms)`,
+          );
+          assert.deepEqual(
+            listDockerNetworksByExactName(netName),
+            [],
+            `Expected 0 leftover networks immediately after DELETE (${raceDelayMs}ms)`,
+          );
+          assert.equal(mgr.activeContainerCount(), 0, `Expected 0 active sandbox slots after DELETE (${raceDelayMs}ms)`);
+
+          const closeEv = await closedPromise;
+          assert.equal(closeEv.code, 1000, `WS must close cleanly with 1000 on DELETE (${raceDelayMs}ms), got ${JSON.stringify(closeEv)}`);
+
+          // Confirm no delayed daemon ContainerCreate materializes an orphan after HTTP 200.
+          await delay(250);
+          assert.deepEqual(
+            listDockerContainersBySessionLabel(sid),
+            [],
+            `No delayed Status: created container may materialize 250ms after DELETE (${raceDelayMs}ms)`,
+          );
+          assert.deepEqual(
+            listDockerNetworksByExactName(netName),
+            [],
+            `No leftover network may remain 250ms after DELETE (${raceDelayMs}ms)`,
+          );
+        }
+      });
+    } finally {
+      await app.close();
+      await mgr.close();
+      for (const sid of createdSessionIds) {
+        try { execFileSync('docker', ['rm', '-f', sandboxContainerNameFor(sid)], { stdio: 'ignore' }); } catch { /* gone */ }
+        try { execFileSync('docker', ['network', 'rm', sandboxNetworkNameFor(sid)], { stdio: 'ignore' }); } catch { /* gone */ }
+      }
+      rmSync(dir, { recursive: true, force: true });
+      rt.cleanup();
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 6. Real-Docker Rapid Mid-Launch Reconnect (open -> 30ms -> close -> 30ms -> open)
+// ---------------------------------------------------------------------------
+
+test(
+  'Real-Docker rapid mid-launch reconnect (open -> 30ms -> close -> 30ms -> open) avoids Docker 409 name collisions with rejection delta === 0',
+  { timeout: 120_000 },
+  async (t) => {
+    const kindestImage = findLocalKindestImage();
+    if (!kindestImage) {
+      t.skip('Docker daemon or local kindest/node:* image unavailable on this host');
+      return;
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'cka-docker-midrec-'));
+    const rt = createTestSandboxRuntimeDir('midr-');
+    const hostKc = join(dir, 'kc.yaml');
+    writeFileSync(hostKc, MINIMAL_KUBECONFIG, 'utf8');
+
+    const sessionId = `midrec-${process.pid}`;
+    const clusterName = `cka-mr${process.pid % 10000}`;
+    const cpName = `${clusterName}-control-plane`;
+    const ctrName = sandboxContainerNameFor(sessionId);
+    const netName = sandboxNetworkNameFor(sessionId);
+
+    const realRunner = createProcessRunner();
+    const hybridRunner: CommandRunner = {
+      async run(cmd, args, opts): Promise<CommandResult> {
+        if (cmd === 'docker') {
+          if (args[0] === 'inspect' && args[args.length - 1] === cpName) {
+            if (args[2] === '{{.Config.Image}}') {
+              return { code: 0, stdout: `${kindestImage}\n`, stderr: '' };
+            }
+            if (args[2] === '{{.State.Running}}') {
+              return { code: 0, stdout: 'true\n', stderr: '' };
+            }
+            if (args[2]?.includes('IPAddress')) {
+              return { code: 0, stdout: '', stderr: '' };
+            }
+          }
+          if (
+            args[0] === 'network' &&
+            (args[1] === 'connect' || args[1] === 'disconnect') &&
+            args[args.length - 1] === cpName
+          ) {
+            return { code: 0, stdout: '', stderr: '' };
+          }
+        }
+        return realRunner.run(cmd, args, opts);
+      },
+    };
+
+    const content = loadContent();
+    const sessions = new SessionManager({
+      clusters: {
+        create: async () => ({ name: clusterName, context: `kind-${clusterName}`, kubeconfig: hostKc }),
+        delete: async () => {},
+        exists: async () => true,
+        list: async () => [clusterName],
+        contextFor: (n) => `kind-${n}`,
+        kubeconfigFor: () => hostKc,
+        stop: async () => {},
+        start: async () => {},
+      },
+      content,
+      makeClient: () => ({
+        kubectl: async () => ({ code: 0, stdout: '', stderr: '' }),
+        shell: async () => ({ code: 0, stdout: '', stderr: '' }),
+      }),
+      newId: () => sessionId,
+      sandboxWorkspaceOnly: true,
+    });
+
+    const mgr = new TerminalSandboxManager({
+      runner: hybridRunner,
+      env: { CKA_TERMINAL_SANDBOX_MODE: 'container', CKA_SANDBOX_RUNTIME_DIR: rt.dir },
+    });
+    const metricsRegistry = new MetricsRegistry({ environment: 'local' });
+    const spy = attachRejectionSpy(metricsRegistry);
+
+    const app = buildServer({
+      content,
+      sessions,
+      terminalSandboxManager: mgr,
+      terminalEnv: { CKA_TERMINAL_SANDBOX_MODE: 'container', CKA_SANDBOX_RUNTIME_DIR: rt.dir },
+      metricsRegistry,
+    });
+
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const addr = app.server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const wsUrl = `ws://127.0.0.1:${addr.port}/ws/terminal?session=${sessionId}`;
+
+    const openSocket = () => {
+      const ws = new WebSocket(wsUrl);
+      let rawOut = '';
+      const closes: Array<{ code: number; reason: string }> = [];
+      ws.on('message', (data) => {
+        try {
+          const frame = JSON.parse(data.toString()) as ServerTerminalFrame;
+          if (frame.type === 'output') rawOut += frame.data;
+        } catch {
+          rawOut += data.toString();
+        }
+      });
+      ws.on('close', (code, reason) => {
+        closes.push({ code, reason: reason.toString('utf8') });
+      });
+      const opened = new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      return {
+        ws,
+        opened,
+        output: () => stripAnsi(rawOut),
+        closes,
+      };
+    };
+
+    try {
+      await sessions.create({ exerciseNumber: 8 });
+
+      await spy.assertZeroDelta('rapid mid-launch reconnect (open -> 30ms -> close -> 30ms -> open)', async () => {
+        for (let round = 0; round < 3; round += 1) {
+          // Two consecutive rapid mid-launch aborts (open -> 30ms -> close -> 30ms -> open)
+          // mirroring tabA -> 30ms -> tabB -> 30ms -> tabA.
+          const first = openSocket();
+          await first.opened;
+          await delay(30);
+          first.ws.close(1000, 'tab_switch_away');
+          await delay(30);
+
+          const second = openSocket();
+          await second.opened;
+          await delay(30);
+          second.ws.close(1000, 'tab_switch_away_2');
+          await delay(30);
+
+          const finalConn = openSocket();
+          await finalConn.opened;
+          await waitForCondition(
+            () => finalConn.output().includes('learner@cka-sandbox') || finalConn.closes.length > 0,
+            `round ${round} finalConn prompt (closes=${JSON.stringify(finalConn.closes)}, tail=${JSON.stringify(finalConn.output().slice(-240))})`,
+            20_000,
+          );
+          assert.equal(
+            finalConn.closes.length,
+            0,
+            `round ${round} finalConn must stay open without 409 disconnect; closes=${JSON.stringify(finalConn.closes)}, output=${JSON.stringify(finalConn.output())}`,
+          );
+          assert.equal(hasDockerLaunchError(first.output()), false, `round ${round} first socket Docker error: ${first.output()}`);
+          assert.equal(hasDockerLaunchError(second.output()), false, `round ${round} second socket Docker error: ${second.output()}`);
+          assert.equal(hasDockerLaunchError(finalConn.output()), false, `round ${round} final socket Docker error: ${finalConn.output()}`);
+
+          const marker = `MIDREC_${round}`;
+          finalConn.ws.send(JSON.stringify({ type: 'input', data: `printf "ECHO_%s\\n" "${marker}"\n` }));
+          await waitForCondition(
+            () => finalConn.output().includes(`ECHO_${marker}`),
+            `round ${round} echo marker`,
+            10_000,
+          );
+          assert.equal(listDockerContainersByExactName(ctrName).length, 1);
+
+          finalConn.ws.close(1000, 'round_done');
+          await waitForCondition(
+            () => finalConn.closes.length > 0 && listDockerContainersByExactName(ctrName).length === 0,
+            `round ${round} cleanup`,
+            15_000,
+          );
+        }
+
+        const delRes = await app.inject({ method: 'DELETE', url: `/api/sessions/${sessionId}` });
+        assert.equal(delRes.statusCode, 200);
+      });
+
+      assert.deepEqual(listDockerContainersByExactName(ctrName), [], 'Zero orphaned containers must remain');
+      assert.deepEqual(listDockerContainersBySessionLabel(sessionId), [], 'Zero labeled containers must remain');
+      assert.deepEqual(listDockerNetworksByExactName(netName), [], 'Zero orphaned networks must remain');
+      assert.equal(mgr.activeContainerCount(), 0);
+    } finally {
+      await app.close();
+      await mgr.close();
+      try { execFileSync('docker', ['rm', '-f', ctrName], { stdio: 'ignore' }); } catch { /* gone */ }
+      try { execFileSync('docker', ['network', 'rm', netName], { stdio: 'ignore' }); } catch { /* gone */ }
+      rmSync(dir, { recursive: true, force: true });
+      rt.cleanup();
+    }
+  },
+);
