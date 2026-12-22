@@ -535,6 +535,7 @@ pipeline {
           env.LAST_STAGE = env.STAGE_NAME
           def prodOrigin = env.PROD_APP_BASE_URL ?: 'https://cka-simulator.just-abay.com'
           def prodWsOrigin = env.PROD_WS_BASE_URL ?: 'wss://cka-simulator.just-abay.com'
+          def neonAuthUrl = env.PROD_NEON_AUTH_URL ?: ''
           def awsRegion = env.PROD_AWS_REGION ?: 'ap-southeast-2'
           def ssmTransport = env.PROD_SSM_TRANSPORT ?: 'ssh-session'
           def extraPath = '/var/jenkins_home/tools/aws-cli/bin:/var/jenkins_home/tools/aws-cli/v2/current/bin:/var/jenkins_home/tools/session-manager-plugin/bin:/usr/local/bin'
@@ -544,6 +545,7 @@ pipeline {
             "GIT_COMMIT=${env.GIT_COMMIT}",
             "VITE_API_BASE_URL=${prodOrigin}",
             "VITE_WS_BASE_URL=${prodWsOrigin}",
+            "VITE_NEON_AUTH_URL=${neonAuthUrl}",
             'RELEASE_BUNDLE_FILE=.ci/release-bundle.tar.gz',
             'ARTIFACT_PROVENANCE_FILE=.ci/release-provenance.json'
           ]) {
@@ -604,6 +606,7 @@ pipeline {
               "AWS_REGION=${awsRegion}",
               "VITE_API_BASE_URL=${prodOrigin}",
               "VITE_WS_BASE_URL=${prodWsOrigin}",
+              "VITE_NEON_AUTH_URL=${neonAuthUrl}",
               'RELEASE_BUNDLE_FILE=.ci/release-bundle.tar.gz',
               'ARTIFACT_PROVENANCE_FILE=.ci/release-provenance.json',
               'DEPLOY_ATTESTATION_FILE=.ci/deployed-release.json',

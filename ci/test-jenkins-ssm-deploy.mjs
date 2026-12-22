@@ -500,3 +500,19 @@ test('5. Jenkinsfile SSM-DEPLOY-02..06 invariants: branch=main 2-tap gate, post-
   assert.equal(deployScript.includes('sudo -n /bin/bash'), false, 'ci/deploy-ssm.sh must not invoke sudo -n /bin/bash');
   assert.ok(deployScript.includes('exec sudo -n /usr/local/sbin/cka-simulator-deploy --artifact-digest'), 'ci/deploy-ssm.sh must invoke cka-simulator-deploy directly');
 });
+
+test('6. Track D Neon Auth wiring is optional, HTTPS-only, and secret-free', () => {
+  const jf = fs.readFileSync(JENKINSFILE_PATH, 'utf8');
+  const deployScript = fs.readFileSync(path.join(ROOT_DIR, 'ci/deploy-ssm.sh'), 'utf8');
+
+  assert.match(jf, /PROD_NEON_AUTH_URL/);
+  assert.match(jf, /VITE_NEON_AUTH_URL=\$\{neonAuthUrl\}/);
+  assert.match(deployScript, /VITE_NEON_AUTH_URL/);
+  assert.match(deployScript, /parsed\.scheme != "https"/);
+  assert.doesNotMatch(deployScript, /NEON_AUTH_(?:SECRET|TOKEN|PASSWORD)|VITE_NEON_AUTH_(?:SECRET|TOKEN|PASSWORD)/i);
+  assert.doesNotMatch(jf, /neonAuthUrl.*(?:secret|token|password)/i);
+
+  // Existing API/WS production requirements remain mandatory and unchanged.
+  assert.match(deployScript, /VITE_API_BASE_URL:\?production requires compile-time/);
+  assert.match(deployScript, /VITE_WS_BASE_URL:\?production requires compile-time/);
+});

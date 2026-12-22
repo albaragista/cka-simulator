@@ -2184,6 +2184,36 @@ echo "ALL_ERREXIT_DISABLED_INJECTIONS_FAILED_CLOSED"
       assert.equal(parsedAtt.artifactDigest, artifactDigest);
     }
 
+    // 10d2. Track D: optional Neon Auth URL accepts HTTPS only and does not
+    // change the existing API/WS guard when omitted.
+    const neonAuthAttestation = path.join(deployDir, 'att-neon-auth.json');
+    const neonAuthRes = spawnSync('/bin/bash', [DEPLOY_SCRIPT], {
+      encoding: 'utf8',
+      env: {
+        ...baseDeployEnv,
+        VITE_NEON_AUTH_URL: 'https://auth.example.test/neon',
+        SSM_TRANSPORT: 'ssh-session',
+        DEPLOY_ATTESTATION_FILE: neonAuthAttestation,
+      },
+    });
+    assert.equal(neonAuthRes.status, 0, `HTTPS VITE_NEON_AUTH_URL should be accepted: ${neonAuthRes.stderr}`);
+    assertNoCanaryLeak(`${neonAuthRes.stdout}\n${neonAuthRes.stderr}`);
+
+    for (const neonAuthUrl of [
+      'http://auth.example.test/neon',
+      ' https://auth.example.test/neon',
+      'https://auth.example.test/neon?token=not-allowed',
+      'https://localhost/neon',
+    ]) {
+      const rejected = spawnSync('/bin/bash', [DEPLOY_SCRIPT], {
+        encoding: 'utf8',
+        env: { ...baseDeployEnv, VITE_NEON_AUTH_URL: neonAuthUrl },
+      });
+      assert.equal(rejected.status, 1, `VITE_NEON_AUTH_URL must reject '${neonAuthUrl}'`);
+      assert.match(rejected.stderr, /VITE_NEON_AUTH_URL/);
+      assertNoCanaryLeak(`${rejected.stdout}\n${rejected.stderr}`);
+    }
+
     // 10e. auto fallback on pre-exec AccessDenied succeeds, redacts secrets, writes bounded attestation
     const sshCallsBeforeAuto = readSshCalls(sshLog).length;
     const deployOkRes = spawnSync('bash', [DEPLOY_SCRIPT], {
