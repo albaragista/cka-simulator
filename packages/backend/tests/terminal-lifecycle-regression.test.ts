@@ -17,7 +17,9 @@ import { SessionManager } from '../src/sessions.ts';
 import { createProcessRunner, type CommandResult, type CommandRunner } from '../src/shell.ts';
 import type { ServerTerminalFrame } from '../src/terminalPolicy.ts';
 import {
+  SandboxUnavailableError,
   TerminalSandboxManager,
+  isSafeDockerToken,
   sandboxContainerNameFor,
   sandboxNetworkNameFor,
 } from '../src/terminalSandbox.ts';
@@ -1273,3 +1275,208 @@ test(
     }
   },
 );
+
+// ---------------------------------------------------------------------------
+// 7. Defense-in-Depth Unit Regression: Strict Docker Safe-Token Validation
+// ---------------------------------------------------------------------------
+
+test('TerminalSandboxManager validates Docker IDs and session tokens with strict safe-token regex across createContainer, reapContainersBySessionLabel, and removeNetworkAndWait', async () => {
+  for (const valid of [
+    'deadbeef1234',
+    'a'.repeat(64),
+    'cka-sbx-sess-01',
+    'sess_01.alpha-2',
+    '0',
+  ]) {
+    assert.equal(isSafeDockerToken(valid), true, `Expected valid token: ${JSON.stringify(valid)}`);
+  }
+  for (const invalid of [
+    '',
+    ' ',
+    '-f',
+    '--all',
+    '-deadbeef',
+    '.leading-dot',
+    'abc def',
+    'abc\ndef',
+    'abc;rm -rf /',
+    'abc$(whoami)',
+    'sess=evil',
+    'sess,filter',
+    'a/b',
+    'a'.repeat(129),
+    null,
+    undefined,
+    123,
+  ]) {
+    assert.equal(isSafeDockerToken(invalid), false, `Expected invalid token: ${JSON.stringify(invalid)}`);
+  }
+
+  const rt = createTestSandboxRuntimeDir('tokv-');
+  const hostKc = join(rt.dir, 'kc.yaml');
+  writeFileSync(hostKc, MINIMAL_KUBECONFIG, 'utf8');
+
+  const dockerLog: string[][] = [];
+  let createStdout = '';
+  let psStdout = '';
+  let netInspectStdout = '';
+  let netRmFailuresLeft = 0;
+
+  const runner: CommandRunner = {
+    async run(_cmd, args): Promise<CommandResult> {
+      dockerLog.push([...args]);
+      if (args[0] === 'inspect' && args[2] === '{{.Config.Image}}') {
+        return { code: 0, stdout: 'kindest/node:v1.35.1\n', stderr: '' };
+      }
+      if (args[0] === 'inspect' && args[2]?.includes('IPAddress')) {
+        return { code: 0, stdout: '172.27.0.9\n', stderr: '' };
+      }
+      if (args[0] === 'network' && args[1] === 'inspect' && args[3] === '{{.Id}}') {
+        return { code: 1, stdout: '', stderr: 'not found' };
+      }
+      if (args[0] === 'network' && args[1] === 'inspect' && args[3]?.includes('.Containers')) {
+        return { code: 0, stdout: netInspectStdout, stderr: '' };
+      }
+      if (args[0] === 'network' && args[1] === 'rm') {
+        if (netRmFailuresLeft > 0) {
+          netRmFailuresLeft -= 1;
+          return {
+            code: 1,
+            stdout: '',
+            stderr: 'Error response from daemon: network has active endpoints',
+          };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'create') {
+        return { code: 0, stdout: createStdout, stderr: '' };
+      }
+      if (args[0] === 'ps' && args[1] === '-aq') {
+        return { code: 0, stdout: psStdout, stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+
+  const mgr = new TerminalSandboxManager({
+    runner,
+    env: {
+      CKA_PUBLIC_MODE: 'true',
+      CKA_TERMINAL_MAX_SANDBOXES: '3',
+      CKA_SANDBOX_RUNTIME_DIR: rt.dir,
+    },
+    publicMode: true,
+  });
+
+  try {
+    // (a) createContainer must reject malformed/unsafe container IDs (empty, leading `-`, whitespace, shell metacharacters)
+    for (const badStdout of [
+      '',
+      '   \n',
+      '--privileged\n',
+      '-f\n',
+      'bad id with space\n',
+      'cid;rm -rf /\n',
+      `${'a'.repeat(129)}\n`,
+    ]) {
+      const sid = `sess-bad-create-${dockerLog.length}`;
+      const launch = await mgr.prepareLaunch({
+        sessionId: sid,
+        clusterName: 'cka-tok1',
+        kubeconfig: hostKc,
+        isAdminOverrideActive: () => false,
+        onPolicyEvent: () => {},
+      });
+      createStdout = badStdout;
+      const before = dockerLog.length;
+      await assert.rejects(
+        () => launch.createContainer!(),
+        (err: unknown) => err instanceof SandboxUnavailableError,
+        `createContainer must reject malformed stdout: ${JSON.stringify(badStdout)}`,
+      );
+      const ops = dockerLog.slice(before);
+      assert.ok(
+        ops.some((a) => a[0] === 'rm' && a[1] === '-f' && a[2] === sandboxContainerNameFor(sid)),
+        'Invalid createContainer stdout must still pre-reap deterministic containerName',
+      );
+      assert.equal(
+        ops.some((a) => a[0] === 'start'),
+        false,
+        'Invalid createContainer stdout must never invoke docker start',
+      );
+      await mgr.teardownSessionSandbox(sid);
+    }
+
+    // (b) reapContainersBySessionLabel & removeNetworkAndWait must skip unsafe/malformed parsed IDs while still reaping/disconnecting valid IDs
+    const validSessionId = 'sess-filter-valid-01';
+    await mgr.prepareLaunch({
+      sessionId: validSessionId,
+      clusterName: 'cka-tok2',
+      kubeconfig: hostKc,
+      isAdminOverrideActive: () => false,
+      onPolicyEvent: () => {},
+    });
+    psStdout = [
+      '--all',
+      '-f',
+      'bad id',
+      'cid;touch /tmp/pwn',
+      '',
+      'validcid1234',
+    ].join('\n');
+    netInspectStdout = [
+      '--force',
+      'bad endpoint',
+      '$(id)',
+      'validendpoint5678',
+    ].join('\n');
+    netRmFailuresLeft = 1;
+
+    const beforeTeardown = dockerLog.length;
+    await mgr.teardownSessionSandbox(validSessionId);
+    const teardownOps = dockerLog.slice(beforeTeardown);
+
+    const rmTargets = teardownOps.filter((a) => a[0] === 'rm' && a[1] === '-f').map((a) => a[2]);
+    assert.ok(rmTargets.includes('validcid1234'), 'Valid parsed container ID must be reaped');
+    for (const unsafe of ['--all', '-f', 'bad id', 'cid;touch /tmp/pwn', '']) {
+      assert.equal(rmTargets.includes(unsafe), false, `Unsafe ps ID must never be passed to docker rm -f: ${unsafe}`);
+    }
+
+    const disconnectTargets = teardownOps
+      .filter((a) => a[0] === 'network' && a[1] === 'disconnect' && a[2] === '-f')
+      .map((a) => a[4]);
+    assert.ok(disconnectTargets.includes('validendpoint5678'), 'Valid parsed endpoint ID must be disconnected');
+    for (const unsafe of ['--force', 'bad endpoint', '$(id)']) {
+      assert.equal(
+        disconnectTargets.includes(unsafe),
+        false,
+        `Unsafe network inspect ID must never be passed to docker network disconnect: ${unsafe}`,
+      );
+    }
+
+    // (c) reapContainersBySessionLabel must skip docker ps completely when sessionId fails safe-token validation
+    const unsafeSessionId = '-evil=session,foo';
+    await mgr.prepareLaunch({
+      sessionId: unsafeSessionId,
+      clusterName: 'cka-tok3',
+      kubeconfig: hostKc,
+      isAdminOverrideActive: () => false,
+      onPolicyEvent: () => {},
+    });
+    const beforeUnsafeTeardown = dockerLog.length;
+    await mgr.teardownSessionSandbox(unsafeSessionId);
+    const unsafeTeardownOps = dockerLog.slice(beforeUnsafeTeardown);
+    assert.equal(
+      unsafeTeardownOps.some((a) => a[0] === 'ps'),
+      false,
+      'Unsafe sessionId must never be interpolated into docker ps --filter label',
+    );
+    assert.ok(
+      unsafeTeardownOps.some((a) => a[0] === 'rm' && a[1] === '-f' && a[2] === sandboxContainerNameFor(unsafeSessionId)),
+      'Deterministic sanitized container name must still be reaped for unsafe raw sessionId',
+    );
+  } finally {
+    await mgr.close();
+    rt.cleanup();
+  }
+});

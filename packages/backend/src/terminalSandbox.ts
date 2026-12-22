@@ -94,6 +94,16 @@ export const SANDBOX_MOUNT_GUARD_SCRIPT =
 export const VALID_CLUSTER_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export const VALID_NODE_SUFFIX_RE = /^(control-plane|worker[0-9]*)$/;
 export const VALID_IMAGE_REF_RE = /^[a-z0-9][a-z0-9._\/:-]{0,200}$/i;
+/**
+ * Strict safe-token allowlist for Docker container/network IDs and session
+ * filter tokens (defense-in-depth against leading-`-` CLI flag injection,
+ * whitespace, label filter separators, and shell metacharacters).
+ */
+export const VALID_DOCKER_SAFE_TOKEN_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+
+export function isSafeDockerToken(value: unknown): value is string {
+  return typeof value === 'string' && VALID_DOCKER_SAFE_TOKEN_RE.test(value);
+}
 
 export class SandboxCapacityError extends Error {
   readonly code = 'SANDBOX_CAPACITY_EXCEEDED';
@@ -1803,6 +1813,9 @@ export class TerminalSandboxManager {
   }
 
   private async removeContainerAndWait(containerName: string, timeoutMs = 8_000): Promise<void> {
+    if (!isSafeDockerToken(containerName)) {
+      return;
+    }
     const deadline = Date.now() + timeoutMs;
     while (true) {
       const remainingMs = deadline - Date.now();
@@ -1830,6 +1843,9 @@ export class TerminalSandboxManager {
   }
 
   private async reapContainersBySessionLabel(sessionId: string, timeoutMs = 5_000): Promise<void> {
+    if (!isSafeDockerToken(sessionId)) {
+      return;
+    }
     let ps: { code: number; stdout: string; stderr: string };
     try {
       ps = await this.runner.run(
@@ -1851,13 +1867,16 @@ export class TerminalSandboxManager {
     const ids = ps.stdout
       .split(/\r?\n/)
       .map((line) => line.trim())
-      .filter(Boolean);
+      .filter(isSafeDockerToken);
     for (const id of ids) {
       await this.removeContainerAndWait(id, timeoutMs);
     }
   }
 
   private async removeNetworkAndWait(networkName: string, timeoutMs = 8_000): Promise<void> {
+    if (!isSafeDockerToken(networkName)) {
+      return;
+    }
     const deadline = Date.now() + timeoutMs;
     while (true) {
       const remainingMs = deadline - Date.now();
@@ -1889,7 +1908,7 @@ export class TerminalSandboxManager {
           const attached = inspect.stdout
             .split(/\r?\n/)
             .map((line) => line.trim())
-            .filter(Boolean);
+            .filter(isSafeDockerToken);
           for (const containerId of attached) {
             await this.runner
               .run('docker', ['network', 'disconnect', '-f', networkName, containerId], {
@@ -1934,7 +1953,13 @@ export class TerminalSandboxManager {
               .split(/\r?\n/)
               .map((line) => line.trim())
               .filter(Boolean)
-              .pop() || params.containerName;
+              .pop() ?? '';
+          if (!isSafeDockerToken(containerId)) {
+            await this.removeContainerAndWait(params.containerName, 5_000);
+            throw new SandboxUnavailableError(
+              'Docker create returned an invalid sandbox container identifier',
+            );
+          }
           state.createdContainerIds.add(containerId);
           return {
             containerId,
