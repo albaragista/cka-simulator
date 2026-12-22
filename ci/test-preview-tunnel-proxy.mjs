@@ -2421,6 +2421,38 @@ test('11. HTTP/2 tunnel readiness gate: waits while readyConnections === 0, reso
     assert.equal(seenFetchCalls[0].url, `http://127.0.0.1:${metricsPort}/ready`);
     assert.equal(seenFetchCalls[0].init.redirect, 'error');
 
+    // Non-200 (503) /ready responses cancel/release the Undici response body stream
+    let cancelCalls = 0;
+    const notReadyProbe = await probeCloudflaredReady(metricsPort, {
+      fetchImpl: async () => ({
+        status: 503,
+        body: {
+          cancel: async () => {
+            cancelCalls += 1;
+          },
+        },
+        json: async () => ({ status: 503, readyConnections: 0 }),
+      }),
+    });
+    assert.equal(notReadyProbe, false);
+    assert.equal(cancelCalls, 1, 'Non-200 /ready response must cancel res.body to release keep-alive socket');
+
+    // Rejecting res.body.cancel() on non-200 fails closed cleanly as false
+    let rejectingCancelCalls = 0;
+    const rejectingCancelProbe = await probeCloudflaredReady(metricsPort, {
+      fetchImpl: async () => ({
+        status: 503,
+        body: {
+          cancel: async () => {
+            rejectingCancelCalls += 1;
+            throw new Error('stream already closed');
+          },
+        },
+      }),
+    });
+    assert.equal(rejectingCancelProbe, false);
+    assert.equal(rejectingCancelCalls, 1);
+
     // 11b. Waits while readyConnections === 0, then resolves once readyConnections >= 1
     readyConnections = 0;
     readyPollCount = 0;

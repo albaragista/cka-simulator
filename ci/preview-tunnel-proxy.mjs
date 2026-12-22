@@ -187,7 +187,10 @@ export async function probeCloudflaredReady(
       redirect: 'error',
       signal: controller.signal,
     });
-    if (!res || res.status !== 200) return false;
+    if (!res || res.status !== 200) {
+      await Promise.resolve(res?.body?.cancel?.()).catch(() => {});
+      return false;
+    }
     const data = await res.json();
     return (
       data !== null &&
