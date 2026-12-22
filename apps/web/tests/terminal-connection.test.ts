@@ -4,12 +4,14 @@ import assert from 'node:assert/strict';
 import { ApiRequestError } from '../src/lib/api.ts';
 import {
   connectTerminalSession,
+  RESIZE_DEBOUNCE_MS,
   type TerminalAdminOverrideState,
   type TerminalLike,
   type TerminalPolicyDisconnectReason,
   type TerminalPolicyNotice,
   type TerminalSocketLike,
   type TerminalStatus,
+  type TimeoutHandle,
 } from '../src/lib/terminalConnection.ts';
 
 const WS_OPEN = 1;
@@ -20,6 +22,7 @@ class FakeSocket implements TerminalSocketLike {
   readyState = 0;
   sent: string[] = [];
   closed = false;
+  closeCalls: Array<{ code?: number; reason?: string }> = [];
   onopen: ((event: unknown) => void) | null = null;
   onmessage: ((event: { data: unknown }) => void) | null = null;
   onclose: ((event: { code?: number; reason?: string }) => void) | null = null;
@@ -33,8 +36,9 @@ class FakeSocket implements TerminalSocketLike {
     this.sent.push(data);
   }
 
-  close(): void {
+  close(code?: number, reason?: string): void {
     this.closed = true;
+    this.closeCalls.push({ code, reason });
     this.readyState = WS_CLOSED;
   }
 
@@ -68,6 +72,49 @@ async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
 }
 
+function createFakeTimers() {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map<number, { fn: () => void; runAt: number }>();
+
+  const setTimeoutFn = (fn: () => void, ms: number): TimeoutHandle => {
+    const id = nextId++;
+    timers.set(id, { fn, runAt: now + ms });
+    return id as unknown as TimeoutHandle;
+  };
+
+  const clearTimeoutFn = (handle: TimeoutHandle): void => {
+    timers.delete(handle as unknown as number);
+  };
+
+  const advance = (ms: number): void => {
+    const target = now + ms;
+    while (true) {
+      let nextEntry: [number, { fn: () => void; runAt: number }] | null = null;
+      for (const entry of timers.entries()) {
+        if (entry[1].runAt <= target) {
+          if (!nextEntry || entry[1].runAt < nextEntry[1].runAt) {
+            nextEntry = entry;
+          }
+        }
+      }
+      if (!nextEntry) break;
+      const [id, timer] = nextEntry;
+      timers.delete(id);
+      now = timer.runAt;
+      timer.fn();
+    }
+    now = target;
+  };
+
+  return {
+    setTimeoutFn,
+    clearTimeoutFn,
+    advance,
+    activeCount: () => timers.size,
+  };
+}
+
 test('ticketed mode (production & preview) sends ONLY ticket on open, gates resize/input until first server PTY frame, then opens & flushes resize', async () => {
   for (const scenario of [
     {
@@ -94,6 +141,7 @@ test('ticketed mode (production & preview) sends ONLY ticket on open, gates resi
     const term = new FakeTerminal();
     const statuses: TerminalStatus[] = [];
     const sockets: FakeSocket[] = [];
+    const fakeTimers = createFakeTimers();
     let refitCalls = 0;
     let ticketCalls = 0;
 
@@ -117,6 +165,8 @@ test('ticketed mode (production & preview) sends ONLY ticket on open, gates resi
         return ws;
       },
       openReadyState: WS_OPEN,
+      setTimeoutFn: fakeTimers.setTimeoutFn,
+      clearTimeoutFn: fakeTimers.clearTimeoutFn,
     });
 
     assert.deepEqual(statuses, ['connecting']);
@@ -150,18 +200,22 @@ test('ticketed mode (production & preview) sends ONLY ticket on open, gates resi
     assert.equal(ws.sent.length, 2);
     assert.deepEqual(JSON.parse(ws.sent[1]!), { type: 'resize', cols: 132, rows: 40 });
 
-    // Subsequent input and resize frames forward normally.
+    // Subsequent input forwards immediately; subsequent resize change flushes after trailing debounce.
     handle.sendInput('k get po\n');
     handle.sendResize(140, 44);
-    assert.equal(ws.sent.length, 4);
+    assert.equal(ws.sent.length, 3);
     assert.deepEqual(JSON.parse(ws.sent[2]!), { type: 'input', data: 'k get po\n' });
+    fakeTimers.advance(RESIZE_DEBOUNCE_MS);
+    assert.equal(ws.sent.length, 4);
     assert.deepEqual(JSON.parse(ws.sent[3]!), { type: 'resize', cols: 140, rows: 44 });
+    assert.equal(fakeTimers.activeCount(), 0);
 
     ws.triggerMessage('No resources found\r\n');
     assert.deepEqual(term.output, ['root@controlplane:~# ', 'No resources found\r\n']);
 
     handle.dispose();
     assert.equal(ws.closed, true);
+    assert.deepEqual(ws.closeCalls, [{ code: 1000, reason: 'client_dispose' }]);
   }
 });
 
@@ -319,6 +373,8 @@ test('local mode connects directly without terminal-ticket API or ticket frame a
     assert.deepEqual(term.output, ['file.yaml\r\n']);
 
     handle.dispose();
+    assert.equal(ws.closed, true);
+    assert.deepEqual(ws.closeCalls, [{ code: 1000, reason: 'client_dispose' }]);
   }
 });
 
@@ -588,5 +644,77 @@ test('WS 1008 close discriminates LOCKSCREEN_REQUIRED, POLICY_VIOLATION, and ADM
     assert.equal(sockets.length, 1);
     assert.ok(term.output.some((chunk) => chunk.includes('admin override locked out')));
     handle.dispose();
+  }
+});
+
+test('dispose() closes active and connecting sockets with WS code 1000 and reason client_dispose (never 1005)', async () => {
+  // 1. Open connection (tab switch / unmount) sends (1000, 'client_dispose'), clears handlers & timers, and is idempotent.
+  {
+    const term = new FakeTerminal();
+    const sockets: FakeSocket[] = [];
+    const fakeTimers = createFakeTimers();
+
+    const handle = connectTerminalSession({
+      sessionId: 'sess-dispose-open',
+      term,
+      refit: () => {},
+      currentOrigin: 'http://localhost:5173',
+      env: {},
+      createWebSocket: (url) => {
+        const ws = new FakeSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      openReadyState: WS_OPEN,
+      setTimeoutFn: fakeTimers.setTimeoutFn,
+      clearTimeoutFn: fakeTimers.clearTimeoutFn,
+    });
+
+    const ws = sockets[0]!;
+    ws.triggerOpen();
+    handle.sendResize(130, 40);
+    assert.equal(fakeTimers.activeCount(), 1);
+
+    handle.dispose();
+    assert.equal(ws.closed, true);
+    assert.deepEqual(ws.closeCalls, [{ code: 1000, reason: 'client_dispose' }]);
+    assert.equal(ws.onopen, null);
+    assert.equal(ws.onmessage, null);
+    assert.equal(ws.onclose, null);
+    assert.equal(ws.onerror, null);
+    assert.equal(fakeTimers.activeCount(), 0);
+
+    // Subsequent dispose/send calls are safe no-ops and do not double-close.
+    handle.dispose();
+    handle.sendInput('echo ignored\n');
+    handle.sendResize(100, 30);
+    assert.deepEqual(ws.closeCalls, [{ code: 1000, reason: 'client_dispose' }]);
+    assert.equal(ws.sent.length, 1);
+  }
+
+  // 2. Socket still in CONNECTING state during rapid tab switch still receives (1000, 'client_dispose').
+  {
+    const term = new FakeTerminal();
+    const sockets: FakeSocket[] = [];
+
+    const handle = connectTerminalSession({
+      sessionId: 'sess-dispose-connecting',
+      term,
+      refit: () => {},
+      currentOrigin: 'http://localhost:5173',
+      env: {},
+      createWebSocket: (url) => {
+        const ws = new FakeSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      openReadyState: WS_OPEN,
+    });
+
+    const ws = sockets[0]!;
+    assert.equal(ws.readyState, 0);
+    handle.dispose();
+    assert.equal(ws.closed, true);
+    assert.deepEqual(ws.closeCalls, [{ code: 1000, reason: 'client_dispose' }]);
   }
 });

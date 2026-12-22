@@ -13,15 +13,19 @@ import {
 } from '../lib/mobileMode.ts';
 import {
   connectTerminalSession,
+  createTerminalRefitScheduler,
   type TerminalAdminOverrideState,
   type TerminalConnectionHandle,
+  type TerminalDisconnectDetail,
   type TerminalPolicyDisconnectReason,
   type TerminalPolicyNotice,
+  type TerminalRefitScheduler,
   type TerminalStatus,
 } from '../lib/terminalConnection.ts';
 
 export type {
   TerminalAdminOverrideState,
+  TerminalDisconnectDetail,
   TerminalPolicyDisconnectReason,
   TerminalPolicyNotice,
   TerminalStatus,
@@ -31,20 +35,24 @@ export interface UseTerminalPolicyCallbacks {
   onPolicyNotice?: (notice: TerminalPolicyNotice) => void;
   onAdminOverride?: (state: TerminalAdminOverrideState) => void;
   onPolicyDisconnect?: (reason: TerminalPolicyDisconnectReason) => void;
+  onDisconnect?: (detail: TerminalDisconnectDetail) => void;
 }
 
 export interface UseTerminalSessionOptions {
   mobileMode?: boolean;
   /** Optional initial keyboardOpen override for deterministic SSR/unit tests. */
   initialKeyboardOpen?: boolean;
+  /** Suppress non-1008 transient disconnect/error UI while intentionally leaving/pausing/switching. */
+  suppressTransientDisconnect?: boolean;
 }
 
 export interface TerminalSessionControl {
   focusTerminal: () => void;
-  refitTerminal: () => void;
+  refitTerminal: (options?: { force?: boolean }) => void;
   sendTerminalInput: (data: string) => void;
   keyboardOpen: boolean;
   keyboardSuppressed: boolean;
+  pageUnloading: boolean;
   showKeyboard: () => void;
   hideKeyboard: () => void;
 }
@@ -103,6 +111,35 @@ export function useTerminalSession(
   const policyDisconnectRef = useRef(callbacks?.onPolicyDisconnect);
   policyDisconnectRef.current = callbacks?.onPolicyDisconnect;
 
+  const disconnectRef = useRef(callbacks?.onDisconnect);
+  disconnectRef.current = callbacks?.onDisconnect;
+
+  const suppressTransientDisconnectRef = useRef(Boolean(options?.suppressTransientDisconnect));
+  suppressTransientDisconnectRef.current = Boolean(options?.suppressTransientDisconnect);
+
+  const [pageUnloading, setPageUnloading] = useState(false);
+  const pageUnloadingRef = useRef(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const markUnloading = () => {
+      pageUnloadingRef.current = true;
+      setPageUnloading(true);
+    };
+    const clearUnloading = () => {
+      pageUnloadingRef.current = false;
+      setPageUnloading(false);
+    };
+    window.addEventListener('beforeunload', markUnloading);
+    window.addEventListener('pagehide', markUnloading);
+    window.addEventListener('pageshow', clearUnloading);
+    return () => {
+      window.removeEventListener('beforeunload', markUnloading);
+      window.removeEventListener('pagehide', markUnloading);
+      window.removeEventListener('pageshow', clearUnloading);
+    };
+  }, []);
+
   const mobileMode = options?.mobileMode ?? false;
   const mobileModeRef = useRef(mobileMode);
   mobileModeRef.current = mobileMode;
@@ -122,18 +159,11 @@ export function useTerminalSession(
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const connectionRef = useRef<TerminalConnectionHandle | null>(null);
+  const refitSchedulerRef = useRef<TerminalRefitScheduler | null>(null);
 
-  const refitTerminal = useCallback(() => {
-    const term = termRef.current;
-    const fit = fitRef.current;
-    if (!term || !fit || !canMeasureTerminalHost(host.current)) return;
-    try {
-      fit.fit();
-    } catch {
-      /* pane is mid-layout; the next resize will settle it */
-    }
-    connectionRef.current?.sendResize(term.cols, term.rows);
-  }, [host]);
+  const refitTerminal = useCallback((opts?: { force?: boolean }) => {
+    refitSchedulerRef.current?.scheduleRefit(opts);
+  }, []);
 
   const focusTerminal = useCallback(() => {
     if (
@@ -170,9 +200,6 @@ export function useTerminalSession(
     updateKeyboardState(next);
     applyTerminalKeyboardMode(term?.textarea, false);
     refitTerminal();
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      window.requestAnimationFrame(() => refitTerminal());
-    }
   }, [refitTerminal, updateKeyboardState]);
 
   // If the learner switches out of mobile mode while keyboard was suppressed, restore normal text inputMode.
@@ -211,24 +238,42 @@ export function useTerminalSession(
     termRef.current = term;
     fitRef.current = fit;
 
+    const refitScheduler = createTerminalRefitScheduler({
+      getContainer: () => container,
+      fit: () => fit.fit(),
+      getTerminalSize: () => ({ cols: term.cols, rows: term.rows }),
+      onResize: (cols, rows) => connectionRef.current?.sendResize(cols, rows),
+    });
+    refitSchedulerRef.current = refitScheduler;
+
     const refit = () => {
       if (!canMeasureTerminalHost(container)) return;
-      try {
-        fit.fit();
-      } catch {
-        /* pane is mid-layout; the next resize will settle it */
-      }
+      refitScheduler.refitNow({ force: true, emitResize: false });
     };
     refit();
 
+    let effectDisposed = false;
     const connection = connectTerminalSession({
       sessionId,
       term,
       refit,
-      onStatus: (status) => statusRef.current?.(status),
-      onPolicyNotice: (notice) => policyNoticeRef.current?.(notice),
-      onAdminOverride: (state) => adminOverrideRef.current?.(state),
-      onPolicyDisconnect: (reason) => policyDisconnectRef.current?.(reason),
+      shouldSuppressTransientDisconnect: () =>
+        Boolean(effectDisposed || suppressTransientDisconnectRef.current || pageUnloadingRef.current),
+      onStatus: (status) => {
+        if (!effectDisposed) statusRef.current?.(status);
+      },
+      onDisconnect: (detail) => {
+        if (!effectDisposed) disconnectRef.current?.(detail);
+      },
+      onPolicyNotice: (notice) => {
+        if (!effectDisposed) policyNoticeRef.current?.(notice);
+      },
+      onAdminOverride: (state) => {
+        if (!effectDisposed) adminOverrideRef.current?.(state);
+      },
+      onPolicyDisconnect: (reason) => {
+        if (!effectDisposed) policyDisconnectRef.current?.(reason);
+      },
     });
     connectionRef.current = connection;
 
@@ -236,8 +281,7 @@ export function useTerminalSession(
 
     const observer = new ResizeObserver(() => {
       if (!canMeasureTerminalHost(container)) return;
-      refit();
-      connection.sendResize(term.cols, term.rows);
+      refitScheduler.scheduleRefit();
     });
     observer.observe(container);
 
@@ -255,7 +299,9 @@ export function useTerminalSession(
     textarea?.addEventListener('focus', handleTextareaFocus);
     textarea?.addEventListener('blur', handleTextareaBlur);
 
-    // Sync refit + prompt scroll + native OS keyboard dismissal on visualViewport resize.
+    // Sync prompt scroll + native OS keyboard dismissal on visualViewport resize.
+    // Container sizing flows through `--app-vvh` -> ResizeObserver -> coalesced refitScheduler
+    // so visualViewport animation ticks never emit redundant fit/sendResize storms.
     let vvRafId: number | null = null;
     let wasViewportKeyboardOpen = false;
     const handleVisualViewportResize = () => {
@@ -280,9 +326,6 @@ export function useTerminalSession(
         const buf = term.buffer?.active;
         const nearBottom = !buf || buf.baseY - buf.viewportY <= 2;
 
-        refit();
-        connection.sendResize(term.cols, term.rows);
-
         if (nearBottom || metrics.keyboardLikelyOpen) {
           try {
             term.scrollToBottom();
@@ -302,6 +345,7 @@ export function useTerminalSession(
     }
 
     return () => {
+      effectDisposed = true;
       if (vvRafId !== null && typeof window !== 'undefined') {
         window.cancelAnimationFrame(vvRafId);
       }
@@ -309,9 +353,11 @@ export function useTerminalSession(
       textarea?.removeEventListener('focus', handleTextareaFocus);
       textarea?.removeEventListener('blur', handleTextareaBlur);
       observer.disconnect();
+      refitScheduler.dispose();
       inputDisposable.dispose();
       connection.dispose();
       term.dispose();
+      if (refitSchedulerRef.current === refitScheduler) refitSchedulerRef.current = null;
       if (connectionRef.current === connection) connectionRef.current = null;
       if (fitRef.current === fit) fitRef.current = null;
       if (termRef.current === term) termRef.current = null;
@@ -325,6 +371,7 @@ export function useTerminalSession(
       sendTerminalInput,
       keyboardOpen: keyboardState.keyboardOpen,
       keyboardSuppressed: keyboardState.keyboardSuppressed,
+      pageUnloading,
       showKeyboard,
       hideKeyboard,
     }),
@@ -334,6 +381,7 @@ export function useTerminalSession(
       sendTerminalInput,
       keyboardState.keyboardOpen,
       keyboardState.keyboardSuppressed,
+      pageUnloading,
       showKeyboard,
       hideKeyboard,
     ],

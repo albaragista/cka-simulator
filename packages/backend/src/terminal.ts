@@ -56,6 +56,41 @@ export type TerminalMessage =
   | { type: 'input'; data: string }
   | { type: 'resize'; cols: number; rows: number };
 
+export const TERMINAL_MIN_COLS = 1;
+export const TERMINAL_MAX_COLS = 500;
+export const TERMINAL_MIN_ROWS = 1;
+export const TERMINAL_MAX_ROWS = 200;
+
+export interface TerminalDimensions {
+  cols: number;
+  rows: number;
+}
+
+/**
+ * Strictly validate terminal resize dimensions (`WSRATE-03`):
+ * - `cols` must be an integer in `[1, 500]`
+ * - `rows` must be an integer in `[1, 200]`
+ * Returns `{ cols, rows }` when valid, or `null` to silently drop invalid payloads.
+ */
+export function validateTerminalDimensions(
+  cols: unknown,
+  rows: unknown,
+): TerminalDimensions | null {
+  if (
+    typeof cols !== 'number' ||
+    typeof rows !== 'number' ||
+    !Number.isInteger(cols) ||
+    !Number.isInteger(rows) ||
+    cols < TERMINAL_MIN_COLS ||
+    cols > TERMINAL_MAX_COLS ||
+    rows < TERMINAL_MIN_ROWS ||
+    rows > TERMINAL_MAX_ROWS
+  ) {
+    return null;
+  }
+  return { cols, rows };
+}
+
 export interface TerminalShellOptions {
   clusterName: string;
   kubeconfig: string;
@@ -205,14 +240,14 @@ export function attachTerminal(
     }
     if (message && typeof message === 'object' && message.type === 'input' && typeof message.data === 'string') {
       handleInputChunk(message.data);
-    } else if (
-      message &&
-      typeof message === 'object' &&
-      message.type === 'resize' &&
-      typeof message.cols === 'number' &&
-      typeof message.rows === 'number'
-    ) {
-      pty.resize(message.cols, message.rows);
+    } else if (message && typeof message === 'object' && message.type === 'resize') {
+      const dims = validateTerminalDimensions(
+        (message as { cols?: unknown }).cols,
+        (message as { rows?: unknown }).rows,
+      );
+      if (dims) {
+        pty.resize(dims.cols, dims.rows);
+      }
     }
   });
 

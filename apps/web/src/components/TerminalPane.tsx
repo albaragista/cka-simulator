@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   useTerminalSession,
   type TerminalAdminOverrideState,
+  type TerminalDisconnectDetail,
   type TerminalPolicyDisconnectReason,
   type TerminalPolicyNotice,
   type TerminalStatus,
@@ -21,6 +22,7 @@ import {
   INITIAL_ADMIN_OVERRIDE_STATE,
   nextInfoBannerDismissedState,
   resolveEffectiveAdminOverride,
+  shouldShowTerminalDisconnectCallout,
   shouldShowTerminalRestrictionInfoBanner,
   type TerminalAdminController,
   type TerminalAdminModalState,
@@ -46,6 +48,12 @@ export interface TerminalPaneProps {
   initialKeyboardOpen?: boolean;
   /** Optional initial expanded state for mobile restriction info banner. */
   initialInfoBannerExpanded?: boolean;
+  /** Suppress non-1008 transient disconnect callouts during intentional pause/leave/switch. */
+  suppressDisconnectBanner?: boolean;
+  /** Optional initial status override for deterministic SSR/unit tests. */
+  initialStatus?: TerminalStatus;
+  /** Optional initial WS close code override for deterministic SSR/unit tests. */
+  initialDisconnectCloseCode?: number | null;
 }
 
 const STATUS_LABEL: Record<TerminalStatus, string> = {
@@ -426,13 +434,26 @@ export function TerminalPane({
   visible = true,
   initialKeyboardOpen,
   initialInfoBannerExpanded = false,
+  suppressDisconnectBanner = false,
+  initialStatus,
+  initialDisconnectCloseCode = null,
 }: TerminalPaneProps) {
   const { isMobileMode: detectedMobileMode } = useMobileMode();
   const isMobileMode = mobileMode ?? detectedMobileMode;
   const hostRef = useRef<HTMLDivElement>(null);
-  const [status, setStatus] = useState<TerminalStatus>(
-    initialPolicyDisconnect ? 'policy_locked' : 'connecting',
-  );
+  const [connectionState, setConnectionState] = useState<{
+    sessionId: string | null;
+    status: TerminalStatus;
+    closeCode: number | null;
+  }>(() => ({
+    sessionId,
+    status: initialStatus ?? (initialPolicyDisconnect ? 'policy_locked' : 'connecting'),
+    closeCode: initialDisconnectCloseCode,
+  }));
+  const status: TerminalStatus =
+    connectionState.sessionId === sessionId ? connectionState.status : 'connecting';
+  const disconnectCloseCode: number | null =
+    connectionState.sessionId === sessionId ? connectionState.closeCode : null;
   const [reconnectKey, setReconnectKey] = useState(0);
   const [policyNotice, setPolicyNotice] = useState<TerminalPolicyNotice | null>(
     initialPolicyNotice,
@@ -496,6 +517,30 @@ export function TerminalPane({
     };
   }, []);
 
+  const handleStatusChange = useCallback(
+    (nextStatus: TerminalStatus) => {
+      setConnectionState((prev) => ({
+        sessionId: sessionIdRef.current,
+        status: nextStatus,
+        closeCode:
+          nextStatus === 'connecting' || nextStatus === 'open'
+            ? null
+            : prev.sessionId === sessionIdRef.current
+              ? prev.closeCode
+              : null,
+      }));
+    },
+    [],
+  );
+
+  const handleDisconnect = useCallback((detail: TerminalDisconnectDetail) => {
+    setConnectionState((prev) => ({
+      sessionId: sessionIdRef.current,
+      status: prev.sessionId === sessionIdRef.current ? prev.status : 'closed',
+      closeCode: detail.code,
+    }));
+  }, []);
+
   const handlePolicyNotice = useCallback((notice: TerminalPolicyNotice) => {
     setPolicyNotice(notice);
     setNoticeDismissed(false);
@@ -521,21 +566,24 @@ export function TerminalPane({
     refitTerminal,
     sendTerminalInput,
     keyboardOpen,
+    pageUnloading,
     showKeyboard,
     hideKeyboard,
   } = useTerminalSession(
     hostRef,
     sessionId,
-    setStatus,
+    handleStatusChange,
     reconnectKey,
     {
       onPolicyNotice: handlePolicyNotice,
       onAdminOverride: handleAdminOverride,
       onPolicyDisconnect: handlePolicyDisconnect,
+      onDisconnect: handleDisconnect,
     },
     {
       mobileMode: isMobileMode,
       initialKeyboardOpen,
+      suppressTransientDisconnect: suppressDisconnectBanner,
     },
   );
 
@@ -544,6 +592,11 @@ export function TerminalPane({
   useEffect(() => {
     if (prevSessionIdRef.current === sessionId) return;
     prevSessionIdRef.current = sessionId;
+    setConnectionState({
+      sessionId,
+      status: 'connecting',
+      closeCode: null,
+    });
     setPolicyNotice(null);
     setNoticeDismissed(false);
     setInfoBannerDismissed((prev) => nextInfoBannerDismissedState(prev, 'session_change'));
@@ -592,28 +645,25 @@ export function TerminalPane({
     policyDisconnect,
   });
 
-  // Refit xterm whenever banner content, header override state, disconnect callout,
-  // mobile mode, or tab visibility changes so xterm recalculates rows without clipping the prompt.
+  // Refit xterm on discrete layout transitions (mobile tab becoming visible or banner/mode changes)
+  // via useTerminalSession's single coalesced rAF scheduler instead of stacked double-rAF loops.
+  const prevVisibleRef = useRef(visible);
   useEffect(() => {
-    if (!visible) return;
-    refitTerminal();
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      const rafId = window.requestAnimationFrame(() => refitTerminal());
-      return () => window.cancelAnimationFrame(rafId);
+    if (!visible) {
+      prevVisibleRef.current = false;
+      return;
     }
-    return undefined;
+    const becameVisible = !prevVisibleRef.current;
+    prevVisibleRef.current = true;
+    refitTerminal({ force: becameVisible });
   }, [
     visible,
     isMobileMode,
     showInfoBanner,
     infoBannerExpanded,
     showBanner,
-    policyNotice,
-    noticeDismissed,
-    adminOverride.active,
     effectiveAdminOverride.active,
     policyDisconnect,
-    keyboardOpen,
     refitTerminal,
   ]);
 
@@ -661,8 +711,13 @@ export function TerminalPane({
     });
   }, [focusTerminal]);
 
-  const disconnected =
-    Boolean(sessionId) && !policyDisconnect && (status === 'closed' || status === 'error');
+  const disconnected = shouldShowTerminalDisconnectCallout({
+    sessionId,
+    status,
+    policyDisconnect,
+    suppressTransientDisconnect: Boolean(suppressDisconnectBanner || pageUnloading),
+    closeCode: disconnectCloseCode,
+  });
   const overrideRemaining = effectiveAdminOverride.active
     ? formatAdminOverrideRemaining(effectiveAdminOverride.expiresAt, nowMs)
     : null;
@@ -774,6 +829,7 @@ export function TerminalPane({
           <div
             role="status"
             aria-live="polite"
+            data-testid="terminal-disconnect-callout"
             className="absolute inset-x-3 bottom-3 z-20 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-line bg-ink-2/95 px-3.5 py-2.5 shadow-lift backdrop-blur"
           >
             <span className="font-mono text-[12px] text-inv">

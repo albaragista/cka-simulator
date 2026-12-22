@@ -18,6 +18,8 @@ export const TUNNEL_COOKIE_NAME = '__Host-cka_tunnel_gate';
 export const TUNNEL_COOKIE_MAX_AGE_SECONDS = 3900;
 export const TUNNEL_MAX_TTL_MS = 3_900_000; // 65 minutes
 export const TUNNEL_STARTUP_TIMEOUT_MS = 20_000;
+export const TUNNEL_READINESS_POLL_MS = 150;
+export const TUNNEL_READY_REQUEST_TIMEOUT_MS = 1_500;
 export const TUNNEL_STOP_GRACE_MS = 2_000;
 export const TUNNEL_UNLOCK_PATH = '/__cka_tunnel_unlock';
 export const TUNNEL_UNLOCK_MAX_BODY_BYTES = 4096;
@@ -149,6 +151,59 @@ export function extractTryCloudflareUrlFromOutput(text) {
     if (valid) return valid;
   }
   return null;
+}
+
+const CLOUDFLARED_METRICS_ADDR_RE = /\bStarting metrics server on (?:https?:\/\/)?127\.0\.0\.1:([1-9][0-9]{0,4})\/metrics\b/i;
+const CLOUDFLARED_REGISTERED_RE = /\bRegistered tunnel connection\b/i;
+
+export function extractCloudflaredMetricsPort(text) {
+  if (typeof text !== 'string' || text.length === 0) return null;
+  const match = CLOUDFLARED_METRICS_ADDR_RE.exec(text);
+  if (!match) return null;
+  const port = Number(match[1]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return port;
+}
+
+export function extractCloudflaredRegisteredFromOutput(text) {
+  if (typeof text !== 'string' || text.length === 0) return false;
+  return CLOUDFLARED_REGISTERED_RE.test(text);
+}
+
+export async function probeCloudflaredReady(
+  metricsPort,
+  { fetchImpl = fetch, timeoutMs = TUNNEL_READY_REQUEST_TIMEOUT_MS } = {}
+) {
+  if (!Number.isInteger(metricsPort) || metricsPort < 1 || metricsPort > 65535) {
+    return false;
+  }
+  const boundedTimeoutMs = Math.max(50, Math.min(TUNNEL_READY_REQUEST_TIMEOUT_MS, Number(timeoutMs) || TUNNEL_READY_REQUEST_TIMEOUT_MS));
+  const controller = new AbortController();
+  const abortTimer = setTimeout(() => controller.abort(), boundedTimeoutMs);
+  if (typeof abortTimer.unref === 'function') abortTimer.unref();
+  try {
+    const res = await fetchImpl(`http://127.0.0.1:${metricsPort}/ready`, {
+      method: 'GET',
+      redirect: 'error',
+      signal: controller.signal,
+    });
+    if (!res || res.status !== 200) {
+      await Promise.resolve(res?.body?.cancel?.()).catch(() => {});
+      return false;
+    }
+    const data = await res.json();
+    return (
+      data !== null &&
+      typeof data === 'object' &&
+      typeof data.readyConnections === 'number' &&
+      Number.isFinite(data.readyConnections) &&
+      data.readyConnections >= 1
+    );
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(abortTimer);
+  }
 }
 
 export function redactTunnelLogText(text, extraSecrets = []) {
@@ -455,6 +510,8 @@ export function buildCloudflaredArgs(proxyPort) {
   return [
     'tunnel',
     '--no-autoupdate',
+    '--protocol',
+    'http2',
     '--metrics',
     '127.0.0.1:0',
     '--url',
@@ -1648,8 +1705,10 @@ export function createPreviewTunnelController(options = {}) {
   const fsModule = options.fsModule || fs;
   const now = options.now || (() => Date.now());
   const sleep = options.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const fetchImpl = options.fetchImpl || fetch;
   const scryptDeriveFn = options.scryptDeriveFn || defaultScryptDerive;
   const startupTimeoutMs = options.startupTimeoutMs ?? TUNNEL_STARTUP_TIMEOUT_MS;
+  const readinessPollMs = Math.max(10, options.readinessPollMs ?? TUNNEL_READINESS_POLL_MS);
   const maxTtlMs = options.maxTtlMs ?? TUNNEL_MAX_TTL_MS;
   const stopGraceMs = options.stopGraceMs ?? TUNNEL_STOP_GRACE_MS;
   const proxyPort = options.proxyPort;
@@ -1768,18 +1827,33 @@ export function createPreviewTunnelController(options = {}) {
     await stopInFlight;
   }
 
-  function waitForCloudflaredUrl(child, tracker) {
+  function waitForCloudflaredReady(child, tracker) {
     return new Promise((resolve, reject) => {
       let settled = false;
       let stdoutBuf = '';
       let stderrBuf = '';
+      let assignedUrl = null;
+      let metricsPort = null;
+      let registeredInLog = false;
+      let pollTimer = null;
+      let timer = null;
+      let polling = false;
+      const deadline = now() + startupTimeoutMs;
 
       const cleanupListeners = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (pollTimer) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
         child?.stdout?.off?.('data', onStdout);
         child?.stderr?.off?.('data', onStderr);
         child?.off?.('error', onError);
         child?.off?.('exit', onExit);
-        // Drain cloudflared stdio after URL discovery so pipe buffers never stall the child.
+        // Drain cloudflared stdio after startup completes so pipe buffers never stall the child.
         child?.stdout?.resume?.();
         child?.stderr?.resume?.();
       };
@@ -1787,27 +1861,75 @@ export function createPreviewTunnelController(options = {}) {
       const finish = (err, url) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
         cleanupListeners();
         if (err) reject(err);
         else resolve(url);
+      };
+
+      const scheduleNextPoll = () => {
+        if (settled || pollTimer || metricsPort === null) return;
+        pollTimer = setTimeout(() => {
+          pollTimer = null;
+          void pollMetricsReady();
+        }, readinessPollMs);
+        if (typeof pollTimer.unref === 'function') pollTimer.unref();
+      };
+
+      const pollMetricsReady = async () => {
+        if (settled || polling || metricsPort === null) return;
+        polling = true;
+        try {
+          const remainingMs = Math.max(50, deadline - now());
+          const ready = await probeCloudflaredReady(metricsPort, {
+            fetchImpl,
+            timeoutMs: Math.min(TUNNEL_READY_REQUEST_TIMEOUT_MS, remainingMs),
+          });
+          if (settled) return;
+          if (ready && assignedUrl) {
+            finish(null, assignedUrl);
+            return;
+          }
+          scheduleNextPoll();
+        } finally {
+          polling = false;
+        }
+      };
+
+      const evaluateReadiness = () => {
+        if (settled) return;
+        if (metricsPort !== null) {
+          void pollMetricsReady();
+          return;
+        }
+        if (assignedUrl && registeredInLog) {
+          finish(null, assignedUrl);
+        }
+      };
+
+      const inspectLine = (line) => {
+        if (!assignedUrl) {
+          const found = extractTryCloudflareUrlFromOutput(line);
+          if (found) assignedUrl = found;
+        }
+        if (metricsPort === null) {
+          const parsedPort = extractCloudflaredMetricsPort(line);
+          if (parsedPort !== null) metricsPort = parsedPort;
+        }
+        if (!registeredInLog && extractCloudflaredRegisteredFromOutput(line)) {
+          registeredInLog = true;
+        }
       };
 
       const scanBuffer = (buf) => {
         const lines = buf.split(/\r?\n/);
         const remainder = lines.pop() ?? '';
         for (const line of lines) {
-          const found = extractTryCloudflareUrlFromOutput(line);
-          if (found) {
-            finish(null, found);
-            return '';
-          }
+          inspectLine(line);
         }
-        const partialFound = extractTryCloudflareUrlFromOutput(remainder);
-        if (partialFound) {
-          finish(null, partialFound);
-          return '';
+        if (remainder) {
+          inspectLine(remainder);
         }
+        evaluateReadiness();
         // Cap retained buffer length so noisy output never grows unbounded
         return remainder.slice(-1024);
       };
@@ -1826,7 +1948,7 @@ export function createPreviewTunnelController(options = {}) {
       };
       const onExit = (code, signal) => {
         tracker.exited = true;
-        finish(new Error(`cloudflared exited before assigning tunnel URL (code=${code}, signal=${signal || 'none'}).`));
+        finish(new Error(`cloudflared exited before tunnel became ready (code=${code}, signal=${signal || 'none'}).`));
       };
 
       child?.stdout?.on?.('data', onStdout);
@@ -1834,8 +1956,9 @@ export function createPreviewTunnelController(options = {}) {
       child?.once?.('error', onError);
       child?.once?.('exit', onExit);
 
-      const timer = setTimeout(() => {
-        finish(new Error(`Timed out after ${startupTimeoutMs}ms waiting for cloudflared tunnel URL.`));
+      timer = setTimeout(() => {
+        const stage = assignedUrl ? 'cloudflared edge connection readiness' : 'cloudflared tunnel URL';
+        finish(new Error(`Timed out after ${startupTimeoutMs}ms waiting for ${stage}.`));
       }, startupTimeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
     });
@@ -1947,7 +2070,7 @@ export function createPreviewTunnelController(options = {}) {
 
     let assignedUrl;
     try {
-      assignedUrl = await waitForCloudflaredUrl(child, tracker);
+      assignedUrl = await waitForCloudflaredReady(child, tracker);
     } catch (error) {
       await stop('unavailable');
       logger.warn(

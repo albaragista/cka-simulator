@@ -57,7 +57,7 @@ RUN npm prune --omit=dev
 # -----------------------------------------------------------------------------
 # Stage 5: Non-root static web frontend + reverse proxy (@cka/web)
 # -----------------------------------------------------------------------------
-FROM nginxinc/nginx-unprivileged:1.27.5-alpine AS web
+FROM nginxinc/nginx-unprivileged:1.31.7-alpine AS web
 COPY --chown=101:101 docker/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=web-build --chown=101:101 /app/apps/web/dist /usr/share/nginx/html
 

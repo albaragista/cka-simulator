@@ -20,6 +20,7 @@ import {
 import { LockScreenGate } from './components/LockScreenGate.tsx';
 import { LabPrepDialog } from './components/LabPrepDialog.tsx';
 import type { LabPrepPhase } from './lib/labPrepProgress.ts';
+import { canOpenSessionView, createLatestRequestGuard, isAbortError, type LatestRequestGuard } from './lib/labSwitch.ts';
 import {
   createInitialLockscreenState,
   createLockscreenController,
@@ -257,17 +258,32 @@ export function App() {
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [pausingSession, setPausingSession] = useState(false);
+  const [switchingSession, setSwitchingSession] = useState(false);
+  const [exitingSession, setExitingSession] = useState(false);
   const [practiceBanner, setPracticeBanner] = useState<string | null>(null);
   const [sessionsRefreshToken, setSessionsRefreshToken] = useState(0);
 
   // A slow restore must never clobber an attempt the user started manually.
   const startedRef = useRef(false);
   const restoredAttemptRef = useRef(false);
+  const sessionSwitchGuardRef = useRef<LatestRequestGuard | null>(null);
   // Latest progress mirror so rapid toggle/start calls don't read a stale closure.
   const studyProgressRef = useRef<PathProgressWire>({ pathId: null, done: [] });
   studyProgressRef.current = studyProgress;
 
+  useEffect(() => {
+    const guard = createLatestRequestGuard();
+    sessionSwitchGuardRef.current = guard;
+    return () => {
+      guard.dispose();
+      if (sessionSwitchGuardRef.current === guard) {
+        sessionSwitchGuardRef.current = null;
+      }
+    };
+  }, []);
+
   const clearSessionViewState = useCallback(() => {
+    sessionSwitchGuardRef.current?.invalidate();
     autoSyncRef.current?.cancel();
     startedRef.current = false;
     setSession(null);
@@ -278,6 +294,8 @@ export function App() {
     setStartingPlanPath(false);
     setLabPrepPhase('provisioning');
     setPausingSession(false);
+    setSwitchingSession(false);
+    setExitingSession(false);
     setError(null);
     setOpenPathView(null);
     setPracticeBanner(null);
@@ -597,6 +615,9 @@ export function App() {
   }, []);
 
   const start = useCallback(async (examId: string) => {
+    sessionSwitchGuardRef.current?.invalidate();
+    setSwitchingSession(false);
+    setExitingSession(false);
     startedRef.current = true;
     setCreatingId(examId);
     setError(null);
@@ -615,6 +636,9 @@ export function App() {
 
   /** Start (or resume) a single-lab practice session from the sequence. */
   const startLab = useCallback(async (exerciseNumber: number) => {
+    sessionSwitchGuardRef.current?.invalidate();
+    setSwitchingSession(false);
+    setExitingSession(false);
     startedRef.current = true;
     setLabPrepPhase('provisioning');
     setStartingLab(exerciseNumber);
@@ -639,6 +663,9 @@ export function App() {
   /** Start or resume the single guided Plan Path session. */
   const startPlanPath = useCallback(async (planPath: number[], initialLab?: number) => {
     if (planPath.length === 0) return;
+    sessionSwitchGuardRef.current?.invalidate();
+    setSwitchingSession(false);
+    setExitingSession(false);
     startedRef.current = true;
     setLabPrepPhase('provisioning');
     setStartingPlanPath(true);
@@ -665,26 +692,41 @@ export function App() {
 
   /** Open an already-resumed SessionView directly without a redundant POST /api/sessions. */
   const openResumedSession = useCallback(async (resumed: SessionView) => {
+    if (!canOpenSessionView(resumed)) return;
+    const guard = sessionSwitchGuardRef.current ?? createLatestRequestGuard();
+    sessionSwitchGuardRef.current = guard;
+    const ticket = guard.next();
     startedRef.current = true;
+    setSwitchingSession(true);
     setError(null);
     setPracticeBanner(null);
     let detail: MockExamDetail | null = null;
-    if (resumed.exam?.examId) {
-      try {
-        detail = await getMockExam(resumed.exam.examId);
-      } catch {
-        detail = null;
+    try {
+      if (resumed.exam?.examId) {
+        try {
+          detail = await getMockExam(resumed.exam.examId, { signal: ticket.signal });
+        } catch (cause) {
+          if (!ticket.isCurrent() || isAbortError(cause)) return;
+          detail = null;
+        }
+      }
+      if (!ticket.isCurrent()) return;
+      setExam(detail);
+      setSession(resumed);
+      setHistoryDetail(null);
+      rememberAttempt(resumed, detail?.id ?? null);
+    } finally {
+      if (ticket.isCurrent()) {
+        setSwitchingSession(false);
       }
     }
-    setExam(detail);
-    setSession(resumed);
-    setHistoryDetail(null);
-    rememberAttempt(resumed, detail?.id ?? null);
   }, [rememberAttempt]);
 
   /** Pause the live lab session server-side, keep its cluster alive, and return to Practice. */
   const pauseAndLeave = useCallback(async () => {
     if (!session) return;
+    sessionSwitchGuardRef.current?.invalidate();
+    setSwitchingSession(false);
     setPausingSession(true);
     setError(null);
     try {
@@ -705,20 +747,29 @@ export function App() {
   }, [session, refreshHistory, refreshAttendance]);
 
   const exit = useCallback(async () => {
+    sessionSwitchGuardRef.current?.invalidate();
+    setSwitchingSession(false);
+    setExitingSession(true);
     const id = session?.id;
     setSession(null);
     setExam(null);
     forgetAttempt();
     refreshHistory(); // a graded attempt may have landed; refresh the badges
     refreshAttendance();
-    if (!id) return;
     try {
+      if (!id) return;
       await destroySession(id);
       setSessionsRefreshToken((n) => n + 1);
     } catch (cause) {
       setError(`Cluster teardown failed: ${(cause as Error).message}`);
+    } finally {
+      setExitingSession(false);
     }
   }, [session?.id, refreshHistory, refreshAttendance]);
+
+  const handleSessionUpdated = useCallback((updated: SessionView) => {
+    setSession((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev));
+  }, []);
 
   const refreshPrep = useCallback((prep: ExamPrepWire) => {
     setSession((prev) => (prev ? { ...prev, prep } : prev));
@@ -945,6 +996,9 @@ export function App() {
         onExit={() => void exit()}
         onGraded={onGraded}
         onSwitchSession={openResumedSession}
+        switchingSession={switchingSession}
+        exitingSession={exitingSession}
+        onSessionUpdated={handleSessionUpdated}
         onLock={onLockAction}
         locking={lockscreen.locking}
       />
@@ -964,6 +1018,9 @@ export function App() {
         pausingSession={pausingSession}
         onGraded={onGraded}
         onSwitchSession={openResumedSession}
+        switchingSession={switchingSession}
+        exitingSession={exitingSession}
+        onSessionUpdated={handleSessionUpdated}
         onLock={onLockAction}
         locking={lockscreen.locking}
       />

@@ -17,15 +17,47 @@ export { SessionManager, type Session, type SessionManagerDeps, type CreateSessi
 export { startExam, submitExam, examStatus, MINUTE_MS, type ExamState, type ExamTiming, type SubmitReason } from './exam.ts';
 export { setupExercise, type SetupReport, type SetupStepResult, type SettableExercise } from './tasks/setup.ts';
 
-export { buildServer, type ServerDeps } from './server.ts';
+export {
+  buildServer,
+  TERMINAL_MAX_CONNECTIONS_PER_SESSION,
+  TERMINAL_MAX_PAYLOAD_BYTES,
+  TERMINAL_RESIZE_MIN_INTERVAL_MS,
+  TERMINAL_RESIZE_COALESCE_MIN_MS,
+  type ServerDeps,
+} from './server.ts';
 export {
   attachTerminal,
+  validateTerminalDimensions,
   prepareTerminalShell,
+  TERMINAL_MIN_COLS,
+  TERMINAL_MAX_COLS,
+  TERMINAL_MIN_ROWS,
+  TERMINAL_MAX_ROWS,
   type AttachTerminalOptions,
   type PtyProcessLike,
+  type TerminalDimensions,
   type TerminalShell,
   type TerminalSocket,
 } from './terminal.ts';
+export {
+  TERMINAL_WS_MESSAGE_BURST,
+  TERMINAL_WS_MESSAGES_PER_SEC,
+  TERMINAL_WS_BYTE_BURST,
+  TERMINAL_WS_BYTES_PER_SEC,
+  MIN_TERMINAL_WS_MESSAGE_BURST,
+  MAX_TERMINAL_WS_MESSAGE_BURST,
+  MIN_TERMINAL_WS_MESSAGES_PER_SEC,
+  MAX_TERMINAL_WS_MESSAGES_PER_SEC,
+  MIN_TERMINAL_WS_BYTE_BURST,
+  MAX_TERMINAL_WS_BYTE_BURST,
+  MIN_TERMINAL_WS_BYTES_PER_SEC,
+  MAX_TERMINAL_WS_BYTES_PER_SEC,
+  TerminalWsRateLimiter,
+  resolveTerminalWsRateLimitConfig,
+  type TerminalWsRateLimitConfig,
+  type TerminalWsRateLimitDecision,
+  type TerminalWsRateLimitKind,
+} from './terminalRateLimit.ts';
 export {
   TERMINAL_POLICY_CODES,
   TERMINAL_POLICY_MAX_STRIKES,
