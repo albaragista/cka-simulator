@@ -2163,8 +2163,8 @@ test('SRE P1-2: policyCode survives redactForLoki unredacted and Production (lok
 });
 
 test('SRE P1-3: uid === 0 root fallback chowns artifactDir, kubeconfig, bashrc, deny-shims, brokerDir, and broker.sock to 1000:1000', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'cka-p1-3-'));
-  const hostKc = join(dir, 'kc.yaml');
+  const rt = createTestSandboxRuntimeDir('p1-3-');
+  const hostKc = join(rt.dir, 'kc.yaml');
   writeFileSync(hostKc, SAMPLE_HOST_KUBECONFIG, 'utf8');
 
   const chowned: Array<{ path: string; uid: number; gid: number }> = [];
@@ -2181,7 +2181,7 @@ test('SRE P1-3: uid === 0 root fallback chowns artifactDir, kubeconfig, bashrc, 
   const mgr = new TerminalSandboxManager({
     runner: fakeRunner,
     env: { CKA_TERMINAL_SANDBOX_MODE: 'container' },
-    tempBaseDir: dir,
+    tempBaseDir: rt.dir,
     getuid: () => 0,
     getgid: () => 0,
     chownSyncFn: (path, uid, gid) => chowned.push({ path, uid, gid }),
@@ -2206,13 +2206,13 @@ test('SRE P1-3: uid === 0 root fallback chowns artifactDir, kubeconfig, bashrc, 
     assert.ok(chowned.some((c) => c.path === launch.broker.socketPath));
   } finally {
     await mgr.close();
-    rmSync(dir, { recursive: true, force: true });
+    rt.cleanup();
   }
 });
 
 test('SRE P2-1: warm WS reconnect caches image & internal network IP to skip redundant Docker discovery forks, and invalidation refreshes cache', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'cka-p2-1-'));
-  const hostKc = join(dir, 'kc.yaml');
+  const rt = createTestSandboxRuntimeDir('p2-1-');
+  const hostKc = join(rt.dir, 'kc.yaml');
   writeFileSync(hostKc, SAMPLE_HOST_KUBECONFIG, 'utf8');
 
   const dockerOps: string[][] = [];
@@ -2241,7 +2241,7 @@ test('SRE P2-1: warm WS reconnect caches image & internal network IP to skip red
   const mgr = new TerminalSandboxManager({
     runner: fakeRunner,
     env: { CKA_TERMINAL_SANDBOX_MODE: 'container' },
-    tempBaseDir: dir,
+    tempBaseDir: rt.dir,
   });
 
   try {
@@ -2286,7 +2286,7 @@ test('SRE P2-1: warm WS reconnect caches image & internal network IP to skip red
     assert.equal(refreshOps.filter((a) => a[0] === 'inspect').length, 2, 'Invalidated cache must re-discover image & IP');
   } finally {
     await mgr.close();
-    rmSync(dir, { recursive: true, force: true });
+    rt.cleanup();
   }
 });
 
