@@ -42,6 +42,14 @@ export interface TerminalRestrictionInfoBannerVisibilityInput {
   policyDisconnect: TerminalPolicyDisconnectReason | null;
 }
 
+export interface TerminalDisconnectCalloutVisibilityInput {
+  sessionId: string | null;
+  status: 'connecting' | 'open' | 'closed' | 'error' | 'policy_locked';
+  policyDisconnect: TerminalPolicyDisconnectReason | null;
+  suppressTransientDisconnect: boolean;
+  closeCode?: number | null;
+}
+
 export type TerminalInfoBannerLifecycleEvent = 'dismiss' | 'session_change' | 'reconnect';
 
 export type ServerTerminalFrame =
@@ -360,6 +368,31 @@ export function shouldShowTerminalRestrictionInfoBanner({
     !adminOverrideActive &&
     !policyDisconnect
   );
+}
+
+/**
+ * Determine whether the generic terminal disconnect/error callout should render.
+ * Suppresses transient disconnects during intentional pause/leave/switch/unmount,
+ * while always preserving WS 1008 policy/ticket close errors and never stacking
+ * alongside `TerminalPolicyDisconnectCallout`.
+ */
+export function shouldShowTerminalDisconnectCallout({
+  sessionId,
+  status,
+  policyDisconnect,
+  suppressTransientDisconnect,
+  closeCode = null,
+}: TerminalDisconnectCalloutVisibilityInput): boolean {
+  if (!sessionId || policyDisconnect !== null) {
+    return false;
+  }
+  if (status !== 'closed' && status !== 'error') {
+    return false;
+  }
+  if (closeCode === 1008) {
+    return true;
+  }
+  return !suppressTransientDisconnect;
 }
 
 /**

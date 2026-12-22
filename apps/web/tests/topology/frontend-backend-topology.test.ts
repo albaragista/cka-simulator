@@ -58,8 +58,12 @@ function wrapNodeWebSocket(ws: WebSocket): TerminalSocketLike {
     send(data: string) {
       ws.send(data);
     },
-    close() {
-      ws.close();
+    close(code?: number, reason?: string) {
+      if (code !== undefined) {
+        ws.close(code, reason);
+      } else {
+        ws.close();
+      }
     },
   };
   ws.on('open', () => wrapper.onopen?.({}));

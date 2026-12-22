@@ -26,6 +26,17 @@ import {
 } from '../lib/api.ts';
 import { KnowledgeArticleCard } from '../components/KnowledgeArticleCard.tsx';
 import { MarkdownReader } from '../components/MarkdownReader.tsx';
+import {
+  createLabSwitchController,
+  createLatestRequestGuard,
+  createTabSwitchController,
+  isAbortError,
+  type LabSwitchController,
+  type LabSwitchState,
+  type LatestRequestGuard,
+  type TabSwitchController,
+  type TabSwitchState,
+} from '../lib/labSwitch.ts';
 import { getKnowledgeForLab } from '../lib/knowledgeBase.ts';
 import { deadlineAfterSubmit, deadlineFrom, isRevealed, isSubmitted, nextRevealPhase, nextSubmitPhase, revealedCount, submitButton, submitToast, type RevealPhase, type SubmitPhase } from '../lib/examState.ts';
 import { formatDuration, pauseRemaining, resumeDeadline } from '../lib/timer.ts';
@@ -55,6 +66,12 @@ interface ExamScreenProps {
   history: HistoryEntry[];
   /** Switch to another active or paused session from the tab strip. */
   onSwitchSession?: (session: SessionView) => void;
+  /** True while App is transitioning to another session. */
+  switchingSession?: boolean;
+  /** True while App is tearing down / exiting the current session. */
+  exitingSession?: boolean;
+  /** Called when the server confirms an updated SessionView (e.g. lab switch PATCH). */
+  onSessionUpdated?: (session: SessionView) => void;
   /** Present when the server admin passphrase lock screen is enabled and unlocked. */
   onLock?: () => void;
   locking?: boolean;
@@ -87,6 +104,9 @@ export function ExamScreen({
   onGraded,
   history,
   onSwitchSession,
+  switchingSession = false,
+  exitingSession = false,
+  onSessionUpdated,
   onLock,
   locking = false,
   mobileMode,
@@ -466,8 +486,22 @@ export function ExamScreen({
 
   // Exercise mode runs off the authored practice bundle, loaded once.
   // Seed `lab` from `session.exerciseNumber` so starting or resuming Lab N opens Lab N directly.
+  const isBlankCluster = !session.exam && session.exerciseNumber == null;
+  const hasExam = Boolean(session.exam);
   const [exercises, setExercises] = useState<ExerciseSummary[]>(() => initialExercises ?? []);
-  const [lab, setLab] = useState<number | null>(() => session.exerciseNumber ?? null);
+  const [activeSessions, setActiveSessions] = useState<SessionSummaryWire[]>([]);
+  const labSwitchControllerRef = useRef<LabSwitchController | null>(null);
+  const onSessionUpdatedRef = useRef(onSessionUpdated);
+  onSessionUpdatedRef.current = onSessionUpdated;
+  const [labSwitchState, setLabSwitchState] = useState<LabSwitchState>(() => ({
+    selectedLab: session.exerciseNumber ?? null,
+    confirmedLab: session.exerciseNumber ?? null,
+    inFlightLab: null,
+    pendingLab: null,
+    error: null,
+    failedLab: null,
+  }));
+  const lab = labSwitchState.selectedLab;
   const [referenceOpen, setReferenceOpen] = useState(false);
   const [knowledgeReadIds, setKnowledgeReadIds] = useState<Set<string>>(new Set());
   const [docViewer, setDocViewer] = useState<{
@@ -478,17 +512,34 @@ export function ExamScreen({
     error: string | null;
   } | null>(null);
 
+  const docGuardRef = useRef<LatestRequestGuard | null>(null);
+  useEffect(() => {
+    const guard = createLatestRequestGuard();
+    docGuardRef.current = guard;
+    return () => {
+      guard.dispose();
+      if (docGuardRef.current === guard) {
+        docGuardRef.current = null;
+      }
+    };
+  }, []);
+
   const openDoc = useCallback(async (label: string, href: string) => {
+    const guard = docGuardRef.current ?? createLatestRequestGuard();
+    docGuardRef.current = guard;
+    const ticket = guard.next();
     setDocViewer({ label, href, content: null, loading: true, error: null });
     if (isMobileMode) {
       setMobileTab('aux');
     }
     try {
-      const res = await fetch(href);
+      const res = await fetch(href, { signal: ticket.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
+      if (!ticket.isCurrent()) return;
       setDocViewer({ label, href, content: text, loading: false, error: null });
     } catch (err) {
+      if (!ticket.isCurrent() || isAbortError(err)) return;
       setDocViewer({
         label,
         href,
@@ -523,29 +574,71 @@ export function ExamScreen({
 
   const activeKnowledge = useMemo(() => getKnowledgeForLab(lab), [lab]);
 
-  const isBlankCluster = !session.exam && session.exerciseNumber == null;
-
   useEffect(() => {
-    if (!session.exam && !isBlankCluster && lab !== null && lab !== session.exerciseNumber) {
-      void updateSessionExercise(session.id, lab).catch(() => {});
-    }
-  }, [session.exam, isBlankCluster, lab, session.id, session.exerciseNumber]);
+    const controller = createLabSwitchController({
+      initialLab: session.exerciseNumber ?? null,
+      persistToServer: !hasExam && !isBlankCluster,
+      patchExercise: (exerciseNumber) => updateSessionExercise(session.id, exerciseNumber),
+      onConfirmed: (updated, confirmedLab) => {
+        onSessionUpdatedRef.current?.(updated);
+        setActiveSessions((prev) =>
+          prev.map((row) =>
+            row.id === session.id ? { ...row, exerciseNumber: confirmedLab } : row,
+          ),
+        );
+      },
+      onSessionLost: () => setLost(true),
+    });
+    labSwitchControllerRef.current = controller;
+    setLabSwitchState(controller.getState());
+    const unsubscribe = controller.subscribe(setLabSwitchState);
+    return () => {
+      unsubscribe();
+      controller.dispose();
+      if (labSwitchControllerRef.current === controller) {
+        labSwitchControllerRef.current = null;
+      }
+    };
+  }, [session.id, hasExam, isBlankCluster]);
+
+  const selectLab = useCallback((nextLab: number) => {
+    void labSwitchControllerRef.current?.selectLab(nextLab);
+  }, []);
+
+  const exercisesGuardRef = useRef<LatestRequestGuard | null>(null);
+  useEffect(() => {
+    const guard = createLatestRequestGuard();
+    exercisesGuardRef.current = guard;
+    return () => {
+      guard.dispose();
+      if (exercisesGuardRef.current === guard) {
+        exercisesGuardRef.current = null;
+      }
+    };
+  }, []);
+
   const loadExercises = useCallback(() => {
     let active = true;
+    const guard = exercisesGuardRef.current ?? createLatestRequestGuard();
+    exercisesGuardRef.current = guard;
+    const ticket = guard.next();
     listExercises()
       .then((list) => {
-        if (!active) return;
+        if (!active || !ticket.isCurrent()) return;
         setExercises(list);
         if (!isBlankCluster) {
-          setLab((prev) => {
-            if (prev !== null && list.some((ex) => ex.number === prev)) return prev;
-            return list[0]?.number ?? null;
-          });
+          const currentSelected = labSwitchControllerRef.current?.getState().selectedLab ?? null;
+          const hasCurrent =
+            currentSelected !== null && list.some((ex) => ex.number === currentSelected);
+          if (!hasCurrent) {
+            labSwitchControllerRef.current?.syncInitialLab(list[0]?.number ?? null);
+          }
         }
       })
       .catch(() => undefined);
     return () => {
       active = false;
+      guard.invalidate();
     };
   }, [isBlankCluster]);
   useEffect(loadExercises, [loadExercises]);
@@ -582,41 +675,74 @@ export function ExamScreen({
   const revealView = { revealedQuestions: [...revealedNumbers] };
   const revealedTotal = revealedCount(revealView);
   // Active & paused sessions for the Chrome-style tab strip below TopBar.
-  const [activeSessions, setActiveSessions] = useState<SessionSummaryWire[]>([]);
-  const [switchingSessionId, setSwitchingSessionId] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    listSessions()
+  const sessionsListGuardRef = useRef<LatestRequestGuard | null>(null);
+  const refreshActiveSessions = useCallback(() => {
+    const guard = sessionsListGuardRef.current ?? createLatestRequestGuard();
+    sessionsListGuardRef.current = guard;
+    const ticket = guard.next();
+    listSessions(undefined, { signal: ticket.signal })
       .then((res) => {
-        if (!cancelled) setActiveSessions(res.sessions);
+        if (!ticket.isCurrent()) return;
+        setActiveSessions(res.sessions);
       })
       .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [session.id]);
+  }, []);
 
-  const handleSelectSessionTab = useCallback(
-    async (target: SessionSummaryWire) => {
-      if (!onSwitchSession || target.id === session.id) return;
-      setSwitchingSessionId(target.id);
-      try {
-        const view =
-          target.status === 'paused'
-            ? await resumeSession(target.id)
-            : await getSession(target.id);
-        onSwitchSession(view);
-      } catch {
-        // Refresh the list in case the session disappeared.
-        listSessions()
-          .then((res) => setActiveSessions(res.sessions))
-          .catch(() => undefined);
-      } finally {
-        setSwitchingSessionId(null);
+  useEffect(() => {
+    const guard = createLatestRequestGuard();
+    sessionsListGuardRef.current = guard;
+    refreshActiveSessions();
+    return () => {
+      guard.dispose();
+      if (sessionsListGuardRef.current === guard) {
+        sessionsListGuardRef.current = null;
       }
-    },
-    [onSwitchSession, session.id],
+    };
+  }, [session.id, refreshActiveSessions]);
+
+  const onSwitchSessionRef = useRef(onSwitchSession);
+  onSwitchSessionRef.current = onSwitchSession;
+  const tabSwitchControllerRef = useRef<TabSwitchController | null>(null);
+  const [tabSwitchState, setTabSwitchState] = useState<TabSwitchState>({
+    switchingId: null,
+    error: null,
+  });
+
+  useEffect(() => {
+    const controller = createTabSwitchController({
+      currentSessionId: session.id,
+      fetchSession: (target, signal) =>
+        target.status === 'paused'
+          ? resumeSession(target.id, { signal })
+          : getSession(target.id, { signal }),
+      onSwitch: (view) => {
+        onSwitchSessionRef.current?.(view);
+      },
+      onRefreshSessions: refreshActiveSessions,
+    });
+    tabSwitchControllerRef.current = controller;
+    setTabSwitchState(controller.getState());
+    const unsubscribe = controller.subscribe(setTabSwitchState);
+    return () => {
+      unsubscribe();
+      controller.dispose();
+      if (tabSwitchControllerRef.current === controller) {
+        tabSwitchControllerRef.current = null;
+      }
+    };
+  }, [session.id, refreshActiveSessions]);
+
+  const handleSelectSessionTab = useCallback((target: SessionSummaryWire) => {
+    if (!onSwitchSessionRef.current) return;
+    void tabSwitchControllerRef.current?.selectTab(target);
+  }, []);
+
+  const suppressTerminalDisconnect = Boolean(
+    pausingSession ||
+      exitingSession ||
+      switchingSession ||
+      tabSwitchState.switchingId !== null ||
+      locking,
   );
 
   const exerciseTitles = useMemo(() => {
@@ -731,9 +857,59 @@ export function ExamScreen({
           currentSessionId={session.id}
           sessions={activeSessions}
           exerciseTitles={exerciseTitles}
-          switchingId={switchingSessionId}
-          onSelect={(target) => void handleSelectSessionTab(target)}
+          switchingId={tabSwitchState.switchingId}
+          onSelect={handleSelectSessionTab}
         />
+      ) : null}
+
+      {labSwitchState.error ? (
+        <div
+          role="alert"
+          aria-live="assertive"
+          data-testid="lab-switch-error-banner"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-b-critical/50 border-l-4 border-l-critical bg-ink-2 px-4 py-1.5 text-[12px] text-inv"
+        >
+          <span>{labSwitchState.error}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            {labSwitchState.failedLab !== null ? (
+              <button
+                type="button"
+                data-testid="lab-switch-error-retry"
+                onClick={() => void labSwitchControllerRef.current?.retryFailed()}
+                className="rounded border border-ink-line bg-ink-3 px-2 py-0.5 text-[11.5px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
+              >
+                Retry
+              </button>
+            ) : null}
+            <button
+              type="button"
+              data-testid="lab-switch-error-dismiss"
+              onClick={() => labSwitchControllerRef.current?.clearError()}
+              className="rounded border border-ink-line bg-ink-3 px-2 py-0.5 text-[11.5px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {tabSwitchState.error ? (
+        <div
+          role="alert"
+          aria-live="assertive"
+          data-testid="tab-switch-error-banner"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-b-critical/50 border-l-4 border-l-critical bg-ink-2 px-4 py-1.5 text-[12px] text-inv"
+        >
+          <span>{tabSwitchState.error}</span>
+          <button
+            type="button"
+            data-testid="tab-switch-error-dismiss"
+            onClick={() => tabSwitchControllerRef.current?.clearError()}
+            className="rounded border border-ink-line bg-ink-3 px-2 py-0.5 text-[11.5px] font-medium text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-green"
+          >
+            Dismiss
+          </button>
+        </div>
       ) : null}
 
       {paused ? (
@@ -792,6 +968,7 @@ export function ExamScreen({
             onBackHome={onExit}
             mobileMode={isMobileMode}
             visible={true}
+            suppressDisconnectBanner={suppressTerminalDisconnect}
           />
         ) : (
           <>
@@ -810,7 +987,7 @@ export function ExamScreen({
                   exercises={exercises}
                   currentNumber={lab}
                   sessionId={session.id}
-                  onSelect={setLab}
+                  onSelect={selectLab}
                   onRetry={loadExercises}
                   onGraded={onGraded}
                   planPath={session.planPath ?? null}
@@ -823,7 +1000,7 @@ export function ExamScreen({
                     const after = idx >= 0 ? plan.slice(idx + 1).find((n) => !nextPassed.has(n)) : undefined;
                     const nextLab = after ?? plan.find((n) => n !== passedLab && !nextPassed.has(n));
                     if (nextLab !== undefined) {
-                      setLab(nextLab);
+                      selectLab(nextLab);
                     }
                   }}
                   passedNumbers={passedNumbers}
@@ -934,6 +1111,7 @@ export function ExamScreen({
                 onBackHome={onExit}
                 mobileMode={isMobileMode}
                 visible={!isMobileMode || mobileTab === 'terminal'}
+                suppressDisconnectBanner={suppressTerminalDisconnect}
               />
             </div>
 

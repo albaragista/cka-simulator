@@ -16,6 +16,7 @@ import {
   createTerminalRefitScheduler,
   type TerminalAdminOverrideState,
   type TerminalConnectionHandle,
+  type TerminalDisconnectDetail,
   type TerminalPolicyDisconnectReason,
   type TerminalPolicyNotice,
   type TerminalRefitScheduler,
@@ -24,6 +25,7 @@ import {
 
 export type {
   TerminalAdminOverrideState,
+  TerminalDisconnectDetail,
   TerminalPolicyDisconnectReason,
   TerminalPolicyNotice,
   TerminalStatus,
@@ -33,12 +35,15 @@ export interface UseTerminalPolicyCallbacks {
   onPolicyNotice?: (notice: TerminalPolicyNotice) => void;
   onAdminOverride?: (state: TerminalAdminOverrideState) => void;
   onPolicyDisconnect?: (reason: TerminalPolicyDisconnectReason) => void;
+  onDisconnect?: (detail: TerminalDisconnectDetail) => void;
 }
 
 export interface UseTerminalSessionOptions {
   mobileMode?: boolean;
   /** Optional initial keyboardOpen override for deterministic SSR/unit tests. */
   initialKeyboardOpen?: boolean;
+  /** Suppress non-1008 transient disconnect/error UI while intentionally leaving/pausing/switching. */
+  suppressTransientDisconnect?: boolean;
 }
 
 export interface TerminalSessionControl {
@@ -47,6 +52,7 @@ export interface TerminalSessionControl {
   sendTerminalInput: (data: string) => void;
   keyboardOpen: boolean;
   keyboardSuppressed: boolean;
+  pageUnloading: boolean;
   showKeyboard: () => void;
   hideKeyboard: () => void;
 }
@@ -104,6 +110,35 @@ export function useTerminalSession(
 
   const policyDisconnectRef = useRef(callbacks?.onPolicyDisconnect);
   policyDisconnectRef.current = callbacks?.onPolicyDisconnect;
+
+  const disconnectRef = useRef(callbacks?.onDisconnect);
+  disconnectRef.current = callbacks?.onDisconnect;
+
+  const suppressTransientDisconnectRef = useRef(Boolean(options?.suppressTransientDisconnect));
+  suppressTransientDisconnectRef.current = Boolean(options?.suppressTransientDisconnect);
+
+  const [pageUnloading, setPageUnloading] = useState(false);
+  const pageUnloadingRef = useRef(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const markUnloading = () => {
+      pageUnloadingRef.current = true;
+      setPageUnloading(true);
+    };
+    const clearUnloading = () => {
+      pageUnloadingRef.current = false;
+      setPageUnloading(false);
+    };
+    window.addEventListener('beforeunload', markUnloading);
+    window.addEventListener('pagehide', markUnloading);
+    window.addEventListener('pageshow', clearUnloading);
+    return () => {
+      window.removeEventListener('beforeunload', markUnloading);
+      window.removeEventListener('pagehide', markUnloading);
+      window.removeEventListener('pageshow', clearUnloading);
+    };
+  }, []);
 
   const mobileMode = options?.mobileMode ?? false;
   const mobileModeRef = useRef(mobileMode);
@@ -217,14 +252,28 @@ export function useTerminalSession(
     };
     refit();
 
+    let effectDisposed = false;
     const connection = connectTerminalSession({
       sessionId,
       term,
       refit,
-      onStatus: (status) => statusRef.current?.(status),
-      onPolicyNotice: (notice) => policyNoticeRef.current?.(notice),
-      onAdminOverride: (state) => adminOverrideRef.current?.(state),
-      onPolicyDisconnect: (reason) => policyDisconnectRef.current?.(reason),
+      shouldSuppressTransientDisconnect: () =>
+        Boolean(effectDisposed || suppressTransientDisconnectRef.current || pageUnloadingRef.current),
+      onStatus: (status) => {
+        if (!effectDisposed) statusRef.current?.(status);
+      },
+      onDisconnect: (detail) => {
+        if (!effectDisposed) disconnectRef.current?.(detail);
+      },
+      onPolicyNotice: (notice) => {
+        if (!effectDisposed) policyNoticeRef.current?.(notice);
+      },
+      onAdminOverride: (state) => {
+        if (!effectDisposed) adminOverrideRef.current?.(state);
+      },
+      onPolicyDisconnect: (reason) => {
+        if (!effectDisposed) policyDisconnectRef.current?.(reason);
+      },
     });
     connectionRef.current = connection;
 
@@ -296,6 +345,7 @@ export function useTerminalSession(
     }
 
     return () => {
+      effectDisposed = true;
       if (vvRafId !== null && typeof window !== 'undefined') {
         window.cancelAnimationFrame(vvRafId);
       }
@@ -321,6 +371,7 @@ export function useTerminalSession(
       sendTerminalInput,
       keyboardOpen: keyboardState.keyboardOpen,
       keyboardSuppressed: keyboardState.keyboardSuppressed,
+      pageUnloading,
       showKeyboard,
       hideKeyboard,
     }),
@@ -330,6 +381,7 @@ export function useTerminalSession(
       sendTerminalInput,
       keyboardState.keyboardOpen,
       keyboardState.keyboardSuppressed,
+      pageUnloading,
       showKeyboard,
       hideKeyboard,
     ],
