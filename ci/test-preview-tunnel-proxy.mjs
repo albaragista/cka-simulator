@@ -35,7 +35,10 @@ import {
 import {
   TUNNEL_UNLOCK_CSRF_TTL_MS,
   buildUnlockPageCsp,
+  extractCloudflaredMetricsPort,
+  extractCloudflaredRegisteredFromOutput,
   mergeProxyResponseHeaders,
+  probeCloudflaredReady,
 } from './preview-tunnel-proxy.mjs';
 import {
   formatChecksReport,
@@ -152,6 +155,8 @@ function sendRawHttpUpgrade({ port, reqPath = '/ws/terminal', headers = {} }) {
 
 function createMockCloudflaredSpawner({
   emitUrl = TEST_TUNNEL_ORIGIN,
+  emitRegistered = true,
+  metricsPort = null,
   emitDelayMs = 10,
   exitImmediatelyCode = null,
   neverEmit = false,
@@ -175,7 +180,13 @@ function createMockCloudflaredSpawner({
       setTimeout(() => child.emit('exit', exitImmediatelyCode, null), emitDelayMs);
     } else if (!neverEmit && emitUrl) {
       setTimeout(() => {
+        if (Number.isInteger(metricsPort)) {
+          child.stderr.write(`INF Starting metrics server on 127.0.0.1:${metricsPort}/metrics\n`);
+        }
         child.stderr.write(`INF Your quick Tunnel has been created!\nINF |  ${emitUrl}  |\n`);
+        if (emitRegistered) {
+          child.stderr.write('INF Registered tunnel connection connIndex=0 connection=mock event=0 ip=127.0.0.1 location=syd01\n');
+        }
       }, emitDelayMs);
     }
     return child;
@@ -1118,6 +1129,8 @@ test('6. CTG-EDGE-05 & CTG-EDGE-06: Scrubbed cloudflared env/argv, guaranteed te
   assert.deepEqual(buildCloudflaredArgs(15177), [
     'tunnel',
     '--no-autoupdate',
+    '--protocol',
+    'http2',
     '--metrics',
     '127.0.0.1:0',
     '--url',
@@ -1233,8 +1246,10 @@ test('6. CTG-EDGE-05 & CTG-EDGE-06: Scrubbed cloudflared env/argv, guaranteed te
       assert.equal(cfMock.spawned[0].args.includes('--token'), false);
       assert.equal(cfMock.spawned[0].args[0], 'tunnel');
       assert.equal(cfMock.spawned[0].args[1], '--no-autoupdate');
-      assert.equal(cfMock.spawned[0].args[2], '--metrics');
-      assert.equal(cfMock.spawned[0].args[3], '127.0.0.1:0');
+      assert.equal(cfMock.spawned[0].args[2], '--protocol');
+      assert.equal(cfMock.spawned[0].args[3], 'http2');
+      assert.equal(cfMock.spawned[0].args[4], '--metrics');
+      assert.equal(cfMock.spawned[0].args[5], '127.0.0.1:0');
 
       // Verify worktree/.env and ./run.sh childEnv stripped secrets & enforced container sandbox
       const wtEnv = fs.readFileSync(path.join(worktreeDir, '.env'), 'utf8');
@@ -2347,5 +2362,189 @@ test('10. Passphrase visibility toggle: per-response >=128-bit CSP nonce, exact 
     await proxy.close();
     upstreamWeb.closeAllConnections?.();
     await new Promise((r) => upstreamWeb.close(r));
+  }
+});
+
+test('11. HTTP/2 tunnel readiness gate: waits while readyConnections === 0, resolves on readyConnections >= 1, fails closed on timeout', async () => {
+  const validHash = await generateTestScryptHash(TEST_PASSPHRASE);
+  const tmp = makeTempDir();
+  const fakeBin = path.join(tmp, 'cloudflared');
+  fs.writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const logs = [];
+  const logger = { info: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) };
+
+  // Pure parser & loopback validation checks
+  assert.equal(extractCloudflaredMetricsPort('INF Starting metrics server on 127.0.0.1:54607/metrics'), 54607);
+  assert.equal(extractCloudflaredMetricsPort('INF Starting metrics server on 0.0.0.0:54607/metrics'), null);
+  assert.equal(extractCloudflaredMetricsPort('INF Starting metrics server on 127.0.0.1:99999/metrics'), null);
+  assert.equal(extractCloudflaredRegisteredFromOutput('INF Registered tunnel connection connIndex=0 location=syd01'), true);
+  assert.equal(extractCloudflaredRegisteredFromOutput('INF Your quick Tunnel has been created!'), false);
+
+  let readyConnections = 0;
+  let readyPollCount = 0;
+  const metricsServer = http.createServer((req, res) => {
+    if (req.url === '/ready') {
+      readyPollCount += 1;
+      if (readyConnections >= 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 200, readyConnections }));
+      } else {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 503, readyConnections: 0 }));
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const metricsAddr = await new Promise((resolve, reject) => {
+    metricsServer.once('error', reject);
+    metricsServer.listen(0, '127.0.0.1', () => resolve(metricsServer.address()));
+  });
+  const metricsPort = metricsAddr.port;
+
+  const activeControllers = [];
+  try {
+    // 11a. Rejects invalid ports without issuing requests & enforces redirect: 'error'
+    assert.equal(await probeCloudflaredReady(0), false);
+    assert.equal(await probeCloudflaredReady(70000), false);
+    const seenFetchCalls = [];
+    const okProbe = await probeCloudflaredReady(metricsPort, {
+      fetchImpl: async (url, init) => {
+        seenFetchCalls.push({ url, init });
+        return { status: 200, json: async () => ({ status: 200, readyConnections: 1 }) };
+      },
+    });
+    assert.equal(okProbe, true);
+    assert.equal(seenFetchCalls.length, 1);
+    assert.equal(seenFetchCalls[0].url, `http://127.0.0.1:${metricsPort}/ready`);
+    assert.equal(seenFetchCalls[0].init.redirect, 'error');
+
+    // 11b. Waits while readyConnections === 0, then resolves once readyConnections >= 1
+    readyConnections = 0;
+    readyPollCount = 0;
+    const readyMock = createMockCloudflaredSpawner({
+      emitUrl: TEST_TUNNEL_ORIGIN,
+      emitRegistered: false,
+      metricsPort,
+      emitDelayMs: 5,
+    });
+    const controller = createPreviewTunnelController({
+      allowZeroProxyPort: true,
+      proxyPort: 0,
+      startupTimeoutMs: 2_000,
+      readinessPollMs: 15,
+      stopGraceMs: 20,
+      logger,
+      cloudflaredBin: fakeBin,
+      spawnImpl: readyMock.spawnImpl,
+      killImpl: readyMock.killImpl,
+    });
+    activeControllers.push(controller);
+
+    let settled = false;
+    const startPromise = controller.start({
+      baseEnv: { CKA_PREVIEW_TUNNEL_PASSPHRASE_HASH: validHash },
+      primaryRepoDir: tmp,
+      worktreeDir: tmp,
+    }).then((res) => {
+      settled = true;
+      return res;
+    });
+
+    // Wait for multiple /ready polls while readyConnections === 0
+    for (let i = 0; i < 40 && readyPollCount < 3; i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(readyPollCount >= 3, `Expected >= 3 /ready polls while readyConnections=0, got ${readyPollCount}`);
+    assert.equal(settled, false, 'start() must remain pending while readyConnections === 0');
+    assert.notEqual(controller.getState().tunnelStatus, 'active');
+
+    // Flip /ready to readyConnections = 1 -> resolves active
+    readyConnections = 1;
+    const result = await startPromise;
+    assert.equal(result.status, 'active');
+    assert.equal(result.url, TEST_TUNNEL_ORIGIN);
+    assert.equal(Number.isInteger(result.proxyPort) && result.proxyPort > 0, true);
+    assert.equal(controller.getState().tunnelStatus, 'active');
+    assert.equal(readyMock.spawned[0].args.includes('--protocol'), true);
+    assert.equal(readyMock.spawned[0].args[readyMock.spawned[0].args.indexOf('--protocol') + 1], 'http2');
+    await controller.stop('test_done');
+
+    // 11c. Readiness timeout (URL emitted, readyConnections stays 0) -> kills cloudflared and fails closed
+    readyConnections = 0;
+    readyPollCount = 0;
+    const timeoutMock = createMockCloudflaredSpawner({
+      emitUrl: TEST_TUNNEL_ORIGIN,
+      emitRegistered: false,
+      metricsPort,
+      emitDelayMs: 5,
+    });
+    const timeoutController = createPreviewTunnelController({
+      allowZeroProxyPort: true,
+      proxyPort: 0,
+      startupTimeoutMs: 90,
+      readinessPollMs: 15,
+      stopGraceMs: 20,
+      logger,
+      cloudflaredBin: fakeBin,
+      spawnImpl: timeoutMock.spawnImpl,
+      killImpl: timeoutMock.killImpl,
+    });
+    activeControllers.push(timeoutController);
+    const timeoutResult = await timeoutController.start({
+      baseEnv: { CKA_PREVIEW_TUNNEL_PASSPHRASE_HASH: validHash },
+      primaryRepoDir: tmp,
+      worktreeDir: tmp,
+    });
+    assert.deepEqual(timeoutResult, { status: 'unavailable', url: null });
+    assert.equal(timeoutController.getState().tunnelStatus, 'unavailable');
+    assert.equal(timeoutController.getState().tunnelUrl, null);
+    assert.equal(timeoutController.getActiveProxy(), null);
+    assert.equal(timeoutMock.spawned[0].killedSignals.includes('SIGTERM'), true, 'cloudflared must be killed on readiness timeout');
+    assert.match(logs.at(-1), /edge connection readiness/);
+
+    // 11d. Log-only registration fallback (no metricsPort) waits for Registered tunnel connection
+    const logMock = createMockCloudflaredSpawner({
+      emitUrl: TEST_TUNNEL_ORIGIN,
+      emitRegistered: false,
+      emitDelayMs: 5,
+    });
+    const logController = createPreviewTunnelController({
+      allowZeroProxyPort: true,
+      proxyPort: 0,
+      startupTimeoutMs: 1_000,
+      stopGraceMs: 20,
+      logger,
+      cloudflaredBin: fakeBin,
+      spawnImpl: logMock.spawnImpl,
+      killImpl: logMock.killImpl,
+    });
+    activeControllers.push(logController);
+    let logSettled = false;
+    const logPromise = logController.start({
+      baseEnv: { CKA_PREVIEW_TUNNEL_PASSPHRASE_HASH: validHash },
+      primaryRepoDir: tmp,
+      worktreeDir: tmp,
+    }).then((res) => {
+      logSettled = true;
+      return res;
+    });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(logSettled, false, 'start() must wait for Registered tunnel connection when metricsPort is absent');
+    logMock.spawned[0].child.stderr.write('INF Registered tunnel connection connIndex=0 location=syd01\n');
+    const logResult = await logPromise;
+    assert.equal(logResult.status, 'active');
+    assert.equal(logResult.url, TEST_TUNNEL_ORIGIN);
+    assert.equal(Number.isInteger(logResult.proxyPort) && logResult.proxyPort > 0, true);
+    await logController.stop('test_done');
+  } finally {
+    for (const c of activeControllers) {
+      await c.stop('test_cleanup');
+    }
+    metricsServer.closeAllConnections?.();
+    await new Promise((r) => metricsServer.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
