@@ -65,6 +65,8 @@ function standardReleaseEntries({
     { name: 'package.json', content: '{"name":"cka","private":true}\n' },
     { name: 'package-lock.json', content: lockContent },
     { name: 'packages/backend/src/cli.ts', content: 'console.log("ok");\n' },
+    { name: 'content/exercises.json', content: '[]\n' },
+    { name: 'vendor/manifest.txt', content: 'v1\n' },
     { name: 'apps/web/dist/index.html', content: '<!doctype html><title>CKA</title>\n' },
     { name: 'apps/web/dist/assets/index-abc123.js', content: bundleJs },
     { name: '.ci/commit-sha.txt', content: `${commitSha}\n` },
@@ -335,6 +337,20 @@ test('6. Happy-path atomic swap, lockfile node_modules fast-reuse, npm ci fallba
     const calls1 = fs.readFileSync(host.logFile, 'utf8');
     assert.doesNotMatch(calls1, /^npm /m, 'npm ci should be skipped when package-lock.json is unchanged');
 
+    // Verify extracted runtime permissions (world-readable/traversable for cka & www-data despite umask 077)
+    for (const relDir of ['.', 'apps', 'apps/web/dist', 'packages', 'packages/backend/src', 'content', 'vendor', 'node_modules']) {
+      const dPath = path.join(rel1Dir, relDir);
+      assert.equal(
+        fs.lstatSync(dPath).mode & 0o777,
+        0o755,
+        `Expected 0755 on release dir ${relDir}`,
+      );
+    }
+    assert.equal(fs.lstatSync(path.join(rel1Dir, 'packages/backend/src/cli.ts')).mode & 0o777, 0o644);
+    assert.equal(fs.lstatSync(path.join(rel1Dir, 'apps/web/dist/index.html')).mode & 0o777, 0o644);
+    assert.equal(fs.lstatSync(path.join(rel1Dir, '.ci')).mode & 0o777, 0o700, '.ci dir must stay 0700 root-only');
+    assert.equal(fs.lstatSync(path.join(rel1Dir, '.ci/commit-sha.txt')).mode & 0o777, 0o600);
+
     // Verify .release-identity.json exact 2-key schema & 0444 mode
     const idPath = path.join(rel1Dir, '.release-identity.json');
     const st = fs.lstatSync(idPath);
@@ -371,6 +387,9 @@ test('6. Happy-path atomic swap, lockfile node_modules fast-reuse, npm ci fallba
     const rel2Dir = path.join(host.releasesDir, hex2);
     assert.equal(fs.readlinkSync(host.currentLink), rel2Dir);
     assert.equal(fs.existsSync(path.join(rel2Dir, 'node_modules/installed-via-npm-ci/marker.txt')), true);
+    assert.equal(fs.lstatSync(path.join(rel2Dir, 'node_modules')).mode & 0o777, 0o755);
+    assert.equal(fs.lstatSync(path.join(rel2Dir, 'node_modules/installed-via-npm-ci')).mode & 0o777, 0o755);
+    assert.equal(fs.lstatSync(path.join(rel2Dir, 'node_modules/installed-via-npm-ci/marker.txt')).mode & 0o777, 0o644);
     assert.match(fs.readFileSync(host.logFile, 'utf8'), /^npm ci --omit=dev/m);
   } finally {
     host.cleanup();
