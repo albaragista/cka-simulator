@@ -210,12 +210,27 @@ export function AuthGate({
           {onLock ? <LockButton onLock={onLock} locking={locking} className="ml-auto" /> : null}
         </div>
 
-        <h1 className="mt-5 text-[22px] font-semibold tracking-tight text-inv">
-          Sign in to continue
+        <h1 className="mt-5 text-[22px] font-semibold tracking-tight text-inv sm:text-[28px]">
+          Hands-on CKA practice, in your browser
         </h1>
         <p className="mt-2 text-[13px] leading-relaxed text-inv-muted">
-          This CKA Simulator environment requires Google sign-in with an allowlisted or approved account before launching live labs, mock exams, or terminal sessions.
+          CKA Simulator is a focused study environment for Certified Kubernetes Administrator preparation. Explore the curriculum, review exam-focused notes, and sign in when you are ready to track progress and launch live practice labs.
         </p>
+
+        <div className="mt-5 grid gap-2 text-[12px] text-inv-muted sm:grid-cols-3">
+          <div className="rounded-lg border border-ink-line bg-ink px-3 py-2.5">
+            <p className="font-semibold text-inv">Learn the domains</p>
+            <p className="mt-1 leading-relaxed">Structured CKA topics and practical notes.</p>
+          </div>
+          <div className="rounded-lg border border-ink-line bg-ink px-3 py-2.5">
+            <p className="font-semibold text-inv">Practice the tasks</p>
+            <p className="mt-1 leading-relaxed">Exam-style exercises with guided preparation.</p>
+          </div>
+          <div className="rounded-lg border border-ink-line bg-ink px-3 py-2.5">
+            <p className="font-semibold text-inv">Track your progress</p>
+            <p className="mt-1 leading-relaxed">Personal history and live terminals after sign-in.</p>
+          </div>
+        </div>
 
         {showCallbackBanner && callbackState ? (
           <AuthCallbackBanner
@@ -284,7 +299,15 @@ export function AuthGate({
                 >
                   Sign up with Google
                 </a>
-              ) : null}
+              ) : (
+                <a
+                  href={activeSignInHref}
+                  data-testid="auth-gate-google-signup"
+                  className="flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2.5 rounded-lg border border-ink-line bg-ink-3 px-4 py-2.5 text-[14px] font-semibold text-inv transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                >
+                  Create an account with Google
+                </a>
+              )}
             </>
           ) : null}
 
