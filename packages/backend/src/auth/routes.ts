@@ -1579,7 +1579,7 @@ export function registerAuthAndSyncRoutes(
               ownerKey,
               adoptUnownedLocal: canAdoptLocal,
             });
-            if (coalesced.duplicateFileIds.length > 0) {
+            if (coalesced.duplicateFileIds.length > 0 || coalesced.legacyFileIds.length > 0) {
               await bestEffortDeleteDuplicateFiles({
                 accessToken,
                 duplicateFileIds: [...new Set([...coalesced.duplicateFileIds, ...coalesced.legacyFileIds])],
@@ -1800,7 +1800,7 @@ export function registerAuthAndSyncRoutes(
               ownerKey,
               adoptUnownedLocal: canAdoptLocal,
             });
-            if (coalesced.duplicateFileIds.length > 0) {
+            if (coalesced.duplicateFileIds.length > 0 || coalesced.legacyFileIds.length > 0) {
               await bestEffortDeleteDuplicateFiles({
                 accessToken,
                 duplicateFileIds: [...new Set([...coalesced.duplicateFileIds, ...coalesced.legacyFileIds])],
