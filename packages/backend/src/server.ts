@@ -28,10 +28,22 @@ import { setupExercise } from './tasks/setup.ts';
 import {
   attachTerminal,
   prepareTerminalShell,
+  validateTerminalDimensions,
   type PtyProcessLike,
   type TerminalShell,
   type TerminalSocket,
 } from './terminal.ts';
+import {
+  TERMINAL_WS_BYTE_BURST,
+  TERMINAL_WS_BYTES_PER_SEC,
+  TERMINAL_WS_MESSAGE_BURST,
+  TERMINAL_WS_MESSAGES_PER_SEC,
+  TerminalWsRateLimiter,
+  resolveTerminalWsRateLimitConfig,
+  type TerminalWsRateLimitConfig,
+  type TerminalWsRateLimitDecision,
+  type TerminalWsRateLimitKind,
+} from './terminalRateLimit.ts';
 import {
   TERMINAL_POLICY_MAX_STRIKES,
   evaluateDirectSshLine,
@@ -242,12 +254,39 @@ export interface ServerDeps {
   terminalPolicyAuditLog?: (entry: Record<string, unknown>) => void;
   /** Optional stdout line writer when `lokiShipper === null` in Production/journald mode (`SRE P1-2`). */
   terminalAuditStdout?: (line: string) => void;
+  /** Optional monotonic clock override (ms, defaults to `performance.now()`) for `/ws/terminal` token buckets & resize damping in tests. */
+  monotonicNowMs?: () => number;
+  /** Optional override for `/ws/terminal` dual token-bucket rate limiter limits in tests. */
+  wsRateLimit?: Partial<TerminalWsRateLimitConfig>;
 }
 
 export const TERMINAL_MAX_CONNECTIONS_PER_SESSION = 4;
-export const TERMINAL_MAX_MESSAGES_PER_CONNECTION = 64;
 export const TERMINAL_MAX_PAYLOAD_BYTES = 64 * 1024;
 export const DEFAULT_TERMINAL_TICKET_HANDSHAKE_TIMEOUT_MS = 5_000;
+export const TERMINAL_RESIZE_MIN_INTERVAL_MS = 100;
+export const TERMINAL_RESIZE_COALESCE_MIN_MS = 50;
+
+export {
+  TERMINAL_WS_BYTE_BURST,
+  TERMINAL_WS_BYTES_PER_SEC,
+  TERMINAL_WS_MESSAGE_BURST,
+  TERMINAL_WS_MESSAGES_PER_SEC,
+  TerminalWsRateLimiter,
+  resolveTerminalWsRateLimitConfig,
+  type TerminalWsRateLimitConfig,
+  type TerminalWsRateLimitDecision,
+  type TerminalWsRateLimitKind,
+};
+
+function wsRawDataByteLength(data: import('ws').RawData): number {
+  if (Buffer.isBuffer(data)) return data.byteLength;
+  if (Array.isArray(data)) {
+    let total = 0;
+    for (const chunk of data) total += chunk.byteLength;
+    return total;
+  }
+  return data.byteLength;
+}
 
 function exerciseSummary(exercise: ContentBundle['exercises'][number]) {
   return {
@@ -762,6 +801,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     deps.lockscreenEnv ??
     (deps.authEnv as NodeJS.ProcessEnv | undefined) ??
     process.env;
+  const monotonicNowMs = deps.monotonicNowMs ?? (() => performance.now());
+  const wsRateLimitConfig = resolveTerminalWsRateLimitConfig(terminalRuntimeEnv, deps.wsRateLimit);
   const terminalAdminConfig: TerminalAdminConfig =
     deps.terminalAdminConfig ?? resolveTerminalAdminConfigSafe(terminalRuntimeEnv);
   const terminalAdminNowMs = (): number =>
@@ -1997,13 +2038,18 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           ...deps.store.listSessions({ status: ['paused', 'running', 'preparing'] }).filter((s) => ownedSessionIds.has(s.id)).map((s) => s.id),
         ]);
         for (const id of ids) {
+          deletingSessions.add(id);
           try {
             terminalAdminController.clearSession(id);
             sessionStrikes.delete(id);
+            await closeActiveSessionTerminals(id, 1000, 'SESSION_DELETED');
             await terminalSandboxManager.teardownSessionSandbox(id);
             await deps.sessions.destroy(id);
           } catch (err) {
             warnings.push(`failed to destroy session ${id}: ${err instanceof Error ? err.message : String(err)}`);
+          } finally {
+            sessionOpenSeq.delete(id);
+            deletingSessions.delete(id);
           }
         }
       }
@@ -2030,6 +2076,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/stop', async (request) => {
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
+        await closeActiveSessionTerminals(s.id, 1000, 'SESSION_PAUSED');
         await terminalSandboxManager.reapSessionContainer(s.id);
       }
     }
@@ -2045,9 +2092,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/delete', async (request) => {
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
-        terminalAdminController.clearSession(s.id);
-        sessionStrikes.delete(s.id);
-        await terminalSandboxManager.teardownSessionSandbox(s.id);
+        deletingSessions.add(s.id);
+        try {
+          terminalAdminController.clearSession(s.id);
+          sessionStrikes.delete(s.id);
+          await closeActiveSessionTerminals(s.id, 1000, 'SESSION_DELETED');
+          await terminalSandboxManager.teardownSessionSandbox(s.id);
+        } finally {
+          sessionOpenSeq.delete(s.id);
+          deletingSessions.delete(s.id);
+        }
       }
     }
     return deps.sessions.cleanupOrphanedClusters('', [request.params.name]);
@@ -2063,9 +2117,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (names) {
       for (const s of deps.sessions.list()) {
         if (s.cluster?.name && names.includes(s.cluster.name)) {
-          terminalAdminController.clearSession(s.id);
-          sessionStrikes.delete(s.id);
-          await terminalSandboxManager.teardownSessionSandbox(s.id);
+          deletingSessions.add(s.id);
+          try {
+            terminalAdminController.clearSession(s.id);
+            sessionStrikes.delete(s.id);
+            await closeActiveSessionTerminals(s.id, 1000, 'SESSION_DELETED');
+            await terminalSandboxManager.teardownSessionSandbox(s.id);
+          } finally {
+            sessionOpenSeq.delete(s.id);
+            deletingSessions.delete(s.id);
+          }
         }
       }
     }
@@ -2076,6 +2137,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post('/api/admin/pause-all', async () => {
     for (const s of deps.sessions.list()) {
       if (s.status === 'running' || s.status === 'preparing') {
+        await closeActiveSessionTerminals(s.id, 1000, 'SESSION_PAUSED');
         await terminalSandboxManager.reapSessionContainer(s.id);
       }
     }
@@ -2783,6 +2845,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   );
 
   const handlePause = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
+    await closeActiveSessionTerminals(request.params.id, 1000, 'SESSION_PAUSED');
     await terminalSandboxManager.reapSessionContainer(request.params.id);
     const paused = await deps.sessions.pause(request.params.id);
     if (!paused) return reply.code(404).send({ error: 'session not found' });
@@ -2844,12 +2907,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   const handleDelete = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
-    terminalAdminController.clearSession(request.params.id);
-    sessionStrikes.delete(request.params.id);
-    await terminalSandboxManager.teardownSessionSandbox(request.params.id);
-    const removed = await deps.sessions.destroy(request.params.id);
-    if (!removed) return reply.code(404).send({ error: 'session not found' });
-    return { deleted: true };
+    const sessionId = request.params.id;
+    deletingSessions.add(sessionId);
+    try {
+      terminalAdminController.clearSession(sessionId);
+      sessionStrikes.delete(sessionId);
+      await closeActiveSessionTerminals(sessionId, 1000, 'SESSION_DELETED');
+      await terminalSandboxManager.teardownSessionSandbox(sessionId);
+      const removed = await deps.sessions.destroy(sessionId);
+      if (!removed) return reply.code(404).send({ error: 'session not found' });
+      return { deleted: true };
+    } finally {
+      sessionOpenSeq.delete(sessionId);
+      deletingSessions.delete(sessionId);
+    }
   };
   app.delete<{ Params: { id: string } }>('/api/sessions/:id', handleDelete);
   app.delete<{ Params: { id: string } }>('/api/session/:id', handleDelete);
@@ -3244,13 +3315,94 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     mode: 'container' | 'host' | 'preview';
     isInNodeShell: () => boolean;
     switchWorkspace: (params: { workspaceSubpath?: string; hostWorkspaceDir?: string }) => void;
+    closeAndCleanup: (closeCode: number, closeReason: string) => Promise<void>;
   }
 
   // ---- Terminal WebSocket -------------------------------------------------
   const wss = new WebSocketServer({ noServer: true, maxPayload: TERMINAL_MAX_PAYLOAD_BYTES });
   const activePtys = new Map<string, Set<ActiveTerminalHandle>>();
+  const pendingPtyCleanups = new Map<string, Set<Promise<void>>>();
+  const sessionOpenSeq = new Map<string, number>();
+  const sessionOpenChains = new Map<string, Promise<void>>();
+  const deletingSessions = new Set<string>();
   const activeTerminalConnections = new Map<string, number>();
   const sessionStrikes = new Map<string, number>();
+
+  const runSerializedSessionOpen = <T>(sessionId: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = sessionOpenChains.get(sessionId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    sessionOpenChains.set(sessionId, tail);
+    void tail.finally(() => {
+      if (sessionOpenChains.get(sessionId) === tail) {
+        sessionOpenChains.delete(sessionId);
+      }
+    });
+    return next;
+  };
+
+  const drainPendingPtyCleanups = async (sessionId: string): Promise<void> => {
+    while (true) {
+      const cleanups = pendingPtyCleanups.get(sessionId);
+      if (!cleanups || cleanups.size === 0) break;
+      const snapshot = [...cleanups];
+      await Promise.all(snapshot.map((p) => p.catch(() => {})));
+      const remaining = pendingPtyCleanups.get(sessionId);
+      if (!remaining || snapshot.every((p) => !remaining.has(p))) {
+        if (!remaining || remaining.size === 0) break;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const closeActiveSessionTerminals = async (
+    sessionId: string,
+    code: number,
+    reason: string,
+  ): Promise<void> => {
+    // Supersede any in-flight or queued WS open for this sessionId immediately.
+    sessionOpenSeq.set(sessionId, (sessionOpenSeq.get(sessionId) ?? 0) + 1);
+
+    const closeAttached = async (): Promise<void> => {
+      const handles = activePtys.get(sessionId);
+      if (handles) {
+        await Promise.all(
+          [...handles].map((handle) => handle.closeAndCleanup(code, reason).catch(() => {})),
+        );
+      }
+      const sockets = activeTerminalSockets.get(sessionId);
+      if (sockets) {
+        for (const entry of [...sockets]) {
+          try {
+            if (entry.ws.readyState === entry.ws.OPEN || entry.ws.readyState === entry.ws.CONNECTING) {
+              entry.ws.close(code, reason);
+            }
+          } catch {
+            // Ignore close errors on already-closing sockets.
+          }
+        }
+      }
+      await drainPendingPtyCleanups(sessionId);
+    };
+
+    await closeAttached();
+
+    // Serialize teardown against any in-flight `sessionOpenChains` (e.g., an
+    // open currently awaiting `prepareLaunch` / `docker create` / `createPty`)
+    // so it observes the bumped sequence / deletion state, aborts cleanly, and
+    // reaps any container it created BEFORE `teardownSessionSandbox` runs.
+    while (true) {
+      const inFlightOpen = sessionOpenChains.get(sessionId);
+      if (!inFlightOpen) break;
+      await inFlightOpen.catch(() => {});
+      await closeAttached();
+      if (sessionOpenChains.get(sessionId) === inFlightOpen) break;
+    }
+  };
 
   interface TrackedTerminalSocket {
     ws: WebSocket;
@@ -3335,10 +3487,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   const openTerminal = async (
     socket: WebSocket,
     session: Session,
-    initialMessages = 0,
     authInfo: ReturnType<typeof resolveAuthenticatedAccount> = null,
     resolvedOwnerAccountId: string | null = null,
   ): Promise<void> => {
+    let socketClosedBeforeAttach = socket.readyState !== socket.OPEN;
+    socket.once('close', () => {
+      socketClosedBeforeAttach = true;
+    });
+
     const untrack = deps.sessions.attachSocket(session.id, socket);
     socket.on('close', untrack);
 
@@ -3388,23 +3544,45 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
       },
       onMessage: (handler) => {
-        let messages = initialMessages;
-        socket.on('message', (data) => {
-          messages += 1;
-          if (messages > TERMINAL_MAX_MESSAGES_PER_CONNECTION) {
-            metrics.recordWsRejection('message_limit');
-            socket.close(1008, 'terminal message limit exceeded');
-            return;
-          }
-          const payload = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
-          const bytes = payload.byteLength;
-          if (bytes > TERMINAL_MAX_PAYLOAD_BYTES) {
+        const rateLimiter = new TerminalWsRateLimiter(wsRateLimitConfig, monotonicNowMs);
+        let rateLimitRejected = false;
+        const onWsMessage = (data: import('ws').RawData) => {
+          if (rateLimitRejected) return;
+          const payloadByteLength = wsRawDataByteLength(data);
+          if (payloadByteLength > TERMINAL_MAX_PAYLOAD_BYTES) {
+            rateLimitRejected = true;
+            socket.off('message', onWsMessage);
             metrics.recordWsRejection('payload_too_large');
-            socket.close(1009, 'terminal payload too large');
+            if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
+              socket.close(1009, 'terminal payload too large');
+            }
             return;
           }
+          const decision = rateLimiter.consume(payloadByteLength);
+          if (!decision.allowed) {
+            rateLimitRejected = true;
+            socket.off('message', onWsMessage);
+            metrics.recordWsRejection('message_limit');
+            emitTerminalAudit({
+              event: 'terminal_ws_rate_limited',
+              reason: 'message_limit',
+              limitKind: decision.limitKind,
+              sessionId: session.id,
+              accountId: callerAccountId,
+            });
+            if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
+              socket.close(1008, 'terminal message rate limit exceeded');
+            }
+            return;
+          }
+          const payload = Buffer.isBuffer(data)
+            ? data
+            : Array.isArray(data)
+              ? Buffer.concat(data)
+              : Buffer.from(data);
           handler(payload.toString());
-        });
+        };
+        socket.on('message', onWsMessage);
       },
       onClose: (handler) => socket.on('close', handler),
     };
@@ -3493,10 +3671,29 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       let workstationPty: PtyProcessLike | null = null;
       let terminalMode: 'container' | 'host' | 'preview' = 'host';
       let pendingWorkspaceSwitch: { workspaceSubpath?: string; hostWorkspaceDir?: string } | null = null;
+      let latestWorkspaceSwitch: { workspaceSubpath?: string; hostWorkspaceDir?: string } | null = null;
+      let workstationReady = false;
       let currentCols = 80;
       let currentRows = 24;
+      let lastAppliedCols: number | null = null;
+      let lastAppliedRows: number | null = null;
+      let lastChildNodePty: PtyProcessLike | null = null;
+      let lastChildAppliedCols: number | null = null;
+      let lastChildAppliedRows: number | null = null;
+      let lastResizeAt: number | null = null;
+      let pendingResize: { cols: number; rows: number } | null = null;
+      let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+      let cleanedUp = false;
       let launchedSandboxCleanup: (() => Promise<void>) | null = null;
       let activeBroker: import('./terminalSandbox.ts').TerminalSessionBroker | null = null;
+
+      const clearPendingResizeTimer = (): void => {
+        if (resizeTimer !== null) {
+          clearTimeout(resizeTimer);
+          resizeTimer = null;
+        }
+        pendingResize = null;
+      };
 
       let ptyDataSink: ((data: string) => void) | null = null;
       let ptyExitSink: ((event: { exitCode: number }) => void) | null = null;
@@ -3505,7 +3702,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         workspaceSubpath?: string;
         hostWorkspaceDir?: string;
       }): void => {
-        if (!workstationPty) return;
+        latestWorkspaceSwitch = params;
+        if (!workstationPty || !workstationReady) return;
         if (activeChildNodePty) {
           pendingWorkspaceSwitch = params;
           return;
@@ -3514,17 +3712,19 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           if (!params.workspaceSubpath) return;
           const safeSubpath = assertValidWorkspaceSubpath(params.workspaceSubpath);
           workstationPty.write(`\x15__cka_switch_lab '${safeSubpath}'\r`);
+          latestWorkspaceSwitch = null;
           return;
         }
         const confined = confineHostWorkspacePath(params.hostWorkspaceDir);
         if (confined) {
           const escaped = confined.replace(/'/g, "'\\''");
           workstationPty.write(`cd '${escaped}'\r`);
+          latestWorkspaceSwitch = null;
         }
       };
 
       const attachInteractiveNodePty = async (containerName: string): Promise<void> => {
-        if (activeChildNodePty) return;
+        if (cleanedUp || activeChildNodePty) return;
         // SEC-40-01 (b): Provision immutable root-owned `/etc/cka-node-policy/{bashrc,bin}`
         // before spawning interactive `docker exec -it <node> /bin/bash --rcfile /etc/cka-node-policy/bashrc -i`.
         await terminalSandboxManager.provisionNodePolicy(containerName);
@@ -3541,19 +3741,31 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             ...(terminalRuntimeEnv.DOCKER_HOST ? { DOCKER_HOST: terminalRuntimeEnv.DOCKER_HOST } : {}),
           },
         });
+        if (cleanedUp) {
+          try { childPty.kill(); } catch { /* stale attach */ }
+          return;
+        }
         activeChildNodePty = childPty;
+        lastChildNodePty = childPty;
         currentContext = 'node';
-        childPty.resize(currentCols, currentRows);
+        const initialNodeCols = pendingResize?.cols ?? currentCols;
+        const initialNodeRows = pendingResize?.rows ?? currentRows;
+        childPty.resize(initialNodeCols, initialNodeRows);
+        lastChildAppliedCols = initialNodeCols;
+        lastChildAppliedRows = initialNodeRows;
         childPty.onData((chunk) => ptyDataSink?.(chunk));
         childPty.onExit(() => {
           if (activeChildNodePty === childPty) {
             activeChildNodePty = null;
+            lastChildNodePty = null;
+            lastChildAppliedCols = null;
+            lastChildAppliedRows = null;
             currentContext = 'workstation';
             ptyDataSink?.('\r\nConnection to node closed.\r\n');
-            if (pendingWorkspaceSwitch) {
-              const pending = pendingWorkspaceSwitch;
+            if (pendingWorkspaceSwitch || latestWorkspaceSwitch) {
+              const pending = pendingWorkspaceSwitch ?? latestWorkspaceSwitch;
               pendingWorkspaceSwitch = null;
-              applyWorkspaceSwitch(pending);
+              if (pending) applyWorkspaceSwitch(pending);
             } else {
               workstationPty?.write('\r');
             }
@@ -3562,6 +3774,318 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       };
 
       const resolvedWorkspaceSubpath = resolveSessionWorkspaceSubpath(session);
+
+      const attachAndWire = (): void => {
+        const rawWorkstationPty = workstationPty!;
+        let resolvePtyExited: (() => void) | null = null;
+        const ptyExited = new Promise<void>((resolve) => {
+          resolvePtyExited = resolve;
+        });
+        const exitHandlers = new Set<(event: { exitCode: number }) => void>();
+        let exitListenerAttached = false;
+        const ensureExitListener = (): void => {
+          if (exitListenerAttached) return;
+          exitListenerAttached = true;
+          rawWorkstationPty.onExit((ev) => {
+            clearPendingResizeTimer();
+            if (activeChildNodePty) {
+              try {
+                activeChildNodePty.kill();
+              } catch {
+                // Ignore
+              }
+              activeChildNodePty = null;
+              lastChildNodePty = null;
+              lastChildAppliedCols = null;
+              lastChildAppliedRows = null;
+            }
+            resolvePtyExited?.();
+            for (const h of [...exitHandlers]) {
+              h(ev);
+            }
+          });
+        };
+
+        // Managed shells announce the first prompt asynchronously.  Do not inject
+        // a lab switch into startup or a foreground command before that boundary.
+        if (terminalMode === 'host') workstationReady = true;
+        const markWorkstationReady = (): void => {
+          if (cleanedUp || workstationReady) return;
+          workstationReady = true;
+          if (latestWorkspaceSwitch && !activeChildNodePty) {
+            const pending = latestWorkspaceSwitch;
+            applyWorkspaceSwitch(pending);
+            latestWorkspaceSwitch = null;
+          }
+        };
+        const applyResizeNow = (cols: number, rows: number, atMs: number): void => {
+          if (cleanedUp) return;
+          currentCols = cols;
+          currentRows = rows;
+          let resized = false;
+          if (lastAppliedCols !== cols || lastAppliedRows !== rows) {
+            lastAppliedCols = cols;
+            lastAppliedRows = rows;
+            rawWorkstationPty.resize(cols, rows);
+            resized = true;
+          }
+          if (
+            activeChildNodePty &&
+            (activeChildNodePty !== lastChildNodePty ||
+              lastChildAppliedCols !== cols ||
+              lastChildAppliedRows !== rows)
+          ) {
+            lastChildNodePty = activeChildNodePty;
+            lastChildAppliedCols = cols;
+            lastChildAppliedRows = rows;
+            activeChildNodePty.resize(cols, rows);
+            resized = true;
+          }
+          if (resized) {
+            lastResizeAt = atMs;
+          }
+        };
+
+        const muxPty: PtyProcessLike = {
+          onData(handler) {
+            ptyDataSink = handler;
+            rawWorkstationPty.onData((chunk) => {
+              if (!workstationReady && (chunk.includes('learner@cka-sandbox') || chunk.includes('$ '))) {
+                markWorkstationReady();
+              }
+              if (!activeChildNodePty) {
+                handler(chunk);
+              }
+            });
+          },
+          onExit(handler) {
+            ptyExitSink = handler;
+            exitHandlers.add(handler);
+            ensureExitListener();
+          },
+          write(data) {
+            if (activeChildNodePty) {
+              activeChildNodePty.write(data);
+            } else {
+              rawWorkstationPty.write(data);
+            }
+          },
+          resize(cols, rows) {
+            if (cleanedUp) return;
+            const dims = validateTerminalDimensions(cols, rows);
+            if (!dims) return;
+            const childMatches =
+              !activeChildNodePty ||
+              (activeChildNodePty === lastChildNodePty &&
+                lastChildAppliedCols === dims.cols &&
+                lastChildAppliedRows === dims.rows);
+            if (
+              dims.cols === lastAppliedCols &&
+              dims.rows === lastAppliedRows &&
+              childMatches
+            ) {
+              clearPendingResizeTimer();
+              return;
+            }
+            const now = monotonicNowMs();
+            const elapsed =
+              lastResizeAt === null
+                ? TERMINAL_RESIZE_MIN_INTERVAL_MS
+                : Math.max(0, now - lastResizeAt);
+            if (elapsed >= TERMINAL_RESIZE_MIN_INTERVAL_MS) {
+              clearPendingResizeTimer();
+              applyResizeNow(dims.cols, dims.rows, now);
+              return;
+            }
+            pendingResize = dims;
+            if (resizeTimer === null) {
+              const delayMs = Math.max(
+                TERMINAL_RESIZE_COALESCE_MIN_MS,
+                TERMINAL_RESIZE_MIN_INTERVAL_MS - elapsed,
+              );
+              resizeTimer = setTimeout(() => {
+                resizeTimer = null;
+                if (cleanedUp || !pendingResize) return;
+                const next = pendingResize;
+                pendingResize = null;
+                applyResizeNow(next.cols, next.rows, monotonicNowMs());
+              }, delayMs);
+              resizeTimer.unref?.();
+            }
+          },
+          kill() {
+            clearPendingResizeTimer();
+            if (activeChildNodePty) {
+              try {
+                activeChildNodePty.kill();
+              } catch {
+                // Ignore
+              }
+              activeChildNodePty = null;
+              lastChildNodePty = null;
+              lastChildAppliedCols = null;
+              lastChildAppliedRows = null;
+            }
+            rawWorkstationPty.kill();
+          },
+        };
+
+        let cleanupPromise: Promise<void> | null = null;
+        const cleanupPty = (): Promise<void> => {
+          if (cleanupPromise) return cleanupPromise;
+          cleanedUp = true;
+          clearPendingResizeTimer();
+          try { activeChildNodePty?.kill(); } catch { /* best effort */ }
+          activeChildNodePty = null;
+          latestWorkspaceSwitch = null;
+          pendingWorkspaceSwitch = null;
+          set?.delete(activeHandle);
+          if (set?.size === 0) activePtys.delete(session.id);
+          const pending = (async () => {
+            if (terminalMode === 'container' && !deps.createPty) {
+              await Promise.race([
+                ptyExited,
+                new Promise<void>((resolve) => {
+                  const t = setTimeout(resolve, 250);
+                  t.unref?.();
+                }),
+              ]);
+            }
+            if (launchedSandboxCleanup) {
+              await launchedSandboxCleanup().catch(() => {});
+            }
+          })();
+          let sessionCleanups = pendingPtyCleanups.get(session.id);
+          if (!sessionCleanups) {
+            sessionCleanups = new Set();
+            pendingPtyCleanups.set(session.id, sessionCleanups);
+          }
+          sessionCleanups.add(pending);
+          void pending.finally(() => {
+            sessionCleanups?.delete(pending);
+            if (sessionCleanups?.size === 0) {
+              pendingPtyCleanups.delete(session.id);
+            }
+          });
+          cleanupPromise = pending;
+          return cleanupPromise;
+        };
+
+        const activeHandle: ActiveTerminalHandle = {
+          pty: muxPty,
+          mode: terminalMode,
+          isInNodeShell: () => activeChildNodePty !== null,
+          switchWorkspace: (switchParams) => applyWorkspaceSwitch(switchParams),
+          closeAndCleanup: async (closeCode: number, closeReason: string) => {
+            if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
+              socket.close(closeCode, closeReason);
+            }
+            const pendingCleanup = cleanupPty();
+            try {
+              muxPty.kill();
+            } catch {
+              // Ignore kill errors
+            }
+            await pendingCleanup;
+          },
+        };
+        let set = activePtys.get(session.id);
+        if (!set) {
+          set = new Set();
+          activePtys.set(session.id, set);
+        }
+        set.add(activeHandle);
+        if (latestWorkspaceSwitch && workstationReady && !activeChildNodePty) {
+          const pending = latestWorkspaceSwitch;
+          applyWorkspaceSwitch(pending);
+          latestWorkspaceSwitch = null;
+        }
+        muxPty.onExit(() => {
+          void cleanupPty();
+        });
+        socket.on('close', () => {
+          void cleanupPty();
+        });
+
+        // macOS Docker Desktop compatibility: VirtioFS does not forward host
+        // AF_UNIX sockets into Linux containers, so intercept top-level
+        // `ssh <node> [cmd...]` directly on the host broker when needed.
+        // QA P2-1a / P2-1b & SEC-40-03: Use quote-aware strict tokenization
+        // (`evaluateDirectSshLine`) so quoted remote commands containing `&&`/`|`
+        // execute via the host broker, outer unquoted pipelines pass through with
+        // 0 docker exec calls, and unbalanced quotes / trailing `\` fail closed.
+        const onDirectSshLine =
+          activeBroker &&
+          (process.platform === 'darwin' || terminalRuntimeEnv.CKA_TERMINAL_DIRECT_SSH === 'true')
+            ? (line: string): boolean => {
+                if (currentContext !== 'workstation') return false;
+                const parsed = evaluateDirectSshLine(line);
+                if (parsed.kind === 'passthrough') return false;
+                if (parsed.kind === 'reject') {
+                  ptyDataSink?.(`\r\n${parsed.error}\r\n`);
+                  rawWorkstationPty.write('\r');
+                  return true;
+                }
+                const parts = parsed.args;
+                const pinned = parseAndPinSshArgs(parts, session.cluster.name);
+                if (!pinned.ok) {
+                  ptyDataSink?.(`\r\n${pinned.error}\r\n`);
+                  rawWorkstationPty.write('\r');
+                  return true;
+                }
+                if (pinned.remoteCommand === null) {
+                  void attachInteractiveNodePty(pinned.containerName).catch((err) => {
+                    ptyDataSink?.(`\r\nssh: ${(err as Error).message}\r\n`);
+                    rawWorkstationPty.write('\r');
+                  });
+                  return true;
+                }
+                void activeBroker!
+                  .executeSshArgs(parts)
+                  .then((res) => {
+                    const combined = `${res.stdout}${res.stderr}`.replace(/\r?\n/g, '\r\n');
+                    if (combined) ptyDataSink?.(`\r\n${combined}`);
+                    rawWorkstationPty.write('\r');
+                  })
+                  .catch((err) => {
+                    ptyDataSink?.(`\r\nssh: ${(err as Error).message}\r\n`);
+                    rawWorkstationPty.write('\r');
+                  });
+                return true;
+              }
+            : undefined;
+
+        attachTerminal(terminalSocket, muxPty, {
+          getContext: () => currentContext,
+          isAdminOverrideActive: () => terminalAdminController.isOverrideActive(session.id),
+          onPolicyDecision: (line, decision) => handlePolicyEvent(line, decision, 'prefilter'),
+          onActivity: () => terminalSandboxManager.touchActivity(session.id),
+          onDirectSshLine,
+        });
+
+        // PTY adapters deliver their initial prompt on the next microtask.  Give
+        // that prompt a chance to establish readiness before flushing a switch
+        // requested during launch.
+        if (!workstationReady) {
+          queueMicrotask(() => {
+            if (cleanedUp || workstationReady || activeChildNodePty) return;
+            markWorkstationReady();
+          });
+        }
+
+        // Emit initial `admin_override` status frame immediately after handshake
+        // (queued as a microtask so any synchronous/microtask initial PTY prompt
+        // frame flushes cleanly in the same event-loop tick).
+        queueMicrotask(() => {
+          if (socket.readyState === socket.OPEN) {
+            socket.send(
+              makeTerminalAdminOverrideFrame(
+                terminalAdminController.getOverrideState(session.id, adminAvailable),
+              ),
+            );
+          }
+        });
+      };
 
       if (deps.previewMockRunner) {
         terminalMode = 'preview';
@@ -3580,53 +4104,335 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           cwd: session.workspaceDir,
         };
         workstationPty = await createPty(shell);
+        if (socketClosedBeforeAttach || socket.readyState !== socket.OPEN) {
+          try { workstationPty.kill(); } catch { /* early close */ }
+          return;
+        }
+        attachAndWire();
       } else if (useManagedSandbox) {
-        // 1-container-per-session replacement: close any prior PTY for this session before launching.
-        const priorHandles = activePtys.get(session.id);
-        if (priorHandles) {
-          for (const prior of [...priorHandles]) {
-            try {
-              prior.pty.kill();
-            } catch {
-              // Ignore kill errors on prior PTY
-            }
+        const isSessionGone = (): boolean =>
+          deletingSessions.has(session.id) || deps.sessions.get(session.id) !== session;
+        if (isSessionGone()) {
+          if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
+            socket.close(1000, 'SESSION_DELETED');
           }
+          return;
         }
+        const myOpenSeq = (sessionOpenSeq.get(session.id) ?? 0) + 1;
+        sessionOpenSeq.set(session.id, myOpenSeq);
+        const isSuperseded = (): boolean => sessionOpenSeq.get(session.id) !== myOpenSeq;
+        const isAbortedOrSuperseded = (): boolean =>
+          socketClosedBeforeAttach ||
+          socket.readyState !== socket.OPEN ||
+          isSuperseded() ||
+          isSessionGone();
+        const closeIfSupersededOrGone = (): void => {
+          if (
+            (isSuperseded() || isSessionGone()) &&
+            (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING)
+          ) {
+            socket.close(1000, isSessionGone() ? 'SESSION_DELETED' : 'SESSION_REPLACED');
+          }
+        };
 
-        const launch = await terminalSandboxManager.prepareLaunch({
-          sessionId: session.id,
-          clusterName: session.cluster.name,
-          kubeconfig: session.cluster.kubeconfig,
-          kubectlBinary: deps.kubectlBinary,
-          hostWorkspaceDir: session.workspaceDir,
-          workspaceSubpath: resolvedWorkspaceSubpath,
-          isAdminOverrideActive: () => terminalAdminController.isOverrideActive(session.id),
-          onPolicyEvent: (ev) => handlePolicyEvent(ev.command, ev.decision, ev.source),
-          onInteractiveSsh: async (containerName) => {
-            await attachInteractiveNodePty(containerName);
-          },
-          onForceClose: () => {
-            if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
-              socket.close(1000, 'SANDBOX_IDLE_TIMEOUT');
-            }
-          },
-        });
-        terminalMode = launch.mode;
-        launchedSandboxCleanup = launch.cleanupContainerOnly;
-        activeLaunchGeneration = launch.launchGeneration;
-        activeBroker = launch.broker;
-        try {
-          workstationPty = await createPty({
-            shell: launch.shell,
-            args: launch.args,
-            env: launch.env,
-            cwd: launch.cwd,
+        await runSerializedSessionOpen(session.id, async () => {
+          if (isAbortedOrSuperseded()) {
+            closeIfSupersededOrGone();
+            return;
+          }
+
+          // 1-container-per-session replacement: cleanly close & reap any prior PTY handle
+          // and drain any in-flight prior PTY cleanup before launching.
+          const priorHandles = activePtys.get(session.id);
+          if (priorHandles) {
+            await Promise.all(
+              [...priorHandles].map((prior) =>
+                prior.closeAndCleanup(1000, 'SESSION_REPLACED').catch(() => {}),
+              ),
+            );
+          }
+          await drainPendingPtyCleanups(session.id);
+          if (isAbortedOrSuperseded()) {
+            closeIfSupersededOrGone();
+            return;
+          }
+
+          const launch = await terminalSandboxManager.prepareLaunch({
+            sessionId: session.id,
+            clusterName: session.cluster.name,
+            kubeconfig: session.cluster.kubeconfig,
+            kubectlBinary: deps.kubectlBinary,
+            hostWorkspaceDir: session.workspaceDir,
+            workspaceSubpath: resolvedWorkspaceSubpath,
+            isAdminOverrideActive: () => terminalAdminController.isOverrideActive(session.id),
+            onPolicyEvent: (ev) => handlePolicyEvent(ev.command, ev.decision, ev.source),
+            onInteractiveSsh: async (containerName) => {
+              await attachInteractiveNodePty(containerName);
+            },
+            onForceClose: () => {
+              if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
+                socket.close(1000, 'SANDBOX_IDLE_TIMEOUT');
+              }
+            },
           });
-        } catch (ptyErr) {
-          terminalSandboxManager.invalidateSessionCache(session.id);
-          await launch.cleanupContainerOnly().catch(() => {});
-          throw ptyErr;
-        }
+          if (isAbortedOrSuperseded()) {
+            await launch.cleanupContainerOnly().catch(() => {});
+            closeIfSupersededOrGone();
+            return;
+          }
+
+          terminalMode = launch.mode;
+          launchedSandboxCleanup = launch.cleanupContainerOnly;
+          activeLaunchGeneration = launch.launchGeneration;
+          activeBroker = launch.broker;
+          try {
+            let ptyShell: TerminalShell;
+            if (launch.mode === 'container' && !deps.createPty && launch.createContainer) {
+              // Atomically create the container via awaited `docker create --rm ...`
+              // BEFORE spawning `docker start -ai <id>` inside the PTY. Because
+              // `docker create` is never killed mid-request, `dockerd` cannot finish
+              // an orphaned `Status: created` container after teardown or collide
+              // with 409 name conflicts on rapid mid-launch tab switching.
+              const created = await launch.createContainer();
+              if (!created || isAbortedOrSuperseded()) {
+                await launch.cleanupContainerOnly().catch(() => {});
+                closeIfSupersededOrGone();
+                return;
+              }
+              ptyShell = {
+                shell: launch.shell,
+                args: created.startArgs,
+                env: launch.env,
+                cwd: launch.cwd,
+              };
+            } else {
+              ptyShell = {
+                shell: launch.shell,
+                args: launch.args,
+                env: launch.env,
+                cwd: launch.cwd,
+              };
+            }
+
+            const firstPty = await createPty(ptyShell);
+            if (
+              launch.mode === 'container' &&
+              !deps.createPty &&
+              process.platform === 'darwin' &&
+              !publicBind &&
+              !boundary
+            ) {
+              const DOCKER_ERR_PREFIXES = [
+                'docker: Error response from daemon:',
+                'Error response from daemon:',
+              ];
+              const DARWIN_SOCKET_MNT_RACE_RE =
+                /failed to fulfil mount request:.*\/socket_mnt\/.*no such file or directory/i;
+              let activePty: PtyProcessLike = firstPty;
+              let dataHandler: ((data: string) => void) | null = null;
+              let exitHandler: ((event: { exitCode: number }) => void) | null = null;
+              let pendingExit: { exitCode: number } | null = null;
+              let promoted = false;
+              let killed = false;
+              let attempt = 1;
+              let startupBuf = '';
+              let lastCols: number | null = null;
+              let lastRows: number | null = null;
+              let retryTimer: ReturnType<typeof setTimeout> | null = null;
+              let cancelRetrySleep: (() => void) | null = null;
+
+              const emitExit = (ev: { exitCode: number }): void => {
+                if (startupBuf && dataHandler) {
+                  const flush = startupBuf;
+                  startupBuf = '';
+                  dataHandler(flush);
+                }
+                if (exitHandler) {
+                  exitHandler(ev);
+                } else {
+                  pendingExit = ev;
+                }
+              };
+
+              const attachChild = (child: PtyProcessLike): void => {
+                child.onData((chunk) => {
+                  if (child !== activePty) return;
+                  if (promoted) {
+                    dataHandler?.(chunk);
+                    return;
+                  }
+                  startupBuf += chunk;
+                  const trimmed = startupBuf.trimStart();
+                  const couldBeDockerErr =
+                    startupBuf.length < 4096 &&
+                    (trimmed.length === 0 ||
+                      DOCKER_ERR_PREFIXES.some((prefix) =>
+                        trimmed.length < prefix.length
+                          ? prefix.startsWith(trimmed)
+                          : trimmed.startsWith(prefix),
+                      ));
+                  if (couldBeDockerErr) return;
+                  promoted = true;
+                  if (dataHandler) {
+                    const flush = startupBuf;
+                    startupBuf = '';
+                    dataHandler(flush);
+                  }
+                });
+                child.onExit((ev) => {
+                  if (child !== activePty) return;
+                  if (
+                    !promoted &&
+                    ev.exitCode !== 0 &&
+                    DARWIN_SOCKET_MNT_RACE_RE.test(startupBuf) &&
+                    attempt < 3 &&
+                    !killed &&
+                    !isAbortedOrSuperseded()
+                  ) {
+                    const retryNum = attempt;
+                    attempt += 1;
+                    startupBuf = '';
+                    void (async () => {
+                      await launch.clearContainerNameForRetry?.().catch(() => {});
+                      if (killed || isAbortedOrSuperseded()) {
+                        emitExit(ev);
+                        return;
+                      }
+                      await new Promise<void>((resolve) => {
+                        cancelRetrySleep = resolve;
+                        retryTimer = setTimeout(() => {
+                          retryTimer = null;
+                          cancelRetrySleep = null;
+                          resolve();
+                        }, 100 * retryNum);
+                        retryTimer.unref?.();
+                      });
+                      if (killed || isAbortedOrSuperseded()) {
+                        emitExit(ev);
+                        return;
+                      }
+                      let retryShell = ptyShell;
+                      if (launch.createContainer) {
+                        const recreated = await launch.createContainer().catch(() => null);
+                        if (!recreated || killed || isAbortedOrSuperseded()) {
+                          if (recreated) {
+                            await launch.clearContainerNameForRetry?.().catch(() => {});
+                          }
+                          emitExit(ev);
+                          return;
+                        }
+                        retryShell = {
+                          shell: launch.shell,
+                          args: recreated.startArgs,
+                          env: launch.env,
+                          cwd: launch.cwd,
+                        };
+                      }
+                      let retried: PtyProcessLike;
+                      try {
+                        retried = await createPty(retryShell);
+                      } catch {
+                        emitExit(ev);
+                        return;
+                      }
+                      if (killed || isAbortedOrSuperseded()) {
+                        try {
+                          retried.kill();
+                        } catch {
+                          // Ignore kill error on aborted retry PTY
+                        }
+                        emitExit(ev);
+                        return;
+                      }
+                      activePty = retried;
+                      if (lastCols !== null && lastRows !== null) {
+                        retried.resize(lastCols, lastRows);
+                      }
+                      attachChild(retried);
+                    })();
+                    return;
+                  }
+                  emitExit(ev);
+                });
+              };
+
+              attachChild(firstPty);
+              workstationPty = {
+                onData(handler) {
+                  dataHandler = handler;
+                  if (promoted && startupBuf) {
+                    const flush = startupBuf;
+                    startupBuf = '';
+                    handler(flush);
+                  }
+                },
+                onExit(handler) {
+                  exitHandler = handler;
+                  if (pendingExit !== null) {
+                    const ev = pendingExit;
+                    pendingExit = null;
+                    handler(ev);
+                  }
+                },
+                write(data) {
+                  activePty.write(data);
+                },
+                resize(cols, rows) {
+                  lastCols = cols;
+                  lastRows = rows;
+                  activePty.resize(cols, rows);
+                },
+                kill() {
+                  killed = true;
+                  if (retryTimer !== null) {
+                    clearTimeout(retryTimer);
+                    retryTimer = null;
+                  }
+                  if (cancelRetrySleep) {
+                    const wake = cancelRetrySleep;
+                    cancelRetrySleep = null;
+                    wake();
+                  }
+                  activePty.kill();
+                },
+              };
+            } else {
+              workstationPty = firstPty;
+            }
+          } catch (ptyErr) {
+            terminalSandboxManager.invalidateSessionCache(session.id);
+            await launch.cleanupContainerOnly().catch(() => {});
+            if (isAbortedOrSuperseded()) {
+              closeIfSupersededOrGone();
+              return;
+            }
+            throw ptyErr;
+          }
+          if (isAbortedOrSuperseded()) {
+            const earlyExited = new Promise<void>((resolve) => {
+              workstationPty!.onExit(() => resolve());
+            });
+            try {
+              workstationPty.kill();
+            } catch {
+              // Ignore kill errors on aborted PTY
+            }
+            if (launch.mode === 'container' && !deps.createPty) {
+              await Promise.race([
+                earlyExited,
+                new Promise<void>((resolve) => {
+                  const t = setTimeout(resolve, 250);
+                  t.unref?.();
+                }),
+              ]);
+            }
+            await launch.cleanupContainerOnly().catch(() => {});
+            closeIfSupersededOrGone();
+            return;
+          }
+
+          attachAndWire();
+        });
       } else {
         terminalMode = 'host';
         const shell = prepareTerminalShell({
@@ -3636,151 +4442,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           cwd: session.workspaceDir,
         });
         workstationPty = await createPty(shell);
-      }
-
-      const rawWorkstationPty = workstationPty;
-      const muxPty: PtyProcessLike = {
-        onData(handler) {
-          ptyDataSink = handler;
-          rawWorkstationPty.onData((chunk) => {
-            if (!activeChildNodePty) {
-              handler(chunk);
-            }
-          });
-        },
-        onExit(handler) {
-          ptyExitSink = handler;
-          rawWorkstationPty.onExit((ev) => {
-            if (activeChildNodePty) {
-              try {
-                activeChildNodePty.kill();
-              } catch {
-                // Ignore
-              }
-              activeChildNodePty = null;
-            }
-            handler(ev);
-          });
-        },
-        write(data) {
-          if (activeChildNodePty) {
-            activeChildNodePty.write(data);
-          } else {
-            rawWorkstationPty.write(data);
-          }
-        },
-        resize(cols, rows) {
-          currentCols = cols;
-          currentRows = rows;
-          rawWorkstationPty.resize(cols, rows);
-          activeChildNodePty?.resize(cols, rows);
-        },
-        kill() {
-          if (activeChildNodePty) {
-            try {
-              activeChildNodePty.kill();
-            } catch {
-              // Ignore
-            }
-            activeChildNodePty = null;
-          }
-          rawWorkstationPty.kill();
-        },
-      };
-
-      const activeHandle: ActiveTerminalHandle = {
-        pty: muxPty,
-        mode: terminalMode,
-        isInNodeShell: () => activeChildNodePty !== null,
-        switchWorkspace: (switchParams) => applyWorkspaceSwitch(switchParams),
-      };
-      let set = activePtys.get(session.id);
-      if (!set) {
-        set = new Set();
-        activePtys.set(session.id, set);
-      }
-      set.add(activeHandle);
-      let cleanedUp = false;
-      const cleanupPty = () => {
-        if (cleanedUp) return;
-        cleanedUp = true;
-        set?.delete(activeHandle);
-        if (set?.size === 0) activePtys.delete(session.id);
-        if (launchedSandboxCleanup) {
-          void launchedSandboxCleanup();
+        if (socketClosedBeforeAttach || socket.readyState !== socket.OPEN) {
+          try { workstationPty.kill(); } catch { /* early close */ }
+          return;
         }
-      };
-      muxPty.onExit(cleanupPty);
-      socket.on('close', cleanupPty);
-
-      // macOS Docker Desktop compatibility: VirtioFS does not forward host
-      // AF_UNIX sockets into Linux containers, so intercept top-level
-      // `ssh <node> [cmd...]` directly on the host broker when needed.
-      // QA P2-1a / P2-1b & SEC-40-03: Use quote-aware strict tokenization
-      // (`evaluateDirectSshLine`) so quoted remote commands containing `&&`/`|`
-      // execute via the host broker, outer unquoted pipelines pass through with
-      // 0 docker exec calls, and unbalanced quotes / trailing `\` fail closed.
-      const onDirectSshLine =
-        activeBroker &&
-        (process.platform === 'darwin' || terminalRuntimeEnv.CKA_TERMINAL_DIRECT_SSH === 'true')
-          ? (line: string): boolean => {
-              if (currentContext !== 'workstation') return false;
-              const parsed = evaluateDirectSshLine(line);
-              if (parsed.kind === 'passthrough') return false;
-              if (parsed.kind === 'reject') {
-                ptyDataSink?.(`\r\n${parsed.error}\r\n`);
-                rawWorkstationPty.write('\r');
-                return true;
-              }
-              const parts = parsed.args;
-              const pinned = parseAndPinSshArgs(parts, session.cluster.name);
-              if (!pinned.ok) {
-                ptyDataSink?.(`\r\n${pinned.error}\r\n`);
-                rawWorkstationPty.write('\r');
-                return true;
-              }
-              if (pinned.remoteCommand === null) {
-                void attachInteractiveNodePty(pinned.containerName).catch((err) => {
-                  ptyDataSink?.(`\r\nssh: ${(err as Error).message}\r\n`);
-                  rawWorkstationPty.write('\r');
-                });
-                return true;
-              }
-              void activeBroker!
-                .executeSshArgs(parts)
-                .then((res) => {
-                  const combined = `${res.stdout}${res.stderr}`.replace(/\r?\n/g, '\r\n');
-                  if (combined) ptyDataSink?.(`\r\n${combined}`);
-                  rawWorkstationPty.write('\r');
-                })
-                .catch((err) => {
-                  ptyDataSink?.(`\r\nssh: ${(err as Error).message}\r\n`);
-                  rawWorkstationPty.write('\r');
-                });
-              return true;
-            }
-          : undefined;
-
-      attachTerminal(terminalSocket, muxPty, {
-        getContext: () => currentContext,
-        isAdminOverrideActive: () => terminalAdminController.isOverrideActive(session.id),
-        onPolicyDecision: (line, decision) => handlePolicyEvent(line, decision, 'prefilter'),
-        onActivity: () => terminalSandboxManager.touchActivity(session.id),
-        onDirectSshLine,
-      });
-
-      // Emit initial `admin_override` status frame immediately after handshake
-      // (queued as a microtask so any synchronous/microtask initial PTY prompt
-      // frame flushes cleanly in the same event-loop tick).
-      queueMicrotask(() => {
-        if (socket.readyState === socket.OPEN) {
-          socket.send(
-            makeTerminalAdminOverrideFrame(
-              terminalAdminController.getOverrideState(session.id, adminAvailable),
-            ),
-          );
-        }
-      });
+        attachAndWire();
+      }
     } catch (error) {
       if (error instanceof SandboxCapacityError) {
         metrics.recordWsRejection('sandbox_capacity_exceeded');
@@ -3975,11 +4642,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       };
       socket.once('close', releaseConnectionSlot);
 
+      const attachWsErrorGuard = (ws: WebSocket): void => {
+        ws.on('error', (err: Error & { code?: string }) => {
+          if (err?.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') {
+            metrics.recordWsRejection('payload_too_large');
+          }
+        });
+      };
+
       if (boundary && auth) {
         const authenticatedAccountId = auth.account.id;
         const handshakeTimeoutMs =
           deps.terminalTicketHandshakeTimeoutMs ?? DEFAULT_TERMINAL_TICKET_HANDSHAKE_TIMEOUT_MS;
         wss.handleUpgrade(request, socket, head, (ws) => {
+          attachWsErrorGuard(ws);
           let closed = false;
           let handshakeStarted = false;
           let handshakeCompleted = false;
@@ -4060,8 +4736,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               handshakeCompleted = true;
               clearHandshakeTimer();
               ws.off('message', onMessage);
-              // Count the ticket frame toward the per-connection message cap.
-              void openTerminal(ws, session, 1, auth, upgradeOwnerAccountId);
+              // Run dual token-bucket rate limiter strictly post-handshake (WSRATE-02).
+              void openTerminal(ws, session, auth, upgradeOwnerAccountId);
             })();
           };
           ws.on('message', onMessage);
@@ -4070,8 +4746,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
 
       wss.handleUpgrade(request, socket, head, (ws) => {
+        attachWsErrorGuard(ws);
         ws.once('close', releaseConnectionSlot);
-        void openTerminal(ws, session, 0, auth, upgradeOwnerAccountId);
+        void openTerminal(ws, session, auth, upgradeOwnerAccountId);
       });
     })();
   });
@@ -4213,6 +4890,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
     }
     wss.close();
+    const openChains = [...sessionOpenChains.values()];
+    if (openChains.length > 0) {
+      await Promise.all(openChains.map((p) => p.catch(() => {})));
+    }
+    const pendingCleanups = [...pendingPtyCleanups.values()].flatMap((s) => [...s]);
+    if (pendingCleanups.length > 0) {
+      await Promise.all(pendingCleanups.map((p) => p.catch(() => {})));
+    }
     if (ownsSandboxManager) {
       await terminalSandboxManager.close();
     }

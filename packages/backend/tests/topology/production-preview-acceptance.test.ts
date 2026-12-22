@@ -21,9 +21,10 @@ import {
   parseNeonDatabaseUrl,
   signEnvelope,
 } from '../../src/productionBoundary.ts';
+import { MetricsRegistry } from '../../src/observability.ts';
 import {
   TERMINAL_MAX_CONNECTIONS_PER_SESSION,
-  TERMINAL_MAX_MESSAGES_PER_CONNECTION,
+  TERMINAL_WS_MESSAGE_BURST,
   buildServer,
 } from '../../src/server.ts';
 import {
@@ -857,6 +858,8 @@ test('terminal tickets store only SHA-256 hash, enforce atomic single-use concur
   };
 
   let ptyCreations = 0;
+  const metricsRegistry = new MetricsRegistry({ environment: 'production' });
+  let wsMonotonicMs = 1_000;
   const app = buildServer({
     content: loadContent(),
     store: neon.store,
@@ -877,6 +880,8 @@ test('terminal tickets store only SHA-256 hash, enforce atomic single-use concur
     },
     sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
     authNow: () => new Date('2026-06-01T00:00:00.000Z'),
+    metricsRegistry,
+    monotonicNowMs: () => wsMonotonicMs,
     terminalTicketHandshakeTimeoutMs: 120,
     productionBoundary: {
       jobs: neon.jobs,
@@ -978,13 +983,13 @@ test('terminal tickets store only SHA-256 hash, enforce atomic single-use concur
       ),
     );
 
-    // Enforce per-connection message limit (64 frames including ticket frame -> 65th closes 1008).
+    // WSRATE-01: Per-connection token-bucket burst enforcement (240 burst -> 241st in burst closes 1008 + message_limit).
     const limitTicket = await mintTicket();
     const limitCode = await new Promise<number>((resolveClose, rejectClose) => {
       const ws = new WebSocket(wsUrl, { headers: validHeaders });
       ws.once('open', () => ws.send(JSON.stringify({ type: 'ticket', ticket: limitTicket })));
       ws.once('message', () => {
-        for (let i = 0; i < TERMINAL_MAX_MESSAGES_PER_CONNECTION; i += 1) {
+        for (let i = 0; i < TERMINAL_WS_MESSAGE_BURST + 1; i += 1) {
           if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: 'input', data: `k${i}` }));
         }
       });
@@ -992,6 +997,11 @@ test('terminal tickets store only SHA-256 hash, enforce atomic single-use concur
       ws.once('error', rejectClose);
     });
     assert.equal(limitCode, 1008);
+    assert.match(
+      metricsRegistry.renderPrometheusText(),
+      /cka_ws_terminal_rejections_total\{reason="message_limit"\}\s+1\b/,
+    );
+    wsMonotonicMs += 1_000;
   } finally {
     await app.close();
     await neon.pool.end();
