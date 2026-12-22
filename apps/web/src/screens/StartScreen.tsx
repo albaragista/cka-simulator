@@ -25,8 +25,10 @@ import {
 } from '../lib/attendance.ts';
 import { computeMainStats, type CoverageOverride, type MainStats } from '../lib/stats.ts';
 import { AttendanceDashboard } from '../components/AttendanceDashboard.tsx';
+import { BrandLogo } from '../components/BrandLogo.tsx';
 import { CalendarPlannerView } from '../components/CalendarPlannerView.tsx';
 import { ChangelogView } from '../components/ChangelogView.tsx';
+import { LegalFooter } from '../components/LegalFooter.tsx';
 import { PAGE_SIZE, Pagination, paginateSlice } from '../components/Pagination.tsx';
 import { KnowledgeView } from '../components/KnowledgeView.tsx';
 import { InsightView } from '../components/InsightView.tsx';
@@ -328,8 +330,7 @@ export function StartScreen({
                 <path d="M4 7h16M4 12h16M4 17h16" />
               </svg>
             </button>
-            <span aria-hidden className="grid h-6 w-6 shrink-0 place-items-center rounded bg-green text-[11px] font-bold text-ink">K8s</span>
-            <span className="truncate font-mono text-[11px] font-semibold tracking-[0.12em] text-inv sm:text-[12px] sm:tracking-[0.16em]">CKA SIMULATOR</span>
+            <BrandLogo size="sm" variant="full" />
           </div>
           <div className="ml-auto flex flex-wrap items-center gap-2">
             <ViewModeToggle compact />
@@ -352,18 +353,7 @@ export function StartScreen({
 
           <div className="animate-enter">{renderView()}</div>
 
-          <p className="mt-10 border-t border-ink-line pt-5 text-[12px] leading-5 text-inv-muted">
-            Content and grading rubric come from the MIT-licensed{' '}
-            <a
-              className="text-inv underline decoration-ink-3 underline-offset-2 hover:decoration-inv"
-              href="https://github.com/theplatformlab/CKA-Certified-Kubernetes-Administrator"
-              target="_blank"
-              rel="noreferrer"
-            >
-              theplatformlab/CKA-Certified-Kubernetes-Administrator
-            </a>{' '}
-            repository. Everything runs locally; no data leaves this machine.
-          </p>
+          <LegalFooter />
         </main>
       </div>
 

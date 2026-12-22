@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { getPrep } from '../lib/api.ts';
+import { BrandLogo } from '../components/BrandLogo.tsx';
 import { LockButton } from '../components/LockScreenGate.tsx';
 import { scaledPrepPercent, scaledStepPercent } from '../lib/prepProgress.ts';
 import type { ExamPrepWire, MockExamDetail, PrepStepStatus, SessionView } from '../lib/types.ts';
@@ -103,10 +104,7 @@ export function PrepScreen({ session, exam, prep, onRefresh, onEnter, onBack, on
     <div className="min-h-full bg-ink px-4 py-6 sm:px-8 sm:py-10">
       <div className="mx-auto max-w-2xl">
         <div className="flex items-center gap-2">
-          <span aria-hidden="true" className="grid h-6 w-6 place-items-center rounded bg-green text-[11px] font-bold text-ink">
-            K8s
-          </span>
-          <span className="font-mono text-[11px] font-semibold tracking-[0.16em] text-inv">CKA SIMULATOR</span>
+          <BrandLogo size="md" variant="full" />
           {onLock ? <LockButton onLock={onLock} locking={locking} className="ml-auto" /> : null}
         </div>
 
