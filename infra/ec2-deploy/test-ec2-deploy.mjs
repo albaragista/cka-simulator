@@ -420,10 +420,15 @@ test('8. install-ec2-deploy.sh idempotently bootstraps symlink layout while pres
     binDir,
     path.join(appRoot, 'packages/backend/src'),
     path.join(appRoot, 'lab-workspace'),
+    path.join(systemdDir, 'cka-simulator.service.d'),
     webDir,
   ]) {
     fs.mkdirSync(d, { recursive: true });
   }
+  fs.writeFileSync(
+    path.join(systemdDir, 'cka-simulator.service.d/deploy-current.conf'),
+    '[Service]\nWorkingDirectory=/opt/cka-simulator/current\n',
+  );
   fs.writeFileSync(path.join(appRoot, 'package.json'), '{"name":"cka"}\n');
   fs.writeFileSync(path.join(appRoot, 'packages/backend/src/cli.ts'), '// cli\n');
   fs.writeFileSync(path.join(appRoot, 'lab-workspace/user-lab.yaml'), 'kind: Pod\n');
@@ -454,7 +459,18 @@ test('8. install-ec2-deploy.sh idempotently bootstraps symlink layout while pres
     assert.equal(fs.lstatSync(path.join(sbinDir, 'cka-simulator-deploy')).mode & 0o777, 0o750);
     assert.equal(fs.lstatSync(path.join(sudoersDir, 'cka-deploy')).mode & 0o777, 0o440);
     assert.equal(fs.lstatSync(stagingDir).mode & 0o777, 0o750);
-    assert.equal(fs.existsSync(path.join(systemdDir, 'cka-simulator.service.d/deploy-current.conf')), true);
+    const dropinDir = path.join(systemdDir, 'cka-simulator.service.d');
+    const dropinName = 'zz-deploy-current.conf';
+    assert.equal(fs.existsSync(path.join(dropinDir, dropinName)), true);
+    assert.equal(
+      fs.existsSync(path.join(dropinDir, 'deploy-current.conf')),
+      false,
+      'Stale deploy-current.conf must be removed when installing zz-deploy-current.conf',
+    );
+    assert.ok(
+      dropinName > 'ssm-tmpfs.conf' && dropinName > 'kind.conf',
+      'Installed drop-in filename must sort lexicographically after ssm-tmpfs.conf and kind.conf',
+    );
 
     // Second run is strictly idempotent
     const r2 = spawnSync(INSTALL_SCRIPT, [], { env, encoding: 'utf8' });
