@@ -17,7 +17,7 @@ const DROPIN_FILE = path.join(__dirname, 'cka-simulator-deploy.conf');
 
 const GOOD_COMMIT_SHA = '31ecdba482ffaeddc4168caa0977bb3986b0345b';
 const VALID_BUNDLE_JS =
-  'const cfg={VITE_API_BASE_URL:"https://cka-simulator.duckdns.org",VITE_WS_BASE_URL:"wss://cka-simulator.duckdns.org"};export default cfg;\n';
+  'const cfg={VITE_API_BASE_URL:"https://cka-simulator.just-abay.com",VITE_WS_BASE_URL:"wss://cka-simulator.just-abay.com"};export default cfg;\n';
 
 function writeExecutable(filePath, content) {
   fs.writeFileSync(filePath, content, { mode: 0o755 });
@@ -225,7 +225,7 @@ test('2. Rejects malformed argv and invalid artifact digest fail-closed (exit 2)
   }
 });
 
-test('3. Rejects SHA-256 digest mismatch before unpacking', () => {
+test('3. Rejects SHA-256 digest mismatch and symlinked staging tarball (O_NOFOLLOW) before unpacking', () => {
   const host = setupMockDeployHost();
   try {
     const fakeHex = 'a'.repeat(64);
@@ -238,6 +238,23 @@ test('3. Rejects SHA-256 digest mismatch before unpacking', () => {
     assert.equal(res.status, 1);
     assert.match(res.stderr, /SHA-256 mismatch/);
     assert.equal(fs.readlinkSync(host.currentLink), host.prevRelease);
+
+    // Symlinked staged tarball must be rejected via O_NOFOLLOW and leave zero temp verify dirs behind
+    const realTar = path.join(host.root, 'real-for-symlink.tar.gz');
+    createTarGzViaPython(realTar, standardReleaseEntries());
+    const realHex = sha256File(realTar);
+    fs.symlinkSync(realTar, path.join(host.stagingDir, `${realHex}.tar.gz`));
+    const symRes = spawnSync(DEPLOY_SCRIPT, ['--artifact-digest', `sha256:${realHex}`], {
+      env: host.baseEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(symRes.status, 1);
+    assert.match(symRes.stderr, /must not be a symlink/);
+    assert.equal(fs.readlinkSync(host.currentLink), host.prevRelease);
+    const leftoverVerify = fs
+      .readdirSync(host.releasesDir)
+      .filter((name) => name.startsWith('.tarball-verify.'));
+    assert.deepEqual(leftoverVerify, [], 'EXIT trap must remove temporary .tarball-verify.* dir');
   } finally {
     host.cleanup();
   }
@@ -279,7 +296,7 @@ test('5. Rejects invalid VITE_API_BASE_URL bundle or malformed commit SHA before
     const badBundleTar = path.join(host.root, 'bad-bundle.tar.gz');
     createTarGzViaPython(
       badBundleTar,
-      standardReleaseEntries({ bundleJs: 'const c={VITE_API_BASE_URL:void 0,VITE_WS_BASE_URL:"wss://cka-simulator.duckdns.org"};' }),
+      standardReleaseEntries({ bundleJs: 'const c={VITE_API_BASE_URL:void 0,VITE_WS_BASE_URL:"wss://cka-simulator.just-abay.com"};' }),
     );
     const hex = sha256File(badBundleTar);
     fs.renameSync(badBundleTar, path.join(host.stagingDir, `${hex}.tar.gz`));
@@ -328,6 +345,11 @@ test('6. Happy-path atomic swap, lockfile node_modules fast-reuse, npm ci fallba
       commitSha: GOOD_COMMIT_SHA,
     });
     assert.equal(fs.readFileSync(path.join(host.labWorkspace, 'keep.txt'), 'utf8'), 'persistent-lab-data\n');
+    assert.deepEqual(
+      fs.readdirSync(host.releasesDir).filter((name) => name.startsWith('.tarball-verify.')),
+      [],
+      'Successful deploy must clean up temporary .tarball-verify.* dir',
+    );
 
     // 6b. Changed package-lock.json -> invokes npm ci --omit=dev
     const tar2 = path.join(host.root, 'r2.tar.gz');
