@@ -43,3 +43,12 @@ test('all workflow event classes retain the same self-hosted policy', () => {
     assert.doesNotMatch(source, /ubuntu-24\.04/, `${relativePath} must not route any event to ubuntu-24.04`);
   }
 });
+
+test('Gitleaks uses a per-job temporary directory on the persistent runner', () => {
+  const source = fs.readFileSync(path.join(root, '.github/workflows/security-review.yml'), 'utf8');
+  assert.match(source, /Prepare isolated Gitleaks temporary directory/);
+  assert.match(source, /mkdir -p "\$RUNNER_TEMP\/gitleaks"/);
+  assert.match(source, /chmod 700 "\$RUNNER_TEMP\/gitleaks"/);
+  assert.match(source, /TMPDIR: \$\{\{ runner\.temp \}\}\/gitleaks/);
+  assert.match(source, /gitleaks-action uses os\.tmpdir\(\)/);
+});

@@ -34,11 +34,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Prepare isolated Gitleaks temporary directory
+        run: |
+          mkdir -p "$RUNNER_TEMP/gitleaks"
+          chmod 700 "$RUNNER_TEMP/gitleaks"
+
       - name: Scan for leaked tokens and secrets (Gitleaks)
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_ENABLE_COMMENTS: "false"
+          # gitleaks-action uses os.tmpdir() for its download/cache; isolate it
+          # per job instead of sharing /tmp on the persistent self-hosted runner.
+          TMPDIR: ${{ runner.temp }}/gitleaks
 
   dependency-audit:
     name: Dependency & Security Patch Audit
