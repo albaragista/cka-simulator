@@ -2215,20 +2215,23 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   );
 
   /** List kind clusters matching prefix (default `cka-`) with session status. */
-  app.get<{ Querystring: { prefix?: string } }>('/api/admin/clusters', async (request) => {
+  app.get<{ Querystring: { prefix?: string } }>('/api/admin/clusters', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const raw = typeof request.query?.prefix === 'string' ? request.query.prefix.trim() : '';
     const prefix = raw ? raw.replace(/\*+$/, '') : 'cka-';
     const clusters = await deps.sessions.listClustersWithStatus(prefix);
     return { clusters };
   });
 
-  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/attach', async (request) => {
+  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/attach', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const owner = resolveOptionalStudyAccount(request)?.id;
     const session = await deps.sessions.attachCluster(request.params.name, owner);
     return sessionView(session, deps.sessions.now().getTime());
   });
 
-  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/stop', async (request) => {
+  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/stop', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
         await closeActiveSessionTerminals(s.id, 1000, 'SESSION_PAUSED');
@@ -2239,12 +2242,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return { ok: true };
   });
 
-  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/start', async (request) => {
+  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/start', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     await deps.sessions.startClusterByName(request.params.name);
     return { ok: true };
   });
 
-  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/delete', async (request) => {
+  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/delete', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
         deletingSessions.add(s.id);
@@ -2263,7 +2268,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   /** Detect and remove kind clusters matching prefix or explicit names list. */
-  app.post<{ Body?: { prefix?: string; names?: string[] } }>('/api/admin/cleanup-clusters', async (request) => {
+  app.post<{ Body?: { prefix?: string; names?: string[] } }>('/api/admin/cleanup-clusters', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const raw = typeof request.body?.prefix === 'string' ? request.body.prefix.trim() : '';
     const prefix = raw ? raw.replace(/\*+$/, '') : 'cka-';
     const names = Array.isArray(request.body?.names)
@@ -2289,7 +2295,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   /** Pause all active/preparing sessions and stop their Docker containers. */
-  app.post('/api/admin/pause-all', async () => {
+  app.post('/api/admin/pause-all', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     for (const s of deps.sessions.list()) {
       if (s.status === 'running' || s.status === 'preparing') {
         await closeActiveSessionTerminals(s.id, 1000, 'SESSION_PAUSED');
@@ -2301,6 +2308,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Provision a fresh blank kind cluster with optional custom title. */
   app.post<{ Body?: { title?: string } }>('/api/admin/blank-cluster', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const owner = resolveOptionalStudyAccount(request)?.id;
     const title = typeof request.body?.title === 'string' ? request.body.title : undefined;
     const cluster = await provisionWithMetrics(() => deps.sessions.createBlankCluster(title, owner));
@@ -3268,6 +3276,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string }; Body: { reason?: SubmitReason } }>(
     '/api/sessions/:id/submit',
     async (request, reply) => {
+      if (!enforceLabAccess(request, reply)) return reply;
       const session = deps.sessions.get(request.params.id);
       if (!session) return reply.code(404).send({ error: 'session not found' });
       if (!session.exam) return reply.code(409).send({ error: 'session has no exam attempt' });
@@ -3315,6 +3324,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   // The graded review for an already-submitted exam (a reload of the attempt
   // re-grades the same cluster idempotently; it never writes a second row).
   app.get<{ Params: { id: string } }>('/api/sessions/:id/submit', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const session = deps.sessions.get(request.params.id);
     if (!session) return reply.code(404).send({ error: 'session not found' });
     if (!session.exam || session.exam.submittedAt === undefined) {
@@ -3341,6 +3351,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string }; Body: { questionNumber?: number } }>(
     '/api/sessions/:id/reveal',
     async (request, reply) => {
+      if (!enforceLabAccess(request, reply)) return reply;
       const session = deps.sessions.get(request.params.id);
       if (!session) return reply.code(404).send({ error: 'session not found' });
       if (!session.exam) return reply.code(409).send({ error: 'session has no exam attempt' });
@@ -3369,6 +3380,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string }; Body: { exerciseNumber?: number } }>(
     '/api/sessions/:id/setup',
     async (request, reply) => {
+      if (!enforceLabAccess(request, reply)) return reply;
       const session = deps.sessions.get(request.params.id);
       if (!session) return reply.code(404).send({ error: 'session not found' });
 
@@ -3383,6 +3395,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string }; Body: { exerciseNumber?: number; questionNumber?: number } }>(
     '/api/sessions/:id/grade',
     async (request, reply) => {
+      if (!enforceLabAccess(request, reply)) return reply;
       const session = deps.sessions.get(request.params.id);
       if (!session) return reply.code(404).send({ error: 'session not found' });
 
@@ -3439,6 +3452,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     Params: { id: string };
     Body: { questionNumber?: number; exerciseNumber?: number; index?: number };
   }>('/api/sessions/:id/verify-task', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const session = deps.sessions.get(request.params.id);
     if (!session) return reply.code(404).send({ error: 'session not found' });
 

@@ -2126,15 +2126,48 @@ test('Track B: public Neon role approval reaches session routes while pending an
     assert.equal(pendingPause.json().error, 'LAB_ACCESS_PENDING_APPROVAL');
     assert.equal(srv.sessions.get(sessionId)?.status, 'running');
 
+    const deniedLabRoutes = [
+      { method: 'POST' as const, url: `/api/sessions/${sessionId}/submit`, payload: {} },
+      { method: 'GET' as const, url: `/api/sessions/${sessionId}/submit` },
+      { method: 'POST' as const, url: `/api/sessions/${sessionId}/reveal`, payload: { questionNumber: 1 } },
+      { method: 'POST' as const, url: `/api/sessions/${sessionId}/setup`, payload: { exerciseNumber: 1 } },
+      { method: 'POST' as const, url: `/api/sessions/${sessionId}/grade`, payload: { exerciseNumber: 1 } },
+      { method: 'POST' as const, url: `/api/sessions/${sessionId}/verify-task`, payload: { exerciseNumber: 1, index: 0 } },
+      { method: 'DELETE' as const, url: `/api/sessions/${sessionId}` },
+      { method: 'DELETE' as const, url: `/api/session/${sessionId}` },
+      { method: 'GET' as const, url: '/api/admin/clusters' },
+      { method: 'POST' as const, url: '/api/admin/clusters/missing/attach' },
+      { method: 'POST' as const, url: '/api/admin/clusters/missing/stop' },
+      { method: 'POST' as const, url: '/api/admin/clusters/missing/start' },
+      { method: 'POST' as const, url: '/api/admin/clusters/missing/delete' },
+      { method: 'POST' as const, url: '/api/admin/cleanup-clusters', payload: { names: ['missing'] } },
+      { method: 'POST' as const, url: '/api/admin/pause-all' },
+      { method: 'POST' as const, url: '/api/admin/blank-cluster', payload: {} },
+    ];
+    for (const route of deniedLabRoutes) {
+      const denied = await srv.app.inject({
+        method: route.method,
+        url: route.url,
+        headers: { cookie: actor.cookie, origin: LOCAL_ORIGIN },
+        ...(route.payload === undefined ? {} : { payload: route.payload }),
+      });
+      assert.equal(denied.statusCode, 403, `${route.method} ${route.url} must be denied while pending`);
+      assert.equal(denied.json().error, 'LAB_ACCESS_PENDING_APPROVAL');
+      assert.equal(srv.sessions.get(sessionId)?.status, 'running', `${route.method} ${route.url} must not touch lifecycle`);
+    }
+
     srv.store.db.prepare("UPDATE auth_accounts SET banned = 1 WHERE id = ?").run(actor.accountId);
-    const bannedDelete = await srv.app.inject({
-      method: 'DELETE',
-      url: `/api/sessions/${sessionId}`,
-      headers: { cookie: actor.cookie, origin: LOCAL_ORIGIN },
-    });
-    assert.equal(bannedDelete.statusCode, 403);
-    assert.equal(bannedDelete.json().error, 'ACCOUNT_BANNED');
-    assert.ok(srv.sessions.get(sessionId), 'denied delete must not destroy the session');
+    for (const route of deniedLabRoutes) {
+      const denied = await srv.app.inject({
+        method: route.method,
+        url: route.url,
+        headers: { cookie: actor.cookie, origin: LOCAL_ORIGIN },
+        ...(route.payload === undefined ? {} : { payload: route.payload }),
+      });
+      assert.equal(denied.statusCode, 403, `${route.method} ${route.url} must be denied while banned`);
+      assert.equal(denied.json().error, 'ACCOUNT_BANNED');
+      assert.equal(srv.sessions.get(sessionId)?.status, 'running', `${route.method} ${route.url} must not touch lifecycle`);
+    }
   } finally {
     await srv.close();
   }
