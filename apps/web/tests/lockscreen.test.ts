@@ -768,6 +768,30 @@ function extractCssToken(block: string, tokenName: string): string {
   return match[1];
 }
 
+test('App keeps approval callbacks above lockscreen conditional returns', () => {
+  const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const appSource = readFileSync(path.join(webRoot, 'src/App.tsx'), 'utf8');
+  const firstLockscreenReturn = appSource.indexOf("if (lockscreen.phase === 'checking')");
+  assert.ok(firstLockscreenReturn >= 0, 'Expected the lockscreen checking branch');
+
+  for (const callback of ['handleCheckApprovalStatus', 'handleSignOutPending']) {
+    const declaration = appSource.indexOf(
+      `const ${callback} = useCallback`,
+      appSource.indexOf('export function App'),
+    );
+    assert.ok(declaration >= 0, `Expected ${callback} declaration`);
+    assert.ok(
+      declaration < firstLockscreenReturn,
+      `${callback} must be declared before lockscreen conditional returns so unlock preserves hook order`,
+    );
+  }
+
+  assert.ok(
+    appSource.indexOf('const canManualLock = shouldShowLockButton(lockscreen);') < firstLockscreenReturn,
+    'Lock action derivation must also precede lockscreen conditional returns',
+  );
+});
+
 test('LockScreenGate Show/Hide passphrase toggle renders accessible SSR markup for masked, revealed, and submitting states', () => {
   // 1. Default masked state
   const maskedHtml = renderToStaticMarkup(

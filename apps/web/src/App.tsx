@@ -1049,6 +1049,27 @@ export function App() {
     refreshWorkspaceAfterChange();
   }, [refreshWorkspaceAfterChange]);
 
+  const canManualLock = shouldShowLockButton(lockscreen);
+  const onLockAction = canManualLock ? handleManualLock : undefined;
+
+  // Keep these callbacks in the unconditional hook section. The lockscreen can
+  // transition from locked to unlocked without remounting App.
+  const handleCheckApprovalStatus = useCallback(() => {
+    setCheckingApproval(true);
+    void refreshAuthSession().finally(() => setCheckingApproval(false));
+  }, [refreshAuthSession]);
+
+  const handleSignOutPending = useCallback(() => {
+    setSigningOutPending(true);
+    void logoutAuth()
+      .then(() => refreshAuthSession())
+      .then(() => {
+        setPreviewRequested(false);
+        setCallbackState({ kind: 'idle' });
+      })
+      .finally(() => setSigningOutPending(false));
+  }, [refreshAuthSession]);
+
   if (lockscreen.phase === 'checking') {
     return (
       <main
@@ -1081,25 +1102,6 @@ export function App() {
       />
     );
   }
-
-  const canManualLock = shouldShowLockButton(lockscreen);
-  const onLockAction = canManualLock ? handleManualLock : undefined;
-
-  const handleCheckApprovalStatus = useCallback(() => {
-    setCheckingApproval(true);
-    void refreshAuthSession().finally(() => setCheckingApproval(false));
-  }, [refreshAuthSession]);
-
-  const handleSignOutPending = useCallback(() => {
-    setSigningOutPending(true);
-    void logoutAuth()
-      .then(() => refreshAuthSession())
-      .then(() => {
-        setPreviewRequested(false);
-        setCallbackState({ kind: 'idle' });
-      })
-      .finally(() => setSigningOutPending(false));
-  }, [refreshAuthSession]);
 
   if (accessMode === 'auth_gate') {
     return (
