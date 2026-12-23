@@ -1298,6 +1298,45 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
     }
 
+    // Neon Auth moderation is mutable independently of the browser session.
+    // Refresh the locally hydrated account on every authenticated request so a
+    // role removal or ban takes effect for already-issued sessions, including
+    // session lifecycle and terminal-ticket routes. A missing/unreadable live
+    // identity fails closed by revoking the local session.
+    const liveModerationToken = parseCookies(request.headers.cookie)[SESSION_COOKIE_NAME];
+    if (
+      liveModerationToken &&
+      deps.store &&
+      deps.neonAuthUserLookup &&
+      canonicalPath !== '/api/auth/neon/session'
+    ) {
+      const liveSessionHash = sha256Hex(liveModerationToken);
+      const liveSession = deps.store.getAuthSession(liveSessionHash);
+      const liveAccount = liveSession ? deps.store.getAuthAccount(liveSession.accountId) : null;
+      if (liveSession && liveAccount?.provider === 'neon_auth') {
+        try {
+          const liveUser = await deps.neonAuthUserLookup(liveAccount.providerSub, liveAccount.email);
+          if (!liveUser) {
+            deps.store.deleteAuthSession(liveSessionHash);
+            return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+          }
+          const liveRole = liveUser.role ?? null;
+          const liveBanned = liveUser.banned === true;
+          if (liveRole !== liveAccount.role || liveBanned !== liveAccount.banned) {
+            deps.store.updateAuthAccountModeration(
+              liveAccount.id,
+              liveRole,
+              liveBanned,
+              new Date((deps.authNow ?? (() => new Date()))().getTime()).toISOString(),
+            );
+          }
+        } catch {
+          deps.store.deleteAuthSession(liveSessionHash);
+          return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+        }
+      }
+    }
+
     if (!publicBind) return;
     const auth = resolveSessionAuth(request);
     if (!auth || !isAllowedAuthenticatedAccount(request, auth.account)) {
@@ -1536,8 +1575,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   }
 
   function enforceLabAccess(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply): boolean {
-    const account = resolveOptionalStudyAccount(request);
-    if (!account || account.provider !== 'neon_auth') return true;
+    const auth = resolveSessionAuth(request);
+    const account = auth?.account ?? null;
+    if (!account) {
+      if (publicBind) {
+        reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+        return false;
+      }
+      return true;
+    }
+    if (account.provider !== 'neon_auth') return true;
     if (account.banned) {
       metrics.recordLabAccessDenied('banned');
       emitLokiAudit({ event: 'lab_access_denied', level: 'warn', reason: 'banned' });

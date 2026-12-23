@@ -372,6 +372,7 @@ export interface Store {
       updatedAt?: string;
     },
   ): void;
+  updateAuthAccountModeration(id: string, role: string | null, banned: boolean, updatedAt?: string): void;
 
   createAuthSession(row: AuthSessionRow): void;
   getAuthSession(idHash: string): AuthSessionRow | null;
@@ -577,6 +578,9 @@ function makeStore(db: DatabaseSync, path: string): Store {
            scopes = COALESCE(?, scopes),
            updated_at = ?
        WHERE id = ?`,
+    ),
+    updateAuthAccountModeration: db.prepare(
+      `UPDATE auth_accounts SET role = ?, banned = ?, updated_at = ? WHERE id = ?`,
     ),
     insertAuthSession: db.prepare(
       `INSERT INTO auth_sessions (id, account_id, expires_at, created_at, last_seen_at)
@@ -960,6 +964,10 @@ function makeStore(db: DatabaseSync, path: string): Store {
         tokens.updatedAt ?? nowIso(),
         id,
       );
+    },
+
+    updateAuthAccountModeration(id, role, banned, updatedAt = nowIso()) {
+      q.updateAuthAccountModeration.run(val(role), banned ? 1 : 0, updatedAt, id);
     },
 
     createAuthSession(row) {

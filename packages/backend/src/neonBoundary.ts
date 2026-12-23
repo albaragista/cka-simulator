@@ -1294,6 +1294,14 @@ export function createNeonBackedStore(
       );
     },
 
+    updateAuthAccountModeration(id, role, banned, updatedAt = new Date().toISOString()) {
+      getInner().updateAuthAccountModeration(id, role, banned, updatedAt);
+      enqueue(
+        `UPDATE ${s}."auth_accounts" SET role = $1, banned = $2, updated_at = $3 WHERE id = $4`,
+        [role, banned, updatedAt, id],
+      );
+    },
+
     createAuthSession(row) {
       getInner().createAuthSession(row);
       enqueue(

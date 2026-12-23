@@ -17,7 +17,7 @@ import { getSharedTestSandboxRuntimeDir } from './helpers/sandboxRuntimeDir.ts';
 const CONTENT = loadContent();
 const ORIGIN = 'https://localhost:5173';
 
-function makeHarness(status: 'pending' | 'banned') {
+function makeHarness(status: 'pending' | 'banned' | 'approved') {
   const dir = mkdtempSync(join(tmpdir(), 'cka-moderation-gates-'));
   const store = openStore(join(dir, 'simulator.db'));
   const token = `${status}-cookie-token`;
@@ -31,9 +31,13 @@ function makeHarness(status: 'pending' | 'banned') {
     accessTokenEnc: 'test-token',
     refreshTokenEnc: null,
     tokenExpiresAt: '2030-01-01T00:00:00.000Z',
-    role: null,
+    role: status === 'approved' ? 'lab_approved' : null,
     banned: status === 'banned',
   });
+
+  let liveRole: string | null = status === 'approved' ? 'lab_approved' : null;
+  let liveBanned = status === 'banned';
+  let liveLookups = 0;
   store.createAuthSession({
     id: sha256Hex(token),
     accountId: account.id,
@@ -66,7 +70,7 @@ function makeHarness(status: 'pending' | 'banned') {
     sessions,
     authEnv: {
       CKA_PUBLIC_MODE: 'true',
-      CKA_AUTH_ALLOWED_EMAILS: 'approved@example.com',
+      CKA_AUTH_ALLOWED_EMAILS: 'allowlisted@example.com',
       CKA_ALLOWED_ORIGINS: ORIGIN,
       CKA_TOKEN_ENCRYPTION_KEY: 'a'.repeat(64),
     },
@@ -82,6 +86,10 @@ function makeHarness(status: 'pending' | 'banned') {
       callbackVerifier: new EnvelopeVerifier('callback'),
       tickets: new TerminalTicketStore(),
     },
+    neonAuthUserLookup: async () => {
+      liveLookups += 1;
+      return { role: liveRole, banned: liveBanned };
+    },
   });
   return {
     app,
@@ -91,12 +99,58 @@ function makeHarness(status: 'pending' | 'banned') {
     accountId: account.id,
     get clusterCreates() { return clusterCreates; },
     get ptyCreates() { return ptyCreates; },
+    setLiveModeration(role: string | null, banned: boolean) {
+      liveRole = role;
+      liveBanned = banned;
+    },
+    get liveLookups() { return liveLookups; },
   };
 }
 
 async function waitForClose(ws: WebSocket): Promise<{ code: number; reason: string }> {
   return await new Promise((resolve) => ws.once('close', (code, reason) => resolve({ code, reason: reason.toString() })));
 }
+
+test('live Neon moderation revalidation blocks an already-issued session after role removal and ban', async () => {
+  const h = makeHarness('approved');
+  try {
+    const created = await h.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: h.cookie, origin: ORIGIN },
+      payload: { exerciseNumber: 1 },
+    });
+    assert.equal(created.statusCode, 201);
+    const sessionId = created.json().id as string;
+
+    h.setLiveModeration(null, false);
+    const roleRemoved = await h.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/terminal-ticket`,
+      headers: { cookie: h.cookie, origin: ORIGIN },
+    });
+    assert.ok(h.liveLookups >= 2, `expected live lookup on issued-session request, got ${h.liveLookups}`);
+    assert.equal(h.store.getAuthAccount(h.accountId)?.role, null);
+    assert.equal(h.store.getAuthAccount(h.accountId)?.provider, 'neon_auth');
+    const authState = await h.app.inject({ method: 'GET', url: '/api/auth/session', headers: { cookie: h.cookie, origin: ORIGIN } });
+    assert.equal(authState.json().labAccessApproved, false);
+    assert.equal(roleRemoved.statusCode, 403);
+    assert.equal(roleRemoved.json().error, 'LAB_ACCESS_PENDING_APPROVAL');
+
+    h.setLiveModeration('admin', true);
+    const banned = await h.app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers: { cookie: h.cookie, origin: ORIGIN },
+    });
+    assert.equal(banned.statusCode, 403);
+    assert.equal(banned.json().error, 'ACCOUNT_BANNED');
+    assert.equal(h.store.getAuthAccount(h.accountId)?.banned, true);
+  } finally {
+    await h.app.close();
+    h.store.close();
+  }
+});
 
 for (const status of ['pending', 'banned'] as const) {
   test(`moderation gate (${status}) blocks session creation before cluster provisioning`, async () => {
