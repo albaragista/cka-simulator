@@ -44,11 +44,14 @@ test('all workflow event classes retain the same self-hosted policy', () => {
   }
 });
 
-test('Gitleaks uses a per-job temporary directory on the persistent runner', () => {
+test('Gitleaks uses the pinned preinstalled CLI with full-history redaction', () => {
   const source = fs.readFileSync(path.join(root, '.github/workflows/security-review.yml'), 'utf8');
-  assert.match(source, /Prepare isolated Gitleaks temporary directory/);
-  assert.match(source, /mkdir -p "\$RUNNER_TEMP\/gitleaks"/);
-  assert.match(source, /chmod 700 "\$RUNNER_TEMP\/gitleaks"/);
-  assert.match(source, /TMPDIR: \$\{\{ runner\.temp \}\}\/gitleaks/);
-  assert.match(source, /gitleaks-action uses os\.tmpdir\(\)/);
+  assert.doesNotMatch(source, /gitleaks\/gitleaks-action@/);
+  assert.match(source, /name: Verify preinstalled Gitleaks version/);
+  assert.match(source, /expected_version='8\.24\.3'/);
+  assert.match(source, /actual_version="\$\(gitleaks version\)"/);
+  assert.match(source, /test "\$actual_version" = "\$expected_version"/);
+  assert.match(source, /gitleaks detect --source \. --verbose --redact/);
+  assert.match(source, /fetch-depth: 0/);
+  assert.match(source, /pull-requests: read/);
 });

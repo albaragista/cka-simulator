@@ -34,19 +34,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Prepare isolated Gitleaks temporary directory
+      - name: Verify preinstalled Gitleaks version
         run: |
-          mkdir -p "$RUNNER_TEMP/gitleaks"
-          chmod 700 "$RUNNER_TEMP/gitleaks"
+          expected_version='8.24.3'
+          actual_version="$(gitleaks version)"
+          printf 'Gitleaks version: %s (expected %s)\n' "$actual_version" "$expected_version"
+          test "$actual_version" = "$expected_version"
 
-      - name: Scan for leaked tokens and secrets (Gitleaks)
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_ENABLE_COMMENTS: "false"
-          # gitleaks-action uses os.tmpdir() for its download/cache; isolate it
-          # per job instead of sharing /tmp on the persistent self-hosted runner.
-          TMPDIR: ${{ runner.temp }}/gitleaks
+      - name: Scan full repository history for leaked tokens (Gitleaks)
+        # Gitleaks 8.24.3 is preinstalled on the self-hosted runner; avoid the
+        # action's shared /tmp download/cache path while retaining redaction.
+        run: gitleaks detect --source . --verbose --redact
 
   dependency-audit:
     name: Dependency & Security Patch Audit
