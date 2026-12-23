@@ -1476,6 +1476,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const issueTerminalTicket = async (request: import('fastify').FastifyRequest<{ Params: { id: string }; Body: { sessionId?: string } }>, reply: import('fastify').FastifyReply) => {
       if (!enforceLocalCsrf(request, reply)) return reply;
       const accountId = account(request, reply); if (!accountId) return reply;
+      if (!enforceLabAccess(request, reply)) return reply;
       const sessionId = request.params.id;
       const durable = deps.store?.getSession(sessionId);
       if (!isOwnedSession(durable, accountId) || durable?.status !== 'running') {
@@ -1538,10 +1539,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const account = resolveOptionalStudyAccount(request);
     if (!account || account.provider !== 'neon_auth') return true;
     if (account.banned) {
+      metrics.recordLabAccessDenied('banned');
+      emitLokiAudit({ event: 'lab_access_denied', level: 'warn', reason: 'banned' });
       reply.code(403).send({ error: 'ACCOUNT_BANNED', message: 'This account is banned.' });
       return false;
     }
     if (!isLabApprovedAccount(account)) {
+      metrics.recordLabAccessDenied('pending_approval');
+      emitLokiAudit({ event: 'lab_access_denied', level: 'warn', reason: 'pending_approval' });
       reply.code(403).send({ error: 'LAB_ACCESS_PENDING_APPROVAL', message: 'Lab access is pending approval.' });
       return false;
     }
@@ -4779,12 +4784,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           ? resolveSessionAuth(request, nowMs)
           : null;
         const owner = deps.store ? (deps.store.getSession(session.id)?.accountId ?? null) : null;
+        const moderationOk = !resolvedAuth || isLabApprovedAccount(resolvedAuth.account);
         const ok =
-          !requireAuth ||
-          (Boolean(resolvedAuth) &&
-            isAllowedAuthenticatedAccount(request, resolvedAuth!.account) &&
-            isLabApprovedAccount(resolvedAuth!.account) &&
-            isOwnedSession({ accountId: owner }, resolvedAuth!.account.id));
+          moderationOk &&
+          (!requireAuth ||
+            (Boolean(resolvedAuth) &&
+              isAllowedAuthenticatedAccount(request, resolvedAuth!.account) &&
+              isOwnedSession({ accountId: owner }, resolvedAuth!.account.id)));
         if (deps.neonStoreSync?.isDirty()) {
           try {
             await deps.neonStoreSync.flush();
@@ -4813,7 +4819,18 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       if (socket.destroyed || !upgradeAuth.authOk) {
         if (!upgradeAuth.authOk) {
-          metrics.recordWsRejection('unauthorized');
+          const deniedAccount = upgradeAuth.auth?.account;
+          if (deniedAccount?.provider === 'neon_auth' && deniedAccount.banned) {
+            metrics.recordWsRejection('account_banned');
+            metrics.recordLabAccessDenied('banned');
+            emitLokiAudit({ event: 'lab_access_denied', level: 'warn', reason: 'banned' });
+          } else if (deniedAccount?.provider === 'neon_auth' && !isLabApprovedAccount(deniedAccount)) {
+            metrics.recordWsRejection('lab_access_pending');
+            metrics.recordLabAccessDenied('pending_approval');
+            emitLokiAudit({ event: 'lab_access_denied', level: 'warn', reason: 'pending_approval' });
+          } else {
+            metrics.recordWsRejection('unauthorized');
+          }
         }
         if (upgradeAuth.auth && upgradeAuth.auth.account.provider === 'neon_auth' && !isLabApprovedAccount(upgradeAuth.auth.account)) {
           wss.handleUpgrade(request, socket, head, (ws) => {

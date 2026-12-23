@@ -92,7 +92,11 @@ export type WsRejectionReason =
   | 'policy_violation'
   | 'admin_lockout'
   | 'sandbox_capacity_exceeded'
-  | 'sandbox_unavailable';
+  | 'sandbox_unavailable'
+  | 'lab_access_pending'
+  | 'account_banned';
+
+export type LabAccessDenialReason = 'pending_approval' | 'banned';
 
 export type TerminalPolicySeverityLabel = 'warning' | 'blocked';
 
@@ -734,6 +738,7 @@ export class MetricsRegistry {
   private readonly authLogins = new BoundedCounter();
   private readonly storageErrors = new BoundedCounter();
   private readonly terminalPolicyEvents = new BoundedCounter();
+  private readonly labAccessDenials = new BoundedCounter();
 
   constructor(options: MetricsRegistryOptions) {
     this.environment = options.environment;
@@ -810,6 +815,10 @@ export class MetricsRegistry {
 
   recordWsRejection(reason: WsRejectionReason): void {
     this.wsRejections.inc(reason, [['reason', reason]]);
+  }
+
+  recordLabAccessDenied(reason: LabAccessDenialReason): void {
+    this.labAccessDenials.inc(reason, [['reason', reason]]);
   }
 
   recordLabProvision(result: LabProvisionResult, durationSeconds: number): void {
@@ -968,6 +977,12 @@ export class MetricsRegistry {
       'histogram',
       'cka_lab_provision_duration_seconds',
       this.labProvisionDuration.renderLines('cka_lab_provision_duration_seconds'),
+    );
+    pushFamily(
+      'Total lab access denials by bounded moderation reason.',
+      'counter',
+      'cka_lab_access_denials_total',
+      this.labAccessDenials.renderLines('cka_lab_access_denials_total'),
     );
     pushFamily(
       'Total exercise and exam grading outcomes by mode and result.',
