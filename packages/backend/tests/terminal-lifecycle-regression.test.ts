@@ -18,6 +18,7 @@ import { createProcessRunner, type CommandResult, type CommandRunner } from '../
 import type { ServerTerminalFrame } from '../src/terminalPolicy.ts';
 import {
   SandboxUnavailableError,
+  SANDBOX_CREATE_TIMEOUT_MS,
   TerminalSandboxManager,
   isSafeDockerToken,
   sandboxContainerNameFor,
@@ -816,12 +817,14 @@ test('TerminalSandboxManager unconditionally reaps containers when wasActive is 
   const ctrName = sandboxContainerNameFor(sessionId);
   const netName = sandboxNetworkNameFor(sessionId);
   const dockerLog: string[][] = [];
+  const createTimeouts: number[] = [];
   let createAttempts = 0;
   let netRmFailuresLeft = 2;
 
   const runner: CommandRunner = {
-    async run(_cmd, args): Promise<CommandResult> {
+    async run(_cmd, args, opts): Promise<CommandResult> {
       dockerLog.push([...args]);
+      if (args[0] === 'create' && opts?.timeoutMs !== undefined) createTimeouts.push(opts.timeoutMs);
       if (args[0] === 'inspect' && args[2] === '{{.Config.Image}}') {
         return { code: 0, stdout: 'kindest/node:v1.35.1\n', stderr: '' };
       }
@@ -888,6 +891,7 @@ test('TerminalSandboxManager unconditionally reaps containers when wasActive is 
       startArgs: ['start', '-ai', 'cid-created-01'],
     });
     assert.equal(createAttempts, 2, 'createContainer must pre-reap and retry once on transient 409');
+    assert.deepEqual(createTimeouts, [SANDBOX_CREATE_TIMEOUT_MS, SANDBOX_CREATE_TIMEOUT_MS]);
 
     // First reap sets state.active = false (`wasActive === false` on subsequent teardown).
     await launch.cleanupContainerOnly();

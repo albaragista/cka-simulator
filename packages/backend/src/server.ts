@@ -236,6 +236,8 @@ export interface ServerDeps {
   metricsEnv?: NodeJS.ProcessEnv;
   /** Optional runtime env override for `GET /api/release-identity` (`SSM-DEPLOY-05`). */
   releaseIdentityEnv?: NodeJS.ProcessEnv;
+  /** Live Neon Auth user lookup for the Neon session exchange. */
+  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ role?: string | null; banned?: boolean } | null>;
   /** Optional pre-resolved metrics configuration (typically supplied by `createMainServer`). */
   metricsConfig?: MetricsConfig;
   /** Optional shared Prometheus metrics registry override for tests. */
@@ -668,7 +670,6 @@ function isNonDbReadPath(method: string, pathname: string): boolean {
   if (upper === 'GET' && pathname === '/api/release-identity') return true;
   if (upper !== 'GET' && upper !== 'HEAD') return false;
   return (
-    pathname === '/api/prerequisites' ||
     pathname === '/api/exercises' ||
     pathname === '/api/mock-exams' ||
     pathname.startsWith('/api/mock-exams/') ||
@@ -1046,6 +1047,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (isPreviewProviderAccount(account)) {
       return isPreviewBypassActiveForRequest(request) && isPreviewBypassAccount(account);
     }
+    // Neon Auth has already verified the identity during session exchange. Lab
+    // eligibility is deliberately enforced by enforceLabAccess at lab routes
+    // so pending/banned users retain the correct 403 response instead of being
+    // collapsed into a public-mode 401 before the route can explain the state.
+    if (account.provider === 'neon_auth') return true;
     return isAllowedAccountEmail(account.email);
   };
   const resolveSessionAuth = (
@@ -1250,7 +1256,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     ) {
       return;
     }
-    if (canonicalPath.startsWith('/api/auth/')) return;
+    if (canonicalPath.startsWith('/api/auth/') && canonicalPath !== '/api/auth/neon/session') return;
 
     // Zero-DB pre-checks before touching Neon: enforce CSRF Origin on all
     // mutating `/api/*` requests and reject unauthenticated requests (missing
@@ -1270,7 +1276,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
     }
 
-    if (publicBind || (deps.neonStoreSync && deps.store && requiresSessionCookieBeforeDb(canonicalPath))) {
+    const publicCurriculumRead = !lockscreenConfig.enabled && isNonDbReadPath(request.method, canonicalPath);
+    if (canonicalPath !== '/api/auth/neon/session' && ((publicBind && !publicCurriculumRead) || (deps.neonStoreSync && deps.store && requiresSessionCookieBeforeDb(canonicalPath)))) {
       const rawToken = parseCookies(request.headers.cookie)[SESSION_COOKIE_NAME];
       if (!rawToken) {
         return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
@@ -1279,7 +1286,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
     // Non-DB read routes never need Neon hydration when no public-mode session
     // validation against the DB is required.
-    if (!publicBind && isNonDbReadPath(request.method, canonicalPath)) return;
+    if (isNonDbReadPath(request.method, canonicalPath) && (!publicBind || publicCurriculumRead)) return;
 
     if (deps.neonStoreSync) {
       const ctx = requestContexts.get(request);
@@ -1288,6 +1295,45 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       } catch (err) {
         recordStorageError('neon', 'hydrate');
         throw err;
+      }
+    }
+
+    // Neon Auth moderation is mutable independently of the browser session.
+    // Refresh the locally hydrated account on every authenticated request so a
+    // role removal or ban takes effect for already-issued sessions, including
+    // session lifecycle and terminal-ticket routes. A missing/unreadable live
+    // identity fails closed by revoking the local session.
+    const liveModerationToken = parseCookies(request.headers.cookie)[SESSION_COOKIE_NAME];
+    if (
+      liveModerationToken &&
+      deps.store &&
+      deps.neonAuthUserLookup &&
+      canonicalPath !== '/api/auth/neon/session'
+    ) {
+      const liveSessionHash = sha256Hex(liveModerationToken);
+      const liveSession = deps.store.getAuthSession(liveSessionHash);
+      const liveAccount = liveSession ? deps.store.getAuthAccount(liveSession.accountId) : null;
+      if (liveSession && liveAccount?.provider === 'neon_auth') {
+        try {
+          const liveUser = await deps.neonAuthUserLookup(liveAccount.providerSub, liveAccount.email);
+          if (!liveUser) {
+            deps.store.deleteAuthSession(liveSessionHash);
+            return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+          }
+          const liveRole = liveUser.role ?? null;
+          const liveBanned = liveUser.banned === true;
+          if (liveRole !== liveAccount.role || liveBanned !== liveAccount.banned) {
+            deps.store.updateAuthAccountModeration(
+              liveAccount.id,
+              liveRole,
+              liveBanned,
+              new Date((deps.authNow ?? (() => new Date()))().getTime()).toISOString(),
+            );
+          }
+        } catch {
+          deps.store.deleteAuthSession(liveSessionHash);
+          return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+        }
       }
     }
 
@@ -1469,6 +1515,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const issueTerminalTicket = async (request: import('fastify').FastifyRequest<{ Params: { id: string }; Body: { sessionId?: string } }>, reply: import('fastify').FastifyReply) => {
       if (!enforceLocalCsrf(request, reply)) return reply;
       const accountId = account(request, reply); if (!accountId) return reply;
+      if (!enforceLabAccess(request, reply)) return reply;
       const sessionId = request.params.id;
       const durable = deps.store?.getSession(sessionId);
       if (!isOwnedSession(durable, accountId) || durable?.status !== 'running') {
@@ -1519,6 +1566,38 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const auth = resolveSessionAuth(request);
     if (!auth || !isAllowedAuthenticatedAccount(request, auth.account)) return null;
     return auth.account;
+  }
+
+  function isLabApprovedAccount(account: import('./store.ts').AuthAccountRow): boolean {
+    if (account.provider !== 'neon_auth') return true;
+    const config = resolveAuthConfig(deps.authEnv ?? process.env);
+    return !account.banned && (config.allowedEmails.has(account.email.trim().toLowerCase()) || account.role === 'admin' || account.role === 'lab_approved');
+  }
+
+  function enforceLabAccess(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply): boolean {
+    const auth = resolveSessionAuth(request);
+    const account = auth?.account ?? null;
+    if (!account) {
+      if (publicBind) {
+        reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
+        return false;
+      }
+      return true;
+    }
+    if (account.provider !== 'neon_auth') return true;
+    if (account.banned) {
+      metrics.recordLabAccessDenied('banned');
+      emitLokiAudit({ event: 'lab_access_denied', level: 'warn', reason: 'banned' });
+      reply.code(403).send({ error: 'ACCOUNT_BANNED', message: 'This account is banned.' });
+      return false;
+    }
+    if (!isLabApprovedAccount(account)) {
+      metrics.recordLabAccessDenied('pending_approval');
+      emitLokiAudit({ event: 'lab_access_denied', level: 'warn', reason: 'pending_approval' });
+      reply.code(403).send({ error: 'LAB_ACCESS_PENDING_APPROVAL', message: 'Lab access is pending approval.' });
+      return false;
+    }
+    return true;
   }
 
   function scopedOrLocalStore(request: import('fastify').FastifyRequest): Store | undefined {
@@ -1956,9 +2035,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     observability: {
       recordAuthLogin: (result) => metrics.recordAuthLogin(result),
       recordDriveSync: (strategy, result) => metrics.recordDriveSync(strategy, result),
+      recordDriveCleanupFailure: (kind) => metrics.recordDriveCleanupFailure(kind),
       recordStorageError: (adapter, operation) => metrics.recordStorageError(adapter, operation),
       emitAuditLog: (record) => emitLokiAudit(record),
     },
+    neonAuthUserLookup: deps.neonAuthUserLookup,
   });
 
   // ---- History (store-backed; survives restart) ---------------------------
@@ -2186,20 +2267,23 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   );
 
   /** List kind clusters matching prefix (default `cka-`) with session status. */
-  app.get<{ Querystring: { prefix?: string } }>('/api/admin/clusters', async (request) => {
+  app.get<{ Querystring: { prefix?: string } }>('/api/admin/clusters', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const raw = typeof request.query?.prefix === 'string' ? request.query.prefix.trim() : '';
     const prefix = raw ? raw.replace(/\*+$/, '') : 'cka-';
     const clusters = await deps.sessions.listClustersWithStatus(prefix);
     return { clusters };
   });
 
-  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/attach', async (request) => {
+  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/attach', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const owner = resolveOptionalStudyAccount(request)?.id;
     const session = await deps.sessions.attachCluster(request.params.name, owner);
     return sessionView(session, deps.sessions.now().getTime());
   });
 
-  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/stop', async (request) => {
+  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/stop', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
         await closeActiveSessionTerminals(s.id, 1000, 'SESSION_PAUSED');
@@ -2210,12 +2294,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return { ok: true };
   });
 
-  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/start', async (request) => {
+  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/start', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     await deps.sessions.startClusterByName(request.params.name);
     return { ok: true };
   });
 
-  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/delete', async (request) => {
+  app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/delete', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
         deletingSessions.add(s.id);
@@ -2234,7 +2320,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   /** Detect and remove kind clusters matching prefix or explicit names list. */
-  app.post<{ Body?: { prefix?: string; names?: string[] } }>('/api/admin/cleanup-clusters', async (request) => {
+  app.post<{ Body?: { prefix?: string; names?: string[] } }>('/api/admin/cleanup-clusters', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const raw = typeof request.body?.prefix === 'string' ? request.body.prefix.trim() : '';
     const prefix = raw ? raw.replace(/\*+$/, '') : 'cka-';
     const names = Array.isArray(request.body?.names)
@@ -2260,7 +2347,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   /** Pause all active/preparing sessions and stop their Docker containers. */
-  app.post('/api/admin/pause-all', async () => {
+  app.post('/api/admin/pause-all', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     for (const s of deps.sessions.list()) {
       if (s.status === 'running' || s.status === 'preparing') {
         await closeActiveSessionTerminals(s.id, 1000, 'SESSION_PAUSED');
@@ -2272,6 +2360,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Provision a fresh blank kind cluster with optional custom title. */
   app.post<{ Body?: { title?: string } }>('/api/admin/blank-cluster', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const owner = resolveOptionalStudyAccount(request)?.id;
     const title = typeof request.body?.title === 'string' ? request.body.title : undefined;
     const cluster = await provisionWithMetrics(() => deps.sessions.createBlankCluster(title, owner));
@@ -2776,6 +2865,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Body: { examId?: string; durationMinutes?: number; exerciseNumber?: number; resumeOnly?: boolean; planPath?: number[] } }>(
     '/api/sessions',
     async (request, reply) => {
+      if (!enforceLabAccess(request, reply)) return reply;
       const callerAccount = resolveOptionalStudyAccount(request);
       const matchesCallerOwnership = (candidateId: string, candidateSession?: Session | null): boolean => {
         const ownerId = resolveSessionOwnerId(candidateId, candidateSession);
@@ -2972,6 +3062,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.patch<{ Params: { id: string }; Body: { exerciseNumber?: number } }>(
     '/api/sessions/:id',
     async (request, reply) => {
+      if (!enforceLabAccess(request, reply)) return reply;
       const exerciseNumber = Number(request.body?.exerciseNumber);
       if (!Number.isInteger(exerciseNumber) || exerciseNumber <= 0) {
         return reply.code(400).send({ error: 'exerciseNumber must be a positive integer' });
@@ -2993,6 +3084,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   );
 
   const handlePause = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
+    if (!enforceLabAccess(request as import('fastify').FastifyRequest, reply)) return reply;
     await closeActiveSessionTerminals(request.params.id, 1000, 'SESSION_PAUSED');
     await terminalSandboxManager.reapSessionContainer(request.params.id);
     const paused = await deps.sessions.pause(request.params.id);
@@ -3000,7 +3092,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return sessionView(paused, deps.sessions.now().getTime());
   };
 
-  const handleResume = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
+  const handleResume = async (request: import('fastify').FastifyRequest<{ Params: { id: string } }>, reply: import('fastify').FastifyReply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const resumed = await deps.sessions.resume(request.params.id);
     if (!resumed) return reply.code(404).send({ error: 'session not found' });
     return sessionView(resumed, deps.sessions.now().getTime());
@@ -3017,6 +3110,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string } }>('/api/session/resume/:id', handleResume);
 
   app.get<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const session = await deps.sessions.getOrRehydrate(request.params.id);
     if (session) return sessionView(session, deps.sessions.now().getTime());
 
@@ -3044,6 +3138,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
    * broken cluster is fully seeded.
    */
   app.get<{ Params: { id: string } }>('/api/sessions/:id/prep', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const session = deps.sessions.get(request.params.id);
     if (!session) return reply.code(404).send({ error: 'session not found' });
     const now = deps.sessions.now().getTime();
@@ -3055,6 +3150,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   const handleDelete = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
+    if (!enforceLabAccess(request as import('fastify').FastifyRequest, reply)) return reply;
     const sessionId = request.params.id;
     deletingSessions.add(sessionId);
     try {
@@ -3232,6 +3328,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string }; Body: { reason?: SubmitReason } }>(
     '/api/sessions/:id/submit',
     async (request, reply) => {
+      if (!enforceLabAccess(request, reply)) return reply;
       const session = deps.sessions.get(request.params.id);
       if (!session) return reply.code(404).send({ error: 'session not found' });
       if (!session.exam) return reply.code(409).send({ error: 'session has no exam attempt' });
@@ -3279,6 +3376,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   // The graded review for an already-submitted exam (a reload of the attempt
   // re-grades the same cluster idempotently; it never writes a second row).
   app.get<{ Params: { id: string } }>('/api/sessions/:id/submit', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const session = deps.sessions.get(request.params.id);
     if (!session) return reply.code(404).send({ error: 'session not found' });
     if (!session.exam || session.exam.submittedAt === undefined) {
@@ -3305,6 +3403,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string }; Body: { questionNumber?: number } }>(
     '/api/sessions/:id/reveal',
     async (request, reply) => {
+      if (!enforceLabAccess(request, reply)) return reply;
       const session = deps.sessions.get(request.params.id);
       if (!session) return reply.code(404).send({ error: 'session not found' });
       if (!session.exam) return reply.code(409).send({ error: 'session has no exam attempt' });
@@ -3333,6 +3432,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string }; Body: { exerciseNumber?: number } }>(
     '/api/sessions/:id/setup',
     async (request, reply) => {
+      if (!enforceLabAccess(request, reply)) return reply;
       const session = deps.sessions.get(request.params.id);
       if (!session) return reply.code(404).send({ error: 'session not found' });
 
@@ -3347,6 +3447,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string }; Body: { exerciseNumber?: number; questionNumber?: number } }>(
     '/api/sessions/:id/grade',
     async (request, reply) => {
+      if (!enforceLabAccess(request, reply)) return reply;
       const session = deps.sessions.get(request.params.id);
       if (!session) return reply.code(404).send({ error: 'session not found' });
 
@@ -3403,6 +3504,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     Params: { id: string };
     Body: { questionNumber?: number; exerciseNumber?: number; index?: number };
   }>('/api/sessions/:id/verify-task', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const session = deps.sessions.get(request.params.id);
     if (!session) return reply.code(404).send({ error: 'session not found' });
 
@@ -4729,11 +4831,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           ? resolveSessionAuth(request, nowMs)
           : null;
         const owner = deps.store ? (deps.store.getSession(session.id)?.accountId ?? null) : null;
+        const moderationOk = !resolvedAuth || isLabApprovedAccount(resolvedAuth.account);
         const ok =
-          !requireAuth ||
-          (Boolean(resolvedAuth) &&
-            isAllowedAuthenticatedAccount(request, resolvedAuth!.account) &&
-            isOwnedSession({ accountId: owner }, resolvedAuth!.account.id));
+          moderationOk &&
+          (!requireAuth ||
+            (Boolean(resolvedAuth) &&
+              isAllowedAuthenticatedAccount(request, resolvedAuth!.account) &&
+              isOwnedSession({ accountId: owner }, resolvedAuth!.account.id)));
         if (deps.neonStoreSync?.isDirty()) {
           try {
             await deps.neonStoreSync.flush();
@@ -4762,7 +4866,24 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       if (socket.destroyed || !upgradeAuth.authOk) {
         if (!upgradeAuth.authOk) {
-          metrics.recordWsRejection('unauthorized');
+          const deniedAccount = upgradeAuth.auth?.account;
+          if (deniedAccount?.provider === 'neon_auth' && deniedAccount.banned) {
+            metrics.recordWsRejection('account_banned');
+            metrics.recordLabAccessDenied('banned');
+            emitLokiAudit({ event: 'lab_access_denied', level: 'warn', reason: 'banned' });
+          } else if (deniedAccount?.provider === 'neon_auth' && !isLabApprovedAccount(deniedAccount)) {
+            metrics.recordWsRejection('lab_access_pending');
+            metrics.recordLabAccessDenied('pending_approval');
+            emitLokiAudit({ event: 'lab_access_denied', level: 'warn', reason: 'pending_approval' });
+          } else {
+            metrics.recordWsRejection('unauthorized');
+          }
+        }
+        if (upgradeAuth.auth && upgradeAuth.auth.account.provider === 'neon_auth' && !isLabApprovedAccount(upgradeAuth.auth.account)) {
+          wss.handleUpgrade(request, socket, head, (ws) => {
+            ws.close(1008, upgradeAuth.auth!.account.banned ? 'ACCOUNT_BANNED' : 'LAB_ACCESS_PENDING_APPROVAL');
+          });
+          return;
         }
         socket.destroy();
         return;
@@ -4960,6 +5081,29 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       if (decoded === '/' || decoded === '/index.html') {
         return sendIndexHtml(reply);
+      }
+
+      // Legal pages are explicit static routes. Never use the SPA fallback or
+      // follow a symlink for these policy documents.
+      if (decoded === '/ref/policy' || decoded === '/ref/policy/' || decoded === '/ref/terms' || decoded === '/ref/terms/') {
+        const section = decoded.startsWith('/ref/policy') ? 'policy' : 'terms';
+        const directory = resolve(webDistRoot, 'ref', section);
+        const indexPath = resolve(directory, 'index.html');
+        try {
+          const dirStat = lstatSync(directory);
+          const indexStat = lstatSync(indexPath);
+          if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || indexStat.isSymbolicLink() || !indexStat.isFile()) {
+            return reply.code(404).send({ error: 'Not Found' });
+          }
+          const realTarget = realpathSync(indexPath);
+          if (!realTarget.startsWith(`${webDistRoot}${sep}`)) {
+            return reply.code(404).send({ error: 'Not Found' });
+          }
+          reply.header('cache-control', 'no-cache');
+          return reply.code(200).type('text/html; charset=utf-8').send(readFileSync(realTarget));
+        } catch {
+          return reply.code(404).send({ error: 'Not Found' });
+        }
       }
 
       const rel = decoded.replace(/^\/+/, '');

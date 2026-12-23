@@ -174,6 +174,45 @@ test('openStore migrates an existing user_version=1 database to user_version=2 n
   }
 });
 
+test('Neon Auth moderation fields persist role and banned state without changing account ownership', () => {
+  const store = openStore(':memory:');
+  try {
+    const account = store.upsertAuthAccount({
+      provider: 'neon_auth',
+      providerSub: 'neon-sub-role-test',
+      email: 'learner@example.test',
+      name: null,
+      pictureUrl: null,
+      scopes: 'profile',
+      accessTokenEnc: 'encrypted-token',
+      refreshTokenEnc: null,
+      tokenExpiresAt: '2099-01-01T00:00:00.000Z',
+      role: 'lab_approved',
+      banned: false,
+    });
+    assert.equal(account.role, 'lab_approved');
+    assert.equal(account.banned, false);
+    assert.equal(store.getAuthAccount(account.id)?.id, account.id);
+    const banned = store.upsertAuthAccount({
+      provider: 'neon_auth',
+      providerSub: 'neon-sub-banned-test',
+      email: 'banned@example.test',
+      name: null,
+      pictureUrl: null,
+      scopes: 'profile',
+      accessTokenEnc: 'encrypted-token',
+      refreshTokenEnc: null,
+      tokenExpiresAt: '2099-01-01T00:00:00.000Z',
+      role: 'admin',
+      banned: true,
+    });
+    assert.equal(banned.role, 'admin');
+    assert.equal(banned.banned, true, 'banned must take precedence over an admin role');
+  } finally {
+    store.close();
+  }
+});
+
 test('Store.resetState never deletes auth_accounts, auth_sessions, oauth_states, or sync_state', () => {
   const store = openStore(tempDbPath());
   try {

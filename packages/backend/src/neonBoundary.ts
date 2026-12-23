@@ -227,7 +227,11 @@ export function buildNeonSchemaStatements(rawSchema: NeonSchema): string[] {
       token_expires_at TEXT NOT NULL,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
+      ,role TEXT
+      ,banned BOOLEAN NOT NULL DEFAULT FALSE
     )`,
+    `ALTER TABLE ${s}."auth_accounts" ADD COLUMN IF NOT EXISTS role TEXT`,
+    `ALTER TABLE ${s}."auth_accounts" ADD COLUMN IF NOT EXISTS banned BOOLEAN NOT NULL DEFAULT FALSE`,
     `CREATE TABLE IF NOT EXISTS ${s}."auth_sessions" (
       id TEXT PRIMARY KEY,
       account_id TEXT NOT NULL REFERENCES ${s}."auth_accounts"(id) ON DELETE CASCADE,
@@ -649,6 +653,22 @@ export interface NeonStoreSync {
   consumeOAuthStateAtomic(state: string, nowIso: string): Promise<OAuthStateRow | null>;
 }
 
+/** Read the live Neon Auth user record from the same verified Postgres pool. */
+export function createNeonAuthUserLookup(pool: PgPoolLike): (subject: string, email: string) => Promise<{ role?: string | null; banned?: boolean } | null> {
+  return async (subject, email) => {
+    const result = await pool.query<{ role?: unknown; banned?: unknown }>(
+      'SELECT role, banned FROM neon_auth."user" WHERE id = $1 OR lower(email) = lower($2) LIMIT 1',
+      [subject, email],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      role: typeof row.role === 'string' ? row.role : null,
+      banned: row.banned === true,
+    };
+  };
+}
+
 /**
  * Neon-backed `Store`: binds every HTTP request / WS upgrade via `AsyncLocalStorage` to an
  * isolated per-request ephemeral `:memory:` SQLite snapshot (zero disk `.db` files, zero
@@ -740,8 +760,8 @@ export function createNeonBackedStore(
     db.exec('BEGIN IMMEDIATE');
     try {
       const upsertAuthAccount = db.prepare(
-        `INSERT OR REPLACE INTO auth_accounts (id, provider, provider_sub, email, name, picture_url, scopes, access_token_enc, refresh_token_enc, token_expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO auth_accounts (id, provider, provider_sub, email, name, picture_url, scopes, access_token_enc, refresh_token_enc, token_expires_at, created_at, updated_at, role, banned)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const r of authAccounts.rows) {
         upsertAuthAccount.run(
@@ -757,6 +777,8 @@ export function createNeonBackedStore(
           r.token_expires_at as string,
           r.created_at as string,
           r.updated_at as string,
+          val(r.role as string | null),
+          r.banned === true || r.banned === 1 ? 1 : 0,
         );
       }
 
@@ -1221,9 +1243,10 @@ export function createNeonBackedStore(
     upsertAuthAccount(input) {
       const row = getInner().upsertAuthAccount(input);
       enqueue(
-        `INSERT INTO ${s}."auth_accounts" (id, provider, provider_sub, email, name, picture_url, scopes, access_token_enc, refresh_token_enc, token_expires_at, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        `INSERT INTO ${s}."auth_accounts" (id, provider, provider_sub, email, name, picture_url, scopes, access_token_enc, refresh_token_enc, token_expires_at, created_at, updated_at, role, banned)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (provider_sub) DO UPDATE SET
+           provider = EXCLUDED.provider,
            email = EXCLUDED.email,
            name = EXCLUDED.name,
            picture_url = EXCLUDED.picture_url,
@@ -1231,6 +1254,8 @@ export function createNeonBackedStore(
            access_token_enc = EXCLUDED.access_token_enc,
            refresh_token_enc = COALESCE(EXCLUDED.refresh_token_enc, ${s}."auth_accounts".refresh_token_enc),
            token_expires_at = EXCLUDED.token_expires_at,
+           role = EXCLUDED.role,
+           banned = EXCLUDED.banned,
            updated_at = EXCLUDED.updated_at`,
         [
           row.id,
@@ -1245,6 +1270,8 @@ export function createNeonBackedStore(
           row.tokenExpiresAt,
           row.createdAt,
           row.updatedAt,
+          row.role,
+          row.banned,
         ],
       );
       return row;
@@ -1264,6 +1291,14 @@ export function createNeonBackedStore(
              updated_at = $5
          WHERE id = $6`,
         [tokens.accessTokenEnc, val(tokens.refreshTokenEnc), tokens.tokenExpiresAt, val(tokens.scopes), at, id],
+      );
+    },
+
+    updateAuthAccountModeration(id, role, banned, updatedAt = new Date().toISOString()) {
+      getInner().updateAuthAccountModeration(id, role, banned, updatedAt);
+      enqueue(
+        `UPDATE ${s}."auth_accounts" SET role = $1, banned = $2, updated_at = $3 WHERE id = $4`,
+        [role, banned, updatedAt, id],
       );
     },
 

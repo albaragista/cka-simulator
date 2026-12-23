@@ -69,6 +69,8 @@ export const DEFAULT_LOCAL_MAX_SANDBOXES = 8;
 export const MIN_MAX_SANDBOXES = 1;
 export const MAX_MAX_SANDBOXES = 32;
 export const DEFAULT_SANDBOX_IDLE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+/** Docker create may briefly contend with kind/containerd on a loaded host. */
+export const SANDBOX_CREATE_TIMEOUT_MS = 60_000;
 
 export const SANDBOX_STD_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 export const SANDBOX_CONTAINER_HOSTNAME = SANDBOX_LEARNER_HOSTNAME;
@@ -1946,7 +1948,7 @@ export class TerminalSandboxManager {
 
       const createArgs = ['create', ...params.dockerRunArgs.slice(1)];
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        const res = await this.runner.run('docker', createArgs, { timeoutMs: 15_000 });
+        const res = await this.runner.run('docker', createArgs, { timeoutMs: SANDBOX_CREATE_TIMEOUT_MS });
         if (res.code === 0) {
           const containerId =
             res.stdout
