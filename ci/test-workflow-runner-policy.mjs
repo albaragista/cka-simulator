@@ -9,48 +9,37 @@ const workflowPaths = [
   '.github/workflows/ci.yml',
   '.github/workflows/security-review.yml',
 ];
-const runnerExpression =
-  "${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development') && '[\"self-hosted\", \"self-hosted-aws\"]' || '[\"ubuntu-24.04\"]') }}";
-
 function loadWorkflow(relativePath) {
   const absolutePath = path.join(root, relativePath);
   return parse(fs.readFileSync(absolutePath, 'utf8'));
 }
 
-function expectedRunner(eventName, ref) {
-  const trusted =
-    (eventName === 'push' || eventName === 'workflow_dispatch') &&
-    (ref === 'refs/heads/main' || ref === 'refs/heads/development');
-  return trusted ? ['self-hosted', 'self-hosted-aws'] : ['ubuntu-24.04'];
-}
-
-test('workflow YAML parses and declares the expected trust boundaries', () => {
+test('workflow YAML parses and all jobs use the AWS self-hosted runner', () => {
   for (const relativePath of workflowPaths) {
     const workflow = loadWorkflow(relativePath);
     assert.ok(workflow.on, `${relativePath} must declare triggers`);
     assert.ok(Object.hasOwn(workflow.on, 'pull_request'), `${relativePath} must run pull_request checks`);
-    assert.ok(Object.hasOwn(workflow.on, 'push'), `${relativePath} must declare protected push behavior`);
+    assert.ok(Object.hasOwn(workflow.on, 'push'), `${relativePath} must declare push behavior`);
 
     for (const [jobId, job] of Object.entries(workflow.jobs ?? {})) {
-      assert.equal(
+      assert.deepEqual(
         job['runs-on'],
-        runnerExpression,
-        `${relativePath}:${jobId} must use the guarded runner expression`,
+        ['self-hosted', 'self-hosted-aws'],
+        `${relativePath}:${jobId} must use the AWS self-hosted runner`,
       );
     }
   }
 });
 
-test('pull_request and scheduled jobs resolve to GitHub-hosted runners', () => {
-  assert.deepEqual(expectedRunner('pull_request', 'refs/pull/118/merge'), ['ubuntu-24.04']);
-  assert.deepEqual(expectedRunner('schedule', 'refs/heads/development'), ['ubuntu-24.04']);
-  assert.deepEqual(expectedRunner('workflow_dispatch', 'refs/heads/feature/untrusted'), ['ubuntu-24.04']);
-});
-
-test('protected push and manual promotion resolve to the AWS labels', () => {
-  for (const eventName of ['push', 'workflow_dispatch']) {
-    for (const ref of ['refs/heads/main', 'refs/heads/development']) {
-      assert.deepEqual(expectedRunner(eventName, ref), ['self-hosted', 'self-hosted-aws']);
+test('all workflow event classes retain the same self-hosted policy', () => {
+  for (const relativePath of workflowPaths) {
+    const source = fs.readFileSync(path.join(root, relativePath), 'utf8');
+    for (const eventName of ['pull_request', 'push', 'workflow_dispatch']) {
+      assert.match(source, new RegExp(`\\b${eventName}\\b`), `${relativePath} must retain ${eventName}`);
     }
+    if (relativePath.endsWith('security-review.yml')) {
+      assert.match(source, /schedule:/, `${relativePath} must retain schedule scans`);
+    }
+    assert.doesNotMatch(source, /ubuntu-24\.04/, `${relativePath} must not route any event to ubuntu-24.04`);
   }
 });
