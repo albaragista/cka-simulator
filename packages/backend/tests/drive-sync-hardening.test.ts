@@ -2082,6 +2082,64 @@ test('SEC-43-01(b): cross-account and post-logout unauthenticated requests to /a
   }
 });
 
+test('Track B: public Neon role approval reaches session routes while pending and banned lab access is denied before lifecycle work', async () => {
+  const cloud = createMockGoogleCloud();
+  const srv = createLocalServer(cloud, {
+    realSessions: true,
+    authEnvOverrides: {
+      CKA_PUBLIC_MODE: 'true',
+      CKA_AUTH_ALLOWED_EMAILS: 'allowlisted@example.com',
+    },
+  });
+  try {
+    const actor = await srv.loginAs('sub-track-b-role', 'allowlisted@example.com', 'profile');
+    const created = await srv.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { cookie: actor.cookie, origin: LOCAL_ORIGIN },
+      payload: { exerciseNumber: 1 },
+    });
+    assert.equal(created.statusCode, 201);
+    const sessionId = (created.json() as { id: string }).id;
+
+    // Make the persisted identity a verified Neon Auth account whose email is
+    // not allowlisted; role approval must be sufficient in public mode.
+    srv.store.db
+      .prepare("UPDATE auth_accounts SET provider = 'neon_auth', email = 'role-only@example.com', role = 'admin', banned = 0 WHERE id = ?")
+      .run(actor.accountId);
+    const approvedRead = await srv.app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}`,
+      headers: { cookie: actor.cookie },
+    });
+    assert.equal(approvedRead.statusCode, 200);
+
+    // A session cookie remains authenticated, but lab lifecycle routes must
+    // preserve explicit pending/banned responses and avoid touching the lab.
+    srv.store.db.prepare("UPDATE auth_accounts SET role = NULL, banned = 0 WHERE id = ?").run(actor.accountId);
+    const pendingPause = await srv.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/pause`,
+      headers: { cookie: actor.cookie, origin: LOCAL_ORIGIN },
+    });
+    assert.equal(pendingPause.statusCode, 403);
+    assert.equal(pendingPause.json().error, 'LAB_ACCESS_PENDING_APPROVAL');
+    assert.equal(srv.sessions.get(sessionId)?.status, 'running');
+
+    srv.store.db.prepare("UPDATE auth_accounts SET banned = 1 WHERE id = ?").run(actor.accountId);
+    const bannedDelete = await srv.app.inject({
+      method: 'DELETE',
+      url: `/api/sessions/${sessionId}`,
+      headers: { cookie: actor.cookie, origin: LOCAL_ORIGIN },
+    });
+    assert.equal(bannedDelete.statusCode, 403);
+    assert.equal(bannedDelete.json().error, 'ACCOUNT_BANNED');
+    assert.ok(srv.sessions.get(sessionId), 'denied delete must not destroy the session');
+  } finally {
+    await srv.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // SEC-43-01(c): Attempt detail.accountId prioritizes durable session.accountId
 // ---------------------------------------------------------------------------

@@ -1047,6 +1047,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (isPreviewProviderAccount(account)) {
       return isPreviewBypassActiveForRequest(request) && isPreviewBypassAccount(account);
     }
+    // Neon Auth has already verified the identity during session exchange. Lab
+    // eligibility is deliberately enforced by enforceLabAccess at lab routes
+    // so pending/banned users retain the correct 403 response instead of being
+    // collapsed into a public-mode 401 before the route can explain the state.
+    if (account.provider === 'neon_auth') return true;
     return isAllowedAccountEmail(account.email);
   };
   const resolveSessionAuth = (
@@ -2997,6 +3002,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.patch<{ Params: { id: string }; Body: { exerciseNumber?: number } }>(
     '/api/sessions/:id',
     async (request, reply) => {
+      if (!enforceLabAccess(request, reply)) return reply;
       const exerciseNumber = Number(request.body?.exerciseNumber);
       if (!Number.isInteger(exerciseNumber) || exerciseNumber <= 0) {
         return reply.code(400).send({ error: 'exerciseNumber must be a positive integer' });
@@ -3018,6 +3024,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   );
 
   const handlePause = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
+    if (!enforceLabAccess(request as import('fastify').FastifyRequest, reply)) return reply;
     await closeActiveSessionTerminals(request.params.id, 1000, 'SESSION_PAUSED');
     await terminalSandboxManager.reapSessionContainer(request.params.id);
     const paused = await deps.sessions.pause(request.params.id);
@@ -3043,6 +3050,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string } }>('/api/session/resume/:id', handleResume);
 
   app.get<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const session = await deps.sessions.getOrRehydrate(request.params.id);
     if (session) return sessionView(session, deps.sessions.now().getTime());
 
@@ -3070,6 +3078,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
    * broken cluster is fully seeded.
    */
   app.get<{ Params: { id: string } }>('/api/sessions/:id/prep', async (request, reply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
     const session = deps.sessions.get(request.params.id);
     if (!session) return reply.code(404).send({ error: 'session not found' });
     const now = deps.sessions.now().getTime();
@@ -3081,6 +3090,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   const handleDelete = async (request: { params: { id: string } }, reply: import('fastify').FastifyReply) => {
+    if (!enforceLabAccess(request as import('fastify').FastifyRequest, reply)) return reply;
     const sessionId = request.params.id;
     deletingSessions.add(sessionId);
     try {
