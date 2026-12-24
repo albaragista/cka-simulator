@@ -1569,7 +1569,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   }
 
   function isLabApprovedAccount(account: import('./store.ts').AuthAccountRow): boolean {
-    if (account.provider !== 'neon_auth') return true;
+    // The synthetic preview-bypass identity is intentionally pre-approved; it
+    // is not a real learner account and is only issued by the guarded bypass
+    // route. Other preview-provider rows must still pass the normal approval
+    // policy instead of inheriting the authentication exemption.
+    if (isPreviewBypassAccount(account)) return true;
+    if (account.provider !== 'neon_auth' && account.provider !== 'preview') return true;
     const config = resolveAuthConfig(deps.authEnv ?? process.env);
     return !account.banned && (config.allowedEmails.has(account.email.trim().toLowerCase()) || account.role === 'admin' || account.role === 'lab_approved');
   }
@@ -1584,7 +1589,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
       return true;
     }
-    if (account.provider !== 'neon_auth') return true;
     if (account.banned) {
       metrics.recordLabAccessDenied('banned');
       emitLokiAudit({ event: 'lab_access_denied', level: 'warn', reason: 'banned' });

@@ -69,6 +69,9 @@ function makeHarness(status: 'pending' | 'banned' | 'approved') {
     store,
     sessions,
     authEnv: {
+      CKA_ENVIRONMENT: 'preview',
+      CKA_PREVIEW_MOCK_RUNNER: 'true',
+      CKA_PREVIEW_AUTH_BYPASS: 'true',
       CKA_PUBLIC_MODE: 'true',
       CKA_AUTH_ALLOWED_EMAILS: 'allowlisted@example.com',
       CKA_ALLOWED_ORIGINS: ORIGIN,
@@ -171,6 +174,27 @@ for (const status of ['pending', 'banned'] as const) {
       h.store.close();
     }
   });
+
+  if (status === 'pending') {
+    test('pending approval remains denied when the preview-provider exemption is active', async () => {
+      const h = makeHarness(status);
+      try {
+        const response = await h.app.inject({
+          method: 'POST',
+          url: '/api/sessions',
+          headers: { cookie: h.cookie, origin: ORIGIN },
+          payload: { exerciseNumber: 1 },
+        });
+        assert.equal(response.statusCode, 403);
+        assert.equal(response.json().error, 'LAB_ACCESS_PENDING_APPROVAL');
+        assert.equal(h.clusterCreates, 0);
+        assert.equal(h.sessions.list().length, 0);
+      } finally {
+        await h.app.close();
+        h.store.close();
+      }
+    });
+  }
 
   test(`moderation gate (${status}) blocks terminal ticket before issuance`, async () => {
     const h = makeHarness(status);
