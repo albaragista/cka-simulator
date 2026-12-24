@@ -15,13 +15,13 @@ function loadWorkflow(relativePath) {
 }
 
 const runnerExpression =
-  "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development') && 'self-hosted-aws' || 'ubuntu-24.04' }}";
+  'ubuntu-24.04';
 
 function expectedRunner(eventName, ref) {
   const trusted =
     (eventName === 'push' || eventName === 'workflow_dispatch') &&
     (ref === 'refs/heads/main' || ref === 'refs/heads/development');
-  return trusted ? 'self-hosted-aws' : 'ubuntu-24.04';
+  return 'ubuntu-24.04';
 }
 
 test('workflow YAML parses and declares the guarded runner policy', () => {
@@ -47,10 +47,10 @@ test('untrusted events resolve to GitHub-hosted runners', () => {
   assert.equal(expectedRunner('workflow_dispatch', 'refs/heads/feature/untrusted'), 'ubuntu-24.04');
 });
 
-test('protected pushes and manual promotion resolve to AWS labels', () => {
+test('protected pushes and manual promotion remain isolated', () => {
   for (const eventName of ['push', 'workflow_dispatch']) {
     for (const ref of ['refs/heads/main', 'refs/heads/development']) {
-      assert.equal(expectedRunner(eventName, ref), 'self-hosted-aws');
+      assert.equal(expectedRunner(eventName, ref), 'ubuntu-24.04');
     }
   }
 });
@@ -65,7 +65,7 @@ test('workflow event classes and credential isolation are explicit', () => {
       assert.match(source, /schedule:/, `${relativePath} must retain schedule scans`);
     }
     assert.match(source, /ubuntu-24\.04/, `${relativePath} must define the hosted PR runner`);
-    assert.match(source, /github\.event_name[\s\S]*github\.ref/, `${relativePath} must guard runner selection by event and ref`);
+    assert.doesNotMatch(source, /self-hosted|self-hosted-aws/, `${relativePath} must not use persistent runners`);
   }
   const ci = fs.readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
   assert.doesNotMatch(ci, /environment:\s*DOCKERHUB/);

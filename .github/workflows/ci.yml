@@ -16,9 +16,8 @@ permissions:
 jobs:
   verify:
     name: Typecheck, Test & Build
-    # Only protected-branch pushes/manual promotion may use the persistent AWS runner.
-    # Pull requests (including fork PRs) always run on a GitHub-hosted runner.
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development') && 'self-hosted-aws' || 'ubuntu-24.04' }}
+    # All promotion checks use an isolated GitHub-hosted runner.
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,7 +52,7 @@ jobs:
   docker:
     name: Docker Build & Health Validation
     # Keep Docker and any persistent host context away from untrusted PR code.
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development') && 'self-hosted-aws' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     needs: verify
     steps:
       - name: Checkout repository
