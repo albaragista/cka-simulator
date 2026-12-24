@@ -16,7 +16,9 @@ permissions:
 jobs:
   verify:
     name: Typecheck, Test & Build
-    runs-on: [self-hosted, self-hosted-aws]
+    # Only protected-branch pushes/manual promotion may use the persistent AWS runner.
+    # Pull requests (including fork PRs) always run on a GitHub-hosted runner.
+    runs-on: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development') && '["self-hosted", "self-hosted-aws"]' || '["ubuntu-24.04"]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,11 +52,9 @@ jobs:
 
   docker:
     name: Docker Build & Health Validation
-    runs-on: [self-hosted, self-hosted-aws]
+    # Keep Docker and any persistent host context away from untrusted PR code.
+    runs-on: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development') && '["self-hosted", "self-hosted-aws"]' || '["ubuntu-24.04"]') }}
     needs: verify
-    environment: DOCKERHUB
-    env:
-      HAS_DOCKERHUB_CREDS: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,13 +64,6 @@ jobs:
 
       - name: Validate Compose configuration
         run: docker compose config --quiet
-
-      - name: Log in to Docker Hub
-        if: env.HAS_DOCKERHUB_CREDS == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
