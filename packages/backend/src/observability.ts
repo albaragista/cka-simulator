@@ -92,7 +92,11 @@ export type WsRejectionReason =
   | 'policy_violation'
   | 'admin_lockout'
   | 'sandbox_capacity_exceeded'
-  | 'sandbox_unavailable';
+  | 'sandbox_unavailable'
+  | 'lab_access_pending'
+  | 'account_banned';
+
+export type LabAccessDenialReason = 'pending_approval' | 'banned';
 
 export type TerminalPolicySeverityLabel = 'warning' | 'blocked';
 
@@ -122,6 +126,8 @@ export type DriveSyncResult =
   | 'auth_error'
   | 'upstream_error'
   | 'error';
+
+export type DriveCleanupFailureKind = 'legacy' | 'duplicate';
 
 export type LockscreenUnlockResult =
   | 'success'
@@ -727,10 +733,12 @@ export class MetricsRegistry {
   private readonly labProvisionDuration = new BoundedHistogram(LAB_PROVISION_DURATION_BUCKETS);
   private readonly examGrades = new BoundedCounter();
   private readonly driveSyncs = new BoundedCounter();
+  private readonly driveCleanupFailures = new BoundedCounter();
   private readonly lockscreenUnlocks = new BoundedCounter();
   private readonly authLogins = new BoundedCounter();
   private readonly storageErrors = new BoundedCounter();
   private readonly terminalPolicyEvents = new BoundedCounter();
+  private readonly labAccessDenials = new BoundedCounter();
 
   constructor(options: MetricsRegistryOptions) {
     this.environment = options.environment;
@@ -809,6 +817,10 @@ export class MetricsRegistry {
     this.wsRejections.inc(reason, [['reason', reason]]);
   }
 
+  recordLabAccessDenied(reason: LabAccessDenialReason): void {
+    this.labAccessDenials.inc(reason, [['reason', reason]]);
+  }
+
   recordLabProvision(result: LabProvisionResult, durationSeconds: number): void {
     this.labProvisions.inc(result, [['result', result]]);
     this.labProvisionDuration.observe('', [], durationSeconds);
@@ -826,6 +838,10 @@ export class MetricsRegistry {
       ['strategy', strategy],
       ['result', result],
     ]);
+  }
+
+  recordDriveCleanupFailure(kind: DriveCleanupFailureKind): void {
+    this.driveCleanupFailures.inc(kind, [['kind', kind]]);
   }
 
   recordLockscreenUnlock(result: LockscreenUnlockResult): void {
@@ -963,6 +979,12 @@ export class MetricsRegistry {
       this.labProvisionDuration.renderLines('cka_lab_provision_duration_seconds'),
     );
     pushFamily(
+      'Total lab access denials by bounded moderation reason.',
+      'counter',
+      'cka_lab_access_denials_total',
+      this.labAccessDenials.renderLines('cka_lab_access_denials_total'),
+    );
+    pushFamily(
       'Total exercise and exam grading outcomes by mode and result.',
       'counter',
       'cka_exam_grades_total',
@@ -973,6 +995,12 @@ export class MetricsRegistry {
       'counter',
       'cka_drive_sync_total',
       this.driveSyncs.renderLines('cka_drive_sync_total'),
+    );
+    pushFamily(
+      'Total Google Drive snapshot cleanup failures by bounded file kind.',
+      'counter',
+      'cka_drive_cleanup_failures_total',
+      this.driveCleanupFailures.renderLines('cka_drive_cleanup_failures_total'),
     );
     pushFamily(
       'Total Admin Passphrase Lock Screen unlock attempts by outcome.',

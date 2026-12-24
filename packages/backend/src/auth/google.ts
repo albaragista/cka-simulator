@@ -45,6 +45,8 @@ export interface AuthEnvInput {
   CKA_PREVIEW_MOCK_RUNNER?: string;
   CKA_PREVIEW_AUTH_BYPASS?: string;
   CKA_TRUST_PROXY?: string;
+  NEON_AUTH_BASE_URL?: string;
+  NEON_AUTH_JWKS_URL?: string;
   VERCEL?: string;
   VERCEL_ENV?: string;
   VERCEL_URL?: string;

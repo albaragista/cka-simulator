@@ -122,16 +122,17 @@ fi
 # and VITE_WS_BASE_URL (wss://...) are configured and baked into dist/assets/index-*.js
 # as exact compiled VITE_API_BASE_URL:/VITE_WS_BASE_URL: property values
 # (never void 0 / undefined / null / empty / insecure / loopback), preventing LockScreenGate failure.
+# VITE_NEON_AUTH_URL is optional; when supplied, it must be an HTTPS URL.
 if [[ "$DEPLOY_ENV" == production ]]; then
   : "${VITE_API_BASE_URL:?production requires compile-time VITE_API_BASE_URL (https://...)}"
   : "${VITE_WS_BASE_URL:?production requires compile-time VITE_WS_BASE_URL (wss://...)}"
   command -v python3 >/dev/null 2>&1 || { echo 'python3 is required for production web bundle validation' >&2; exit 1; }
   web_dist_dir="${WEB_DIST_DIR:-apps/web/dist}"
-  python3 - "$web_dist_dir" "$VITE_API_BASE_URL" "$VITE_WS_BASE_URL" <<'PY'
+  python3 - "$web_dist_dir" "$VITE_API_BASE_URL" "$VITE_WS_BASE_URL" "${VITE_NEON_AUTH_URL:-}" <<'PY'
 import glob, os, re, sys
 from urllib.parse import urlparse
 
-dist_dir, api_url, ws_url = sys.argv[1:4]
+dist_dir, api_url, ws_url, neon_auth_url = sys.argv[1:5]
 
 RFC1123_HOST_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
@@ -183,8 +184,40 @@ def validate_origin(raw, expected_scheme, label):
     return raw
 
 
+def validate_optional_https_url(raw, label):
+    if raw == "":
+        return None
+    if raw != raw.strip() or any(c.isspace() for c in raw):
+        sys.stderr.write(f"ERROR: {label} must not contain leading, trailing, or embedded whitespace.\n")
+        sys.exit(1)
+    if "@" in raw or "?" in raw or "#" in raw:
+        sys.stderr.write(f"ERROR: {label} must not contain userinfo, query, or fragment.\n")
+        sys.exit(1)
+    parsed = urlparse(raw)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username is not None or parsed.password is not None:
+        sys.stderr.write(f"ERROR: {label} must be an HTTPS URL.\n")
+        sys.exit(1)
+    if parsed.hostname is None or len(parsed.hostname) > 253 or not RFC1123_HOST_RE.fullmatch(parsed.hostname):
+        sys.stderr.write(f"ERROR: {label} hostname failed strict RFC 1123 validation.\n")
+        sys.exit(1)
+    try:
+        port = parsed.port
+    except ValueError:
+        sys.stderr.write(f"ERROR: {label} port must be between 1 and 65535.\n")
+        sys.exit(1)
+    if port is not None and not (1 <= port <= 65535):
+        sys.stderr.write(f"ERROR: {label} port must be between 1 and 65535.\n")
+        sys.exit(1)
+    host_l = parsed.hostname.lower()
+    if host_l in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host_l.endswith(".localhost") or host_l.startswith("127."):
+        sys.stderr.write(f"ERROR: {label} must not point to a loopback host in production.\n")
+        sys.exit(1)
+    return raw
+
+
 api_url = validate_origin(api_url, "https", "VITE_API_BASE_URL")
 ws_url = validate_origin(ws_url, "wss", "VITE_WS_BASE_URL")
+validate_optional_https_url(neon_auth_url, "VITE_NEON_AUTH_URL")
 
 assets_pattern = os.path.join(dist_dir, "assets", "index-*.js")
 bundles = sorted(glob.glob(assets_pattern))

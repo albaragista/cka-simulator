@@ -1542,14 +1542,14 @@ test('Loki shipper bounded drop-oldest ring buffer never grows unbounded and swa
     // 500 from Loki never affects API response
     mode = '500';
     const r1 = await server.app.inject({ method: 'GET', url: '/api/exercises' });
-    assert.equal(r1.statusCode, 401); // public mode without cookie
+    assert.equal(r1.statusCode, 200); // public curriculum read is allowed when lockscreen is disabled
     await server.lokiShipper!.flush();
     assert.ok(server.lokiShipper!.failedBatchCount >= 1);
 
     // Network throw from Loki never affects API response
     mode = 'throw';
     const r2 = await server.app.inject({ method: 'GET', url: '/api/exercises' });
-    assert.equal(r2.statusCode, 401);
+    assert.equal(r2.statusCode, 200);
     await server.lokiShipper!.flush();
     assert.ok(server.lokiShipper!.failedBatchCount >= 2);
 
@@ -1558,7 +1558,7 @@ test('Loki shipper bounded drop-oldest ring buffer never grows unbounded and swa
     const startMs = Date.now();
     const r3 = await server.app.inject({ method: 'GET', url: '/api/exercises' });
     const apiElapsedMs = Date.now() - startMs;
-    assert.equal(r3.statusCode, 401);
+    assert.equal(r3.statusCode, 200);
     assert.ok(apiElapsedMs < 500, `API response must not block on slow Loki (took ${apiElapsedMs}ms)`);
 
     await server.lokiShipper!.flush();

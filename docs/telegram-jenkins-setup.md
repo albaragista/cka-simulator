@@ -91,18 +91,20 @@ What the script does automatically:
 
 ## `/job/sample` Pipeline Parameters & Workflow Modes
 
-`Jenkinsfile` exposes 6 parameters in Jenkins **Build with Parameters** so `/job/sample` cleanly separates **Development PRs** (`feat/* -> development`) from **Production releases** (`development -> main` or `main` branch checks) with fail-closed defaults:
+`Jenkinsfile` exposes 8 parameters in Jenkins **Build with Parameters** so `/job/sample` cleanly separates **Development PRs** (`feat/* -> development`), **post-merge exact-SHA localhost previews**, and **Production releases** (`development -> main` or `main` branch checks) with fail-closed defaults:
 
 | Parameter | Type | Default | Behavior |
 |---|---|---|---|
 | `PR` | `string` | `""` | GitHub PR number to validate, gate, and SHA-lock merge. Leave blank for branch-only validation. |
 | `BRANCH_NAME` | `string` | `"development"` | Git branch matching the PR head branch (e.g. `feat/...` for dev PRs, `development` for `development -> main` PRs, or `main` for branch-only checks). |
+| `PREVIEW_BRANCH` | `string` | `""` | Explicit post-merge localhost preview branch label; use with `PREVIEW_SHA` and an empty or closed `PR`. No merge or production deploy occurs. |
+| `PREVIEW_SHA` | `string` | `""` | Exact 40-character SHA to pin for the post-merge localhost preview; use with `PREVIEW_BRANCH`. |
 | `DEPLOY_LOCALHOST_PREVIEW` | `booleanParam` | `true` | Development PRs only (`base=development`). Automatically ignored for `base=main` and branch-only runs. |
 | `ENABLE_SSM_DEPLOY` | `booleanParam` | `false` | Explicit opt-in to run Stage 7 (`AWS SSM deploy from main`) after approval/merge on `main`. **Always ignored on development PRs.** |
 | `POST_DEPLOY_SMOKE` | `booleanParam` | `false` | Explicit opt-in to run Stage 8 (`Post-deploy smoke gates`) on `main`. **Automatically enabled** when `ENABLE_SSM_DEPLOY=true` and `EFFECTIVE_DEPLOY_ENV=production`. |
 | `DEPLOY_ENV` | `choice` | `"auto"` (`auto`, `staging`, `production`) | When `auto`, resolves to `production` if `BASE_BRANCH == "main"` or `(FLOW_MODE == "branch" && HEAD_BRANCH == "main")`, otherwise `staging`. |
 
-Immediately after Stage 1 pins the commit SHA, `node ./ci/jenkins-github-flow.mjs resolve-mode` computes `EFFECTIVE_DEPLOY_ENV`, `EFFECTIVE_LOCALHOST_PREVIEW`, `EFFECTIVE_ENABLE_SSM_DEPLOY`, and `EFFECTIVE_POST_DEPLOY_SMOKE`, prints a secret-free **Pipeline Mode Summary** in console output, and gates Stages 4, 7, and 8 accordingly.
+Immediately after Stage 1 pins the commit SHA, `node ./ci/jenkins-github-flow.mjs resolve-mode` computes `EFFECTIVE_DEPLOY_ENV`, `EFFECTIVE_LOCALHOST_PREVIEW`, `EFFECTIVE_ENABLE_SSM_DEPLOY`, and `EFFECTIVE_POST_DEPLOY_SMOKE`, prints a secret-free **Pipeline Mode Summary** in console output, and gates Stages 4, 7, and 8 accordingly. For a merged commit, set `PR` empty (or to a closed PR), `PREVIEW_BRANCH=development`, and `PREVIEW_SHA=<exact SHA>`; Jenkins checks out that SHA, runs the localhost preview/health stage, and forces SSM and post-deploy smoke off. The normal open-PR validation and merge path remains unchanged.
 
 ### Syncing / Reloading `/job/sample` Parameters in Jenkins UI
 
@@ -111,7 +113,7 @@ Jenkins Declarative Pipeline reads `parameters { ... }` from `Jenkinsfile` at bu
 1. Merge the updated `Jenkinsfile` into `development` (and ensure `/job/sample` -> **Configure -> Pipeline -> Branches to build** points to `*/development`, or the target branch containing the updated `Jenkinsfile`).
 2. Trigger one safe branch-only bootstrap build on `/job/sample` with `PR=""` and `BRANCH_NAME="development"` (or trigger your next normal PR build).
    - Because `Jenkinsfile` safely defaults any not-yet-registered parameters (`ENABLE_SSM_DEPLOY=false`, `POST_DEPLOY_SMOKE=false`, `DEPLOY_ENV=auto`), the bootstrap run will never trigger an SSM deploy.
-3. Refresh `http://localhost:8080/job/sample/build` — all 6 parameters (`PR`, `BRANCH_NAME`, `DEPLOY_LOCALHOST_PREVIEW`, `ENABLE_SSM_DEPLOY`, `POST_DEPLOY_SMOKE`, `DEPLOY_ENV`) will now appear in Jenkins UI.
+3. Refresh `http://localhost:8080/job/sample/build` — all 8 parameters (`PR`, `BRANCH_NAME`, `PREVIEW_BRANCH`, `PREVIEW_SHA`, `DEPLOY_LOCALHOST_PREVIEW`, `ENABLE_SSM_DEPLOY`, `POST_DEPLOY_SMOKE`, `DEPLOY_ENV`) will now appear in Jenkins UI.
 
 ### EC2 Production SSM Operational Note (`i-0676792f5c528e88d`)
 

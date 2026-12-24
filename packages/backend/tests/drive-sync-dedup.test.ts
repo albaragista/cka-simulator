@@ -21,6 +21,7 @@ import { DriveApiError, listDriveSnapshotFiles } from '../src/sync/drive.ts';
 import {
   buildSnapshot,
   DRIVE_SNAPSHOT_FILENAME,
+  LEGACY_DRIVE_SNAPSHOT_FILENAME,
   parseAndVerifySnapshot,
   type SyncSnapshotData,
 } from '../src/sync/snapshot.ts';
@@ -54,6 +55,7 @@ function makeDriveHarness(opts: {
   }
   const failDeleteIds = opts.failDeleteIds ?? new Set<string>();
   const driveOps: Array<{ method: string; path: string; id?: string }> = [];
+  const auditLogs: Array<Record<string, unknown>> = [];
   let fileSeq = 1;
   let nowMs = Date.parse('2026-12-22T12:00:00.000Z');
 
@@ -114,7 +116,7 @@ function makeDriveHarness(opts: {
       if (url.pathname === '/drive/v3/files' && method === 'GET') {
         driveOps.push({ method, path: url.pathname });
         const files = [...driveFiles.values()]
-          .filter((f) => !f.trashed && f.name === DRIVE_SNAPSHOT_FILENAME)
+          .filter((f) => !f.trashed && (f.name === DRIVE_SNAPSHOT_FILENAME || f.name === LEGACY_DRIVE_SNAPSHOT_FILENAME))
           .sort((a, b) => (a.modifiedTime < b.modifiedTime ? 1 : a.modifiedTime > b.modifiedTime ? -1 : 0))
           .map((f) => ({
             id: f.id,
@@ -212,6 +214,7 @@ function makeDriveHarness(opts: {
     },
     fetchFn,
     now: () => new Date(nowMs),
+    observability: { emitAuditLog: (record) => auditLogs.push(record) },
   });
 
   const signInWithDrive = async (): Promise<{ cookie: string; accountId: string }> => {
@@ -246,6 +249,7 @@ function makeDriveHarness(opts: {
     store,
     driveFiles,
     driveOps,
+    auditLogs,
     failDeleteIds,
     signInWithDrive,
     ownerKey: 'google:google-sub-dedup-user',
@@ -639,6 +643,86 @@ test('Split-brain duplicates: sync(pull) restores merged data & consolidates dup
   }
 });
 
+test('Legacy-only v1 sync(merge) uploads canonical v2 before deleting the v1 file', async () => {
+  const ownerKey = 'google:google-sub-dedup-user';
+  const legacyId = '1legacy-v1-only';
+  const h = makeDriveHarness({
+    initialFiles: [
+      {
+        id: legacyId,
+        name: LEGACY_DRIVE_SNAPSHOT_FILENAME,
+        content: makeRichSnapshotJson(ownerKey, '2026-12-22T09:00:00.000Z'),
+        modifiedTime: '2026-12-22T09:00:00.000Z',
+      },
+    ],
+  });
+
+  try {
+    const { cookie, accountId } = await h.signInWithDrive();
+    h.store.upsertSyncState(accountId, {
+      driveEnabled: 1,
+      driveFileId: legacyId,
+      updatedAt: '2026-12-22T09:00:00.000Z',
+    });
+    h.driveOps.length = 0;
+
+    const result = await h.app.inject({
+      method: 'POST',
+      url: '/api/sync/drive/sync',
+      headers: { cookie, origin: LOCAL_ORIGIN },
+      payload: { direction: 'merge' },
+    });
+    assert.equal(result.statusCode, 200, result.body);
+
+    const uploadIdx = h.driveOps.findIndex((op) => op.method === 'POST');
+    const deleteIdx = h.driveOps.findIndex((op) => op.method === 'DELETE' && op.id === legacyId);
+    assert.ok(uploadIdx >= 0, 'legacy-only merge must create canonical v2');
+    assert.ok(deleteIdx > uploadIdx, 'v1 deletion must follow successful v2 upload');
+    assert.equal(h.driveFiles.size, 1);
+    const [canonical] = [...h.driveFiles.values()];
+    assert.equal(canonical?.name, DRIVE_SNAPSHOT_FILENAME);
+    assert.equal(parseAndVerifySnapshot(canonical!.content).schemaVersion, 2);
+    assert.equal(h.store.getSyncState(accountId)?.driveFileId, canonical?.id);
+  } finally {
+    await h.close();
+  }
+});
+
+test('Legacy v1 delete failure is observable while uploaded canonical v2 remains valid', async () => {
+  const ownerKey = 'google:google-sub-dedup-user';
+  const legacyId = '1legacy-delete-fails';
+  const h = makeDriveHarness({
+    initialFiles: [{
+      id: legacyId,
+      name: LEGACY_DRIVE_SNAPSHOT_FILENAME,
+      content: makeRichSnapshotJson(ownerKey, '2026-12-22T09:00:00.000Z'),
+      modifiedTime: '2026-12-22T09:00:00.000Z',
+    }],
+    failDeleteIds: new Set([legacyId]),
+  });
+
+  try {
+    const { cookie, accountId } = await h.signInWithDrive();
+    h.store.upsertSyncState(accountId, { driveEnabled: 1, driveFileId: legacyId, updatedAt: '2026-12-22T09:00:00.000Z' });
+    const result = await h.app.inject({
+      method: 'POST',
+      url: '/api/sync/drive/sync',
+      headers: { cookie, origin: LOCAL_ORIGIN },
+      payload: { direction: 'merge' },
+    });
+    assert.equal(result.statusCode, 200, result.body);
+    const canonical = [...h.driveFiles.values()].find((file) => file.name === DRIVE_SNAPSHOT_FILENAME);
+    assert.ok(canonical, 'canonical v2 must remain after cleanup failure');
+    assert.equal(parseAndVerifySnapshot(canonical.content).schemaVersion, 2);
+    assert.ok(h.driveFiles.has(legacyId), 'failed legacy deletion must not be reported as successful');
+    const failure = h.auditLogs.find((record) => record.event === 'drive_snapshot_cleanup_failed');
+    assert.deepEqual(failure, { event: 'drive_snapshot_cleanup_failed', level: 'warn', fileKind: 'legacy' });
+    assert.ok(!JSON.stringify(failure).includes(legacyId), 'cleanup telemetry must not include file IDs');
+  } finally {
+    await h.close();
+  }
+});
+
 test('Split-brain duplicates still fail closed on 409 SNAPSHOT_CORRUPT and FOREIGN_ACCOUNT_CONFLICT while push overwrite recovery still succeeds', async () => {
   const ownerKey = 'google:google-sub-dedup-user';
 
@@ -709,7 +793,7 @@ test('Split-brain duplicates still fail closed on 409 SNAPSHOT_CORRUPT and FOREI
       },
       {
         id: '1b-foreign',
-        name: DRIVE_SNAPSHOT_FILENAME,
+        name: LEGACY_DRIVE_SNAPSHOT_FILENAME,
         content: makeRichSnapshotJson('google:someone-else-999', '2026-12-22T09:05:00.000Z'),
         modifiedTime: '2026-12-22T09:05:00.000Z',
       },

@@ -21,10 +21,25 @@ pipeline {
       defaultValue: 'development',
       description: 'Git branch matching PR head branch (e.g. feat/... for dev PRs, development for dev->main PRs, or main for branch-only checks).'
     )
+    string(
+      name: 'PREVIEW_BRANCH',
+      defaultValue: '',
+      description: 'Explicit post-merge localhost preview branch label; requires PREVIEW_SHA and PR empty or closed (no merge).'
+    )
+    string(
+      name: 'PREVIEW_SHA',
+      defaultValue: '',
+      description: 'Exact 40-character commit SHA for post-merge localhost preview; requires PREVIEW_BRANCH and PR empty or closed (no merge), or FORCE_PREVIEW_SHA=true for CI-only localhost preview.'
+    )
     booleanParam(
       name: 'DEPLOY_LOCALHOST_PREVIEW',
       defaultValue: true,
       description: 'Development PR preview only: deploy pinned PR head SHA to localhost ./run.sh preview before owner approval (automatically ignored for base=main).'
+    )
+    booleanParam(
+      name: 'FORCE_PREVIEW_SHA',
+      defaultValue: false,
+      description: 'CI-only escape hatch: use PREVIEW_SHA for localhost preview checkout; skips owner-gate merge and post-merge substitution.'
     )
     booleanParam(
       name: 'ENABLE_SSM_DEPLOY',
@@ -54,7 +69,10 @@ pipeline {
           def githubCredId = env.GITHUB_CREDENTIAL_ID ?: 'github-pat-cka'
           withEnv([
             "PARAM_PR=${params.PR ?: ''}",
-            "PARAM_BRANCH_NAME=${params.BRANCH_NAME ?: ''}"
+            "PARAM_BRANCH_NAME=${params.BRANCH_NAME ?: ''}",
+            "PARAM_PREVIEW_BRANCH=${params.PREVIEW_BRANCH ?: ''}",
+            "PARAM_FORCE_PREVIEW_SHA=${params.FORCE_PREVIEW_SHA != null ? String.valueOf(params.FORCE_PREVIEW_SHA) : 'false'}",
+            "PARAM_PREVIEW_SHA=${params.PREVIEW_SHA ?: ''}"
           ]) {
             withCredentials([string(credentialsId: githubCredId, variable: 'GITHUB_TOKEN')]) {
               sh '''
@@ -99,7 +117,9 @@ pipeline {
             "PARAM_DEPLOY_LOCALHOST_PREVIEW=${rawDeployLocalPreview}",
             "PARAM_ENABLE_SSM_DEPLOY=${rawEnableSsmDeploy}",
             "PARAM_POST_DEPLOY_SMOKE=${rawPostDeploySmoke}",
-            "PARAM_DEPLOY_ENV=${rawDeployEnv}"
+            "PARAM_DEPLOY_ENV=${rawDeployEnv}",
+            "PARAM_FORCE_PREVIEW_SHA=${params.FORCE_PREVIEW_SHA != null ? String.valueOf(params.FORCE_PREVIEW_SHA) : 'false'}",
+            "PARAM_PREVIEW_SHA=${params.PREVIEW_SHA ?: ''}"
           ]) {
             sh '''
               set -eu
@@ -118,6 +138,8 @@ pipeline {
           env.EFFECTIVE_LOCALHOST_PREVIEW = modeEnv.get('EFFECTIVE_LOCALHOST_PREVIEW') ?: 'false'
           env.EFFECTIVE_ENABLE_SSM_DEPLOY = modeEnv.get('EFFECTIVE_ENABLE_SSM_DEPLOY') ?: 'false'
           env.EFFECTIVE_POST_DEPLOY_SMOKE = modeEnv.get('EFFECTIVE_POST_DEPLOY_SMOKE') ?: 'false'
+          env.FORCE_PREVIEW_SHA = modeEnv.get('FORCE_PREVIEW_SHA') ?: 'false'
+          env.PREVIEW_SHA = modeEnv.get('PREVIEW_SHA') ?: ''
           env.PIPELINE_WORKFLOW = modeEnv.get('PIPELINE_WORKFLOW') ?: ''
 
           env.MERGE_APPROVED = 'false'
@@ -153,6 +175,9 @@ pipeline {
     }
 
     stage('Verify GitHub CI & Vercel Preview Checks') {
+      when {
+        expression { env.FLOW_MODE != 'preview' }
+      }
       steps {
         script {
           env.LAST_STAGE = env.STAGE_NAME
@@ -182,8 +207,13 @@ pipeline {
     stage('Deploy Localhost Preview & Health Check (dev PR only)') {
       when {
         allOf {
-          expression { env.FLOW_MODE == 'pr' }
-          expression { env.BASE_BRANCH == 'development' }
+          anyOf {
+            allOf {
+              expression { env.FLOW_MODE == 'pr' }
+              expression { env.BASE_BRANCH == 'development' }
+            }
+            expression { env.FLOW_MODE == 'preview' }
+          }
           expression { env.EFFECTIVE_LOCALHOST_PREVIEW == 'true' }
         }
       }
@@ -196,7 +226,7 @@ pipeline {
               env.LOCAL_PREVIEW_ACTIVE = 'true'
               sh '''
                 set -eu
-                LOCAL_PREVIEW_MODE=pr-preview node ./ci/jenkins-github-flow.mjs local-preview
+                FORCE_PREVIEW_SHA="${FORCE_PREVIEW_SHA:-false}" PREVIEW_SHA="${PREVIEW_SHA:-}" LOCAL_PREVIEW_MODE=pr-preview node ./ci/jenkins-github-flow.mjs local-preview
               '''
               env.LOCAL_PREVIEW_STATUS = 'pr_preview_healthy'
               env.LOCAL_PREVIEW_WEB_URL = 'http://localhost:5173'
@@ -225,7 +255,10 @@ pipeline {
     stage('Owner Preview Approval Gate') {
       when {
         anyOf {
-          expression { env.FLOW_MODE == 'pr' }
+          allOf {
+            expression { env.FLOW_MODE == 'pr' }
+            expression { env.FORCE_PREVIEW_SHA != 'true' }
+          }
           allOf {
             expression { env.FLOW_MODE == 'branch' }
             expression { env.HEAD_BRANCH == 'main' }
@@ -480,6 +513,7 @@ pipeline {
         allOf {
           expression { env.FLOW_MODE == 'pr' }
           expression { env.MERGE_APPROVED == 'true' }
+          expression { env.FORCE_PREVIEW_SHA != 'true' }
         }
       }
       steps {
@@ -535,6 +569,7 @@ pipeline {
           env.LAST_STAGE = env.STAGE_NAME
           def prodOrigin = env.PROD_APP_BASE_URL ?: 'https://cka-simulator.just-abay.com'
           def prodWsOrigin = env.PROD_WS_BASE_URL ?: 'wss://cka-simulator.just-abay.com'
+          def neonAuthUrl = env.PROD_NEON_AUTH_URL ?: ''
           def awsRegion = env.PROD_AWS_REGION ?: 'ap-southeast-2'
           def ssmTransport = env.PROD_SSM_TRANSPORT ?: 'ssh-session'
           def extraPath = '/var/jenkins_home/tools/aws-cli/bin:/var/jenkins_home/tools/aws-cli/v2/current/bin:/var/jenkins_home/tools/session-manager-plugin/bin:/usr/local/bin'
@@ -544,6 +579,7 @@ pipeline {
             "GIT_COMMIT=${env.GIT_COMMIT}",
             "VITE_API_BASE_URL=${prodOrigin}",
             "VITE_WS_BASE_URL=${prodWsOrigin}",
+            "VITE_NEON_AUTH_URL=${neonAuthUrl}",
             'RELEASE_BUNDLE_FILE=.ci/release-bundle.tar.gz',
             'ARTIFACT_PROVENANCE_FILE=.ci/release-provenance.json'
           ]) {
@@ -604,6 +640,7 @@ pipeline {
               "AWS_REGION=${awsRegion}",
               "VITE_API_BASE_URL=${prodOrigin}",
               "VITE_WS_BASE_URL=${prodWsOrigin}",
+              "VITE_NEON_AUTH_URL=${neonAuthUrl}",
               'RELEASE_BUNDLE_FILE=.ci/release-bundle.tar.gz',
               'ARTIFACT_PROVENANCE_FILE=.ci/release-provenance.json',
               'DEPLOY_ATTESTATION_FILE=.ci/deployed-release.json',

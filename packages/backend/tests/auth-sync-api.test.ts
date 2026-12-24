@@ -482,6 +482,10 @@ test('unconfigured OAuth returns configured:false on session and 503 OAUTH_NOT_C
         lastStatus: 'idle',
         lastError: null,
       },
+      authMode: 'none',
+      neonAuthConfigured: false,
+      labAccessApproved: false,
+      labAccessReason: 'unauthenticated',
     });
 
     const start = await h.app.inject({ method: 'GET', url: '/api/auth/google/start' });

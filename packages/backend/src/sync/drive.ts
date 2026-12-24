@@ -8,6 +8,7 @@ import { randomBytes } from 'node:crypto';
 import type { FetchLike } from '../auth/google.ts';
 import {
   DRIVE_SNAPSHOT_FILENAME,
+  LEGACY_DRIVE_SNAPSHOT_FILENAME,
   MAX_SNAPSHOT_BYTES,
   parseAndVerifySnapshot,
   SnapshotTooLargeError,
@@ -52,7 +53,7 @@ function authHeaders(accessToken: string): Record<string, string> {
 }
 
 /**
- * List ALL non-trashed `cka-simulator-progress.v2.json` snapshot files in
+ * List ALL non-trashed v1/v2 snapshot files in
  * `appDataFolder` (`orderBy=modifiedTime desc`, `pageSize=20`), also checking
  * `preferredFileId` if non-empty and not already in the list (handling
  * `404`/`trashed` cleanly while rethrowing `401` and non-404 errors),
@@ -69,7 +70,10 @@ export async function listDriveSnapshotFiles(params: {
 
   const listUrl = new URL(`${DRIVE_API_BASE}/files`);
   listUrl.searchParams.set('spaces', 'appDataFolder');
-  listUrl.searchParams.set('q', `name='${DRIVE_SNAPSHOT_FILENAME}' and trashed=false`);
+  listUrl.searchParams.set(
+    'q',
+    `(name='${DRIVE_SNAPSHOT_FILENAME}' or name='${LEGACY_DRIVE_SNAPSHOT_FILENAME}') and trashed=false`,
+  );
   listUrl.searchParams.set('fields', 'files(id,name,modifiedTime,size)');
   listUrl.searchParams.set('orderBy', 'modifiedTime desc');
   listUrl.searchParams.set('pageSize', '20');
@@ -176,7 +180,10 @@ export async function findDriveSnapshotFile(params: {
 
   const listUrl = new URL(`${DRIVE_API_BASE}/files`);
   listUrl.searchParams.set('spaces', 'appDataFolder');
-  listUrl.searchParams.set('q', `name='${DRIVE_SNAPSHOT_FILENAME}' and trashed=false`);
+  listUrl.searchParams.set(
+    'q',
+    `(name='${DRIVE_SNAPSHOT_FILENAME}' or name='${LEGACY_DRIVE_SNAPSHOT_FILENAME}') and trashed=false`,
+  );
   listUrl.searchParams.set('fields', 'files(id,name,modifiedTime,size)');
   listUrl.searchParams.set('orderBy', 'modifiedTime desc');
   listUrl.searchParams.set('pageSize', '10');

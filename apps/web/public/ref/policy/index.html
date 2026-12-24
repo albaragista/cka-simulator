@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#14171c" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
+    <meta name="description" content="Privacy Policy for CKA Simulator, including Google Limited Use compliance, requested OAuth scopes, subprocessors, and data controls." />
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <link rel="icon" type="image/png" sizes="120x120" href="/logo-120.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <title>Privacy Policy — CKA Simulator</title>
+    <style>
+      :root {
+        --bg: #14171c;
+        --surface: #1b1f26;
+        --line: #2b313d;
+        --fg: #e6ebf2;
+        --muted: #9aa4b5;
+        --accent: #2fb36d;
+        --accent-2: #38c77b;
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f6f7f9;
+          --surface: #ffffff;
+          --line: #dce0e8;
+          --fg: #1c2026;
+          --muted: #525b6a;
+          --accent: #15803d;
+          --accent-2: #166534;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+        line-height: 1.65;
+        -webkit-font-smoothing: antialiased;
+      }
+      .wrap {
+        max-width: 760px;
+        margin: 0 auto;
+        padding: 32px 20px 56px;
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding-bottom: 20px;
+        border-bottom: 1px solid var(--line);
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        color: var(--fg);
+        text-decoration: none;
+        font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+      }
+      .back {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 0 12px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        color: var(--fg);
+        text-decoration: none;
+        font-size: 13px;
+      }
+      .back:hover { border-color: var(--accent); }
+      h1 {
+        margin: 28px 0 8px;
+        font-size: 28px;
+        line-height: 1.2;
+        letter-spacing: -0.02em;
+      }
+      .meta {
+        margin: 0 0 28px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      section {
+        margin: 24px 0;
+        padding: 20px 22px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+      }
+      h2 {
+        margin: 0 0 10px;
+        font-size: 17px;
+        line-height: 1.3;
+      }
+      p, li {
+        margin: 0 0 10px;
+        font-size: 14.5px;
+      }
+      p:last-child, ul:last-child, li:last-child { margin-bottom: 0; }
+      ul {
+        margin: 8px 0 0;
+        padding-left: 20px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 8px;
+        font-size: 13.5px;
+      }
+      th, td {
+        text-align: left;
+        vertical-align: top;
+        padding: 9px 10px;
+        border-bottom: 1px solid var(--line);
+      }
+      tr:last-child td { border-bottom: 0; }
+      th {
+        color: var(--muted);
+        font-weight: 600;
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+      }
+      code {
+        font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+        font-size: 12.5px;
+        padding: 2px 5px;
+        border-radius: 4px;
+        background: var(--bg);
+        border: 1px solid var(--line);
+      }
+      a { color: var(--accent-2); }
+      .callout {
+        border-left: 3px solid var(--accent);
+        padding: 12px 14px;
+        background: var(--bg);
+        border-radius: 6px;
+        font-size: 14px;
+      }
+      footer {
+        margin-top: 32px;
+        padding-top: 18px;
+        border-top: 1px solid var(--line);
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      footer nav {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+      }
+      footer a {
+        color: var(--muted);
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+      footer a:hover { color: var(--fg); }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <a class="brand" href="/">
+          <svg width="28" height="28" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <rect width="64" height="64" rx="14" fill="#14171c" stroke="#2fb36d" stroke-opacity="0.45" stroke-width="2" />
+            <polygon points="32,10 51,21 51,43 32,54 13,43 13,21" stroke="#2fb36d" stroke-width="4" stroke-linejoin="round" />
+            <circle cx="32" cy="10" r="2.8" fill="#38c77b" />
+            <path d="M22 25.5 30.5 32 22 38.5" stroke="#e6ebf2" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M33.5 38.5h9" stroke="#38c77b" stroke-width="4" stroke-linecap="round" />
+          </svg>
+          <span>CKA SIMULATOR</span>
+        </a>
+        <a class="back" href="/">← Back to app</a>
+      </header>
+
+      <main>
+        <h1>Privacy Policy</h1>
+        <p class="meta">Product: CKA Simulator · Effective date: December 22, 2026 · Zero-JavaScript static legal page</p>
+
+        <section>
+          <h2>1. Overview</h2>
+          <p>
+            CKA Simulator is an independent Certified Kubernetes Administrator exam practice environment. This policy explains what information is collected when you browse the curriculum preview, sign in with Google or Neon Auth, optionally connect Google Drive backup, or request access to live sandboxed practice labs.
+          </p>
+          <p>
+            CKA Simulator does not sell personal information, does not serve third-party advertisements, and does not embed behavioral ad trackers.
+          </p>
+        </section>
+
+        <section>
+          <h2>2. Information We Collect &amp; Requested Scopes</h2>
+          <p>Depending on how you use CKA Simulator, we process the following categories of data:</p>
+          <ul>
+            <li><strong>Read-only curriculum preview:</strong> Unauthenticated visits read static curriculum metadata only. No personal account profile is created.</li>
+            <li><strong>Authentication identity (when signing in):</strong> When you sign in with Google OAuth (or Neon Auth with Google), we receive your verified email address, account identifier, display name, and optional profile avatar URL.</li>
+            <li><strong>Study &amp; lab workspace data:</strong> Practice lab attempts, mock exam scores, study-path progress, reading history, notes, timers, calendar planner settings, and theme preference.</li>
+            <li><strong>Session &amp; security cookies:</strong> Strictly necessary <code>HttpOnly</code>, <code>Secure</code>, <code>SameSite=Lax</code> cookies (including <code>cka_session</code>) used solely to maintain signed-in sessions and protect against CSRF and unauthorized access.</li>
+            <li><strong>Operational telemetry:</strong> Redacted HTTP status, latency, and error logs used to keep the service reliable. Passphrases, OAuth tokens, and session cookies are redacted before log export.</li>
+          </ul>
+          <table aria-label="Requested Google OAuth scopes">
+            <thead>
+              <tr>
+                <th>Requested Scope</th>
+                <th>Purpose</th>
+                <th>Required?</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>openid</code></td>
+                <td>Verify your identity during sign-in via OpenID Connect.</td>
+                <td>Yes (sign-in)</td>
+              </tr>
+              <tr>
+                <td><code>email</code></td>
+                <td>Identify your account and check lab-access allowlist / approval status (requires verified email).</td>
+                <td>Yes (sign-in)</td>
+              </tr>
+              <tr>
+                <td><code>profile</code></td>
+                <td>Display your name and optional avatar inside account settings.</td>
+                <td>Yes (sign-in)</td>
+              </tr>
+              <tr>
+                <td><code>https://www.googleapis.com/auth/drive.appdata</code></td>
+                <td>Store and sync your own CKA Simulator progress backup inside your private, hidden Google Drive application data folder (no access to other Drive files).</td>
+                <td>Optional</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section>
+          <h2>3. Google API Services User Data Policy &amp; Limited Use</h2>
+          <div class="callout">
+            CKA Simulator's use and transfer to any other app of information received from Google APIs will adhere to the
+            <a href="https://developers.google.com/terms/api-services-user-data-policy" rel="noreferrer" target="_blank">
+              Google API Services User Data Policy
+            </a>, including the <strong>Limited Use</strong> requirements.
+          </div>
+          <ul>
+            <li>Google user data is used exclusively to authenticate you, enforce approved lab access, display your account profile in Settings, and (only if you opt in) read/write your personal CKA Simulator backup in Google Drive's private <code>appDataFolder</code>.</li>
+            <li>We do not use Google user data for targeted advertising, creditworthiness evaluation, data brokering, or training generalized AI/ML models.</li>
+            <li>Humans do not read your Google Drive backup contents unless you explicitly request support or it is required for security or legal compliance.</li>
+          </ul>
+        </section>
+
+        <section>
+          <h2>4. Subprocessors &amp; Infrastructure</h2>
+          <p>CKA Simulator relies on the following infrastructure subprocessors to run hosted environments:</p>
+          <table aria-label="Subprocessors">
+            <thead>
+              <tr>
+                <th>Subprocessor</th>
+                <th>Role &amp; Data Processed</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Neon</strong></td>
+                <td>Managed PostgreSQL database and optional Neon Auth identity provider storing isolated account records, sessions, study progress, and verification nonces.</td>
+              </tr>
+              <tr>
+                <td><strong>AWS</strong></td>
+                <td>Cloud hosting (EC2, SSM, and related infrastructure) running the backend API, sandboxed Kubernetes lab clusters, and encrypted parameter storage.</td>
+              </tr>
+              <tr>
+                <td><strong>Google</strong></td>
+                <td>Google OAuth / OpenID Connect identity verification and optional private Google Drive <code>appDataFolder</code> backup storage when explicitly connected by the user.</td>
+              </tr>
+              <tr>
+                <td><strong>Grafana</strong></td>
+                <td>Grafana Cloud observability receiving redacted operational logs and zero-PII service metrics for availability and security monitoring.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p>When you run CKA Simulator locally on your own machine, workspace data is stored in local SQLite and does not use hosted subprocessors unless you explicitly configure them.</p>
+        </section>
+
+        <section>
+          <h2>5. Retention, Security &amp; Your Controls</h2>
+          <ul>
+            <li><strong>Controls in Settings:</strong> You can disable Google Drive sync, delete your remote Drive backup, sign out (invalidating your session cookie), or reset workspace history, sessions, and study plans directly from Usage &amp; Settings.</li>
+            <li><strong>Revoking Google access:</strong> You may revoke CKA Simulator's access at any time from your Google Account Third-Party Apps &amp; Services settings.</li>
+            <li><strong>Security safeguards:</strong> Sessions use SHA-256 hashed tokens in <code>HttpOnly</code> cookies, TLS is enforced on hosted connections, and lab terminals run inside isolated sandboxes.</li>
+            <li><strong>Deletion requests:</strong> To request deletion of your hosted account record or ask questions about stored data, email <a href="mailto:agista.albar1@gmail.com">agista.albar1@gmail.com</a>.</li>
+          </ul>
+        </section>
+
+        <section>
+          <h2>6. Contact &amp; Updates</h2>
+          <p>
+            For privacy questions, Google OAuth data inquiries, or deletion requests regarding CKA Simulator, contact
+            <a href="mailto:agista.albar1@gmail.com">agista.albar1@gmail.com</a>.
+          </p>
+          <p>
+            Material updates to this Privacy Policy will be published directly at <code>/ref/policy</code> with an updated effective date.
+          </p>
+        </section>
+      </main>
+
+      <footer>
+        <span>© 2026 CKA Simulator</span>
+        <nav aria-label="Legal">
+          <a href="/ref/policy">Privacy Policy</a>
+          <a href="/ref/terms">Terms of Service</a>
+          <a href="/">Home</a>
+        </nav>
+      </footer>
+    </div>
+  </body>
+</html>
