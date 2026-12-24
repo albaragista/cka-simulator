@@ -15,13 +15,13 @@ function loadWorkflow(relativePath) {
 }
 
 const runnerExpression =
-  "${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development') && '[\"self-hosted\", \"self-hosted-aws\"]' || '[\"ubuntu-24.04\"]') }}";
+  "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development') && 'self-hosted-aws' || 'ubuntu-24.04' }}";
 
 function expectedRunner(eventName, ref) {
   const trusted =
     (eventName === 'push' || eventName === 'workflow_dispatch') &&
     (ref === 'refs/heads/main' || ref === 'refs/heads/development');
-  return trusted ? ['self-hosted', 'self-hosted-aws'] : ['ubuntu-24.04'];
+  return trusted ? 'self-hosted-aws' : 'ubuntu-24.04';
 }
 
 test('workflow YAML parses and declares the guarded runner policy', () => {
@@ -42,15 +42,15 @@ test('workflow YAML parses and declares the guarded runner policy', () => {
 });
 
 test('untrusted events resolve to GitHub-hosted runners', () => {
-  assert.deepEqual(expectedRunner('pull_request', 'refs/pull/124/merge'), ['ubuntu-24.04']);
-  assert.deepEqual(expectedRunner('schedule', 'refs/heads/development'), ['ubuntu-24.04']);
-  assert.deepEqual(expectedRunner('workflow_dispatch', 'refs/heads/feature/untrusted'), ['ubuntu-24.04']);
+  assert.equal(expectedRunner('pull_request', 'refs/pull/124/merge'), 'ubuntu-24.04');
+  assert.equal(expectedRunner('schedule', 'refs/heads/development'), 'ubuntu-24.04');
+  assert.equal(expectedRunner('workflow_dispatch', 'refs/heads/feature/untrusted'), 'ubuntu-24.04');
 });
 
 test('protected pushes and manual promotion resolve to AWS labels', () => {
   for (const eventName of ['push', 'workflow_dispatch']) {
     for (const ref of ['refs/heads/main', 'refs/heads/development']) {
-      assert.deepEqual(expectedRunner(eventName, ref), ['self-hosted', 'self-hosted-aws']);
+      assert.equal(expectedRunner(eventName, ref), 'self-hosted-aws');
     }
   }
 });
@@ -65,7 +65,7 @@ test('workflow event classes and credential isolation are explicit', () => {
       assert.match(source, /schedule:/, `${relativePath} must retain schedule scans`);
     }
     assert.match(source, /ubuntu-24\.04/, `${relativePath} must define the hosted PR runner`);
-    assert.match(source, /fromJSON\(/, `${relativePath} must guard runner selection by event and ref`);
+    assert.match(source, /github\.event_name[\s\S]*github\.ref/, `${relativePath} must guard runner selection by event and ref`);
   }
   const ci = fs.readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
   assert.doesNotMatch(ci, /environment:\s*DOCKERHUB/);
