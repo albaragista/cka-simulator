@@ -47,6 +47,25 @@ test('logged-out homepage explains CKA Simulator, exposes auth CTAs, and gates w
 
 test('legal routes serve their own static content and retain app compatibility', async ({ page }) => {
   await proxyLocalApp(page);
+
+  for (const [route, marker] of [
+    ['/ref/policy', 'Privacy Policy'],
+    ['/ref/terms', 'Terms of Service'],
+  ] as const) {
+    for (const path of [route, `${route}/`]) {
+      const legalGet = await page.request.get(`${localOrigin}${path}`);
+      expect(legalGet.status()).toBe(200);
+      const legalBody = await legalGet.text();
+      expect(legalBody).toContain(marker);
+      expect(legalBody).not.toContain('<div id="root">');
+      expect(legalBody).not.toMatch(/<script\b/i);
+
+      const legalHead = await page.request.fetch(`${localOrigin}${path}`, { method: 'HEAD' });
+      expect(legalHead.status()).toBe(200);
+      expect(await legalHead.text()).toBe('');
+    }
+  }
+
   await page.goto('/ref/policy');
   await expect(page).toHaveTitle(/Privacy Policy.*CKA Simulator/);
   await expect(page.getByRole('heading', { name: 'Privacy Policy' })).toBeVisible();
