@@ -165,6 +165,52 @@ async function runTests() {
     }
   }
 
+  // 2a. FORCE_PREVIEW_SHA keeps an open PR in normal PR mode while pinning only localhost preview.
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      const { fetchImpl } = createRouter({
+        'GET /repos/albaragista/cka-simulator/pulls/28': mockResponse(200, {
+          number: 28,
+          state: 'open',
+          title: 'Force localhost preview',
+          body: 'Use the forced localhost preview SHA.',
+          html_url: 'https://github.com/albaragista/cka-simulator/pull/28',
+          head: { ref: 'feat/backend-admin-lockscreen', sha: SHA_A, repo: { full_name: 'albaragista/cka-simulator' } },
+          base: { ref: 'development' },
+        }),
+      });
+      const resolved = await resolveTarget(
+        {
+          CI_STATE_DIR: stateDir,
+          GITHUB_TOKEN: FAKE_TOKEN,
+          PARAM_PR: '28',
+          PARAM_BRANCH_NAME: 'feat/backend-admin-lockscreen',
+          PARAM_FORCE_PREVIEW_SHA: 'true',
+          PARAM_PREVIEW_SHA: SHA_B,
+        },
+        { fetchImpl }
+      );
+      assert.equal(resolved.mode, 'pr');
+      assert.equal(resolved.headSha, SHA_A);
+      const mode = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_FORCE_PREVIEW_SHA: 'true',
+        PARAM_PREVIEW_SHA: SHA_B,
+        PARAM_ENABLE_SSM_DEPLOY: 'true',
+        PARAM_POST_DEPLOY_SMOKE: 'true',
+      });
+      assert.equal(mode.flowMode, 'pr');
+      assert.equal(mode.forcePreviewSha, true);
+      assert.equal(mode.requestedPreviewSha, SHA_B);
+      assert.equal(mode.effectiveLocalhostPreview, true);
+      assert.equal(mode.effectiveEnableSsmDeploy, false);
+      assert.equal(mode.effectivePostDeploySmoke, false);
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
   // 3. resolve: PR + mismatched BRANCH_NAME fails closed with actionable guidance
   {
     const stateDir = makeTempStateDir();
@@ -291,6 +337,65 @@ async function runTests() {
       assert.equal(branchResolved.mode, 'branch');
       assert.equal(branchResolved.headBranch, 'development');
       assert.equal(branchResolved.headSha, SHA_B);
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // 5a. Explicit post-merge preview resolves an exact SHA with no PR, and accepts closed PR provenance.
+  {
+    const stateDir = makeTempStateDir();
+    try {
+      const noPr = await resolveTarget({
+        CI_STATE_DIR: stateDir,
+        GITHUB_REPO: 'albaragista/cka-simulator',
+        GITHUB_TOKEN: FAKE_TOKEN,
+        PARAM_PR: '',
+        PARAM_PREVIEW_BRANCH: 'development',
+        PARAM_PREVIEW_SHA: SHA_A,
+      }, { fetchImpl: createRouter({}).fetchImpl });
+      assert.equal(noPr.mode, 'preview');
+      assert.equal(noPr.headBranch, 'development');
+      assert.equal(noPr.headSha, SHA_A);
+
+      const closed = await resolveTarget({
+        CI_STATE_DIR: stateDir,
+        GITHUB_REPO: 'albaragista/cka-simulator',
+        GITHUB_TOKEN: FAKE_TOKEN,
+        PARAM_PR: '112',
+        PARAM_PREVIEW_BRANCH: 'development',
+        PARAM_PREVIEW_SHA: SHA_B,
+      }, {
+        fetchImpl: createRouter({
+          'GET /repos/albaragista/cka-simulator/pulls/112': mockResponse(200, {
+            number: 112,
+            state: 'closed',
+            title: 'Merged preview target',
+            html_url: 'https://github.com/albaragista/cka-simulator/pull/112',
+            head: { ref: 'feat/merged', repo: { full_name: 'albaragista/cka-simulator' } },
+            base: { ref: 'development' },
+          }),
+        }).fetchImpl,
+      });
+      assert.equal(closed.mode, 'preview');
+      assert.equal(closed.sourcePrNumber, 112);
+      assert.equal(closed.headSha, SHA_B);
+
+      await assert.rejects(
+        () => resolveTarget({
+          CI_STATE_DIR: stateDir,
+          GITHUB_REPO: 'albaragista/cka-simulator',
+          GITHUB_TOKEN: FAKE_TOKEN,
+          PARAM_PR: '112',
+          PARAM_PREVIEW_BRANCH: 'development',
+          PARAM_PREVIEW_SHA: SHA_A,
+        }, {
+          fetchImpl: createRouter({
+            'GET /repos/albaragista/cka-simulator/pulls/112': mockResponse(200, { number: 112, state: 'open', head: { ref: 'feat/open', repo: { full_name: 'albaragista/cka-simulator' } }, base: { ref: 'development' } }),
+          }).fetchImpl,
+        }),
+        /requires PR to be empty or closed/,
+      );
     } finally {
       fs.rmSync(stateDir, { recursive: true, force: true });
     }
@@ -1070,6 +1175,20 @@ async function runTests() {
       assert.match(envContent, /LOCAL_PREVIEW_API_HEALTH_URL=http:\/\/localhost:5174\/api\/health/);
       assert.match(envContent, new RegExp(`LOCAL_PREVIEW_SHA=${SHA_A}`));
       assert.equal(envContent.includes(previewHookToken), false);
+
+      const forcedPreviewRes = await triggerLocalPreview(
+        {
+          CI_STATE_DIR: stateDir,
+          FORCE_PREVIEW_SHA: 'true',
+          PREVIEW_SHA: SHA_B,
+          LOCAL_PREVIEW_MODE: 'pr-preview',
+          LOCAL_PREVIEW_HOOK_TOKEN: previewHookToken,
+          LOCAL_PREVIEW_HOOK_URL: 'http://127.0.0.1:15175/v1/preview-deploy',
+        },
+        { fetchImpl }
+      );
+      assert.equal(forcedPreviewRes.sha, SHA_B);
+      assert.deepEqual(calls[1].body, { mode: 'pr-preview', sha: SHA_B });
 
       // Refreshed summary and interactive Markdown context include Localhost Preview, Vercel Preview, PR link & checks
       const summaryText = fs.readFileSync(path.join(stateDir, 'github-checks-summary.txt'), 'utf8');
@@ -2102,6 +2221,40 @@ async function runTests() {
       assert.match(devEnvFile, /^EFFECTIVE_ENABLE_SSM_DEPLOY=false$/m);
       assert.match(devEnvFile, /^EFFECTIVE_POST_DEPLOY_SMOKE=false$/m);
 
+      // 20a-force. Forced preview SHA is validated, exported, and does not alter normal PR targeting.
+      const forcedPreview = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_FORCE_PREVIEW_SHA: 'true',
+        PARAM_PREVIEW_SHA: SHA_B,
+      });
+      assert.equal(forcedPreview.forcePreviewSha, true);
+      assert.equal(forcedPreview.requestedPreviewSha, SHA_B);
+      const forcedEnvFile = fs.readFileSync(path.join(stateDir, 'pipeline-mode.env'), 'utf8');
+      assert.match(forcedEnvFile, /^FORCE_PREVIEW_SHA=true$/m);
+      assert.match(forcedEnvFile, new RegExp(`^PREVIEW_SHA=${SHA_B}$`, 'm'));
+      assert.throws(
+        () => resolvePipelineMode({ CI_STATE_DIR: stateDir, PARAM_FORCE_PREVIEW_SHA: 'true', PARAM_PREVIEW_SHA: 'bad' }),
+        /Invalid PREVIEW_SHA/
+      );
+      assert.throws(
+        () => resolvePipelineMode({ CI_STATE_DIR: stateDir, PARAM_FORCE_PREVIEW_SHA: 'true', PARAM_PREVIEW_SHA: '' }),
+        /Invalid PREVIEW_SHA/
+      );
+
+      const forcedMergeDir = makeTempStateDir();
+      try {
+        fs.writeFileSync(path.join(forcedMergeDir, 'resolved-target.json'), JSON.stringify({
+          mode: 'pr', repo: 'albaragista/cka-simulator', prNumber: 114,
+          headBranch: 'feat/preview', baseBranch: 'development', headSha: SHA_A,
+        }));
+        await assert.rejects(
+          () => mergePullRequest({ CI_STATE_DIR: forcedMergeDir, FORCE_PREVIEW_SHA: 'true', PREVIEW_SHA: SHA_B }),
+          /localhost-preview-only.*owner-gate merge substitution/
+        );
+      } finally {
+        fs.rmSync(forcedMergeDir, { recursive: true, force: true });
+      }
+
       // 20b. Development PR with ENABLE_SSM_DEPLOY=true & POST_DEPLOY_SMOKE=true NEVER arms SSM or smoke
       const devAttemptedSsm = resolvePipelineMode({
         CI_STATE_DIR: stateDir,
@@ -2228,6 +2381,27 @@ async function runTests() {
       assert.equal(devBranch.effectiveEnableSsmDeploy, false);
       assert.equal(devBranch.effectivePostDeploySmoke, false);
 
+      // 20h-preview. Exact post-merge preview always stays localhost-only.
+      writeTarget({
+        mode: 'preview',
+        repo: 'albaragista/cka-simulator',
+        prNumber: null,
+        headBranch: 'development',
+        baseBranch: '',
+        headSha: SHA_A,
+      });
+      const postMergePreview = resolvePipelineMode({
+        CI_STATE_DIR: stateDir,
+        PARAM_ENABLE_SSM_DEPLOY: 'true',
+        PARAM_POST_DEPLOY_SMOKE: 'true',
+        PARAM_DEPLOY_ENV: 'production',
+      });
+      assert.equal(postMergePreview.pipelineWorkflow, 'post-merge-local-preview');
+      assert.equal(postMergePreview.effectiveDeployEnv, 'staging');
+      assert.equal(postMergePreview.effectiveLocalhostPreview, true);
+      assert.equal(postMergePreview.effectiveEnableSsmDeploy, false);
+      assert.equal(postMergePreview.effectivePostDeploySmoke, false);
+
       // 20i. notifyTelegramBridge prefers EFFECTIVE_ENABLE_SSM_DEPLOY over raw ENABLE_SSM_DEPLOY
       const hookToken = 'b'.repeat(40);
       const tgRouter = createRouter({
@@ -2255,7 +2429,15 @@ async function runTests() {
       // Parameter definitions and safe defaults
       assert.match(jenkinsfile, /string\(\s*name:\s*'PR',\s*defaultValue:\s*''/s);
       assert.match(jenkinsfile, /string\(\s*name:\s*'BRANCH_NAME',\s*defaultValue:\s*'development'/s);
+      assert.match(jenkinsfile, /string\(\s*name:\s*'PREVIEW_BRANCH',\s*defaultValue:\s*''/s);
+      assert.match(jenkinsfile, /string\(\s*name:\s*'PREVIEW_SHA',\s*defaultValue:\s*''/s);
       assert.match(jenkinsfile, /booleanParam\(\s*name:\s*'DEPLOY_LOCALHOST_PREVIEW',\s*defaultValue:\s*true/s);
+      assert.match(jenkinsfile, /booleanParam\(\s*name:\s*'FORCE_PREVIEW_SHA',\s*defaultValue:\s*false/s);
+      assert.match(jenkinsfile, /string\(\s*name:\s*'PREVIEW_SHA',\s*defaultValue:\s*''/s);
+      assert.match(jenkinsfile, /stage\('Owner Preview Approval Gate'\)[\s\S]*?env\.FORCE_PREVIEW_SHA != 'true'/);
+      assert.match(jenkinsfile, /stage\('SHA-Locked PR Merge'\)[\s\S]*?env\.FORCE_PREVIEW_SHA != 'true'/);
+      assert.match(jenkinsfile, /FORCE_PREVIEW_SHA="\$\{FORCE_PREVIEW_SHA:-false\}" PREVIEW_SHA="\$\{PREVIEW_SHA:-\}" LOCAL_PREVIEW_MODE=pr-preview node \.\/ci\/jenkins-github-flow\.mjs local-preview/);
+      assert.doesNotMatch(jenkinsfile, /FORCE_PREVIEW_SHA="\$\{env\.FORCE_PREVIEW_SHA\}" PREVIEW_SHA="\$\{env\.PREVIEW_SHA\}"/);
       assert.match(jenkinsfile, /booleanParam\(\s*name:\s*'ENABLE_SSM_DEPLOY',\s*defaultValue:\s*false/s);
       assert.match(jenkinsfile, /booleanParam\(\s*name:\s*'POST_DEPLOY_SMOKE',\s*defaultValue:\s*false/s);
       assert.match(jenkinsfile, /choice\(\s*name:\s*'DEPLOY_ENV',\s*choices:\s*\['auto',\s*'staging',\s*'production'\]/s);

@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS "cka_preview"."auth_accounts" (
   token_expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+  ,role TEXT
+  ,banned BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 CREATE TABLE IF NOT EXISTS "cka_preview"."auth_sessions" (

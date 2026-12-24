@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { BrandLogo } from './BrandLogo.tsx';
 import { ThemeToggle } from './ThemeToggle.tsx';
 import { ViewModeToggle } from './ViewModeToggle.tsx';
 import { PrerequisiteChecklist } from './PrerequisiteChecklist.tsx';
@@ -203,12 +204,7 @@ export function Sidebar({ active, onSelect, mobileOpen, onCloseMobile, onOpenCom
   const renderContent = (isDesktop: boolean) => (
     <div className={`flex h-full flex-col ${isDesktop && collapsed ? 'w-16' : 'min-w-[15rem]'}`}>
       <div className={`flex h-12 shrink-0 items-center justify-between gap-2 border-b border-ink-line ${isDesktop && collapsed ? 'px-2' : 'px-4'}`}>
-        <div className="flex items-center gap-2">
-          <span aria-hidden className="grid h-6 w-6 place-items-center rounded bg-green text-[11px] font-bold text-ink">
-            K8s
-          </span>
-          {(!isDesktop || !collapsed) && <span className="font-mono text-[12px] font-semibold tracking-[0.16em] text-inv">CKA SIMULATOR</span>}
-        </div>
+        <BrandLogo size="md" variant={isDesktop && collapsed ? 'mark' : 'full'} />
         {isDesktop ? (
           <button
             type="button"

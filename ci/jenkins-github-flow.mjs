@@ -1001,11 +1001,14 @@ export function formatPipelineModeSummary(mode) {
   const shortSha = mode.headSha ? mode.headSha.slice(0, 12) : 'unknown';
   const targetLabel = mode.flowMode === 'pr'
     ? `PR #${mode.prNumber} (${mode.headBranch} -> ${mode.baseBranch} @ ${shortSha})`
-    : `branch ${mode.headBranch} @ ${shortSha}`;
+    : mode.flowMode === 'preview'
+      ? `post-merge preview branch ${mode.headBranch} @ ${shortSha}`
+      : `branch ${mode.headBranch} @ ${shortSha}`;
   const workflowTitle = {
     'prod-release-pr': 'Production Release PR',
     'dev-pr': 'Development PR',
     'main-branch': 'Production Main Branch',
+    'post-merge-local-preview': 'Post-Merge Localhost Preview',
     'branch-check': 'Branch Validation',
   }[mode.pipelineWorkflow] || mode.pipelineWorkflow;
 
@@ -1015,7 +1018,9 @@ export function formatPipelineModeSummary(mode) {
 
   let previewDetail;
   if (mode.effectiveLocalhostPreview) {
-    previewDetail = 'on (dev PR localhost preview enabled)';
+    previewDetail = mode.flowMode === 'preview'
+      ? 'on (exact SHA post-merge preview enabled)'
+      : 'on (dev PR localhost preview enabled)';
   } else if (!mode.requestedLocalhostPreview) {
     previewDetail = 'off (DEPLOY_LOCALHOST_PREVIEW=false)';
   } else if (mode.flowMode === 'pr' && mode.baseBranch === 'main') {
@@ -1078,8 +1083,8 @@ export function resolvePipelineMode(env = process.env) {
   }
 
   const flowMode = String(target.mode || '').trim();
-  if (flowMode !== 'pr' && flowMode !== 'branch') {
-    throw new Error(`Invalid FLOW_MODE '${flowMode}'. Expected 'pr' or 'branch'.`);
+  if (flowMode !== 'pr' && flowMode !== 'branch' && flowMode !== 'preview') {
+    throw new Error(`Invalid FLOW_MODE '${flowMode}'. Expected 'pr', 'branch', or 'preview'.`);
   }
   const headBranch = validateBranchName(target.headBranch);
   const baseBranch = flowMode === 'pr'
@@ -1107,24 +1112,37 @@ export function resolvePipelineMode(env = process.env) {
     false,
     'POST_DEPLOY_SMOKE'
   );
+  const forcePreviewSha = parseBooleanParam(
+    env.PARAM_FORCE_PREVIEW_SHA ?? env.FORCE_PREVIEW_SHA,
+    false,
+    'FORCE_PREVIEW_SHA'
+  );
+  const requestedPreviewSha = String(env.PARAM_PREVIEW_SHA ?? env.PREVIEW_SHA ?? '').trim();
+  if (forcePreviewSha) {
+    validateSha(requestedPreviewSha, 'PREVIEW_SHA');
+  }
 
   const isMainTarget = (flowMode === 'pr' && baseBranch === 'main') ||
     (flowMode === 'branch' && headBranch === 'main');
   const isDevPr = flowMode === 'pr' && baseBranch === 'development';
 
-  const effectiveDeployEnv = requestedDeployEnv === 'auto'
+  const effectiveDeployEnv = flowMode === 'preview'
+    ? 'staging'
+    : requestedDeployEnv === 'auto'
     ? (isMainTarget ? 'production' : 'staging')
     : requestedDeployEnv;
-  const effectiveLocalhostPreview = isDevPr && requestedLocalhostPreview;
-  const effectiveEnableSsmDeploy = isMainTarget && requestedEnableSsmDeploy;
+  const effectiveLocalhostPreview = flowMode === 'preview' || (isDevPr && requestedLocalhostPreview);
+  const effectiveEnableSsmDeploy = flowMode === 'preview' ? false : isMainTarget && requestedEnableSsmDeploy;
   const autoSmokeForProdSsm = effectiveEnableSsmDeploy && effectiveDeployEnv === 'production';
-  const effectivePostDeploySmoke = isMainTarget && (requestedPostDeploySmoke || autoSmokeForProdSsm);
+  const effectivePostDeploySmoke = flowMode === 'preview' ? false : isMainTarget && (requestedPostDeploySmoke || autoSmokeForProdSsm);
 
   let pipelineWorkflow = 'branch-check';
   if (flowMode === 'pr' && baseBranch === 'main') {
     pipelineWorkflow = 'prod-release-pr';
   } else if (isDevPr) {
     pipelineWorkflow = 'dev-pr';
+  } else if (flowMode === 'preview') {
+    pipelineWorkflow = 'post-merge-local-preview';
   } else if (flowMode === 'branch' && headBranch === 'main') {
     pipelineWorkflow = 'main-branch';
   }
@@ -1147,6 +1165,8 @@ export function resolvePipelineMode(env = process.env) {
     effectiveEnableSsmDeploy,
     autoSmokeForProdSsm,
     effectivePostDeploySmoke,
+    forcePreviewSha,
+    requestedPreviewSha: forcePreviewSha ? requestedPreviewSha : '',
   };
   resolvedMode.summary = formatPipelineModeSummary(resolvedMode);
 
@@ -1156,6 +1176,8 @@ export function resolvePipelineMode(env = process.env) {
     EFFECTIVE_LOCALHOST_PREVIEW: resolvedMode.effectiveLocalhostPreview ? 'true' : 'false',
     EFFECTIVE_ENABLE_SSM_DEPLOY: resolvedMode.effectiveEnableSsmDeploy ? 'true' : 'false',
     EFFECTIVE_POST_DEPLOY_SMOKE: resolvedMode.effectivePostDeploySmoke ? 'true' : 'false',
+    FORCE_PREVIEW_SHA: resolvedMode.forcePreviewSha ? 'true' : 'false',
+    PREVIEW_SHA: resolvedMode.requestedPreviewSha,
     PIPELINE_WORKFLOW: resolvedMode.pipelineWorkflow,
   });
 
@@ -1221,19 +1243,64 @@ export async function resolveTarget(env = process.env, { fetchImpl = fetch } = {
   const token = env.GITHUB_TOKEN || '';
   const prNumber = validatePr(env.PARAM_PR ?? '');
   let branchName = validateBranchName(env.PARAM_BRANCH_NAME ?? '', { allowEmpty: true });
+  let resolved;
+  const forcePreviewSha = parseBooleanParam(
+    env.PARAM_FORCE_PREVIEW_SHA ?? env.FORCE_PREVIEW_SHA,
+    false,
+    'FORCE_PREVIEW_SHA'
+  );
+  const previewShaRaw = String(env.PARAM_PREVIEW_SHA ?? '').trim();
+  const previewBranchRaw = String(env.PARAM_PREVIEW_BRANCH ?? '').trim();
 
-  if (prNumber === null && !branchName) {
+  // Explicit post-merge verification target. This path deliberately bypasses
+  // PR checks/merge and is only available with an exact SHA and branch label.
+  // A closed PR may be supplied as provenance, but an open PR must use the
+  // normal validation/approval/merge path below.
+  if (previewShaRaw && !forcePreviewSha) {
+    const previewSha = validateSha(previewShaRaw, 'PREVIEW_SHA');
+    const previewBranch = validateBranchName(previewBranchRaw, { allowEmpty: false });
+    let sourcePr = null;
+    if (prNumber !== null) {
+      const prRes = await githubRequest({
+        apiBase,
+        endpoint: `/repos/${repo}/pulls/${prNumber}`,
+        token,
+        fetchImpl,
+      });
+      sourcePr = requireOk(prRes, `Fetching PR #${prNumber}`);
+      if (sourcePr.state === 'open') {
+        throw new Error(`PREVIEW_SHA mode requires PR to be empty or closed; PR #${prNumber} is open.`);
+      }
+      validateSameRepoPullRequest(sourcePr, repo, `PR #${prNumber}`);
+    }
+    resolved = {
+      mode: 'preview',
+      repo,
+      prNumber: null,
+      sourcePrNumber: prNumber,
+      prTitle: sourcePr ? String(sourcePr.title || '') : '',
+      prTldr: '',
+      prChangedFiles: null,
+      prAdditions: null,
+      prDeletions: null,
+      prUrl: sourcePr ? String(sourcePr.html_url || '') : '',
+      headBranch: previewBranch,
+      baseBranch: '',
+      headSha: previewSha,
+    };
+  }
+
+  if (!resolved && prNumber === null && !branchName) {
     const fallback = normalizeGitBranchFallback(env.GIT_BRANCH);
     if (fallback) {
       branchName = validateBranchName(fallback);
     }
   }
-  if (prNumber === null && !branchName) {
+  if (!resolved && prNumber === null && !branchName) {
     throw new Error('Either PR or BRANCH_NAME must be provided.');
   }
 
   const [owner] = repo.split('/');
-  let resolved;
 
   const fetchPrCommitSubjectsBestEffort = async (num) => {
     try {
@@ -1254,7 +1321,9 @@ export async function resolveTarget(env = process.env, { fetchImpl = fetch } = {
     return [];
   };
 
-  if (prNumber !== null) {
+  if (resolved) {
+    // Explicit preview target was fully resolved above.
+  } else if (prNumber !== null) {
     const prRes = await githubRequest({
       apiBase,
       endpoint: `/repos/${repo}/pulls/${prNumber}`,
@@ -1491,7 +1560,7 @@ export function pinShaCheckout(env = process.env, { execFile = execFileSync } = 
 
   execFile('git', ['checkout', '--detach', headSha], { stdio: 'inherit' });
   execFile('git', ['submodule', 'update', '--init', '--recursive'], { stdio: 'inherit' });
-  return { headSha, headBranch };
+  return { headSha, targetSha: headSha, headBranch };
 }
 
 export function indexLatestCheckRuns(checkRuns = []) {
@@ -2300,7 +2369,14 @@ export async function triggerLocalPreview(env = process.env, { fetchImpl = fetch
   let requestedSha = '';
   if (mode === 'pr-preview') {
     const target = readJsonFile(path.join(stateDir, 'resolved-target.json'), 'resolved target');
-    requestedSha = validateSha(target.headSha, 'resolved target headSha');
+    const forcePreview = parseBooleanParam(
+      env.FORCE_PREVIEW_SHA ?? env.PARAM_FORCE_PREVIEW_SHA,
+      false,
+      'FORCE_PREVIEW_SHA'
+    );
+    requestedSha = forcePreview
+      ? validateSha(env.PREVIEW_SHA ?? env.PARAM_PREVIEW_SHA, 'PREVIEW_SHA')
+      : validateSha(target.headSha, 'resolved target headSha');
   } else if (env.LOCAL_PREVIEW_SHA) {
     requestedSha = validateSha(env.LOCAL_PREVIEW_SHA, 'LOCAL_PREVIEW_SHA');
   }
@@ -2343,6 +2419,18 @@ export async function triggerLocalPreview(env = process.env, { fetchImpl = fetch
   const localWebUrl = String(json.localWebUrl || DEFAULT_LOCAL_PREVIEW_WEB_URL);
   const localApiHealthUrl = String(json.localApiHealthUrl || DEFAULT_LOCAL_PREVIEW_API_HEALTH_URL);
   const resolvedSha = String(json.sha || requestedSha || '');
+  if (mode === 'pr-preview' && parseBooleanParam(
+    env.FORCE_PREVIEW_SHA ?? env.PARAM_FORCE_PREVIEW_SHA,
+    false,
+    'FORCE_PREVIEW_SHA'
+  )) {
+    console.log(`Force-preview requested SHA: ${requestedSha}`);
+    const checkedOutSha = validateSha(resolvedSha, 'localhost preview checked-out SHA');
+    if (checkedOutSha !== requestedSha) {
+      throw new Error(`Force-preview checked-out SHA mismatch: requested ${requestedSha}, got ${checkedOutSha}.`);
+    }
+    console.log(`Force-preview checked-out SHA: ${checkedOutSha}`);
+  }
   const tunnelUrl = validateTryCloudflareUrl(json.tunnelUrl);
   const tunnelStatus = typeof json.tunnelStatus === 'string' ? json.tunnelStatus : '';
 
@@ -2408,6 +2496,9 @@ export async function triggerLocalPreview(env = process.env, { fetchImpl = fetch
 }
 
 export async function mergePullRequest(env = process.env, { fetchImpl = fetch } = {}) {
+  if (parseBooleanParam(env.FORCE_PREVIEW_SHA ?? env.PARAM_FORCE_PREVIEW_SHA, false, 'FORCE_PREVIEW_SHA')) {
+    throw new Error('Force-preview mode is localhost-preview-only; refusing PR owner-gate merge substitution.');
+  }
   const stateDir = getStateDir(env);
   const target = readJsonFile(path.join(stateDir, 'resolved-target.json'), 'resolved target');
   if (target.mode !== 'pr' || !target.prNumber) {
@@ -2845,7 +2936,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       const resolved = await resolveTarget(env);
       const summary = resolved.mode === 'pr'
         ? `Resolved PR #${resolved.prNumber}: ${resolved.headBranch} -> ${resolved.baseBranch} @ ${resolved.headSha}`
-        : `Resolved branch-only target: ${resolved.headBranch} @ ${resolved.headSha}`;
+        : resolved.mode === 'preview'
+          ? `Resolved post-merge preview target: ${resolved.headBranch} @ ${resolved.headSha}`
+          : `Resolved branch-only target: ${resolved.headBranch} @ ${resolved.headSha}`;
       console.log(summary);
       return resolved;
     }

@@ -66,7 +66,7 @@ pipeline {
           }
 
           def reasonText = params.REASON ?: ''
-          if (reasonText.contains('\n') || reasonText.contains('\r') || !(reasonText ==~ /^[A-Za-z0-9 ._:/@-]{0,120}$/)) {
+          if (reasonText.contains('\n') || reasonText.contains('\r') || !(reasonText ==~ '^[A-Za-z0-9 ._:/@-]{0,120}$')) {
             error('Invalid REASON: must be <=120 chars matching ^[A-Za-z0-9 ._:/@-]{0,120}$ without newlines.')
           }
           def safeReason = String.valueOf(reasonText).replaceAll('[\\r\\n]+', ' ').trim()

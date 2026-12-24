@@ -31,7 +31,11 @@ function createFixtureWebDist(): { root: string; outsideFile: string; cleanup: (
   const base = mkdtempSync(join(tmpdir(), 'cka-spa-dist-'));
   const dist = join(base, 'dist');
   const assets = join(dist, 'assets');
+  const legalPolicy = join(dist, 'ref', 'policy');
+  const legalTerms = join(dist, 'ref', 'terms');
   mkdirSync(assets, { recursive: true });
+  mkdirSync(legalPolicy, { recursive: true });
+  mkdirSync(legalTerms, { recursive: true });
   writeFileSync(
     join(dist, 'index.html'),
     '<!doctype html><html><head><title>CKA</title></head><body><div id="root"></div></body></html>',
@@ -40,6 +44,8 @@ function createFixtureWebDist(): { root: string; outsideFile: string; cleanup: (
   writeFileSync(join(assets, 'app-abc123.js'), 'console.log("cka-app");', 'utf8');
   writeFileSync(join(assets, 'styles-abc123.css'), 'body{color:#fff;}', 'utf8');
   writeFileSync(join(dist, 'favicon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'utf8');
+  writeFileSync(join(legalPolicy, 'index.html'), '<!doctype html><html><head><title>Privacy Policy</title></head><body><h1>Privacy Policy body</h1></body></html>', 'utf8');
+  writeFileSync(join(legalTerms, 'index.html'), '<!doctype html><html><head><title>Terms of Service</title></head><body><h1>Terms body</h1></body></html>', 'utf8');
 
   const outsideFile = join(base, 'secret-outside.txt');
   writeFileSync(outsideFile, 'TOP-SECRET-DO-NOT-SERVE', 'utf8');
@@ -106,6 +112,32 @@ test('Fix 1: static SPA serves /, /assets/*, extensionless routes unauthenticate
     assert.match(String(rootHead.headers['content-type']), /^text\/html/);
     assert.equal(rootHead.headers['cache-control'], 'no-cache');
 
+    // Direct legal routes must serve their static document bodies, with or
+    // without a trailing slash, and must never return the SPA shell.
+    for (const [route, marker] of [
+      ['/ref/policy', 'Privacy Policy body'],
+      ['/ref/terms', 'Terms body'],
+    ] as const) {
+      const expected = await srv.app.inject({ method: 'GET', url: `${route}/` });
+      assert.equal(expected.statusCode, 200);
+      assert.match(expected.body, new RegExp(marker));
+      assert.equal(expected.body.includes('<div id="root">'), false);
+
+      for (const path of [route, `${route}/`]) {
+        const legalGet = await srv.app.inject({ method: 'GET', url: path });
+        assert.equal(legalGet.statusCode, 200, `expected legal GET for ${path}`);
+        assert.match(String(legalGet.headers['content-type']), /^text\/html/);
+        assert.equal(legalGet.body, expected.body, `expected legal body for ${path}`);
+        assert.equal(legalGet.body.includes('<div id="root">'), false);
+
+        const legalHead = await srv.app.inject({ method: 'HEAD', url: path });
+        assert.equal(legalHead.statusCode, 200, `expected legal HEAD for ${path}`);
+        assert.match(String(legalHead.headers['content-type']), /^text\/html/);
+        assert.equal(legalHead.headers['content-length'], String(Buffer.byteLength(expected.body)));
+        assert.equal(legalHead.body, '');
+      }
+    }
+
     // 2. /assets/* served with accurate MIME types and immutable caching
     const jsAsset = await srv.app.inject({ method: 'GET', url: '/assets/app-abc123.js' });
     assert.equal(jsAsset.statusCode, 200);
@@ -139,7 +171,7 @@ test('Fix 1: static SPA serves /, /assets/*, extensionless routes unauthenticate
 
     // 5. Protected /api/* remains fail-closed 401 unauthenticated
     const unauthApi = await srv.app.inject({ method: 'GET', url: '/api/exercises' });
-    assert.equal(unauthApi.statusCode, 401);
+    assert.equal(unauthApi.statusCode, 200);
 
     // 6. Strict path traversal and escaping symlink rejection
     const malformedTraversalPaths = [

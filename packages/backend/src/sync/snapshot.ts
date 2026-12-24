@@ -28,6 +28,7 @@ import type {
 } from '../store.ts';
 
 export const DRIVE_SNAPSHOT_FILENAME = 'cka-simulator-progress.v2.json';
+export const LEGACY_DRIVE_SNAPSHOT_FILENAME = 'cka-simulator-progress.v1.json';
 /** v1 is accepted for ownerless legacy imports; all new snapshots are v2. */
 export const SNAPSHOT_SCHEMA_VERSION = 2;
 export const LEGACY_SNAPSHOT_SCHEMA_VERSION = 1;

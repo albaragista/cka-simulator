@@ -1,4 +1,5 @@
 import { TIMER_TONE_CLASS, TIMER_TONE_LABEL, formatDuration, timerTone } from '../lib/timer.ts';
+import { BrandLogo } from './BrandLogo.tsx';
 import { LockButton } from './LockScreenGate.tsx';
 import { ThemeToggle } from './ThemeToggle.tsx';
 import { ViewModeToggle } from './ViewModeToggle.tsx';
@@ -65,14 +66,7 @@ export function TopBar({
 
   return (
     <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-ink-line bg-ink px-2.5 py-1.5 sm:gap-x-3 sm:px-4">
-      <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
-        <span aria-hidden className="grid h-6 w-6 shrink-0 place-items-center rounded bg-green text-[11px] font-bold text-ink">
-          K8s
-        </span>
-        <span className="truncate font-mono text-[11px] font-semibold tracking-[0.12em] text-inv sm:text-[12px] sm:tracking-[0.16em]">
-          CKA SIMULATOR
-        </span>
-      </div>
+      <BrandLogo size="md" variant="full" />
 
       <ModeControl mode={mode} onChange={onModeChange} visibleModes={visibleModes} />
 

@@ -3,20 +3,31 @@ import { applySyncedTheme, getThemeSyncPayload, hydrateStoredTheme } from './lib
 import {
   canAutoSync,
   classifyDriveError,
-  consumeAuthCallbackFromLocation,
   createDebouncedAutoSync,
-  formatAuthErrorReason,
   shouldResumeAutoSync,
   type AutoSyncController,
 } from './lib/driveSync.ts';
+import {
+  consumeNeonAuthCallback,
+  formatNeonAuthErrorReason,
+  resolveAuthCallbackViewState,
+  type AuthCallbackViewState,
+} from './lib/neonAuth.ts';
+import {
+  canFetchPersonalWorkspaceData,
+  canLaunchLiveLab,
+  formatLabAccessBlockedMessage,
+  resolveAppAccessMode,
+} from './lib/readOnlyPreview.ts';
 import type { AuthNoticeBanner } from './components/GoogleDriveSyncCard.tsx';
 import {
   AuthGate,
   formatBootstrapError,
   isUnauthorizedApiError,
   shouldRequireInitialAuthGate,
-  shouldShowAuthGate,
 } from './components/AuthGate.tsx';
+import { BrandLogo } from './components/BrandLogo.tsx';
+import { CurriculumPreviewView } from './components/CurriculumPreviewView.tsx';
 import { LockScreenGate } from './components/LockScreenGate.tsx';
 import { LabPrepDialog } from './components/LabPrepDialog.tsx';
 import type { LabPrepPhase } from './lib/labPrepProgress.ts';
@@ -38,19 +49,24 @@ import {
   bypassPreviewGoogleAuth,
   createSession,
   destroySession,
+  exchangeNeonAuthSession,
   getAttendance,
   getAuthSession,
+  getChangelog,
   getHistoryDetail,
   getMockExam,
   getSession,
   getStudyPlan,
   getStudyProfile,
   getStudyProgress,
+  isAccountBannedError,
+  isLabAccessPendingApprovalError,
   isLockscreenRequiredError,
   listExercises,
   listHistory,
   listMockExams,
   listStudyPaths,
+  logoutAuth,
   pauseSession,
   runDriveSync,
   saveStudyProfile,
@@ -157,6 +173,11 @@ export function App() {
   const [autoOpenDrivePreview, setAutoOpenDrivePreview] = useState(false);
   const [authRequired, setAuthRequired] = useState(() => shouldRequireInitialAuthGate());
   const [previewBypassing, setPreviewBypassing] = useState(false);
+  const [previewRequested, setPreviewRequested] = useState(false);
+  const [callbackState, setCallbackState] = useState<AuthCallbackViewState>({ kind: 'idle' });
+  const [changelogContent, setChangelogContent] = useState<string | null>(null);
+  const [checkingApproval, setCheckingApproval] = useState(false);
+  const [signingOutPending, setSigningOutPending] = useState(false);
 
   const authSessionRef = useRef<AuthSessionWire | null>(null);
   authSessionRef.current = authSession;
@@ -419,17 +440,94 @@ export function App() {
     void lockscreenControllerRef.current?.manualLock();
   }, []);
 
+  const accessMode = resolveAppAccessMode({
+    authRequired,
+    authSession,
+    previewRequested,
+  });
+  const canFetchPersonal = canFetchPersonalWorkspaceData(accessMode);
+  const canStartLiveLab = canLaunchLiveLab(accessMode);
+
   useEffect(() => {
     if (!lockscreenUnlocked) return;
-    const callback = consumeAuthCallbackFromLocation();
+    const callback = consumeNeonAuthCallback();
     if (callback) {
-      setActiveView('settings');
+      if (callback.status === 'drive_connected' || callback.status === 'ok') {
+        setActiveView('settings');
+      }
+      if (callback.status === 'processing') {
+        setCallbackState(resolveAuthCallbackViewState(callback));
+      }
     }
     let active = true;
-    void refreshAuthSession().then((fetched) => {
+
+    const completeAuthBoot = async () => {
+      if (callback?.neonJwt) {
+        try {
+          const exchanged = await exchangeNeonAuthSession(callback.neonJwt);
+          if (!active) return;
+          authSessionRef.current = exchanged;
+          setAuthSession(exchanged);
+          setAuthSessionError(null);
+          setAuthRequired(!exchanged.authenticated && shouldRequireInitialAuthGate());
+          if (exchanged.authenticated) {
+            setPreviewRequested(false);
+          }
+          const resolved = resolveAuthCallbackViewState(
+            { provider: 'neon', status: callback.mode === 'signup' ? 'signup_ok' : 'ok', mode: callback.mode },
+            exchanged,
+          );
+          setCallbackState(resolved);
+          setAuthNotice({
+            tone:
+              resolved.kind === 'pending_approval' ||
+              (resolved.kind === 'signed_up' && resolved.pendingApproval)
+                ? 'info'
+                : 'success',
+            message: resolved.kind === 'idle' ? 'Signed in with Google.' : resolved.message,
+          });
+          setAuthLoading(false);
+          return;
+        } catch (cause) {
+          if (!active) return;
+          if (!isLockscreenRequiredError(cause)) {
+            if (isAccountBannedError(cause)) {
+              const message = formatNeonAuthErrorReason('ACCOUNT_BANNED');
+              setCallbackState({ kind: 'banned', reason: 'ACCOUNT_BANNED', message });
+              setAuthNotice({ tone: 'error', message });
+            } else {
+              const message =
+                cause instanceof Error && cause.message.trim().length > 0
+                  ? cause.message
+                  : formatNeonAuthErrorReason('exchange_failed');
+              setCallbackState({ kind: 'error', reason: 'exchange_failed', message, retryable: true });
+              setAuthNotice({ tone: 'error', message });
+            }
+          }
+        } finally {
+          if (active) setAuthLoading(false);
+        }
+        return;
+      }
+
+      const fetched = await refreshAuthSession();
       if (!active || !callback) return;
-      if (callback.status === 'ok') {
-        setAuthNotice({ tone: 'success', message: 'Signed in with Google.' });
+      const resolved = resolveAuthCallbackViewState(callback, fetched);
+      setCallbackState(resolved);
+      if (callback.status === 'ok' || callback.status === 'signup_ok') {
+        setAuthNotice({
+          tone:
+            resolved.kind === 'pending_approval' ||
+            (resolved.kind === 'signed_up' && resolved.pendingApproval)
+              ? 'info'
+              : 'success',
+          message: resolved.kind === 'idle' ? 'Signed in with Google.' : resolved.message,
+        });
+      } else if (callback.status === 'pending_approval') {
+        setAuthNotice({
+          tone: 'info',
+          message: resolved.kind === 'idle' ? formatNeonAuthErrorReason('pending_approval') : resolved.message,
+        });
       } else if (callback.status === 'drive_connected') {
         if (fetched?.authenticated && fetched.drive.scopeGranted && !fetched.drive.enabled) {
           setAuthNotice({
@@ -441,9 +539,11 @@ export function App() {
           setAuthNotice({ tone: 'success', message: 'Google Drive connected.' });
         }
       } else if (callback.status === 'error') {
-        setAuthNotice({ tone: 'error', message: formatAuthErrorReason(callback.reason) });
+        setAuthNotice({ tone: 'error', message: formatNeonAuthErrorReason(callback.reason) });
       }
-    });
+    };
+
+    void completeAuthBoot();
     return () => {
       active = false;
     };
@@ -454,11 +554,12 @@ export function App() {
     window.location.hash = activeView;
   }, [lockscreenUnlocked, activeView]);
 
+  // Read-only curriculum metadata allowed without cka_session when
+  // CKA_LOCKSCREEN_ENABLED=false: /api/mock-exams, /api/exercises,
+  // /api/study/paths, /api/changelog.
   useEffect(() => {
     if (!lockscreenUnlocked) return;
-    // When Production or Preview initially gates unauthenticated users behind AuthGate,
-    // do not fire protected bootstrap calls until session check confirms auth.
-    if (authRequired && !authSession?.authenticated) {
+    if (accessMode === 'auth_gate') {
       setLoading(false);
       return;
     }
@@ -468,7 +569,9 @@ export function App() {
       .then((list) => {
         if (!active) return;
         setExams(list);
-        setAuthRequired(false);
+        if (accessMode === 'interactive') {
+          setAuthRequired(false);
+        }
         setError(null);
       })
       .catch((cause: unknown) => {
@@ -476,9 +579,11 @@ export function App() {
         if (isLockscreenRequiredError(cause)) {
           setError(null);
         } else if (isUnauthorizedApiError(cause)) {
-          setAuthRequired(true);
+          if (accessMode === 'interactive') {
+            setAuthRequired(true);
+          }
           setError(null);
-        } else {
+        } else if (accessMode === 'interactive') {
           setError(formatBootstrapError(cause));
         }
       })
@@ -488,7 +593,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [lockscreenUnlocked, authRequired, authSession?.authenticated]);
+  }, [lockscreenUnlocked, accessMode]);
 
   // The exercise ladder feeds the "Exercise by sequence" section; history feeds
   // both that section's completion badges and the History section.
@@ -550,17 +655,29 @@ export function App() {
   }, [refreshHistory, refreshAttendance, refreshStudyPaths, scheduleAutoSync]);
 
   useEffect(() => {
-    if (!lockscreenUnlocked || authRequired) return;
+    if (!lockscreenUnlocked) return;
+    if (accessMode === 'auth_gate') return;
     let active = true;
     listExercises()
       .then((list) => {
         if (active) setExercises(list);
       })
       .catch((cause: unknown) => {
-        if (active && isUnauthorizedApiError(cause)) {
+        if (active && accessMode === 'interactive' && isUnauthorizedApiError(cause)) {
           setAuthRequired(true);
         }
       });
+    refreshStudyPaths();
+    if (accessMode === 'readonly_preview' || accessMode === 'pending_approval') {
+      getChangelog()
+        .then((res) => {
+          if (active) setChangelogContent(res.content);
+        })
+        .catch(() => undefined);
+      return () => {
+        active = false;
+      };
+    }
     refreshHistory();
     refreshAttendance();
     // SPEC 4: load study data on mount (profile + progress + paths).
@@ -570,15 +687,14 @@ export function App() {
     getStudyProgress()
       .then((res) => { if (active) setStudyProgress(res.progress); })
       .catch(() => undefined);
-    refreshStudyPaths();
     return () => {
       active = false;
     };
-  }, [lockscreenUnlocked, authRequired, authSession?.authenticated, refreshHistory, refreshAttendance, refreshStudyPaths]);
+  }, [lockscreenUnlocked, accessMode, refreshHistory, refreshAttendance, refreshStudyPaths]);
 
   // Restore an in-flight attempt (exam or lab) across a reload once unlocked.
   useEffect(() => {
-    if (!lockscreenUnlocked || (authRequired && !authSession?.authenticated)) return;
+    if (!lockscreenUnlocked || !canFetchPersonal) return;
     if (restoredAttemptRef.current) return;
     restoredAttemptRef.current = true;
     const stored = readStoredAttempt();
@@ -614,7 +730,31 @@ export function App() {
     }
   }, []);
 
+  const handleSessionStartError = useCallback(
+    (cause: unknown) => {
+      if (isLabAccessPendingApprovalError(cause)) {
+        setError(formatLabAccessBlockedMessage('pending_approval', (cause as Error).message));
+        void refreshAuthSession();
+        return;
+      }
+      if (isAccountBannedError(cause)) {
+        const message = formatNeonAuthErrorReason('ACCOUNT_BANNED');
+        setCallbackState({ kind: 'banned', reason: 'ACCOUNT_BANNED', message });
+        setAuthNotice({ tone: 'error', message });
+        setError(message);
+        void refreshAuthSession();
+        return;
+      }
+      setError((cause as Error).message);
+    },
+    [refreshAuthSession],
+  );
+
   const start = useCallback(async (examId: string) => {
+    if (!canStartLiveLab) {
+      setError(formatLabAccessBlockedMessage(accessMode, authSession?.labAccessReason));
+      return;
+    }
     sessionSwitchGuardRef.current?.invalidate();
     setSwitchingSession(false);
     setExitingSession(false);
@@ -628,14 +768,18 @@ export function App() {
       setHistoryDetail(null);
       rememberAttempt(created, examId);
     } catch (cause) {
-      setError((cause as Error).message);
+      handleSessionStartError(cause);
     } finally {
       setCreatingId(null);
     }
-  }, [rememberAttempt]);
+  }, [accessMode, authSession?.labAccessReason, canStartLiveLab, handleSessionStartError, rememberAttempt]);
 
   /** Start (or resume) a single-lab practice session from the sequence. */
   const startLab = useCallback(async (exerciseNumber: number) => {
+    if (!canStartLiveLab) {
+      setError(formatLabAccessBlockedMessage(accessMode, authSession?.labAccessReason));
+      return;
+    }
     sessionSwitchGuardRef.current?.invalidate();
     setSwitchingSession(false);
     setExitingSession(false);
@@ -653,16 +797,20 @@ export function App() {
       rememberAttempt(created, null);
       setLabPrepPhase('ready');
     } catch (cause) {
-      setError((cause as Error).message);
+      handleSessionStartError(cause);
     } finally {
       setStartingLab(null);
       setLabPrepPhase('provisioning');
     }
-  }, [rememberAttempt]);
+  }, [accessMode, authSession?.labAccessReason, canStartLiveLab, handleSessionStartError, rememberAttempt]);
 
   /** Start or resume the single guided Plan Path session. */
   const startPlanPath = useCallback(async (planPath: number[], initialLab?: number) => {
     if (planPath.length === 0) return;
+    if (!canStartLiveLab) {
+      setError(formatLabAccessBlockedMessage(accessMode, authSession?.labAccessReason));
+      return;
+    }
     sessionSwitchGuardRef.current?.invalidate();
     setSwitchingSession(false);
     setExitingSession(false);
@@ -683,15 +831,19 @@ export function App() {
       rememberAttempt(created, null);
       setLabPrepPhase('ready');
     } catch (cause) {
-      setError((cause as Error).message);
+      handleSessionStartError(cause);
     } finally {
       setStartingPlanPath(false);
       setLabPrepPhase('provisioning');
     }
-  }, [rememberAttempt]);
+  }, [accessMode, authSession?.labAccessReason, canStartLiveLab, handleSessionStartError, rememberAttempt]);
 
   /** Open an already-resumed SessionView directly without a redundant POST /api/sessions. */
   const openResumedSession = useCallback(async (resumed: SessionView) => {
+    if (!canStartLiveLab) {
+      setError(formatLabAccessBlockedMessage(accessMode, authSession?.labAccessReason));
+      return;
+    }
     if (!canOpenSessionView(resumed)) return;
     const guard = sessionSwitchGuardRef.current ?? createLatestRequestGuard();
     sessionSwitchGuardRef.current = guard;
@@ -897,6 +1049,27 @@ export function App() {
     refreshWorkspaceAfterChange();
   }, [refreshWorkspaceAfterChange]);
 
+  const canManualLock = shouldShowLockButton(lockscreen);
+  const onLockAction = canManualLock ? handleManualLock : undefined;
+
+  // Keep these callbacks in the unconditional hook section. The lockscreen can
+  // transition from locked to unlocked without remounting App.
+  const handleCheckApprovalStatus = useCallback(() => {
+    setCheckingApproval(true);
+    void refreshAuthSession().finally(() => setCheckingApproval(false));
+  }, [refreshAuthSession]);
+
+  const handleSignOutPending = useCallback(() => {
+    setSigningOutPending(true);
+    void logoutAuth()
+      .then(() => refreshAuthSession())
+      .then(() => {
+        setPreviewRequested(false);
+        setCallbackState({ kind: 'idle' });
+      })
+      .finally(() => setSigningOutPending(false));
+  }, [refreshAuthSession]);
+
   if (lockscreen.phase === 'checking') {
     return (
       <main
@@ -906,15 +1079,7 @@ export function App() {
       >
         <div className="w-full max-w-md rounded-2xl border border-ink-line bg-ink-2 p-7 shadow-lift">
           <div className="flex items-center gap-2.5">
-            <span
-              aria-hidden
-              className="grid h-7 w-7 place-items-center rounded-md bg-green text-[12px] font-bold text-ink"
-            >
-              K8s
-            </span>
-            <span className="font-mono text-[11px] font-semibold tracking-[0.16em] text-inv">
-              CKA SIMULATOR
-            </span>
+            <BrandLogo size="md" variant="full" />
           </div>
           <p className="mt-5 font-mono text-[12.5px] text-inv-muted">
             Checking environment access…
@@ -938,20 +1103,46 @@ export function App() {
     );
   }
 
-  const canManualLock = shouldShowLockButton(lockscreen);
-  const onLockAction = canManualLock ? handleManualLock : undefined;
-
-  if (shouldShowAuthGate({ authRequired, authSession })) {
+  if (accessMode === 'auth_gate') {
     return (
       <AuthGate
         authSession={authSession}
         authLoading={authLoading}
         authNotice={authNotice}
         authSessionError={authSessionError}
+        callbackState={callbackState}
+        onDismissCallback={() => {
+          setCallbackState({ kind: 'idle' });
+          setAuthNotice(null);
+        }}
         onDismissAuthNotice={() => setAuthNotice(null)}
         onPreviewBypass={handlePreviewBypass}
         previewBypassing={previewBypassing}
+        onEnterPreview={() => setPreviewRequested(true)}
         onAuthSessionChange={handleAuthSessionChange}
+        onLock={onLockAction}
+        locking={lockscreen.locking}
+      />
+    );
+  }
+
+  if (accessMode === 'readonly_preview' || accessMode === 'pending_approval') {
+    return (
+      <CurriculumPreviewView
+        mode={accessMode}
+        exercises={exercises}
+        exams={exams}
+        studyPaths={studyPaths}
+        changelog={changelogContent}
+        loading={loading}
+        notice={error}
+        onSignIn={accessMode === 'readonly_preview' ? () => setPreviewRequested(false) : undefined}
+        userEmail={authSession?.user?.email}
+        labAccessReason={authSession?.labAccessReason}
+        checkingApproval={checkingApproval}
+        signingOut={signingOutPending}
+        onCheckApproval={handleCheckApprovalStatus}
+        onSignOut={handleSignOutPending}
         onLock={onLockAction}
         locking={lockscreen.locking}
       />
