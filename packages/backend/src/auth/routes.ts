@@ -999,7 +999,8 @@ export function registerAuthAndSyncRoutes(
     if (!identity || !deps.neonAuthUserLookup) return reply.code(401).send({ error: 'UNAUTHORIZED' });
     const liveUser = await deps.neonAuthUserLookup(identity.sub, identity.email);
     if (!liveUser) return reply.code(401).send({ error: 'UNAUTHORIZED' });
-    if (liveUser.banned === true) return reply.code(403).send({ error: 'ACCOUNT_BANNED' });
+    const liveBanned = liveUser.banned === true;
+    if (liveBanned) return reply.code(403).send({ error: 'ACCOUNT_BANNED' });
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
     const linked = deps.store.db
@@ -1027,7 +1028,9 @@ export function registerAuthAndSyncRoutes(
       createdAt: nowIso,
       lastSeenAt: nowIso,
     });
-    const approved = config.allowedEmails.has(identity.email) || liveUser.role === 'admin' || liveUser.role === 'lab_approved';
+    const approved = !liveBanned && (
+      config.allowedEmails.has(identity.email) || liveUser.role === 'admin' || liveUser.role === 'lab_approved'
+    );
     reply.header('set-cookie', buildSessionCookie(rawSessionToken, isHttpsRequest(request.protocol, request.headers)));
     return {
       authenticated: true,

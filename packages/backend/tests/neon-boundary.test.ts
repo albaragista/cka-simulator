@@ -764,6 +764,8 @@ test('split single-schema Neon SQL migration files exist and strictly isolate ck
   assert.match(previewSql, /CREATE TABLE IF NOT EXISTS "cka_preview"\."boundary_jobs"/);
   assert.match(previewSql, /CREATE TABLE IF NOT EXISTS "cka_preview"\."boundary_nonces"/);
   assert.match(previewSql, /CREATE TABLE IF NOT EXISTS "cka_preview"\."boundary_terminal_tickets"/);
+  assert.match(previewSql, /ALTER TABLE "cka_preview"\."auth_accounts"\s+ADD COLUMN IF NOT EXISTS role TEXT/);
+  assert.match(previewSql, /ALTER TABLE "cka_preview"\."auth_accounts"\s+ADD COLUMN IF NOT EXISTS banned BOOLEAN NOT NULL DEFAULT FALSE/);
   assert.equal(previewSql.includes('cka_production'), false, '001_neon_preview.sql must contain zero cka_production references');
 
   const productionSql = readFileSync(productionPath, 'utf8');
