@@ -107,3 +107,19 @@ test('cluster and reset admin routes deny authenticated non-admin accounts', asy
   } finally { await app.close(); store.close(); }
 });
 
+test('mutating admin cluster routes require local CSRF before side effects', async () => {
+  const store = openStore(':memory:');
+  const now = new Date().toISOString();
+  const token = 'admin-csrf-token';
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('admin-csrf', 'google', 'admin-csrf-sub', 'admin@example.com', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
+  store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'admin-csrf', '2099-01-01T00:00:00.000Z', now, now);
+  const content = loadContent();
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'admin@example.com' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
+  try {
+    const response = await app.inject({ method: 'POST', url: '/api/admin/clusters/example/stop', headers: { cookie: `cka_session=${token}` } });
+    assert.equal(response.statusCode, 403);
+    assert.equal(response.json().error, 'CSRF_FORBIDDEN');
+  } finally { await app.close(); store.close(); }
+});
+

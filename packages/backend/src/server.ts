@@ -2396,6 +2396,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/attach', async (request, reply) => {
     const account = await requireAdmin(request, reply); if (!account) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
     const owner = account.id;
     const session = await deps.sessions.attachCluster(request.params.name, owner);
     await auditAdmin(account, 'cluster_attached', 'cluster', request.params.name, { sessionId: session.id });
@@ -2404,6 +2405,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/stop', async (request, reply) => {
     const account = await requireAdmin(request, reply); if (!account) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
         await closeActiveSessionTerminals(s.id, 1000, 'SESSION_PAUSED');
@@ -2417,6 +2419,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/start', async (request, reply) => {
     const account = await requireAdmin(request, reply); if (!account) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
     await deps.sessions.startClusterByName(request.params.name);
     await auditAdmin(account, 'cluster_started', 'cluster', request.params.name);
     return { ok: true };
@@ -2424,6 +2427,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/delete', async (request, reply) => {
     const account = await requireAdmin(request, reply); if (!account) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
         deletingSessions.add(s.id);
@@ -2446,6 +2450,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   /** Detect and remove kind clusters matching prefix or explicit names list. */
   app.post<{ Body?: { prefix?: string; names?: string[] } }>('/api/admin/cleanup-clusters', async (request, reply) => {
     const account = await requireAdmin(request, reply); if (!account) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
     const raw = typeof request.body?.prefix === 'string' ? request.body.prefix.trim() : '';
     const prefix = raw ? raw.replace(/\*+$/, '') : 'cka-';
     const names = Array.isArray(request.body?.names)
@@ -2475,6 +2480,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   /** Pause all active/preparing sessions and stop their Docker containers. */
   app.post('/api/admin/pause-all', async (request, reply) => {
     const account = await requireAdmin(request, reply); if (!account) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
     for (const s of deps.sessions.list()) {
       if (s.status === 'running' || s.status === 'preparing') {
         await closeActiveSessionTerminals(s.id, 1000, 'SESSION_PAUSED');
@@ -2489,6 +2495,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   /** Provision a fresh blank kind cluster with optional custom title. */
   app.post<{ Body?: { title?: string } }>('/api/admin/blank-cluster', async (request, reply) => {
     const account = await requireAdmin(request, reply); if (!account) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
     const owner = account.id;
     const title = typeof request.body?.title === 'string' ? request.body.title : undefined;
     const cluster = await provisionWithMetrics(() => deps.sessions.createBlankCluster(title, owner));

@@ -806,6 +806,15 @@ test('split single-schema Neon SQL migration files exist and strictly isolate ck
   assert.equal(productionSql.includes('cka_preview'), false, '001_neon_production.sql must contain zero cka_preview references');
 });
 
+test('admin migration creates durable tables in both runtime Neon namespaces', () => {
+  const sql = readFileSync(resolve(REPO_ROOT, 'packages/backend/migrations/002_admin_console.sql'), 'utf8');
+  assert.match(sql, /ARRAY\['cka_preview', 'cka_production'\]/);
+  for (const table of ['admin_audit_log', 'admin_labs', 'admin_lab_permissions', 'admin_override_requests']) {
+    assert.match(sql, new RegExp(`%I\\.${table}`));
+  }
+  assert.equal(/CREATE TABLE IF NOT EXISTS admin_(?:audit_log|labs|lab_permissions|override_requests)/.test(sql), false, 'admin tables must never be created in public');
+});
+
 test('NeonSchemaBootstrapper runs DDL lazily once and resets on transient error', async () => {
   const pool = new FakeNeonPgPool();
   const bootstrapper = new NeonSchemaBootstrapper(pool, 'cka_production');
