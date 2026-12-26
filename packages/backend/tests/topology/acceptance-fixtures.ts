@@ -38,6 +38,10 @@ export interface FakeSchemaState {
   attempts: Map<string, Record<string, unknown>>;
   question_results: Map<string, Record<string, unknown>>;
   learner_state: Map<string, Record<string, unknown>>;
+  admin_audit_log: Map<string, Record<string, unknown>>;
+  admin_labs: Map<string, Record<string, unknown>>;
+  admin_lab_permissions: Map<string, Record<string, unknown>>;
+  admin_override_requests: Map<string, Record<string, unknown>>;
 }
 
 function emptySchemaState(): FakeSchemaState {
@@ -53,6 +57,10 @@ function emptySchemaState(): FakeSchemaState {
     attempts: new Map(),
     question_results: new Map(),
     learner_state: new Map(),
+    admin_audit_log: new Map(),
+    admin_labs: new Map(),
+    admin_lab_permissions: new Map(),
+    admin_override_requests: new Map(),
   };
 }
 
@@ -253,6 +261,30 @@ export class TopologyFakeNeonPgPool implements PgPoolLike {
         state.boundary_terminal_tickets.delete(String(ticketHash));
         return { rows: [{ account_id: row.account_id, session_id: row.session_id }], rowCount: 1 };
       }
+    }
+
+    if (tableName === 'admin_audit_log' && sql.startsWith('INSERT INTO')) {
+      const [id, actor, action, targetType, targetId, metadata, createdAt] = params;
+      state.admin_audit_log.set(String(id), { id, actor_account_id: actor, action, target_type: targetType, target_id: targetId, metadata_json: metadata, created_at: createdAt });
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'admin_labs' && sql.startsWith('INSERT INTO')) {
+      const [id, title, description, domain, metadata, published, createdAt, updatedAt] = params;
+      state.admin_labs.set(String(id), { id, title, description, domain, metadata_json: metadata, published, created_at: createdAt, updated_at: updatedAt });
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'admin_override_requests' && sql.startsWith('INSERT INTO')) {
+      const [id, actor, environment, labId, sessionId, commandHash, blockReason, adminReason, status, expiresAt, tokenHash, confirmedAt, createdAt] = params;
+      state.admin_override_requests.set(String(id), { id, actor_account_id: actor, environment, lab_id: labId, session_id: sessionId, command_hash: commandHash, block_reason: blockReason, admin_reason: adminReason, status, expires_at: expiresAt, token_hash: tokenHash, confirmed_at: confirmedAt, created_at: createdAt });
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'admin_override_requests' && sql.startsWith('UPDATE')) {
+      const id = String(params[params.length - 1]);
+      const row = state.admin_override_requests.get(id);
+      if (!row) return { rows: [], rowCount: 0 };
+      if (sql.includes("status='confirmed'")) { row.status = 'confirmed'; row.token_hash = params[0]; row.confirmed_at = params[1]; }
+      else { row.status = 'consumed'; row.token_hash = null; }
+      return { rows: [], rowCount: 1 };
     }
 
     if (sql.startsWith('SELECT * FROM')) {
