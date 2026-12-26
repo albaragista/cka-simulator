@@ -34,7 +34,7 @@ import { authoredExamCheckSet } from './grader/exam-checks.ts';
 import { examTaskChecks } from './grader/exam-task-checks.ts';
 import type { Session, SessionManager } from './sessions.ts';
 import type { TaskCheck, TaskVerifyResult } from './grader/types.ts';
-import type { AdminOverrideRow, SessionFilter, SessionStatus, Store } from './store.ts';
+import type { SessionFilter, SessionStatus, Store } from './store.ts';
 import { summariseInsight, summariseMapping, summariseUsage } from './summary.ts';
 import { setupExercise } from './tasks/setup.ts';
 import {
@@ -2230,7 +2230,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
    * best-effort cluster-teardown warnings (never throws on a live cluster).
    */
   const ADMIN_EMAIL = 'agista.albar1@gmail.com';
-  const adminEnvironment = terminalRuntimeEnv.CKA_ENVIRONMENT ?? (deps.productionBoundary ? 'production' : 'local');
+  const normalizeEnvironment = (value: string): 'production' | 'preview' | 'local' => {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'production' || normalized === 'prod') return 'production';
+    if (normalized === 'preview' || normalized === 'staging') return 'preview';
+    return 'local';
+  };
+  const adminEnvironment = deps.productionBoundary ? 'production' : normalizeEnvironment(terminalRuntimeEnv.CKA_ENVIRONMENT ?? 'local');
   const adminAwsCache = new Map<string, { at: number; value: unknown }>();
   async function requireAdmin(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply) {
     if (!deps.store) { reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); return null; }
@@ -2242,16 +2248,22 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       try {
         const live = await deps.neonAuthUserLookup(account.providerSub, account.email);
         if (!live) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
-        if (live.banned === true) { reply.code(403).send({ error: 'FORBIDDEN' }); return null; }
+        if (live.banned === true || live.role !== 'admin') { reply.code(403).send({ error: 'FORBIDDEN' }); return null; }
       } catch { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
     }
-    if (account.banned || account.email.trim().toLowerCase() !== ADMIN_EMAIL) {
+    if (account.banned || account.role !== 'admin' || account.email.trim().toLowerCase() !== ADMIN_EMAIL) {
       reply.code(403).send({ error: 'FORBIDDEN' }); return null;
     }
     return account;
   }
-  const auditAdmin = (account: import('./store.ts').AuthAccountRow, action: string, targetType: string, targetId: string | null, metadata: Record<string, unknown> = {}) => {
-    deps.store?.appendAdminAudit?.({ actorAccountId: account.id, action, targetType, targetId, metadata, createdAt: new Date().toISOString() });
+  const auditAdmin = async (account: import('./store.ts').AuthAccountRow, action: string, targetType: string, targetId: string | null, metadata: Record<string, unknown> = {}) => {
+    await Promise.resolve(deps.store?.appendAdminAudit?.({ actorAccountId: account.id, action, targetType, targetId, metadata, createdAt: new Date().toISOString() }));
+  };
+  const deriveOverrideContext = (accountId: string, sessionId: string | undefined) => {
+    if (!sessionId || !deps.store) return null;
+    const session = deps.store.getSession(sessionId);
+    if (!session || (session.accountId && session.accountId !== accountId)) return null;
+    return { environment: adminEnvironment, labId: session.exerciseNumber === null ? null : `exercise:${session.exerciseNumber}`, sessionId };
   };
   const safeMetadata = (value: unknown): Record<string, unknown> => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
@@ -2270,47 +2282,52 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const target = deps.store?.getAuthAccount(request.params.id); if (!target) return reply.code(404).send({ error: 'NOT_FOUND' });
     const role = request.body?.role === undefined ? target.role : (typeof request.body.role === 'string' ? request.body.role.slice(0, 64) : null);
     const banned = request.body?.banned === undefined ? target.banned : Boolean(request.body.banned);
-    deps.store?.updateAuthAccountModeration(target.id, role, banned); auditAdmin(actor, 'user_moderation_updated', 'user', target.id, { role, banned });
+    deps.store?.updateAuthAccountModeration(target.id, role, banned); await auditAdmin(actor, 'user_moderation_updated', 'user', target.id, { role, banned });
     return { user: { id: target.id, email: target.email, role, banned } };
   });
   app.post<{ Params: { id: string } }>('/api/admin/users/:id/revoke-sessions', async (request, reply) => {
     const actor = await requireAdmin(request, reply); if (!actor) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
-    const revoked = deps.store?.revokeAuthSessions?.(request.params.id) ?? 0; auditAdmin(actor, 'sessions_revoked', 'user', request.params.id, { revoked }); return { revoked };
+    const revoked = deps.store?.revokeAuthSessions?.(request.params.id) ?? 0; await auditAdmin(actor, 'sessions_revoked', 'user', request.params.id, { revoked }); return { revoked };
   });
-  app.get('/api/admin/activity', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { activity: deps.store?.getUsageRows() ?? [] }; });
+  app.get('/api/admin/activity', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { activity: deps.store?.listAdminAudit?.(200) ?? [] }; });
   app.get('/api/admin/sessions', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { sessions: deps.store?.listSessions() ?? [] }; });
-  app.get('/api/admin/resources', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { resources: deps.store?.labKeyRows?.() ?? [] }; });
+  app.get('/api/admin/resources', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const rows = deps.store?.labKeyRows?.() ?? []; return { resources: rows.map((row) => ({ key: row.key.replace(/^(account:[^:]+:)?/, ''), updatedAt: row.updatedAt })) }; });
   app.get('/api/admin/labs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { labs: deps.store?.listAdminLabs?.() ?? [] }; });
   app.post<{ Body?: { title?: string; description?: string; domain?: string; metadata?: unknown; published?: boolean } }>('/api/admin/labs', async (request, reply) => {
     const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
     const title = typeof request.body?.title === 'string' ? request.body.title.trim().slice(0, 200) : ''; if (!title) return reply.code(400).send({ error: 'INVALID_TITLE' });
     const lab = deps.store?.createAdminLab?.({ title, description: typeof request.body?.description === 'string' ? request.body.description.slice(0, 2000) : null, domain: typeof request.body?.domain === 'string' ? request.body.domain.slice(0, 100) : null, metadata: safeMetadata(request.body?.metadata), published: false });
-    auditAdmin(a, 'lab_created', 'lab', lab?.id ?? null, { title }); return reply.code(201).send({ lab });
+    await auditAdmin(a, 'lab_created', 'lab', lab?.id ?? null, { title }); return reply.code(201).send({ lab });
   });
   app.patch<{ Params: { id: string }; Body?: { title?: string; description?: string; domain?: string; metadata?: unknown; published?: boolean } }>('/api/admin/labs/:id', async (request, reply) => {
     const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
-    const lab = deps.store?.updateAdminLab?.(request.params.id, { ...request.body, metadata: request.body?.metadata === undefined ? undefined : safeMetadata(request.body.metadata) }); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); auditAdmin(a, 'lab_updated', 'lab', lab.id); return { lab };
+    const lab = deps.store?.updateAdminLab?.(request.params.id, { ...request.body, metadata: request.body?.metadata === undefined ? undefined : safeMetadata(request.body.metadata) }); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); await auditAdmin(a, 'lab_updated', 'lab', lab.id); return { lab };
   });
-  app.post<{ Params: { id: string } }>('/api/admin/labs/:id/publish', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply; const lab = deps.store?.updateAdminLab?.(request.params.id, { published: true }); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); auditAdmin(a, 'lab_published', 'lab', lab.id); return { lab }; });
+  app.post<{ Params: { id: string } }>('/api/admin/labs/:id/publish', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply; const lab = deps.store?.updateAdminLab?.(request.params.id, { published: true }); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); await auditAdmin(a, 'lab_published', 'lab', lab.id); return { lab }; });
   app.get('/api/admin/costs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const cached = adminAwsCache.get('costs'); if (cached && Date.now() - cached.at < 900000) return cached.value; const value = { available: false, reason: 'AWS read-only integration unavailable', cachedForSeconds: 900 }; adminAwsCache.set('costs', { at: Date.now(), value }); return value; });
   app.get('/api/admin/aws-resources', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const cached = adminAwsCache.get('resources'); if (cached && Date.now() - cached.at < 900000) return cached.value; const value = { available: false, resources: [], reason: 'AWS read-only integration unavailable', cachedForSeconds: 900 }; adminAwsCache.set('resources', { at: Date.now(), value }); return value; });
 
   app.post<{ Body?: { environment?: string; labId?: string; sessionId?: string; command?: string; commandHash?: string; blockReason?: string; adminReason?: string } }>('/api/admin/terminal-overrides', async (request, reply) => {
     const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
-    const b = request.body ?? {}; const commandHash = typeof b.commandHash === 'string' && /^[a-f0-9]{64}$/i.test(b.commandHash) ? b.commandHash.toLowerCase() : (typeof b.command === 'string' ? sha256Hex(b.command) : '');
+    const b = request.body ?? {}; const context = deriveOverrideContext(a.id, b.sessionId); if (!context) return reply.code(400).send({ error: 'INVALID_SESSION_CONTEXT' });
+    const commandHash = typeof b.command === 'string' && b.command.length > 0 ? sha256Hex(b.command) : '';
+    if (!commandHash || (b.commandHash !== undefined && b.commandHash.toLowerCase() !== commandHash)) return reply.code(400).send({ error: 'COMMAND_HASH_MISMATCH' });
+    if ((b.environment !== undefined && normalizeEnvironment(b.environment) !== context.environment) || (b.labId !== undefined && b.labId !== context.labId)) return reply.code(400).send({ error: 'CONTEXT_MISMATCH' });
     const denied = typeof b.command === 'string' && new RegExp('(credential|docker\\.sock|169\\.254\\.169\\.254|metadata|/dev/(?:sd|nvme)|\\b(?:shutdown|reboot|mkfs|mount)\\b)', 'i').test(b.command);
     if (!commandHash || denied || !b.blockReason || !b.adminReason) return reply.code(400).send({ error: 'INVALID_OVERRIDE_REQUEST' });
-    const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString(); const row = deps.store?.createAdminOverride?.({ actorAccountId: a.id, environment: typeof b.environment === 'string' ? b.environment : adminEnvironment, labId: b.labId ?? null, sessionId: b.sessionId ?? null, commandHash, blockReason: b.blockReason.slice(0, 500), adminReason: b.adminReason.slice(0, 1000), status: 'pending', expiresAt, tokenHash: null, confirmedAt: null });
-    if (!row) return reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); auditAdmin(a, 'terminal_override_requested', 'terminal_override', row.id, { environment: row.environment, labId: row.labId, sessionId: row.sessionId, commandHash, blockReason: row.blockReason }); return reply.code(201).send({ id: row.id, status: row.status, expiresAt });
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString(); const row = deps.store?.createAdminOverride?.({ actorAccountId: a.id, environment: context.environment, labId: context.labId, sessionId: context.sessionId, commandHash, blockReason: b.blockReason.slice(0, 500), adminReason: b.adminReason.slice(0, 1000), status: 'pending', expiresAt, tokenHash: null, confirmedAt: null });
+    if (!row) return reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); await auditAdmin(a, 'terminal_override_requested', 'terminal_override', row.id, { environment: row.environment, labId: row.labId, sessionId: row.sessionId, commandHash }); return reply.code(201).send({ id: row.id, status: row.status, expiresAt });
   });
   app.get<{ Params: { id: string } }>('/api/admin/terminal-overrides/:id', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const row = deps.store?.getAdminOverride?.(request.params.id); if (!row) return reply.code(404).send({ error: 'NOT_FOUND' }); return { ...row, tokenHash: undefined }; });
-  app.post<{ Params: { id: string } }>('/api/admin/terminal-overrides/:id/confirm', async (request, reply) => {
+  app.post<{ Params: { id: string }; Body?: { command?: string } }>('/api/admin/terminal-overrides/:id/confirm', async (request, reply) => {
     const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply; const row = deps.store?.getAdminOverride?.(request.params.id); if (!row || row.actorAccountId !== a.id) return reply.code(404).send({ error: 'NOT_FOUND' });
+    const context = deriveOverrideContext(a.id, row.sessionId ?? undefined); if (!context || context.environment !== row.environment || context.labId !== row.labId) return reply.code(409).send({ error: 'CONTEXT_MISMATCH' });
+    if (typeof request.body?.command !== 'string' || sha256Hex(request.body.command) !== row.commandHash) return reply.code(400).send({ error: 'COMMAND_HASH_MISMATCH' });
     if (row.status !== 'pending' || Date.parse(row.expiresAt) <= Date.now()) return reply.code(409).send({ error: 'OVERRIDE_EXPIRED' });
-    if (row.environment === 'production' && terminalRuntimeEnv.CKA_TERMINAL_ADMIN_BREAK_GLASS !== 'true') return reply.code(423).send({ error: 'PRODUCTION_BREAK_GLASS_DISABLED' });
+    if (row.environment === 'production' && (terminalRuntimeEnv.CKA_TERMINAL_ADMIN_BREAK_GLASS !== 'true' || !terminalRuntimeEnv.CKA_TERMINAL_ADMIN_PASSPHRASE_HASH)) return reply.code(423).send({ error: 'PRODUCTION_BREAK_GLASS_DISABLED' });
     const token = randomBytes(32).toString('base64url'); const tokenHash = sha256Hex(token); if (!deps.store?.confirmAdminOverride?.(row.id, tokenHash, new Date().toISOString())) return reply.code(409).send({ error: 'OVERRIDE_NOT_PENDING' });
-    auditAdmin(a, 'terminal_override_confirmed', 'terminal_override', row.id, { environment: row.environment, sessionId: row.sessionId, commandHash: row.commandHash }); return { status: 'confirmed', token, expiresAt: row.expiresAt };
+    await auditAdmin(a, 'terminal_override_confirmed', 'terminal_override', row.id, { environment: row.environment, sessionId: row.sessionId, commandHash: row.commandHash }); return { status: 'confirmed', token, expiresAt: row.expiresAt };
   });
 
   app.post<{ Body: { scope?: import('./store.ts').ResetScope; scopes?: import('./store.ts').ResetScope[] } }>(
@@ -3283,86 +3300,30 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return true;
   };
 
-  app.post<{ Params: { id: string }; Body: { passphrase?: unknown } }>(
+  app.post<{ Params: { id: string }; Body: { overrideId?: unknown; token?: unknown; command?: unknown; commandHash?: unknown } }>(
     '/api/sessions/:id/terminal-admin-unlock',
     async (request, reply) => {
       reply.header('cache-control', 'no-store');
       if (!enforceLocalCsrf(request, reply)) return reply;
 
       const sessionId = request.params.id;
-      const authAccount = resolveOptionalStudyAccount(request);
+      const authAccount = await requireAdmin(request, reply);
+      if (!authAccount) return reply;
 
       if (!checkSessionOwnershipForAdminRoute(sessionId, authAccount?.id ?? null)) {
         return reply.code(404).send({ error: 'session not found' });
       }
-      if (!terminalAdminController.isConfigured()) {
-        return reply.code(403).send({ error: 'ADMIN_OVERRIDE_DISABLED' });
-      }
-      if (!authAccount || !terminalAdminController.isAdminEmail(authAccount.email)) {
-        return reply.code(403).send({ error: 'FORBIDDEN' });
-      }
-
-      const ipHash = hashClientIp(resolveClientIp(request, terminalRuntimeEnv));
-      const body = request.body as unknown;
-      const passphrase =
-        body !== null && typeof body === 'object' && !Array.isArray(body)
-          ? (body as { passphrase?: unknown }).passphrase
-          : undefined;
-
-      const result = await terminalAdminController.attemptUnlock({
-        sessionId,
-        accountId: authAccount.id,
-        ipHash,
-        passphrase,
-        onExpire: () => broadcastAdminOverride(sessionId),
-      });
-
-      if (result.status === 'kdf_busy') {
-        reply.header('retry-after', String(result.retryAfterSeconds));
-        return reply.code(429).send({
-          error: 'ADMIN_UNLOCK_RATE_LIMITED',
-          retryAfterSeconds: result.retryAfterSeconds,
-        });
-      }
-
-      if (result.status === 'locked_out') {
-        if (result.triggeredLockout) {
-          metrics.recordWsRejection('admin_lockout');
-          await closeTerminalSocketsForLockout(sessionId, authAccount.id);
-        }
-        emitTerminalAudit({
-          event: 'terminal_admin_unlock_rate_limited',
-          sessionId,
-          ipHashPrefix: ipHash.slice(0, 12),
-          retryAfterSeconds: result.retryAfterSeconds,
-          triggeredLockout: result.triggeredLockout,
-        });
-        reply.header('retry-after', String(result.retryAfterSeconds));
-        return reply.code(429).send({
-          error: 'ADMIN_UNLOCK_RATE_LIMITED',
-          retryAfterSeconds: result.retryAfterSeconds,
-        });
-      }
-
-      if (result.status === 'invalid') {
-        emitTerminalAudit({
-          event: 'terminal_admin_unlock_failed',
-          sessionId,
-          ipHashPrefix: ipHash.slice(0, 12),
-          remainingAttempts: result.remainingAttempts,
-        });
-        return reply.code(401).send({
-          error: 'INVALID_ADMIN_PASSPHRASE',
-          remainingAttempts: result.remainingAttempts,
-        });
-      }
-
-      emitTerminalAudit({
-        event: 'terminal_admin_override_unlocked',
-        sessionId,
-        ipHashPrefix: ipHash.slice(0, 12),
-        expiresAt: result.expiresAt,
-      });
+      const body = request.body ?? {};
+      if (typeof body.token !== 'string' || typeof body.command !== 'string') return reply.code(400).send({ error: 'TOKEN_AND_COMMAND_REQUIRED' });
+      const commandHash = sha256Hex(body.command);
+      if (body.commandHash !== undefined && body.commandHash !== commandHash) return reply.code(400).send({ error: 'COMMAND_HASH_MISMATCH' });
+      const context = deriveOverrideContext(authAccount.id, sessionId);
+      const row = typeof body.overrideId === 'string' ? deps.store?.getAdminOverride?.(body.overrideId) : null;
+      if (!context || !row || row.sessionId !== sessionId || row.status !== 'confirmed' || row.environment !== context.environment || row.labId !== context.labId || row.commandHash !== commandHash) return reply.code(403).send({ error: 'OVERRIDE_SCOPE_MISMATCH' });
+      const consumed = deps.store?.consumeAdminOverride?.(row.id, sha256Hex(body.token), { actorAccountId: authAccount.id, environment: context.environment, labId: context.labId ?? '', sessionId, commandHash });
+      if (!consumed) return reply.code(401).send({ error: 'INVALID_OR_REPLAYED_OVERRIDE_TOKEN' });
+      const result = terminalAdminController.activateSession(sessionId, () => broadcastAdminOverride(sessionId));
+      emitTerminalAudit({ event: 'terminal_admin_override_unlocked', sessionId, expiresAt: result.expiresAt });
       broadcastAdminOverride(sessionId);
       return reply.code(200).send({
         active: true,

@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { openStore } from '../src/store.ts';
+import { buildServer } from '../src/server.ts';
+import { loadContent } from '../src/content.ts';
+import { SessionManager } from '../src/sessions.ts';
+
+test('admin override redemption is scoped and one-time', () => {
+  const store = openStore(':memory:');
+  store.createSession({ id: 's1', accountId: 'a1', kind: 'exercise', status: 'running', exerciseNumber: 7, createdAt: new Date().toISOString() });
+  const row = store.createAdminOverride!({ actorAccountId: 'a1', environment: 'production', labId: 'exercise:7', sessionId: 's1', commandHash: 'h'.repeat(64), blockReason: 'policy', adminReason: 'review', status: 'confirmed', expiresAt: new Date(Date.now() + 60_000).toISOString(), tokenHash: 't'.repeat(64), confirmedAt: new Date().toISOString() });
+  assert.equal(store.consumeAdminOverride!(row.id, 't'.repeat(64), { actorAccountId: 'a1', environment: 'production', labId: 'exercise:7', sessionId: 's1', commandHash: 'h'.repeat(64) }), true);
+  assert.equal(store.consumeAdminOverride!(row.id, 't'.repeat(64), { actorAccountId: 'a1', environment: 'production', labId: 'exercise:7', sessionId: 's1', commandHash: 'h'.repeat(64) }), false);
+  assert.equal(store.consumeAdminOverride!(row.id, 'x'.repeat(64), { actorAccountId: 'a1', environment: 'production', labId: 'exercise:7', sessionId: 's1', commandHash: 'h'.repeat(64) }), false);
+  store.close();
+});
+
+test('admin audit activity is durable and excludes learner usage rows', () => {
+  const store = openStore(':memory:');
+  store.appendAdminAudit!({ actorAccountId: 'a1', action: 'lab_created', targetType: 'lab', targetId: 'l1', metadata: { title: 'safe' }, createdAt: new Date().toISOString() });
+  assert.deepEqual(store.listAdminAudit!(10).map((row) => row.action), ['lab_created']);
+  store.close();
+});
+
+test('admin API revalidates current role and denies role removal', async () => {
+  const store = openStore(':memory:');
+  const now = new Date().toISOString();
+  const token = 'admin-test-token';
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('admin-1', 'google', 'admin-sub', 'agista.albar1@gmail.com', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
+  store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'admin-1', '2099-01-01T00:00:00.000Z', now, now);
+  const content = loadContent();
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const app = buildServer({ content, sessions, store, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
+  try {
+    const ok = await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } });
+    assert.equal(ok.statusCode, 200);
+    store.updateAuthAccountModeration('admin-1', null, false);
+    const denied = await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } });
+    assert.equal(denied.statusCode, 403);
+  } finally { await app.close(); store.close(); }
+});

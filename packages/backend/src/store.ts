@@ -156,7 +156,7 @@ export interface SyncStateRow {
 
 export interface AdminAuditRow { id: string; actorAccountId: string; action: string; targetType: string; targetId: string | null; metadata: unknown; createdAt: string; }
 export interface AdminLabRow { id: string; title: string; description: string | null; domain: string | null; metadata: unknown; published: boolean; createdAt: string; updatedAt: string; }
-export interface AdminOverrideRow { id: string; actorAccountId: string; environment: string; labId: string | null; sessionId: string | null; commandHash: string; blockReason: string; adminReason: string; status: 'pending' | 'confirmed' | 'expired' | 'denied'; expiresAt: string; tokenHash: string | null; confirmedAt: string | null; createdAt: string; }
+export interface AdminOverrideRow { id: string; actorAccountId: string; environment: string; labId: string | null; sessionId: string | null; commandHash: string; blockReason: string; adminReason: string; status: 'pending' | 'confirmed' | 'consumed' | 'expired' | 'denied'; expiresAt: string; tokenHash: string | null; confirmedAt: string | null; createdAt: string; }
 
 /** Upsert input for an OAuth account. */
 export interface UpsertAuthAccountInput {
@@ -413,6 +413,7 @@ export interface Store {
   createAdminOverride?(row: Omit<AdminOverrideRow, 'id' | 'createdAt'> & { id?: string }): AdminOverrideRow;
   getAdminOverride?(id: string): AdminOverrideRow | null;
   confirmAdminOverride?(id: string, tokenHash: string, confirmedAt: string): boolean;
+  consumeAdminOverride?(id: string, tokenHash: string, context: { actorAccountId: string; environment: string; labId: string; sessionId: string; commandHash: string }): boolean;
 
   createAuthSession(row: AuthSessionRow): void;
   getAuthSession(idHash: string): AuthSessionRow | null;
@@ -571,6 +572,7 @@ function makeStore(db: DatabaseSync, path: string): Store {
     insertAdminOverride: db.prepare('INSERT INTO admin_override_requests (id, actor_account_id, environment, lab_id, session_id, command_hash, block_reason, admin_reason, status, expires_at, token_hash, confirmed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
     getAdminOverride: db.prepare('SELECT * FROM admin_override_requests WHERE id = ?'),
     confirmAdminOverride: db.prepare("UPDATE admin_override_requests SET status = 'confirmed', token_hash = ?, confirmed_at = ? WHERE id = ? AND status = 'pending' AND expires_at > ?"),
+    consumeAdminOverride: db.prepare("UPDATE admin_override_requests SET status = 'consumed', token_hash = NULL WHERE id = ? AND actor_account_id = ? AND environment = ? AND lab_id = ? AND session_id = ? AND command_hash = ? AND status = 'confirmed' AND expires_at > ? AND token_hash = ?"),
     sweep: db.prepare(
       `UPDATE sessions SET status = 'interrupted', updated_at = ?
        WHERE status IN ('running', 'preparing') RETURNING id`,
@@ -1071,6 +1073,9 @@ function makeStore(db: DatabaseSync, path: string): Store {
     },
     confirmAdminOverride(id, tokenHash, confirmedAt) {
       return Number(q.confirmAdminOverride.run(tokenHash, confirmedAt, id, confirmedAt).changes ?? 0) === 1;
+    },
+    consumeAdminOverride(id, tokenHash, context) {
+      return Number(q.consumeAdminOverride.run(id, context.actorAccountId, context.environment, context.labId, context.sessionId, context.commandHash, new Date().toISOString(), tokenHash).changes ?? 0) === 1;
     },
 
     createAuthSession(row) {
