@@ -2235,7 +2235,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (normalized === 'preview' || normalized === 'staging') return 'preview';
     return 'local';
   };
-  const adminEnvironment = deps.productionBoundary ? 'production' : normalizeEnvironment(terminalRuntimeEnv.CKA_ENVIRONMENT ?? 'local');
+  // The Neon boundary object exists for both preview and production; derive
+  // the override environment from its authoritative environment field rather
+  // than treating every Neon adapter as production.
+  const adminEnvironment = deps.productionBoundary?.environment ?? normalizeEnvironment(terminalRuntimeEnv.CKA_ENVIRONMENT ?? 'local');
   const adminAwsCache = new Map<string, { at: number; value: unknown }>();
   async function requireAdmin(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply) {
     if (!deps.store) { reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); return null; }
@@ -3349,7 +3352,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (body.commandHash !== undefined && body.commandHash !== commandHash) return reply.code(400).send({ error: 'COMMAND_HASH_MISMATCH' });
       const context = deriveOverrideContext(authAccount.id, sessionId);
       const row = typeof body.overrideId === 'string' ? deps.store?.getAdminOverride?.(body.overrideId) : null;
-      if (!context || !row || row.sessionId !== sessionId || row.status !== 'confirmed' || row.environment !== context.environment || row.labId !== context.labId || row.commandHash !== commandHash) return reply.code(403).send({ error: 'OVERRIDE_SCOPE_MISMATCH' });
+      if (!context || !row || row.sessionId !== sessionId || row.environment !== context.environment || row.labId !== context.labId || row.commandHash !== commandHash) return reply.code(403).send({ error: 'OVERRIDE_SCOPE_MISMATCH' });
+      if (row.status !== 'confirmed' || Date.parse(row.expiresAt) <= Date.now()) return reply.code(401).send({ error: 'INVALID_OR_REPLAYED_OVERRIDE_TOKEN' });
       if (!terminalAdminController.isConfigured()) return reply.code(context.environment === 'production' ? 423 : 403).send({ error: 'ADMIN_OVERRIDE_DISABLED' });
       if (context.environment === 'production' && terminalRuntimeEnv.CKA_TERMINAL_ADMIN_BREAK_GLASS !== 'true') return reply.code(423).send({ error: 'PRODUCTION_BREAK_GLASS_DISABLED' });
       const consumed = deps.store?.consumeAdminOverride?.(row.id, sha256Hex(body.token), { actorAccountId: authAccount.id, environment: context.environment, labId: context.labId ?? '', sessionId, commandHash });

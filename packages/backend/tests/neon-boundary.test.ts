@@ -309,7 +309,7 @@ class FakeNeonPgPool implements PgPoolLike {
     }
 
     if (tableName === 'auth_accounts' && sql.startsWith('INSERT INTO')) {
-      const [id, provider, providerSub, email, name, pictureUrl, scopes, accessEnc, refreshEnc, tokenExp, createdAt, updatedAt] = params;
+      const [id, provider, providerSub, email, name, pictureUrl, scopes, accessEnc, refreshEnc, tokenExp, createdAt, updatedAt, role, banned] = params;
       let existingKey: string | null = null;
       for (const [k, v] of state.auth_accounts.entries()) {
         if (v.provider_sub === providerSub) {
@@ -329,6 +329,8 @@ class FakeNeonPgPool implements PgPoolLike {
           refresh_token_enc: refreshEnc ?? prev.refresh_token_enc,
           token_expires_at: tokenExp,
           updated_at: updatedAt,
+          role,
+          banned,
         });
       } else {
         state.auth_accounts.set(String(id), {
@@ -344,8 +346,17 @@ class FakeNeonPgPool implements PgPoolLike {
           token_expires_at: tokenExp,
           created_at: createdAt,
           updated_at: updatedAt,
+          role,
+          banned,
         });
       }
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'auth_accounts' && sql.startsWith('UPDATE')) {
+      const [role, banned, updatedAt, id] = params;
+      const row = state.auth_accounts.get(String(id));
+      if (!row) return { rows: [], rowCount: 0 };
+      row.role = role; row.banned = banned; row.updated_at = updatedAt;
       return { rows: [], rowCount: 1 };
     }
 

@@ -279,10 +279,11 @@ export class TopologyFakeNeonPgPool implements PgPoolLike {
       return { rows: [], rowCount: 1 };
     }
     if (tableName === 'admin_override_requests' && sql.startsWith('UPDATE')) {
-      const id = String(sql.includes("status='confirmed'") ? params[2] : params[0]);
+      const confirming = sql.includes("SET status='confirmed'");
+      const id = String(confirming ? params[2] : params[0]);
       const row = state.admin_override_requests.get(id);
       if (!row) return { rows: [], rowCount: 0 };
-      if (sql.includes("status='confirmed'")) {
+      if (confirming) {
         const [tokenHash, confirmedAt] = params;
         if (row.status !== 'pending' || Date.parse(String(row.expires_at)) <= Date.parse(String(confirmedAt))) return { rows: [], rowCount: 0 };
         row.status = 'confirmed'; row.token_hash = tokenHash; row.confirmed_at = confirmedAt;
@@ -310,7 +311,7 @@ export class TopologyFakeNeonPgPool implements PgPoolLike {
     }
 
     if (tableName === 'auth_accounts' && sql.startsWith('INSERT INTO')) {
-      const [id, provider, providerSub, email, name, pictureUrl, scopes, accessEnc, refreshEnc, tokenExp, createdAt, updatedAt] = params;
+      const [id, provider, providerSub, email, name, pictureUrl, scopes, accessEnc, refreshEnc, tokenExp, createdAt, updatedAt, role, banned] = params;
       let existingKey: string | null = null;
       for (const [k, v] of state.auth_accounts.entries()) {
         if (v.provider_sub === providerSub) {
@@ -330,6 +331,8 @@ export class TopologyFakeNeonPgPool implements PgPoolLike {
           refresh_token_enc: refreshEnc ?? prev.refresh_token_enc,
           token_expires_at: tokenExp,
           updated_at: updatedAt,
+          role,
+          banned,
         });
       } else {
         state.auth_accounts.set(String(id), {
@@ -345,6 +348,8 @@ export class TopologyFakeNeonPgPool implements PgPoolLike {
           token_expires_at: tokenExp,
           created_at: createdAt,
           updated_at: updatedAt,
+          role,
+          banned,
         });
       }
       return { rows: [], rowCount: 1 };
