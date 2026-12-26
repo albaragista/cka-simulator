@@ -2265,7 +2265,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (!sessionId || !deps.store) return null;
     const session = deps.store.getSession(sessionId);
     if (!session || (session.accountId && session.accountId !== accountId)) return null;
-    return { environment: adminEnvironment, labId: session.exerciseNumber === null ? null : `exercise:${session.exerciseNumber}`, sessionId };
+    // Store one canonical representation for a session without exercise
+    // metadata; SQLite/Neon redemption compare this value byte-for-byte.
+    return { environment: adminEnvironment, labId: session.exerciseNumber === null ? '' : `exercise:${session.exerciseNumber}`, sessionId };
   };
   const safeMetadata = (value: unknown): Record<string, unknown> => {
     const redact = (input: unknown, key = ''): unknown => {
@@ -2378,6 +2380,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
 
       const result = accountStore(account.id).resetState(requested);
+      await auditAdmin(account, 'admin_reset', 'account', account.id, { scopes: requested, warnings: warnings.length });
       return { ...result, warnings };
     },
   );
@@ -2407,12 +2410,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
     }
     await deps.sessions.stopClusterByName(request.params.name);
+    await auditAdmin(account, 'cluster_stopped', 'cluster', request.params.name);
     return { ok: true };
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/start', async (request, reply) => {
     const account = await requireAdmin(request, reply); if (!account) return reply;
     await deps.sessions.startClusterByName(request.params.name);
+    await auditAdmin(account, 'cluster_started', 'cluster', request.params.name);
     return { ok: true };
   });
 
@@ -2432,7 +2437,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
       }
     }
-    return deps.sessions.cleanupOrphanedClusters('', [request.params.name]);
+    const result = await deps.sessions.cleanupOrphanedClusters('', [request.params.name]);
+    await auditAdmin(account, 'cluster_deleted', 'cluster', request.params.name);
+    return result;
   });
 
   /** Detect and remove kind clusters matching prefix or explicit names list. */
@@ -2459,7 +2466,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
       }
     }
-    return deps.sessions.cleanupOrphanedClusters(prefix, names);
+    const result = await deps.sessions.cleanupOrphanedClusters(prefix, names);
+    await auditAdmin(account, 'clusters_cleaned', 'cluster', null, { prefix, count: names?.length ?? null });
+    return result;
   });
 
   /** Pause all active/preparing sessions and stop their Docker containers. */
@@ -2471,7 +2480,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         await terminalSandboxManager.reapSessionContainer(s.id);
       }
     }
-    return deps.sessions.pauseAll();
+    const result = await deps.sessions.pauseAll();
+    await auditAdmin(account, 'clusters_paused', 'cluster', null);
+    return result;
   });
 
   /** Provision a fresh blank kind cluster with optional custom title. */
@@ -2480,6 +2491,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const owner = account.id;
     const title = typeof request.body?.title === 'string' ? request.body.title : undefined;
     const cluster = await provisionWithMetrics(() => deps.sessions.createBlankCluster(title, owner));
+    await auditAdmin(account, 'blank_cluster_created', 'cluster', cluster.id ?? null, { title: title ?? null });
     return reply.code(201).send(cluster);
   });
 
@@ -3364,12 +3376,15 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (!authAccount) return reply;
 
       if (!checkSessionOwnershipForAdminRoute(sessionId, authAccount?.id ?? null)) {
+        await auditAdmin(authAccount, 'terminal_override_lock_denied', 'terminal_override', sessionId, { outcome: 'denied', reason: 'ownership_mismatch' });
         return reply.code(404).send({ error: 'session not found' });
       }
       if (!terminalAdminController.isConfigured()) {
+        await auditAdmin(authAccount, 'terminal_override_lock_denied', 'terminal_override', sessionId, { outcome: 'denied', reason: 'admin_override_disabled' });
         return reply.code(403).send({ error: 'ADMIN_OVERRIDE_DISABLED' });
       }
       terminalAdminController.lockSession(sessionId);
+      await auditAdmin(authAccount, 'terminal_override_locked', 'terminal_override', sessionId, { outcome: 'locked', sessionId });
       emitTerminalAudit({
         event: 'terminal_admin_override_locked',
         sessionId,
@@ -3806,6 +3821,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     session: Session,
     authInfo: ReturnType<typeof resolveAuthenticatedAccount> = null,
     resolvedOwnerAccountId: string | null = null,
+    liveAdminAuthorized = false,
   ): Promise<void> => {
     let socketClosedBeforeAttach = socket.readyState !== socket.OPEN;
     socket.once('close', () => {
@@ -3829,7 +3845,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         : Boolean(callerAccountId && (!ownerAccountId || ownerAccountId === callerAccountId));
     const adminAvailable =
       terminalAdminController.isConfigured() &&
-      terminalAdminController.isAdminEmail(callerEmail) &&
+      liveAdminAuthorized &&
       ownsSessionForOverride;
 
     const trackedEntry: TrackedTerminalSocket = {
@@ -4884,6 +4900,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         auth: ReturnType<typeof resolveAuthenticatedAccount>;
         authOk: boolean;
         ownerAccountId: string | null;
+        adminAuthorized: boolean;
       }> => {
         if (deps.neonStoreSync) {
           try {
@@ -4892,12 +4909,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             recordStorageError('neon', 'hydrate');
             throw err;
           }
-          if (socket.destroyed) return { auth: null, authOk: false, ownerAccountId: null };
+          if (socket.destroyed) return { auth: null, authOk: false, ownerAccountId: null, adminAuthorized: false };
         }
         let resolvedAuth = deps.store && rawToken
           ? resolveSessionAuth(request, nowMs)
           : null;
-        let liveAdminAuthorized = true;
+        let liveIdentityValid = true;
+        let liveAdminAuthorized = false;
         // WebSocket upgrades bypass Fastify's request hooks, so perform the
         // same authoritative Neon identity check here before exposing the
         // terminal's admin override capability. A locally hydrated admin may
@@ -4905,19 +4923,17 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         // configured allowlist since the browser session was issued.
         if (resolvedAuth?.account.provider === 'neon_auth') {
           if (!deps.neonAuthUserLookup) {
-            liveAdminAuthorized = false;
+            liveIdentityValid = false;
           } else {
             const localAccount = resolvedAuth.account;
             const liveUser = await deps.neonAuthUserLookup(localAccount.providerSub, localAccount.email);
             if (!liveUser) {
-              liveAdminAuthorized = false;
+              liveIdentityValid = false;
             } else {
               const liveEmail = typeof liveUser.email === 'string' ? liveUser.email.trim().toLowerCase() : '';
               const liveRole = liveUser.role ?? null;
               const liveBanned = liveUser.banned === true;
-              const wasAdmin = localAccount.role === 'admin';
-              const isLiveAdmin = liveRole === 'admin' && !liveBanned && terminalAdminController.isAdminEmail(liveEmail);
-              if (wasAdmin && !isLiveAdmin) liveAdminAuthorized = false;
+              liveAdminAuthorized = liveRole === 'admin' && !liveBanned && terminalAdminController.isAdminEmail(liveEmail);
               // Use live values for all subsequent moderation and ownership
               // decisions; never let a stale local email/role authorize WS.
               resolvedAuth = {
@@ -4932,13 +4948,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               if (liveRole !== localAccount.role || liveBanned !== localAccount.banned) {
                 deps.store?.updateAuthAccountModeration(localAccount.id, liveRole, liveBanned, new Date(nowMs).toISOString());
               }
+              if (!liveAdminAuthorized && terminalAdminController.isOverrideActive(session.id, nowMs)) {
+                terminalAdminController.lockSession(session.id);
+              }
             }
           }
         }
         const owner = deps.store ? (deps.store.getSession(session.id)?.accountId ?? null) : null;
         const moderationOk = !resolvedAuth || isLabApprovedAccount(resolvedAuth.account);
         const ok =
-          liveAdminAuthorized &&
+          liveIdentityValid &&
           moderationOk &&
           (!requireAuth ||
             (Boolean(resolvedAuth) &&
@@ -4952,13 +4971,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             throw err;
           }
         }
-        return { auth: resolvedAuth, authOk: ok, ownerAccountId: owner };
+        return { auth: resolvedAuth, authOk: ok, ownerAccountId: owner, adminAuthorized: liveAdminAuthorized };
       };
 
       let upgradeAuth: {
         auth: ReturnType<typeof resolveAuthenticatedAccount>;
         authOk: boolean;
         ownerAccountId: string | null;
+        adminAuthorized: boolean;
       };
       try {
         upgradeAuth = deps.neonStoreSync
@@ -4996,6 +5016,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
       const auth = upgradeAuth.auth;
       const upgradeOwnerAccountId = upgradeAuth.ownerAccountId;
+      const adminAuthorized = auth?.account.provider === 'neon_auth'
+        ? upgradeAuth.adminAuthorized
+        : Boolean(auth && auth.account.role === 'admin' && !auth.account.banned && terminalAdminController.isAdminEmail(auth.account.email));
 
       // Re-check connection cap synchronously right before claiming the slot.
       const currentCount = activeTerminalConnections.get(session.id) ?? 0;
@@ -5112,7 +5135,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               clearHandshakeTimer();
               ws.off('message', onMessage);
               // Run dual token-bucket rate limiter strictly post-handshake (WSRATE-02).
-              void openTerminal(ws, session, auth, upgradeOwnerAccountId);
+              void openTerminal(ws, session, auth, upgradeOwnerAccountId, adminAuthorized);
             })();
           };
           ws.on('message', onMessage);
@@ -5123,7 +5146,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       wss.handleUpgrade(request, socket, head, (ws) => {
         attachWsErrorGuard(ws);
         ws.once('close', releaseConnectionSlot);
-        void openTerminal(ws, session, auth, upgradeOwnerAccountId);
+        void openTerminal(ws, session, auth, upgradeOwnerAccountId, adminAuthorized);
       });
     })();
   });
