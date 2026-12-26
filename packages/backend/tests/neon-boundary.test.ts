@@ -63,6 +63,9 @@ interface FakeSchemaState {
   attempts: Map<string, Record<string, unknown>>;
   question_results: Map<string, Record<string, unknown>>;
   learner_state: Map<string, Record<string, unknown>>;
+  admin_audit_log: Map<string, Record<string, unknown>>;
+  admin_labs: Map<string, Record<string, unknown>>;
+  admin_override_requests: Map<string, Record<string, unknown>>;
 }
 
 function emptySchemaState(): FakeSchemaState {
@@ -78,6 +81,9 @@ function emptySchemaState(): FakeSchemaState {
     attempts: new Map(),
     question_results: new Map(),
     learner_state: new Map(),
+    admin_audit_log: new Map(),
+    admin_labs: new Map(),
+    admin_override_requests: new Map(),
   };
 }
 
@@ -269,6 +275,32 @@ class FakeNeonPgPool implements PgPoolLike {
         state.boundary_terminal_tickets.delete(String(ticketHash));
         return { rows: [{ account_id: row.account_id, session_id: row.session_id }], rowCount: 1 };
       }
+    }
+
+    if (tableName === 'admin_audit_log' && sql.startsWith('INSERT INTO')) {
+      const [id, actor, action, targetType, targetId, metadata, createdAt] = params;
+      state.admin_audit_log.set(String(id), { id, actor_account_id: actor, action, target_type: targetType, target_id: targetId, metadata_json: metadata, created_at: createdAt });
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'admin_labs' && sql.startsWith('INSERT INTO')) {
+      const [id, title, description, domain, metadata, published, createdAt, updatedAt] = params;
+      state.admin_labs.set(String(id), { id, title, description, domain, metadata_json: metadata, published, created_at: createdAt, updated_at: updatedAt });
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'admin_override_requests' && sql.startsWith('INSERT INTO')) {
+      const [id, actor, environment, labId, sessionId, commandHash, blockReason, adminReason, status, expiresAt, tokenHash, confirmedAt, createdAt] = params;
+      state.admin_override_requests.set(String(id), { id, actor_account_id: actor, environment, lab_id: labId, session_id: sessionId, command_hash: commandHash, block_reason: blockReason, admin_reason: adminReason, status, expires_at: expiresAt, token_hash: tokenHash, confirmed_at: confirmedAt, created_at: createdAt });
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'admin_override_requests' && sql.startsWith('UPDATE')) {
+      if (sql.includes("SET status='confirmed'")) {
+        const [tokenHash, confirmedAt, id] = params; const row = state.admin_override_requests.get(String(id));
+        if (!row || row.status !== 'pending') return { rows: [], rowCount: 0 };
+        row.status = 'confirmed'; row.token_hash = tokenHash; row.confirmed_at = confirmedAt; return { rows: [], rowCount: 1 };
+      }
+      const [id, actor, environment, labId, sessionId, commandHash, _expiresAt, tokenHash] = params; const row = state.admin_override_requests.get(String(id));
+      if (!row || row.status !== 'confirmed' || row.actor_account_id !== actor || row.environment !== environment || row.lab_id !== labId || row.session_id !== sessionId || row.command_hash !== commandHash || row.token_hash !== tokenHash) return { rows: [], rowCount: 0 };
+      row.status = 'consumed'; row.token_hash = null; return { rows: [], rowCount: 1 };
     }
 
     // ---- Core Store tables ------------------------------------------------
@@ -987,6 +1019,21 @@ test('NeonBackedStore persists accounts, auth sessions, lab sessions, and learne
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('NeonBackedStore persists admin audit and one-time override lifecycle', async () => {
+  const pool = new FakeNeonPgPool();
+  const first = createNeonBackedStore(pool, 'cka_production');
+  const now = new Date().toISOString();
+  const override = first.store.createAdminOverride!({ actorAccountId: 'admin', environment: 'production', labId: 'exercise:3', sessionId: 's3', commandHash: 'h'.repeat(64), blockReason: 'blocked', adminReason: 'review', status: 'pending', expiresAt: new Date(Date.now() + 60_000).toISOString(), tokenHash: null, confirmedAt: null });
+  first.store.appendAdminAudit!({ actorAccountId: 'admin', action: 'terminal_override_requested', targetType: 'terminal_override', targetId: override.id, metadata: { environment: 'production' }, createdAt: now });
+  await first.sync.flush(); first.store.close();
+  const second = createNeonBackedStore(pool, 'cka_production'); await second.sync.ensureHydrated();
+  assert.equal(second.store.listAdminAudit!(10).length, 1);
+  assert.equal(second.store.confirmAdminOverride!(override.id, 't'.repeat(64), now), true); await second.sync.flush();
+  assert.equal(second.store.consumeAdminOverride!(override.id, 't'.repeat(64), { actorAccountId: 'admin', environment: 'production', labId: 'exercise:3', sessionId: 's3', commandHash: 'h'.repeat(64) }), true); await second.sync.flush();
+  assert.equal(second.store.consumeAdminOverride!(override.id, 't'.repeat(64), { actorAccountId: 'admin', environment: 'production', labId: 'exercise:3', sessionId: 's3', commandHash: 'h'.repeat(64) }), false);
+  second.store.close();
 });
 
 // ---------------------------------------------------------------------------
