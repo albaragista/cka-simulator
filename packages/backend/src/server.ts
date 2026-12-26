@@ -2325,7 +2325,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const context = deriveOverrideContext(a.id, row.sessionId ?? undefined); if (!context || context.environment !== row.environment || context.labId !== row.labId) return reply.code(409).send({ error: 'CONTEXT_MISMATCH' });
     if (typeof request.body?.command !== 'string' || sha256Hex(request.body.command) !== row.commandHash) return reply.code(400).send({ error: 'COMMAND_HASH_MISMATCH' });
     if (row.status !== 'pending' || Date.parse(row.expiresAt) <= Date.now()) return reply.code(409).send({ error: 'OVERRIDE_EXPIRED' });
-    if (row.environment === 'production' && (terminalRuntimeEnv.CKA_TERMINAL_ADMIN_BREAK_GLASS !== 'true' || !terminalRuntimeEnv.CKA_TERMINAL_ADMIN_PASSPHRASE_HASH)) return reply.code(423).send({ error: 'PRODUCTION_BREAK_GLASS_DISABLED' });
+    if (!terminalAdminController.isConfigured()) return reply.code(row.environment === 'production' ? 423 : 403).send({ error: 'ADMIN_OVERRIDE_DISABLED' });
+    if (row.environment === 'production' && terminalRuntimeEnv.CKA_TERMINAL_ADMIN_BREAK_GLASS !== 'true') return reply.code(423).send({ error: 'PRODUCTION_BREAK_GLASS_DISABLED' });
     const token = randomBytes(32).toString('base64url'); const tokenHash = sha256Hex(token); if (!deps.store?.confirmAdminOverride?.(row.id, tokenHash, new Date().toISOString())) return reply.code(409).send({ error: 'OVERRIDE_NOT_PENDING' });
     await auditAdmin(a, 'terminal_override_confirmed', 'terminal_override', row.id, { environment: row.environment, sessionId: row.sessionId, commandHash: row.commandHash }); return { status: 'confirmed', token, expiresAt: row.expiresAt };
   });
@@ -3320,6 +3321,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const context = deriveOverrideContext(authAccount.id, sessionId);
       const row = typeof body.overrideId === 'string' ? deps.store?.getAdminOverride?.(body.overrideId) : null;
       if (!context || !row || row.sessionId !== sessionId || row.status !== 'confirmed' || row.environment !== context.environment || row.labId !== context.labId || row.commandHash !== commandHash) return reply.code(403).send({ error: 'OVERRIDE_SCOPE_MISMATCH' });
+      if (!terminalAdminController.isConfigured()) return reply.code(context.environment === 'production' ? 423 : 403).send({ error: 'ADMIN_OVERRIDE_DISABLED' });
       const consumed = deps.store?.consumeAdminOverride?.(row.id, sha256Hex(body.token), { actorAccountId: authAccount.id, environment: context.environment, labId: context.labId ?? '', sessionId, commandHash });
       if (!consumed) return reply.code(401).send({ error: 'INVALID_OR_REPLAYED_OVERRIDE_TOKEN' });
       const result = terminalAdminController.activateSession(sessionId, () => broadcastAdminOverride(sessionId));

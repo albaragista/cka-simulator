@@ -5,6 +5,7 @@ import { openStore } from '../src/store.ts';
 import { buildServer } from '../src/server.ts';
 import { loadContent } from '../src/content.ts';
 import { SessionManager } from '../src/sessions.ts';
+import { resolveTerminalAdminConfigSafe } from '../src/terminalAdmin.ts';
 
 test('admin override redemption is scoped and one-time', () => {
   const store = openStore(':memory:');
@@ -39,4 +40,13 @@ test('admin API revalidates current role and denies role removal', async () => {
     const denied = await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } });
     assert.equal(denied.statusCode, 403);
   } finally { await app.close(); store.close(); }
+});
+
+test('malformed terminal-admin configuration fails closed before any override activation', () => {
+  const malformed = resolveTerminalAdminConfigSafe({
+    CKA_TERMINAL_ADMIN_PASSPHRASE_HASH: 'not-scrypt',
+    CKA_ADMIN_EMAILS: 'agista.albar1@gmail.com',
+  });
+  assert.equal(malformed.configured, false);
+  assert.equal(malformed.misconfigured, true);
 });
