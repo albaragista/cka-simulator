@@ -3849,23 +3849,37 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       liveAdminAuthorized &&
       ownsSessionForOverride;
     let adminCapabilityValid = liveAdminAuthorized;
+    const revokeAdminCapability = (): void => {
+      adminCapabilityValid = false;
+      // Revocation is idempotent and must happen before the failed lookup is
+      // surfaced to the socket. This prevents an already-active override from
+      // surviving an authoritative Neon outage until its normal TTL expires.
+      terminalAdminController.lockSession(session.id);
+    };
     const revalidateTerminalCapability = async (): Promise<boolean> => {
-      if (authInfo?.account.provider !== 'neon_auth' || !deps.neonAuthUserLookup) return true;
+      if (authInfo?.account.provider !== 'neon_auth') return true;
+      if (!deps.neonAuthUserLookup) {
+        revokeAdminCapability();
+        return false;
+      }
       try {
         const live = await deps.neonAuthUserLookup(authInfo.account.providerSub, authInfo.account.email);
-        if (!live) return false;
+        if (!live) {
+          revokeAdminCapability();
+          return false;
+        }
         const liveEmail = typeof live.email === 'string' ? live.email.trim().toLowerCase() : '';
         const liveRole = live.role ?? null;
         const liveBanned = live.banned === true;
         const liveAdmin = liveRole === 'admin' && !liveBanned && terminalAdminController.isAdminEmail(liveEmail);
         if (adminCapabilityValid && !liveAdmin) {
-          adminCapabilityValid = false;
-          terminalAdminController.lockSession(session.id);
+          revokeAdminCapability();
           return false;
         }
         const liveAccount = { ...authInfo.account, email: liveEmail || authInfo.account.email, role: liveRole, banned: liveBanned };
         return isLabApprovedAccount(liveAccount);
       } catch {
+        revokeAdminCapability();
         return false;
       }
     };
