@@ -295,11 +295,11 @@ class FakeNeonPgPool implements PgPoolLike {
     if (tableName === 'admin_override_requests' && sql.startsWith('UPDATE')) {
       if (sql.includes("SET status='confirmed'")) {
         const [tokenHash, confirmedAt, id] = params; const row = state.admin_override_requests.get(String(id));
-        if (!row || row.status !== 'pending') return { rows: [], rowCount: 0 };
+        if (!row || row.status !== 'pending' || String(row.expires_at) <= String(confirmedAt)) return { rows: [], rowCount: 0 };
         row.status = 'confirmed'; row.token_hash = tokenHash; row.confirmed_at = confirmedAt; return { rows: [], rowCount: 1 };
       }
-      const [id, actor, environment, labId, sessionId, commandHash, _expiresAt, tokenHash] = params; const row = state.admin_override_requests.get(String(id));
-      if (!row || row.status !== 'confirmed' || row.actor_account_id !== actor || row.environment !== environment || row.lab_id !== labId || row.session_id !== sessionId || row.command_hash !== commandHash || row.token_hash !== tokenHash) return { rows: [], rowCount: 0 };
+      const [id, actor, environment, labId, sessionId, commandHash, expiresAt, tokenHash] = params; const row = state.admin_override_requests.get(String(id));
+      if (!row || row.status !== 'confirmed' || String(row.expires_at) <= String(expiresAt) || row.actor_account_id !== actor || row.environment !== environment || row.lab_id !== labId || row.session_id !== sessionId || row.command_hash !== commandHash || row.token_hash !== tokenHash) return { rows: [], rowCount: 0 };
       row.status = 'consumed'; row.token_hash = null; return { rows: [], rowCount: 1 };
     }
 
@@ -694,6 +694,26 @@ class FakeNeonPgPool implements PgPoolLike {
 // ---------------------------------------------------------------------------
 // 1. URL validation, TLS enforcement, 2-project isolation & pool config
 // ---------------------------------------------------------------------------
+
+test('FakeNeonPgPool enforces admin override expiry predicates for confirm and consume', async () => {
+  const pool = new FakeNeonPgPool();
+  const insert = `INSERT INTO "cka_production"."admin_override_requests" (id,actor_account_id,environment,lab_id,session_id,command_hash,block_reason,admin_reason,status,expires_at,token_hash,confirmed_at,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`;
+  const expiredAt = '2020-01-01T00:00:00.000Z';
+  const now = '2026-12-26T00:00:00.000Z';
+  await pool.query(insert, ['expired-confirm', 'admin', 'production', 'exercise:3', 's3', 'h'.repeat(64), 'blocked', 'review', 'pending', expiredAt, null, null, now]);
+  const confirm = await pool.query(
+    `UPDATE "cka_production"."admin_override_requests" SET status='confirmed', token_hash=$1, confirmed_at=$2 WHERE id=$3 AND status='pending' AND expires_at>$2`,
+    ['t'.repeat(64), now, 'expired-confirm'],
+  );
+  assert.equal(confirm.rowCount, 0);
+
+  await pool.query(insert, ['expired-consume', 'admin', 'production', 'exercise:3', 's3', 'h'.repeat(64), 'blocked', 'review', 'confirmed', expiredAt, 't'.repeat(64), now, now]);
+  const consume = await pool.query(
+    `UPDATE "cka_production"."admin_override_requests" SET status='consumed', token_hash=NULL WHERE id=$1 AND actor_account_id=$2 AND environment=$3 AND lab_id=$4 AND session_id=$5 AND command_hash=$6 AND status='confirmed' AND expires_at>$7 AND token_hash=$8`,
+    ['expired-consume', 'admin', 'production', 'exercise:3', 's3', 'h'.repeat(64), now, 't'.repeat(64)],
+  );
+  assert.equal(consume.rowCount, 0);
+});
 
 test('Neon URL validation enforces postgres scheme, database name, and strict TLS (rejecting no-verify and uselibpqcompat downgrade)', () => {
   assert.throws(() => parseNeonDatabaseUrl('NEON_DATABASE_URL_PRODUCTION', ''), /valid PostgreSQL/);
