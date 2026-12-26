@@ -2437,6 +2437,8 @@ test('SEC-40-01 (b) & (c): global raw block-device & /proc kernel-interface guar
       '/etc/cka-node-policy/bin:',
       `${mockBin}:`,
     );
+    assert.equal(bashrc.includes('__CKA_IN_NODE_TRAP'), false, 'node trap reentrancy state must not be learner-mutable');
+    assert.match(bashrc, /FUNCNAME\[1\]:-.*__cka_node_policy_debug/);
     writeFileSync(rcPath, bashrc, 'utf8');
 
     // Bash only loads `--rcfile` in interactive mode without `-c`; feed commands on stdin!
