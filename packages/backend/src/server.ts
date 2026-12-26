@@ -2229,7 +2229,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
    * Scoped reset. Deletes ONLY the requested scopes; returns a summary plus
    * best-effort cluster-teardown warnings (never throws on a live cluster).
    */
-  const ADMIN_EMAIL = 'agista.albar1@gmail.com';
   const normalizeEnvironment = (value: string): 'production' | 'preview' | 'local' => {
     const normalized = value.trim().toLowerCase();
     if (normalized === 'production' || normalized === 'prod') return 'production';
@@ -2251,10 +2250,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       try {
         const live = await deps.neonAuthUserLookup(account.providerSub, account.email);
         if (!live) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
-        if (live.banned === true || live.role !== 'admin' || live.email?.trim().toLowerCase() !== ADMIN_EMAIL || !terminalAdminController.isAdminEmail(live.email)) { reply.code(403).send({ error: 'FORBIDDEN' }); return null; }
+        if (live.banned === true || live.role !== 'admin' || !terminalAdminController.isAdminEmail(live.email)) { reply.code(403).send({ error: 'FORBIDDEN' }); return null; }
       } catch { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
     }
-    if (account.banned || account.role !== 'admin' || account.email.trim().toLowerCase() !== ADMIN_EMAIL || !terminalAdminController.isAdminEmail(account.email)) {
+    if (account.banned || account.role !== 'admin' || !terminalAdminController.isAdminEmail(account.email)) {
       reply.code(403).send({ error: 'FORBIDDEN' }); return null;
     }
     return account;
@@ -2269,10 +2268,17 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return { environment: adminEnvironment, labId: session.exerciseNumber === null ? null : `exercise:${session.exerciseNumber}`, sessionId };
   };
   const safeMetadata = (value: unknown): Record<string, unknown> => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-    const out: Record<string, unknown> = {};
-    for (const [key, v] of Object.entries(value as Record<string, unknown>)) if (!/(pass|token|secret|credential|command|authorization)/i.test(key)) out[key] = typeof v === 'string' ? v.slice(0, 500) : v;
-    return out;
+    const redact = (input: unknown, key = ''): unknown => {
+      if (/(pass|token|secret|credential|command|authorization)/i.test(key)) return '[REDACTED]';
+      if (typeof input === 'string') return input.slice(0, 500);
+      if (Array.isArray(input)) return input.slice(0, 100).map((item) => redact(item));
+      if (!input || typeof input !== 'object') return input;
+      const out: Record<string, unknown> = {};
+      for (const [childKey, childValue] of Object.entries(input as Record<string, unknown>)) out[childKey] = redact(childValue, childKey);
+      return out;
+    };
+    const result = redact(value);
+    return result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : {};
   };
 
   app.get('/api/admin/users', async (request, reply) => {
@@ -3354,7 +3360,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (!enforceLocalCsrf(request, reply)) return reply;
 
       const sessionId = request.params.id;
-      const authAccount = resolveOptionalStudyAccount(request);
+      const authAccount = await requireAdmin(request, reply);
+      if (!authAccount) return reply;
 
       if (!checkSessionOwnershipForAdminRoute(sessionId, authAccount?.id ?? null)) {
         return reply.code(404).send({ error: 'session not found' });
@@ -3362,10 +3369,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (!terminalAdminController.isConfigured()) {
         return reply.code(403).send({ error: 'ADMIN_OVERRIDE_DISABLED' });
       }
-      if (!authAccount || !terminalAdminController.isAdminEmail(authAccount.email)) {
-        return reply.code(403).send({ error: 'FORBIDDEN' });
-      }
-
       terminalAdminController.lockSession(sessionId);
       emitTerminalAudit({
         event: 'terminal_admin_override_locked',
