@@ -18,6 +18,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { extname, posix, resolve, sep } from 'node:path';
 
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -33,7 +34,7 @@ import { authoredExamCheckSet } from './grader/exam-checks.ts';
 import { examTaskChecks } from './grader/exam-task-checks.ts';
 import type { Session, SessionManager } from './sessions.ts';
 import type { TaskCheck, TaskVerifyResult } from './grader/types.ts';
-import type { SessionFilter, SessionStatus, Store } from './store.ts';
+import type { AdminOverrideRow, SessionFilter, SessionStatus, Store } from './store.ts';
 import { summariseInsight, summariseMapping, summariseUsage } from './summary.ts';
 import { setupExercise } from './tasks/setup.ts';
 import {
@@ -2228,6 +2229,90 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
    * Scoped reset. Deletes ONLY the requested scopes; returns a summary plus
    * best-effort cluster-teardown warnings (never throws on a live cluster).
    */
+  const ADMIN_EMAIL = 'agista.albar1@gmail.com';
+  const adminEnvironment = terminalRuntimeEnv.CKA_ENVIRONMENT ?? (deps.productionBoundary ? 'production' : 'local');
+  const adminAwsCache = new Map<string, { at: number; value: unknown }>();
+  async function requireAdmin(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply) {
+    if (!deps.store) { reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); return null; }
+    const auth = resolveSessionAuth(request);
+    if (!auth) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+    const account = deps.store.getAuthAccount(auth.account.id);
+    if (!account) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+    if (account.provider === 'neon_auth' && deps.neonAuthUserLookup) {
+      try {
+        const live = await deps.neonAuthUserLookup(account.providerSub, account.email);
+        if (!live) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+        if (live.banned === true) { reply.code(403).send({ error: 'FORBIDDEN' }); return null; }
+      } catch { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+    }
+    if (account.banned || account.email.trim().toLowerCase() !== ADMIN_EMAIL) {
+      reply.code(403).send({ error: 'FORBIDDEN' }); return null;
+    }
+    return account;
+  }
+  const auditAdmin = (account: import('./store.ts').AuthAccountRow, action: string, targetType: string, targetId: string | null, metadata: Record<string, unknown> = {}) => {
+    deps.store?.appendAdminAudit?.({ actorAccountId: account.id, action, targetType, targetId, metadata, createdAt: new Date().toISOString() });
+  };
+  const safeMetadata = (value: unknown): Record<string, unknown> => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+    const out: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value as Record<string, unknown>)) if (!/(pass|token|secret|credential|command|authorization)/i.test(key)) out[key] = typeof v === 'string' ? v.slice(0, 500) : v;
+    return out;
+  };
+
+  app.get('/api/admin/users', async (request, reply) => {
+    const account = await requireAdmin(request, reply); if (!account) return reply;
+    return { users: deps.store?.listAuthAccounts?.().map((u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, banned: u.banned, createdAt: u.createdAt, updatedAt: u.updatedAt })) ?? [] };
+  });
+  app.patch<{ Params: { id: string }; Body?: { role?: string | null; banned?: boolean } }>('/api/admin/users/:id', async (request, reply) => {
+    const actor = await requireAdmin(request, reply); if (!actor) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
+    const target = deps.store?.getAuthAccount(request.params.id); if (!target) return reply.code(404).send({ error: 'NOT_FOUND' });
+    const role = request.body?.role === undefined ? target.role : (typeof request.body.role === 'string' ? request.body.role.slice(0, 64) : null);
+    const banned = request.body?.banned === undefined ? target.banned : Boolean(request.body.banned);
+    deps.store?.updateAuthAccountModeration(target.id, role, banned); auditAdmin(actor, 'user_moderation_updated', 'user', target.id, { role, banned });
+    return { user: { id: target.id, email: target.email, role, banned } };
+  });
+  app.post<{ Params: { id: string } }>('/api/admin/users/:id/revoke-sessions', async (request, reply) => {
+    const actor = await requireAdmin(request, reply); if (!actor) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
+    const revoked = deps.store?.revokeAuthSessions?.(request.params.id) ?? 0; auditAdmin(actor, 'sessions_revoked', 'user', request.params.id, { revoked }); return { revoked };
+  });
+  app.get('/api/admin/activity', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { activity: deps.store?.getUsageRows() ?? [] }; });
+  app.get('/api/admin/sessions', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { sessions: deps.store?.listSessions() ?? [] }; });
+  app.get('/api/admin/resources', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { resources: deps.store?.labKeyRows?.() ?? [] }; });
+  app.get('/api/admin/labs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { labs: deps.store?.listAdminLabs?.() ?? [] }; });
+  app.post<{ Body?: { title?: string; description?: string; domain?: string; metadata?: unknown; published?: boolean } }>('/api/admin/labs', async (request, reply) => {
+    const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
+    const title = typeof request.body?.title === 'string' ? request.body.title.trim().slice(0, 200) : ''; if (!title) return reply.code(400).send({ error: 'INVALID_TITLE' });
+    const lab = deps.store?.createAdminLab?.({ title, description: typeof request.body?.description === 'string' ? request.body.description.slice(0, 2000) : null, domain: typeof request.body?.domain === 'string' ? request.body.domain.slice(0, 100) : null, metadata: safeMetadata(request.body?.metadata), published: false });
+    auditAdmin(a, 'lab_created', 'lab', lab?.id ?? null, { title }); return reply.code(201).send({ lab });
+  });
+  app.patch<{ Params: { id: string }; Body?: { title?: string; description?: string; domain?: string; metadata?: unknown; published?: boolean } }>('/api/admin/labs/:id', async (request, reply) => {
+    const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
+    const lab = deps.store?.updateAdminLab?.(request.params.id, { ...request.body, metadata: request.body?.metadata === undefined ? undefined : safeMetadata(request.body.metadata) }); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); auditAdmin(a, 'lab_updated', 'lab', lab.id); return { lab };
+  });
+  app.post<{ Params: { id: string } }>('/api/admin/labs/:id/publish', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply; const lab = deps.store?.updateAdminLab?.(request.params.id, { published: true }); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); auditAdmin(a, 'lab_published', 'lab', lab.id); return { lab }; });
+  app.get('/api/admin/costs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const cached = adminAwsCache.get('costs'); if (cached && Date.now() - cached.at < 900000) return cached.value; const value = { available: false, reason: 'AWS read-only integration unavailable', cachedForSeconds: 900 }; adminAwsCache.set('costs', { at: Date.now(), value }); return value; });
+  app.get('/api/admin/aws-resources', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const cached = adminAwsCache.get('resources'); if (cached && Date.now() - cached.at < 900000) return cached.value; const value = { available: false, resources: [], reason: 'AWS read-only integration unavailable', cachedForSeconds: 900 }; adminAwsCache.set('resources', { at: Date.now(), value }); return value; });
+
+  app.post<{ Body?: { environment?: string; labId?: string; sessionId?: string; command?: string; commandHash?: string; blockReason?: string; adminReason?: string } }>('/api/admin/terminal-overrides', async (request, reply) => {
+    const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
+    const b = request.body ?? {}; const commandHash = typeof b.commandHash === 'string' && /^[a-f0-9]{64}$/i.test(b.commandHash) ? b.commandHash.toLowerCase() : (typeof b.command === 'string' ? sha256Hex(b.command) : '');
+    const denied = typeof b.command === 'string' && new RegExp('(credential|docker\\.sock|169\\.254\\.169\\.254|metadata|/dev/(?:sd|nvme)|\\b(?:shutdown|reboot|mkfs|mount)\\b)', 'i').test(b.command);
+    if (!commandHash || denied || !b.blockReason || !b.adminReason) return reply.code(400).send({ error: 'INVALID_OVERRIDE_REQUEST' });
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString(); const row = deps.store?.createAdminOverride?.({ actorAccountId: a.id, environment: typeof b.environment === 'string' ? b.environment : adminEnvironment, labId: b.labId ?? null, sessionId: b.sessionId ?? null, commandHash, blockReason: b.blockReason.slice(0, 500), adminReason: b.adminReason.slice(0, 1000), status: 'pending', expiresAt, tokenHash: null, confirmedAt: null });
+    if (!row) return reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); auditAdmin(a, 'terminal_override_requested', 'terminal_override', row.id, { environment: row.environment, labId: row.labId, sessionId: row.sessionId, commandHash, blockReason: row.blockReason }); return reply.code(201).send({ id: row.id, status: row.status, expiresAt });
+  });
+  app.get<{ Params: { id: string } }>('/api/admin/terminal-overrides/:id', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const row = deps.store?.getAdminOverride?.(request.params.id); if (!row) return reply.code(404).send({ error: 'NOT_FOUND' }); return { ...row, tokenHash: undefined }; });
+  app.post<{ Params: { id: string } }>('/api/admin/terminal-overrides/:id/confirm', async (request, reply) => {
+    const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply; const row = deps.store?.getAdminOverride?.(request.params.id); if (!row || row.actorAccountId !== a.id) return reply.code(404).send({ error: 'NOT_FOUND' });
+    if (row.status !== 'pending' || Date.parse(row.expiresAt) <= Date.now()) return reply.code(409).send({ error: 'OVERRIDE_EXPIRED' });
+    if (row.environment === 'production' && terminalRuntimeEnv.CKA_TERMINAL_ADMIN_BREAK_GLASS !== 'true') return reply.code(423).send({ error: 'PRODUCTION_BREAK_GLASS_DISABLED' });
+    const token = randomBytes(32).toString('base64url'); const tokenHash = sha256Hex(token); if (!deps.store?.confirmAdminOverride?.(row.id, tokenHash, new Date().toISOString())) return reply.code(409).send({ error: 'OVERRIDE_NOT_PENDING' });
+    auditAdmin(a, 'terminal_override_confirmed', 'terminal_override', row.id, { environment: row.environment, sessionId: row.sessionId, commandHash: row.commandHash }); return { status: 'confirmed', token, expiresAt: row.expiresAt };
+  });
+
   app.post<{ Body: { scope?: import('./store.ts').ResetScope; scopes?: import('./store.ts').ResetScope[] } }>(
     '/api/admin/reset',
     async (request, reply) => {
