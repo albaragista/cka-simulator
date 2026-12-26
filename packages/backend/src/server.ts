@@ -2345,7 +2345,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     async (request, reply) => {
       if (!deps.store) return reply.code(503).send({ error: 'store not configured' });
       if (!enforceLocalCsrf(request, reply)) return reply;
-      const account = requireStudyAccount(request, reply);
+      const account = await requireAdmin(request, reply);
       if (!account) return reply;
       const body = request.body ?? {};
       const requested: import('./store.ts').ResetScope[] = body.scopes ?? (body.scope ? [body.scope] : ['all']);
@@ -2384,7 +2384,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** List kind clusters matching prefix (default `cka-`) with session status. */
   app.get<{ Querystring: { prefix?: string } }>('/api/admin/clusters', async (request, reply) => {
-    if (!enforceLabAccess(request, reply)) return reply;
+    const account = await requireAdmin(request, reply); if (!account) return reply;
     const raw = typeof request.query?.prefix === 'string' ? request.query.prefix.trim() : '';
     const prefix = raw ? raw.replace(/\*+$/, '') : 'cka-';
     const clusters = await deps.sessions.listClustersWithStatus(prefix);
@@ -2392,14 +2392,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/attach', async (request, reply) => {
-    if (!enforceLabAccess(request, reply)) return reply;
-    const owner = resolveOptionalStudyAccount(request)?.id;
+    const account = await requireAdmin(request, reply); if (!account) return reply;
+    const owner = account.id;
     const session = await deps.sessions.attachCluster(request.params.name, owner);
     return sessionView(session, deps.sessions.now().getTime());
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/stop', async (request, reply) => {
-    if (!enforceLabAccess(request, reply)) return reply;
+    const account = await requireAdmin(request, reply); if (!account) return reply;
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
         await closeActiveSessionTerminals(s.id, 1000, 'SESSION_PAUSED');
@@ -2411,13 +2411,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/start', async (request, reply) => {
-    if (!enforceLabAccess(request, reply)) return reply;
+    const account = await requireAdmin(request, reply); if (!account) return reply;
     await deps.sessions.startClusterByName(request.params.name);
     return { ok: true };
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/delete', async (request, reply) => {
-    if (!enforceLabAccess(request, reply)) return reply;
+    const account = await requireAdmin(request, reply); if (!account) return reply;
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
         deletingSessions.add(s.id);
@@ -2437,7 +2437,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Detect and remove kind clusters matching prefix or explicit names list. */
   app.post<{ Body?: { prefix?: string; names?: string[] } }>('/api/admin/cleanup-clusters', async (request, reply) => {
-    if (!enforceLabAccess(request, reply)) return reply;
+    const account = await requireAdmin(request, reply); if (!account) return reply;
     const raw = typeof request.body?.prefix === 'string' ? request.body.prefix.trim() : '';
     const prefix = raw ? raw.replace(/\*+$/, '') : 'cka-';
     const names = Array.isArray(request.body?.names)
@@ -2464,7 +2464,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Pause all active/preparing sessions and stop their Docker containers. */
   app.post('/api/admin/pause-all', async (request, reply) => {
-    if (!enforceLabAccess(request, reply)) return reply;
+    const account = await requireAdmin(request, reply); if (!account) return reply;
     for (const s of deps.sessions.list()) {
       if (s.status === 'running' || s.status === 'preparing') {
         await closeActiveSessionTerminals(s.id, 1000, 'SESSION_PAUSED');
@@ -2476,8 +2476,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Provision a fresh blank kind cluster with optional custom title. */
   app.post<{ Body?: { title?: string } }>('/api/admin/blank-cluster', async (request, reply) => {
-    if (!enforceLabAccess(request, reply)) return reply;
-    const owner = resolveOptionalStudyAccount(request)?.id;
+    const account = await requireAdmin(request, reply); if (!account) return reply;
+    const owner = account.id;
     const title = typeof request.body?.title === 'string' ? request.body.title : undefined;
     const cluster = await provisionWithMetrics(() => deps.sessions.createBlankCluster(title, owner));
     return reply.code(201).send(cluster);
@@ -4894,12 +4894,51 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           }
           if (socket.destroyed) return { auth: null, authOk: false, ownerAccountId: null };
         }
-        const resolvedAuth = deps.store && rawToken
+        let resolvedAuth = deps.store && rawToken
           ? resolveSessionAuth(request, nowMs)
           : null;
+        let liveAdminAuthorized = true;
+        // WebSocket upgrades bypass Fastify's request hooks, so perform the
+        // same authoritative Neon identity check here before exposing the
+        // terminal's admin override capability. A locally hydrated admin may
+        // have been revoked, banned, or had their email removed from the
+        // configured allowlist since the browser session was issued.
+        if (resolvedAuth?.account.provider === 'neon_auth') {
+          if (!deps.neonAuthUserLookup) {
+            liveAdminAuthorized = false;
+          } else {
+            const localAccount = resolvedAuth.account;
+            const liveUser = await deps.neonAuthUserLookup(localAccount.providerSub, localAccount.email);
+            if (!liveUser) {
+              liveAdminAuthorized = false;
+            } else {
+              const liveEmail = typeof liveUser.email === 'string' ? liveUser.email.trim().toLowerCase() : '';
+              const liveRole = liveUser.role ?? null;
+              const liveBanned = liveUser.banned === true;
+              const wasAdmin = localAccount.role === 'admin';
+              const isLiveAdmin = liveRole === 'admin' && !liveBanned && terminalAdminController.isAdminEmail(liveEmail);
+              if (wasAdmin && !isLiveAdmin) liveAdminAuthorized = false;
+              // Use live values for all subsequent moderation and ownership
+              // decisions; never let a stale local email/role authorize WS.
+              resolvedAuth = {
+                ...resolvedAuth,
+                account: {
+                  ...localAccount,
+                  email: liveEmail || localAccount.email,
+                  role: liveRole,
+                  banned: liveBanned,
+                },
+              };
+              if (liveRole !== localAccount.role || liveBanned !== localAccount.banned) {
+                deps.store?.updateAuthAccountModeration(localAccount.id, liveRole, liveBanned, new Date(nowMs).toISOString());
+              }
+            }
+          }
+        }
         const owner = deps.store ? (deps.store.getSession(session.id)?.accountId ?? null) : null;
         const moderationOk = !resolvedAuth || isLabApprovedAccount(resolvedAuth.account);
         const ok =
+          liveAdminAuthorized &&
           moderationOk &&
           (!requireAuth ||
             (Boolean(resolvedAuth) &&

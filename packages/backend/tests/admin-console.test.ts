@@ -77,3 +77,25 @@ test('hardcoded admin email is rejected when absent from CKA_ADMIN_EMAILS', asyn
   const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'other@example.com' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
   try { assert.equal((await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } })).statusCode, 403); } finally { await app.close(); store.close(); }
 });
+
+test('cluster and reset admin routes deny authenticated non-admin accounts', async () => {
+  const store = openStore(':memory:');
+  const now = new Date().toISOString();
+  const token = 'learner-cluster-token';
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('learner-1', 'google', 'learner-sub', 'learner@example.com', 'Learner', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, null, 0);
+  store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'learner-1', '2099-01-01T00:00:00.000Z', now, now);
+  const content = loadContent();
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'admin@example.com' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
+  try {
+    for (const request of [
+      { method: 'POST' as const, url: '/api/admin/reset', payload: { scopes: ['plan'] } },
+      { method: 'GET' as const, url: '/api/admin/clusters' },
+      { method: 'POST' as const, url: '/api/admin/pause-all' },
+    ]) {
+      const response = await app.inject({ ...request, headers: { cookie: `cka_session=${token}` } });
+      assert.equal(response.statusCode, 403, `${request.method} ${request.url} must require admin`);
+    }
+  } finally { await app.close(); store.close(); }
+});
+

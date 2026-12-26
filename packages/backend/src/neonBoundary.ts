@@ -663,8 +663,11 @@ export interface NeonStoreSync {
 export function createNeonAuthUserLookup(pool: PgPoolLike): (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean } | null> {
   return async (subject, email) => {
     const result = await pool.query<{ email?: unknown; role?: unknown; banned?: unknown }>(
-      'SELECT email, role, banned FROM neon_auth."user" WHERE id = $1 OR lower(email) = lower($2) LIMIT 1',
-      [subject, email],
+      // The verified Neon subject is the stable identity binding. Never fall
+      // back to an email match: a stale local email must not authorize a
+      // different Neon user after an account change or session revocation.
+      'SELECT email, role, banned FROM neon_auth."user" WHERE id = $1 LIMIT 1',
+      [subject],
     );
     const row = result.rows[0];
     if (!row) return null;
