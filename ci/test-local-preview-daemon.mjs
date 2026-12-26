@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -477,6 +478,10 @@ async function runTests() {
         `LOCAL_PREVIEW_HOOK_TOKEN=${TEST_TOKEN}`,
         'LOCAL_PREVIEW_HOOK_TOKEN_FILE=/tmp/hook.token',
         '  export LOCAL_PREVIEW_HOOK_TOKEN_ALT=placeholder-val',
+        'CKA_ENVIRONMENT=production',
+        'export CKA_PREVIEW_MOCK_RUNNER=false',
+        'CKA_PREVIEW_RUNNER_SIGNING_SECRET=inherited-runner-secret',
+        'CKA_PREVIEW_CALLBACK_SIGNING_SECRET=inherited-callback-secret',
         'CKA_GOOGLE_CLIENT_ID=dummy-client-id',
         '',
       ].join('\n');
@@ -486,6 +491,10 @@ async function runTests() {
       assert.equal(filtered.includes('CKA_DB_PATH'), false);
       assert.equal(filtered.includes('CKA_PUBLIC_MODE'), false);
       assert.equal(filtered.includes('CKA_PREVIEW_AUTH_BYPASS'), false);
+      assert.equal(filtered.includes('CKA_ENVIRONMENT'), false);
+      assert.equal(filtered.includes('CKA_PREVIEW_MOCK_RUNNER'), false);
+      assert.equal(filtered.includes('CKA_PREVIEW_RUNNER_SIGNING_SECRET'), false);
+      assert.equal(filtered.includes('CKA_PREVIEW_CALLBACK_SIGNING_SECRET'), false);
       assert.equal(filtered.includes('LOCAL_PREVIEW_HOOK_TOKEN'), false);
       assert.match(filtered, /DUMMY_CONFIG=local-only/);
       assert.match(filtered, /CKA_AUTH_ALLOWED_EMAILS=owner@example\.com/);
@@ -569,6 +578,10 @@ async function runTests() {
           'export CKA_PUBLIC_MODE=true',
           'CKA_PREVIEW_AUTH_BYPASS=true',
           "export CKA_PREVIEW_AUTH_BYPASS='true'",
+          'CKA_ENVIRONMENT=production',
+          'CKA_PREVIEW_MOCK_RUNNER=false',
+          'CKA_PREVIEW_RUNNER_SIGNING_SECRET=inherited-runner-secret',
+          'CKA_PREVIEW_CALLBACK_SIGNING_SECRET=inherited-callback-secret',
           `LOCAL_PREVIEW_HOOK_TOKEN=${TEST_TOKEN}`,
           '',
         ].join('\n'),
@@ -731,8 +744,54 @@ async function runTests() {
       assert.equal(syncedEnvContent.includes('CKA_DB_PATH'), false);
       assert.equal(syncedEnvContent.includes('CKA_PUBLIC_MODE'), false);
       assert.equal(syncedEnvContent.includes('CKA_PREVIEW_AUTH_BYPASS'), false);
+      assert.equal(syncedEnvContent.includes('CKA_ENVIRONMENT'), false);
+      assert.equal(syncedEnvContent.includes('CKA_PREVIEW_MOCK_RUNNER'), false);
+      assert.equal(syncedEnvContent.includes('CKA_PREVIEW_RUNNER_SIGNING_SECRET'), false);
+      assert.equal(syncedEnvContent.includes('CKA_PREVIEW_CALLBACK_SIGNING_SECRET'), false);
       assert.equal(syncedEnvContent.includes('LOCAL_PREVIEW_HOOK_TOKEN'), false);
       assert.equal(syncedEnvContent.includes(TEST_TOKEN), false);
+
+      // The actual copied .env + run.sh sourcing path must not override the
+      // forced child preview boundary or fresh per-process signing values.
+      const runRoot = path.join(tmp, 'run-sh-path');
+      const binDir = path.join(runRoot, 'bin');
+      const capturePath = path.join(runRoot, 'captured-env');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.copyFileSync(path.resolve('run.sh'), path.join(runRoot, 'run.sh'));
+      fs.chmodSync(path.join(runRoot, 'run.sh'), 0o700);
+      fs.writeFileSync(path.join(binDir, 'npm'), '#!/usr/bin/env bash\nprintf "%s|%s|%s|%s\\n" "$CKA_ENVIRONMENT" "$CKA_PREVIEW_MOCK_RUNNER" "$CKA_PREVIEW_RUNNER_SIGNING_SECRET" "$CKA_PREVIEW_CALLBACK_SIGNING_SECRET" >> "$PREVIEW_ENV_CAPTURE"\n', { mode: 0o700 });
+      fs.writeFileSync(path.join(binDir, 'lsof'), '#!/usr/bin/env bash\nexit 1\n', { mode: 0o700 });
+      const sourceRunner = prepareDatabaseEnvironment({
+        mode: 'pr-preview',
+        primaryRepoDir,
+        worktreeDir,
+        baseEnv: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          CKA_ENVIRONMENT: 'production',
+          CKA_PREVIEW_MOCK_RUNNER: 'false',
+          CKA_PREVIEW_RUNNER_SIGNING_SECRET: 'inherited-runner-secret',
+          CKA_PREVIEW_CALLBACK_SIGNING_SECRET: 'inherited-callback-secret',
+        },
+      });
+      assert.notEqual(sourceRunner.childEnv.CKA_PREVIEW_RUNNER_SIGNING_SECRET, 'inherited-runner-secret');
+      assert.notEqual(sourceRunner.childEnv.CKA_PREVIEW_CALLBACK_SIGNING_SECRET, 'inherited-callback-secret');
+      const sourceRunnerAgain = prepareDatabaseEnvironment({
+        mode: 'pr-preview',
+        primaryRepoDir,
+        worktreeDir,
+        baseEnv: sourceRunner.childEnv,
+      });
+      assert.notEqual(sourceRunnerAgain.childEnv.CKA_PREVIEW_RUNNER_SIGNING_SECRET, sourceRunner.childEnv.CKA_PREVIEW_RUNNER_SIGNING_SECRET);
+      assert.notEqual(sourceRunnerAgain.childEnv.CKA_PREVIEW_CALLBACK_SIGNING_SECRET, sourceRunner.childEnv.CKA_PREVIEW_CALLBACK_SIGNING_SECRET);
+      const sourceEnvPath = path.join(runRoot, '.env');
+      fs.copyFileSync(worktreeEnvPath, sourceEnvPath);
+      execFileSync('/bin/bash', [path.join(runRoot, 'run.sh')], {
+        cwd: runRoot,
+        env: { ...sourceRunner.childEnv, PREVIEW_ENV_CAPTURE: capturePath },
+        stdio: 'ignore',
+      });
+      const expectedPrefix = `preview|true|${sourceRunner.childEnv.CKA_PREVIEW_RUNNER_SIGNING_SECRET}|${sourceRunner.childEnv.CKA_PREVIEW_CALLBACK_SIGNING_SECRET}`;
+      assert.ok(fs.readFileSync(capturePath, 'utf8').trim().split('\n').every((line) => line === expectedPrefix));
 
       assert.equal(spawnCalls[0].opts.env.CKA_DB_PATH, isolatedDbPath);
       assert.equal(spawnCalls[0].opts.env.CKA_PUBLIC_MODE, undefined);
