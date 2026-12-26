@@ -50,3 +50,20 @@ test('malformed terminal-admin configuration fails closed before any override ac
   assert.equal(malformed.configured, false);
   assert.equal(malformed.misconfigured, true);
 });
+
+test('Neon admin authorization uses the live email allowlist', async () => {
+  const store = openStore(':memory:');
+  const now = new Date().toISOString();
+  const token = 'neon-admin-test-token';
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('neon-admin-1', 'neon_auth', 'neon-admin-sub', 'agista.albar1@gmail.com', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
+  store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'neon-admin-1', '2099-01-01T00:00:00.000Z', now, now);
+  let liveEmail = 'agista.albar1@gmail.com';
+  const content = loadContent();
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const app = buildServer({ content, sessions, store, terminalSandboxManager: {} as never, createPty: async () => ({}) as never, neonAuthUserLookup: async () => ({ email: liveEmail, role: 'admin', banned: false }) });
+  try {
+    assert.equal((await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } })).statusCode, 200);
+    liveEmail = 'changed@example.com';
+    assert.equal((await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } })).statusCode, 403);
+  } finally { await app.close(); store.close(); }
+});

@@ -238,7 +238,7 @@ export interface ServerDeps {
   /** Optional runtime env override for `GET /api/release-identity` (`SSM-DEPLOY-05`). */
   releaseIdentityEnv?: NodeJS.ProcessEnv;
   /** Live Neon Auth user lookup for the Neon session exchange. */
-  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ role?: string | null; banned?: boolean } | null>;
+  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean } | null>;
   /** Optional pre-resolved metrics configuration (typically supplied by `createMainServer`). */
   metricsConfig?: MetricsConfig;
   /** Optional shared Prometheus metrics registry override for tests. */
@@ -2251,7 +2251,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       try {
         const live = await deps.neonAuthUserLookup(account.providerSub, account.email);
         if (!live) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
-        if (live.banned === true || live.role !== 'admin') { reply.code(403).send({ error: 'FORBIDDEN' }); return null; }
+        if (live.banned === true || live.role !== 'admin' || live.email?.trim().toLowerCase() !== ADMIN_EMAIL) { reply.code(403).send({ error: 'FORBIDDEN' }); return null; }
       } catch { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
     }
     if (account.banned || account.role !== 'admin' || account.email.trim().toLowerCase() !== ADMIN_EMAIL) {
@@ -3328,8 +3328,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (context.environment === 'production' && terminalRuntimeEnv.CKA_TERMINAL_ADMIN_BREAK_GLASS !== 'true') return reply.code(423).send({ error: 'PRODUCTION_BREAK_GLASS_DISABLED' });
       const consumed = deps.store?.consumeAdminOverride?.(row.id, sha256Hex(body.token), { actorAccountId: authAccount.id, environment: context.environment, labId: context.labId ?? '', sessionId, commandHash });
       if (!consumed) return reply.code(401).send({ error: 'INVALID_OR_REPLAYED_OVERRIDE_TOKEN' });
-      const result = terminalAdminController.activateSession(sessionId, () => broadcastAdminOverride(sessionId));
       await auditAdmin(authAccount, 'terminal_override_activated', 'terminal_override', row.id, { actorAccountId: authAccount.id, environment: context.environment, labId: context.labId, sessionId, commandHash, outcome: 'activated', activatedAt: new Date().toISOString() });
+      const result = terminalAdminController.activateSession(sessionId, () => broadcastAdminOverride(sessionId));
       emitTerminalAudit({ event: 'terminal_admin_override_unlocked', sessionId, expiresAt: result.expiresAt });
       broadcastAdminOverride(sessionId);
       return reply.code(200).send({

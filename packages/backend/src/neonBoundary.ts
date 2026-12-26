@@ -654,15 +654,16 @@ export interface NeonStoreSync {
 }
 
 /** Read the live Neon Auth user record from the same verified Postgres pool. */
-export function createNeonAuthUserLookup(pool: PgPoolLike): (subject: string, email: string) => Promise<{ role?: string | null; banned?: boolean } | null> {
+export function createNeonAuthUserLookup(pool: PgPoolLike): (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean } | null> {
   return async (subject, email) => {
-    const result = await pool.query<{ role?: unknown; banned?: unknown }>(
-      'SELECT role, banned FROM neon_auth."user" WHERE id = $1 OR lower(email) = lower($2) LIMIT 1',
+    const result = await pool.query<{ email?: unknown; role?: unknown; banned?: unknown }>(
+      'SELECT email, role, banned FROM neon_auth."user" WHERE id = $1 OR lower(email) = lower($2) LIMIT 1',
       [subject, email],
     );
     const row = result.rows[0];
     if (!row) return null;
     return {
+      email: typeof row.email === 'string' ? row.email : null,
       role: typeof row.role === 'string' ? row.role : null,
       banned: row.banned === true,
     };

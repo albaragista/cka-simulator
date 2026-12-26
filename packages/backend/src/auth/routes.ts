@@ -112,7 +112,7 @@ export interface AuthSyncRouteDeps {
   productionBoundary?: PreviewBypassBoundaryContext;
   /** Optional observability hooks for Prometheus metrics & redacted Loki audit logs. */
   observability?: AuthSyncObservabilityHooks;
-  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ role?: string | null; banned?: boolean } | null>;
+  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean } | null>;
 }
 
 function decodeJwtPart(value: string): Record<string, unknown> | null {
