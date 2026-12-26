@@ -410,6 +410,10 @@ export function prepareDatabaseEnvironment({
     // ambiguous (the backend fails closed in that case).
     childEnv.CKA_ENVIRONMENT = 'preview';
     childEnv.CKA_PREVIEW_MOCK_RUNNER = 'true';
+    // Preview-only signing material is ephemeral and stays in the child
+    // process environment; never persist or log it.
+    childEnv.CKA_PREVIEW_RUNNER_SIGNING_SECRET ??= crypto.randomBytes(32).toString('hex');
+    childEnv.CKA_PREVIEW_CALLBACK_SIGNING_SECRET ??= crypto.randomBytes(32).toString('hex');
     const isolatedDbPath = path.join(worktreeCkaDir, 'simulator.db');
     if (fsModule.existsSync(primaryDbPath)) {
       snapshotSqliteAtomic(primaryDbPath, isolatedDbPath, {

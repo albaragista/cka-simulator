@@ -406,6 +406,9 @@ async function runTests() {
         assert.equal(prep.childEnv.CKA_PREVIEW_AUTH_BYPASS, 'true');
         assert.equal(prep.childEnv.CKA_ENVIRONMENT, 'preview');
         assert.equal(prep.childEnv.CKA_PREVIEW_MOCK_RUNNER, 'true');
+        assert.equal(prep.childEnv.CKA_PREVIEW_RUNNER_SIGNING_SECRET.length, 64);
+        assert.equal(prep.childEnv.CKA_PREVIEW_CALLBACK_SIGNING_SECRET.length, 64);
+        assert.notEqual(prep.childEnv.CKA_PREVIEW_RUNNER_SIGNING_SECRET, prep.childEnv.CKA_PREVIEW_CALLBACK_SIGNING_SECRET);
         assert.equal(prep.childEnv.LOCAL_PREVIEW_HOOK_TOKEN, undefined);
         assert.equal(fs.statSync(sandboxDbPath).mode & 0o777, 0o600);
         assert.equal(fs.existsSync(`${sandboxDbPath}-wal`), false, 'Stale sandbox -wal sidecar must be removed');
