@@ -398,13 +398,21 @@ async function runTests() {
           mode: 'pr-preview',
           primaryRepoDir,
           worktreeDir,
-          baseEnv: { PATH: process.env.PATH, CKA_PUBLIC_MODE: 'true', LOCAL_PREVIEW_HOOK_TOKEN: TEST_TOKEN },
+          baseEnv: {
+            PATH: process.env.PATH,
+            CKA_PUBLIC_MODE: 'true',
+            LOCAL_PREVIEW_HOOK_TOKEN: TEST_TOKEN,
+            CKA_TERMINAL_ADMIN_PASSPHRASE_HASH: 'stale-admin-hash',
+            CKA_LOCKSCREEN_ENABLED: 'true',
+          },
         });
         assert.equal(prep.dbPath, sandboxDbPath);
         assert.equal(prep.childEnv.CKA_DB_PATH, sandboxDbPath);
         assert.equal(prep.childEnv.CKA_PUBLIC_MODE, undefined);
         assert.equal(prep.childEnv.CKA_PREVIEW_AUTH_BYPASS, 'true');
         assert.equal(prep.childEnv.LOCAL_PREVIEW_HOOK_TOKEN, undefined);
+        assert.equal(prep.childEnv.CKA_TERMINAL_ADMIN_PASSPHRASE_HASH, undefined);
+        assert.equal(prep.childEnv.CKA_LOCKSCREEN_ENABLED, undefined);
         assert.equal(fs.statSync(sandboxDbPath).mode & 0o777, 0o600);
         assert.equal(fs.existsSync(`${sandboxDbPath}-wal`), false, 'Stale sandbox -wal sidecar must be removed');
         assert.equal(fs.existsSync(`${sandboxDbPath}-shm`), false, 'Stale sandbox -shm sidecar must be removed');
@@ -483,6 +491,13 @@ async function runTests() {
       assert.match(filtered, /DUMMY_CONFIG=local-only/);
       assert.match(filtered, /CKA_AUTH_ALLOWED_EMAILS=owner@example\.com/);
       assert.match(filtered, /CKA_GOOGLE_CLIENT_ID=dummy-client-id/);
+
+      const isolatedFiltered = filterPreviewEnvContent(
+        `${rawEnv}CKA_LOCKSCREEN_ENABLED=true\nCKA_TERMINAL_ADMIN_PASSPHRASE_HASH=stale\n`,
+        { stripLockscreenAndSandbox: true },
+      );
+      assert.equal(isolatedFiltered.includes('CKA_LOCKSCREEN_ENABLED'), false);
+      assert.equal(isolatedFiltered.includes('CKA_TERMINAL_ADMIN_PASSPHRASE_HASH'), false);
 
       assert.equal(syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath, { tunnelEnabled: false }), true);
       assert.equal(fs.statSync(worktreeEnvPath).mode & 0o777, 0o600);

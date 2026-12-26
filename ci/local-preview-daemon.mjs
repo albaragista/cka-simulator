@@ -225,7 +225,10 @@ function ensurePrivateDir(dirPath, fsModule = fs) {
   }
 }
 
-export function filterPreviewEnvContent(rawContent, { tunnelEnabled = false } = {}) {
+export function filterPreviewEnvContent(
+  rawContent,
+  { tunnelEnabled = false, stripLockscreenAndSandbox = false } = {}
+) {
   const raw = String(rawContent ?? '');
   const endsWithNewline = raw.endsWith('\n');
   const lines = raw === '' ? [] : raw.split(/\r?\n/);
@@ -234,7 +237,7 @@ export function filterPreviewEnvContent(rawContent, { tunnelEnabled = false } = 
   }
   const kept = lines.filter((line) => {
     if (STRIPPED_PREVIEW_ENV_LINE_PATTERN.test(line)) return false;
-    if (tunnelEnabled && STRIPPED_TUNNEL_SANDBOX_ENV_LINE_PATTERN.test(line)) return false;
+    if ((tunnelEnabled || stripLockscreenAndSandbox) && STRIPPED_TUNNEL_SANDBOX_ENV_LINE_PATTERN.test(line)) return false;
     return true;
   });
   if (tunnelEnabled) {
@@ -247,7 +250,7 @@ export function filterPreviewEnvContent(rawContent, { tunnelEnabled = false } = 
 export function syncPreviewEnvFile(
   primaryEnvPath,
   worktreeEnvPath,
-  { mode = 0o600, fsModule = fs, tunnelEnabled = false } = {}
+  { mode = 0o600, fsModule = fs, tunnelEnabled = false, stripLockscreenAndSandbox = false } = {}
 ) {
   const primaryExists = fsModule.existsSync(primaryEnvPath);
   if (!primaryExists && !tunnelEnabled) {
@@ -259,7 +262,7 @@ export function syncPreviewEnvFile(
   const dir = path.dirname(worktreeEnvPath);
   fsModule.mkdirSync(dir, { recursive: true });
   const rawContent = primaryExists ? fsModule.readFileSync(primaryEnvPath, 'utf8') : '';
-  const filteredContent = filterPreviewEnvContent(rawContent, { tunnelEnabled });
+  const filteredContent = filterPreviewEnvContent(rawContent, { tunnelEnabled, stripLockscreenAndSandbox });
   const nonce = crypto.randomBytes(6).toString('hex');
   const tmpPath = path.join(dir, `.${path.basename(worktreeEnvPath)}.tmp.${process.pid}.${nonce}`);
   try {
@@ -395,7 +398,10 @@ export function prepareDatabaseEnvironment({
   const childEnv = { ...baseEnv };
   // Never expose hook token, tunnel credentials, public-mode override, or inherited preview auth bypass to child code.
   stripTunnelSecretsFromEnv(childEnv, {
-    stripLockscreenAndSandbox: mode === 'pr-preview' && Boolean(tunnelEnabled),
+    // A PR preview is always an isolated learner surface. Admin/lockscreen
+    // settings are never valid there, even when the optional public tunnel is
+    // disabled; otherwise a synced .env can reintroduce stale credentials.
+    stripLockscreenAndSandbox: mode === 'pr-preview',
   });
   delete childEnv.CKA_PUBLIC_MODE;
   delete childEnv.CKA_PREVIEW_AUTH_BYPASS;
@@ -656,7 +662,12 @@ export function createPreviewDeployer(config = {}) {
     // or expose hook/tunnel/lockscreen secrets (CTG-EDGE-04), without ever logging .env contents.
     const primaryEnvPath = path.join(primaryRepoDir, '.env');
     const worktreeEnvPath = path.join(worktreeDir, '.env');
-    syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath, { mode: 0o600, fsModule, tunnelEnabled });
+    syncPreviewEnvFile(primaryEnvPath, worktreeEnvPath, {
+      mode: 0o600,
+      fsModule,
+      tunnelEnabled,
+      stripLockscreenAndSandbox: mode === 'pr-preview',
+    });
 
     return resolvedSha;
   }
