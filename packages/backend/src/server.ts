@@ -4914,6 +4914,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const requireAuth = publicBind || Boolean(boundary);
       const rawToken = cookies[SESSION_COOKIE_NAME];
       const connectionCount = activeTerminalConnections.get(session.id) ?? 0;
+      const revokeUpgradeOverride = (): void => {
+        if (terminalAdminController.isOverrideActive(session.id, (deps.authNow ?? (() => new Date()))().getTime())) {
+          terminalAdminController.lockSession(session.id);
+        }
+      };
 
       if (requireAuth && !rawToken) {
         metrics.recordWsRejection('unauthorized');
@@ -4948,9 +4953,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             await deps.neonStoreSync.ensureHydrated();
           } catch (err) {
             recordStorageError('neon', 'hydrate');
+            revokeUpgradeOverride();
             throw err;
           }
-          if (socket.destroyed) return { auth: null, authOk: false, ownerAccountId: null, adminAuthorized: false };
+          if (socket.destroyed) {
+            revokeUpgradeOverride();
+            return { auth: null, authOk: false, ownerAccountId: null, adminAuthorized: false };
+          }
         }
         let resolvedAuth = deps.store && rawToken
           ? resolveSessionAuth(request, nowMs)
@@ -4965,11 +4974,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         if (resolvedAuth?.account.provider === 'neon_auth') {
           if (!deps.neonAuthUserLookup) {
             liveIdentityValid = false;
+            revokeUpgradeOverride();
           } else {
             const localAccount = resolvedAuth.account;
             const liveUser = await deps.neonAuthUserLookup(localAccount.providerSub, localAccount.email);
             if (!liveUser) {
               liveIdentityValid = false;
+              revokeUpgradeOverride();
             } else {
               const liveEmail = typeof liveUser.email === 'string' ? liveUser.email.trim().toLowerCase() : '';
               const liveRole = liveUser.role ?? null;
@@ -5009,6 +5020,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             await deps.neonStoreSync.flush();
           } catch (err) {
             recordStorageError('neon', 'flush');
+            revokeUpgradeOverride();
             throw err;
           }
         }
@@ -5027,11 +5039,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           : await verifyUpgradeAuth();
       } catch {
         metrics.recordWsRejection('unauthorized');
+        revokeUpgradeOverride();
         socket.destroy();
         return;
       }
 
       if (socket.destroyed || !upgradeAuth.authOk) {
+        if (!upgradeAuth.authOk) revokeUpgradeOverride();
         if (!upgradeAuth.authOk) {
           const deniedAccount = upgradeAuth.auth?.account;
           if (deniedAccount?.provider === 'neon_auth' && deniedAccount.banned) {
