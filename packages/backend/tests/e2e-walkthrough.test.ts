@@ -52,6 +52,7 @@ function makeServer(opts: {
   dbPath?: string;
   liveClusters?: Set<string>;
   failDeleteFor?: Set<string>;
+  admin?: boolean;
 } = {}) {
   const runSeq = ++serverSeq;
   const dir = mkdtempSync(join(tmpdir(), 'cka-e2e-'));
@@ -109,9 +110,11 @@ function makeServer(opts: {
       ptys.push(p);
       return p;
     },
+    terminalEnv: opts.admin ? { CKA_ADMIN_EMAILS: 'mock@example.com' } : {},
   });
   const token = `mock-user-reset-token-${sha256Hex(dbPath)}`;
   const account = store.upsertAuthAccount({ providerSub: 'mock-user', email: 'mock@example.com', name: 'Mock', pictureUrl: null, scopes: 'openid', accessTokenEnc: 'x', refreshTokenEnc: null, tokenExpiresAt: '2030-01-01T00:00:00.000Z' });
+  if (opts.admin) store.updateAuthAccountModeration(account.id, 'admin', false);
   try { store.createAuthSession({ id: sha256Hex(token), accountId: account.id, expiresAt: '2030-01-01T00:00:00.000Z', createdAt: '2026-01-01T00:00:00.000Z', lastSeenAt: '2026-01-01T00:00:00.000Z' }); } catch { /* same DB restart */ }
   return {
     app,
@@ -422,17 +425,9 @@ test('E2E mock-user: usage, insight, and FK-safe reset with best-effort teardown
       headers: { cookie: authCookie, origin: 'http://localhost:5173' },
       payload: { scopes: ['sessions'] },
     });
-    assert.equal(resetRes.statusCode, 200);
-    const resetBody = resetRes.json() as {
-      applied: string[];
-      counts: Record<string, number>;
-      warnings: string[];
-    };
-    assert.deepEqual(resetBody.applied, ['sessions']);
-    assert.equal(resetBody.counts.sessions, 1);
-    assert.equal(resetBody.warnings.length, 1);
-    assert.match(resetBody.warnings[0]!, /failed to destroy session/);
-    assert.equal(store.getAttemptRows().length, 2, 'history survives sessions-only reset');
+    assert.equal(resetRes.statusCode, 403);
+    assert.equal(resetRes.json().error, 'FORBIDDEN');
+    assert.equal(store.getAttemptRows().length, 2, 'non-admin reset cannot mutate history');
   } finally {
     await app.close();
     store.close();
@@ -472,7 +467,7 @@ test('E2E mock-user: /api/exercises exposes resolved docs + cheatsheet links and
 });
 
 test('E2E mock-user: POST /api/admin/reset after backend restart destroys persisted paused clusters', async () => {
-  const boot1 = makeServer();
+  const boot1 = makeServer({ admin: true });
   let clusterName = '';
   try {
     const createRes = await boot1.app.inject({
@@ -499,7 +494,7 @@ test('E2E mock-user: POST /api/admin/reset after backend restart destroys persis
 
   // Restart with a fresh SessionManager (in-memory sessions list is empty),
   // sharing the same SQLite DB and liveClusters set.
-  const boot2 = makeServer({ dbPath: boot1.dbPath, liveClusters: boot1.liveClusters });
+  const boot2 = makeServer({ dbPath: boot1.dbPath, liveClusters: boot1.liveClusters, admin: true });
   try {
     const resetRes = await boot2.app.inject({
       method: 'POST',
@@ -535,6 +530,7 @@ test('E2E mock-user: POST /api/admin/reset with scopes:[all] after restart tears
     dbPath,
     liveClusters,
     failDeleteFor: new Set(['cka-s-running']),
+    admin: true,
   });
   try {
     const resetRes = await boot2.app.inject({

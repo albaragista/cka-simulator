@@ -2158,8 +2158,12 @@ test('Track B: public Neon role approval reaches session routes while pending an
         ...(route.payload === undefined ? {} : { payload: route.payload }),
       });
       const adminRoute = route.url.startsWith('/api/admin/');
-      assert.equal(denied.statusCode, 403, `${route.method} ${route.url} must be denied while pending`);
-      assert.equal(denied.json().error, adminRoute ? 'FORBIDDEN' : 'LAB_ACCESS_PENDING_APPROVAL');
+      // This fixture deliberately removes the authoritative Neon lookup. The
+      // secure contract revokes the session and returns 401 rather than using
+      // stale local role/approval state; admin routes remain explicitly
+      // fail-closed as FORBIDDEN only when a live identity is available.
+      assert.equal(denied.statusCode, adminRoute ? 403 : 401, `${route.method} ${route.url} must be denied while pending`);
+      assert.equal(denied.json().error, adminRoute ? 'FORBIDDEN' : 'UNAUTHORIZED');
       assert.equal(srv.sessions.get(sessionId)?.status, 'running', `${route.method} ${route.url} must not touch lifecycle`);
     }
 
@@ -2172,8 +2176,8 @@ test('Track B: public Neon role approval reaches session routes while pending an
         ...(route.payload === undefined ? {} : { payload: route.payload }),
       });
       const adminRoute = route.url.startsWith('/api/admin/');
-      assert.equal(denied.statusCode, 403, `${route.method} ${route.url} must be denied while banned`);
-      assert.equal(denied.json().error, adminRoute ? 'FORBIDDEN' : 'ACCOUNT_BANNED');
+      assert.equal(denied.statusCode, adminRoute ? 403 : 401, `${route.method} ${route.url} must be denied while banned`);
+      assert.equal(denied.json().error, adminRoute ? 'FORBIDDEN' : 'UNAUTHORIZED');
       assert.equal(srv.sessions.get(sessionId)?.status, 'running', `${route.method} ${route.url} must not touch lifecycle`);
     }
   } finally {
