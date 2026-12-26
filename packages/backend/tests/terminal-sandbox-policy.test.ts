@@ -301,7 +301,11 @@ test('SBXSTATIC-01: manifest redirections forward from read-only workstation to 
   // learner container's read-only root filesystem. The DEBUG trap forwards it
   // as one remote command so the redirection is evaluated on the node.
   assert.match(rc, /\*"\/etc\/kubernetes\/manifests\/"\*\)/);
-  assert.match(rc, /cka_ssh control-plane "\$cmd"/);
+  assert.equal(
+    rc.includes('__forward_cmd=${__forward_cmd//\\$do/--dry-run=client -o yaml}'),
+    true,
+  );
+  assert.match(rc, /cka_ssh control-plane "\$__forward_cmd"/);
   assert.match(rc, /return 1/);
   assert.match(rc, /export do='--dry-run=client -o yaml'/);
   assert.equal(command.includes('/etc/kubernetes/manifests/static.yaml'), true);
