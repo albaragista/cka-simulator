@@ -2251,10 +2251,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       try {
         const live = await deps.neonAuthUserLookup(account.providerSub, account.email);
         if (!live) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
-        if (live.banned === true || live.role !== 'admin' || live.email?.trim().toLowerCase() !== ADMIN_EMAIL) { reply.code(403).send({ error: 'FORBIDDEN' }); return null; }
+        if (live.banned === true || live.role !== 'admin' || live.email?.trim().toLowerCase() !== ADMIN_EMAIL || !terminalAdminController.isAdminEmail(live.email)) { reply.code(403).send({ error: 'FORBIDDEN' }); return null; }
       } catch { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
     }
-    if (account.banned || account.role !== 'admin' || account.email.trim().toLowerCase() !== ADMIN_EMAIL) {
+    if (account.banned || account.role !== 'admin' || account.email.trim().toLowerCase() !== ADMIN_EMAIL || !terminalAdminController.isAdminEmail(account.email)) {
       reply.code(403).send({ error: 'FORBIDDEN' }); return null;
     }
     return account;

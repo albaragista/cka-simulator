@@ -214,7 +214,7 @@ export class TerminalAdminController {
   }
 
   isAdminEmail(email: string | null | undefined): boolean {
-    if (!this.config.configured || typeof email !== 'string') return false;
+    if (typeof email !== 'string') return false;
     return this.config.adminEmails.has(email.trim().toLowerCase());
   }
 

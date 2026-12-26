@@ -32,7 +32,7 @@ test('admin API revalidates current role and denies role removal', async () => {
   store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'admin-1', '2099-01-01T00:00:00.000Z', now, now);
   const content = loadContent();
   const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
-  const app = buildServer({ content, sessions, store, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
+  const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'agista.albar1@gmail.com' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
   try {
     const ok = await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } });
     assert.equal(ok.statusCode, 200);
@@ -60,10 +60,20 @@ test('Neon admin authorization uses the live email allowlist', async () => {
   let liveEmail = 'agista.albar1@gmail.com';
   const content = loadContent();
   const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
-  const app = buildServer({ content, sessions, store, terminalSandboxManager: {} as never, createPty: async () => ({}) as never, neonAuthUserLookup: async () => ({ email: liveEmail, role: 'admin', banned: false }) });
+  const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'agista.albar1@gmail.com' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never, neonAuthUserLookup: async () => ({ email: liveEmail, role: 'admin', banned: false }) });
   try {
     assert.equal((await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } })).statusCode, 200);
     liveEmail = 'changed@example.com';
     assert.equal((await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } })).statusCode, 403);
   } finally { await app.close(); store.close(); }
+});
+
+test('hardcoded admin email is rejected when absent from CKA_ADMIN_EMAILS', async () => {
+  const store = openStore(':memory:');
+  const now = new Date().toISOString(); const token = 'not-allowlisted-token';
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('not-allowlisted', 'google', 'not-allowlisted-sub', 'agista.albar1@gmail.com', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
+  store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'not-allowlisted', '2099-01-01T00:00:00.000Z', now, now);
+  const content = loadContent(); const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'other@example.com' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
+  try { assert.equal((await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } })).statusCode, 403); } finally { await app.close(); store.close(); }
 });
