@@ -594,7 +594,9 @@ test('Fix 5: Preview mock runner serves ready prerequisites, full session/gradin
       headers: { cookie: owner.cookie, origin: dynamicBranchOrigin },
       payload: { scope: 'all' },
     });
-    assert.equal(resetRes.statusCode, 200);
+    // `/api/admin/reset` requires a live configured admin; the ordinary
+    // preview owner must be denied rather than receiving learner reset power.
+    assert.equal(resetRes.statusCode, 403);
   } finally {
     await srv.app.close();
   }
