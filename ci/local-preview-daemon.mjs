@@ -405,6 +405,10 @@ export function prepareDatabaseEnvironment({
   ensurePrivateDir(worktreeCkaDir, fsModule);
 
   if (mode === 'pr-preview') {
+    // A PR preview is its own Neon preview boundary. The copied .env may
+    // select the Neon adapter, but must not leave the runtime environment
+    // ambiguous (the backend fails closed in that case).
+    childEnv.CKA_ENVIRONMENT = 'preview';
     const isolatedDbPath = path.join(worktreeCkaDir, 'simulator.db');
     if (fsModule.existsSync(primaryDbPath)) {
       snapshotSqliteAtomic(primaryDbPath, isolatedDbPath, {

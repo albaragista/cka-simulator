@@ -404,6 +404,7 @@ async function runTests() {
         assert.equal(prep.childEnv.CKA_DB_PATH, sandboxDbPath);
         assert.equal(prep.childEnv.CKA_PUBLIC_MODE, undefined);
         assert.equal(prep.childEnv.CKA_PREVIEW_AUTH_BYPASS, 'true');
+        assert.equal(prep.childEnv.CKA_ENVIRONMENT, 'preview');
         assert.equal(prep.childEnv.LOCAL_PREVIEW_HOOK_TOKEN, undefined);
         assert.equal(fs.statSync(sandboxDbPath).mode & 0o777, 0o600);
         assert.equal(fs.existsSync(`${sandboxDbPath}-wal`), false, 'Stale sandbox -wal sidecar must be removed');
@@ -417,6 +418,7 @@ async function runTests() {
           baseEnv: { PATH: process.env.PATH, CKA_PREVIEW_AUTH_BYPASS: 'false' },
         });
         assert.equal(prepOverride.childEnv.CKA_PREVIEW_AUTH_BYPASS, 'true');
+        assert.equal(prepOverride.childEnv.CKA_ENVIRONMENT, 'preview');
 
         // post-merge and rollback-development completely delete CKA_PREVIEW_AUTH_BYPASS even when inherited as 'true'
         const prepPostMerge = prepareDatabaseEnvironment({
@@ -730,6 +732,7 @@ async function runTests() {
       assert.equal(spawnCalls[0].opts.env.CKA_DB_PATH, isolatedDbPath);
       assert.equal(spawnCalls[0].opts.env.CKA_PUBLIC_MODE, undefined);
       assert.equal(spawnCalls[0].opts.env.CKA_PREVIEW_AUTH_BYPASS, 'true');
+      assert.equal(spawnCalls[0].opts.env.CKA_ENVIRONMENT, 'preview');
       assert.equal(killCalls.some((k) => k.pid === 51111 && k.signal === 'SIGTERM'), true);
 
       // 6b. post-merge: uses primaryRepoDir/.cka/simulator.db, strips CKA_PUBLIC_MODE & CKA_PREVIEW_AUTH_BYPASS, uses --force checkout, skips npm ci
