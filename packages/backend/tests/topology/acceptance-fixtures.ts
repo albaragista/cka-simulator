@@ -279,11 +279,26 @@ export class TopologyFakeNeonPgPool implements PgPoolLike {
       return { rows: [], rowCount: 1 };
     }
     if (tableName === 'admin_override_requests' && sql.startsWith('UPDATE')) {
-      const id = String(params[params.length - 1]);
+      const id = String(sql.includes("status='confirmed'") ? params[2] : params[0]);
       const row = state.admin_override_requests.get(id);
       if (!row) return { rows: [], rowCount: 0 };
-      if (sql.includes("status='confirmed'")) { row.status = 'confirmed'; row.token_hash = params[0]; row.confirmed_at = params[1]; }
-      else { row.status = 'consumed'; row.token_hash = null; }
+      if (sql.includes("status='confirmed'")) {
+        const [tokenHash, confirmedAt] = params;
+        if (row.status !== 'pending' || Date.parse(String(row.expires_at)) <= Date.parse(String(confirmedAt))) return { rows: [], rowCount: 0 };
+        row.status = 'confirmed'; row.token_hash = tokenHash; row.confirmed_at = confirmedAt;
+      } else {
+        const [, actor, environment, labId, sessionId, commandHash, now, tokenHash] = params;
+        if (row.actor_account_id !== actor || row.environment !== environment || row.lab_id !== labId || row.session_id !== sessionId || row.command_hash !== commandHash || row.status !== 'confirmed' || Date.parse(String(row.expires_at)) <= Date.parse(String(now)) || row.token_hash !== tokenHash) return { rows: [], rowCount: 0 };
+        row.status = 'consumed'; row.token_hash = null;
+      }
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'admin_labs' && sql.startsWith('UPDATE')) {
+      const id = String(params[params.length - 1]);
+      const row = state.admin_labs.get(id);
+      if (!row) return { rows: [], rowCount: 0 };
+      row.title = params[0] ?? row.title; row.description = params[1] ?? row.description; row.domain = params[2] ?? row.domain;
+      row.metadata_json = params[3] ?? row.metadata_json; row.published = params[4] ?? row.published; row.updated_at = params[5];
       return { rows: [], rowCount: 1 };
     }
 
@@ -332,6 +347,13 @@ export class TopologyFakeNeonPgPool implements PgPoolLike {
           updated_at: updatedAt,
         });
       }
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'auth_accounts' && sql.startsWith('UPDATE')) {
+      const [role, banned, updatedAt, id] = params;
+      const row = state.auth_accounts.get(String(id));
+      if (!row) return { rows: [], rowCount: 0 };
+      row.role = role; row.banned = banned; row.updated_at = updatedAt;
       return { rows: [], rowCount: 1 };
     }
 

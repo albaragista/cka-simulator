@@ -67,6 +67,15 @@ function makeThrowingRunner(): CommandRunner {
   };
 }
 
+test('Neon acceptance fixture enforces scoped one-time override predicates', async () => {
+  const pool = new TopologyFakeNeonPgPool('cka_preview');
+  await pool.query('CREATE TABLE IF NOT EXISTS "cka_preview"."admin_override_requests" (id TEXT PRIMARY KEY)');
+  await pool.query('INSERT INTO "cka_preview"."admin_override_requests" (id,actor_account_id,environment,lab_id,session_id,command_hash,block_reason,admin_reason,status,expires_at,token_hash,confirmed_at,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)', ['r1','a1','preview','lab1','s1','hash','policy','reason','confirmed','2099-01-01T00:00:00.000Z','token','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z']);
+  const mismatch = await pool.query('UPDATE "cka_preview"."admin_override_requests" SET status=\'consumed\', token_hash=NULL WHERE id=$1 AND actor_account_id=$2 AND environment=$3 AND lab_id=$4 AND session_id=$5 AND command_hash=$6 AND status=\'confirmed\' AND expires_at>$7 AND token_hash=$8', ['r1','wrong','preview','lab1','s1','hash','2026-12-01T00:00:00.000Z','token']);
+  assert.equal(mismatch.rowCount, 0);
+  assert.equal(pool.tableRows('cka_preview', 'admin_override_requests')[0]?.status, 'confirmed');
+});
+
 // ---------------------------------------------------------------------------
 // Fix 1 & Fix 3 (Backend): Static SPA serving, path traversal confinement,
 // preview <meta name="cka-preview-origins"> injection, and Dockerfile ARGs
@@ -953,11 +962,16 @@ test('Blocker 3: POST /api/admin/blank-cluster and /api/admin/clusters/:name/att
       headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
       payload: { title: 'Sandbox Cluster' },
     });
-    // Cluster lifecycle is privileged and this fixture does not include the
-    // terminal-admin break-glass configuration; fail closed before mutation.
-    assert.equal(blankRes.statusCode, 403);
-    assert.equal(blankRes.json().error, 'FORBIDDEN');
-    return;
+    assert.equal(blankRes.statusCode, 201);
+    const blank = blankRes.json() as { id: string; title: string };
+    assert.equal(blank.title, 'Sandbox Cluster');
+    const blankRow = pool.tableRows('cka_preview', 'sessions').find((r) => r.id === blank.id);
+    assert.equal(blankRow?.account_id, owner.accountId);
+
+    const ownerBlankTicket = await srv.app.inject({ method: 'POST', url: `/api/production/sessions/${blank.id}/terminal-ticket`, headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN }, payload: { runner: 'mock' } });
+    assert.equal(ownerBlankTicket.statusCode, 201);
+    const peerBlankTicket = await srv.app.inject({ method: 'POST', url: `/api/production/sessions/${blank.id}/terminal-ticket`, headers: { cookie: peer.cookie, origin: PREVIEW_ORIGIN }, payload: { runner: 'mock' } });
+    assert.equal(peerBlankTicket.statusCode, 404);
 
   } finally {
     await srv.app.close();
