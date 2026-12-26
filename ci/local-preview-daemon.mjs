@@ -409,6 +409,7 @@ export function prepareDatabaseEnvironment({
     // select the Neon adapter, but must not leave the runtime environment
     // ambiguous (the backend fails closed in that case).
     childEnv.CKA_ENVIRONMENT = 'preview';
+    childEnv.CKA_PREVIEW_MOCK_RUNNER = 'true';
     const isolatedDbPath = path.join(worktreeCkaDir, 'simulator.db');
     if (fsModule.existsSync(primaryDbPath)) {
       snapshotSqliteAtomic(primaryDbPath, isolatedDbPath, {
