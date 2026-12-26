@@ -442,8 +442,8 @@ export function buildNodePolicyBashrc(): string {
     // Keep the exam generator shortcuts available when a workstation command
     // is transparently forwarded to the kubelet node by the workstation DEBUG
     // trap (for example: `kubectl run x $do > /etc/kubernetes/manifests/x.yaml`).
-    `export do=${shellQuote(EXAM_VARS.do)}`,
-    `export now=${shellQuote(EXAM_VARS.now)}`,
+    `export do=${shellQuote(EXAM_VARS.do!)}`,
+    `export now=${shellQuote(EXAM_VARS.now!)}`,
     'export TERM=xterm-256color',
     'export LANG=C.UTF-8',
     'export CKA_POLICY_CONTEXT=node',

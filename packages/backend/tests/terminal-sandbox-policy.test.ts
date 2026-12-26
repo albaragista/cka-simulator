@@ -284,6 +284,30 @@ test('Layer 1: EXAM_ALIASES removes d/de docker aliases while preserving all CKA
   assert.match(rc, /^k\(\) \{ kubectl "\$@"; \}/m);
 });
 
+test('SBXSTATIC-01: manifest redirections forward from read-only workstation to writable control-plane node', () => {
+  const command = 'kubectl run x --image=nginx --port=80 $do > /etc/kubernetes/manifests/static.yaml';
+  const rc = examShellBootstrap({
+    clusterName: 'cka-static-route',
+    kubeconfig: '/etc/cka-sandbox/kubeconfig',
+    sandboxBroker: {
+      socketPath: '/run/cka-ssh/broker.sock',
+      token: 'static-route-token',
+      context: 'workstation',
+    },
+  });
+  const nodeRc = buildNodePolicyBashrc();
+
+  // This is the exact preview command that previously redirected into the
+  // learner container's read-only root filesystem. The DEBUG trap forwards it
+  // as one remote command so the redirection is evaluated on the node.
+  assert.match(rc, /\*"\/etc\/kubernetes\/manifests\/"\*\)/);
+  assert.match(rc, /cka_ssh control-plane "\$cmd"/);
+  assert.match(rc, /return 1/);
+  assert.match(rc, /export do='--dry-run=client -o yaml'/);
+  assert.equal(command.includes('/etc/kubernetes/manifests/static.yaml'), true);
+  assert.match(nodeRc, /export do='--dry-run=client -o yaml'/);
+});
+
 // ---------------------------------------------------------------------------
 // 2. Layer 1: TSB-EDGE-01 kubeconfig isolation, TSB-EDGE-02 SSH pinning & broker
 // ---------------------------------------------------------------------------
