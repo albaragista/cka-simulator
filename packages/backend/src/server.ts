@@ -3329,6 +3329,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const consumed = deps.store?.consumeAdminOverride?.(row.id, sha256Hex(body.token), { actorAccountId: authAccount.id, environment: context.environment, labId: context.labId ?? '', sessionId, commandHash });
       if (!consumed) return reply.code(401).send({ error: 'INVALID_OR_REPLAYED_OVERRIDE_TOKEN' });
       await auditAdmin(authAccount, 'terminal_override_activated', 'terminal_override', row.id, { actorAccountId: authAccount.id, environment: context.environment, labId: context.labId, sessionId, commandHash, outcome: 'activated', activatedAt: new Date().toISOString() });
+      if (deps.neonStoreSync) {
+        try {
+          await deps.neonStoreSync.flush(requestContexts.get(request));
+        } catch {
+          return reply.code(503).send({ error: 'ADMIN_OVERRIDE_PERSISTENCE_FAILED' });
+        }
+      }
       const result = terminalAdminController.activateSession(sessionId, () => broadcastAdminOverride(sessionId));
       emitTerminalAudit({ event: 'terminal_admin_override_unlocked', sessionId, expiresAt: result.expiresAt });
       broadcastAdminOverride(sessionId);
