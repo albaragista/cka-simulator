@@ -2244,6 +2244,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (!auth) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
     const account = deps.store.getAuthAccount(auth.account.id);
     if (!account) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+    if (account.provider === 'neon_auth' && !deps.neonAuthUserLookup) {
+      reply.code(401).send({ error: 'UNAUTHORIZED' }); return null;
+    }
     if (account.provider === 'neon_auth' && deps.neonAuthUserLookup) {
       try {
         const live = await deps.neonAuthUserLookup(account.providerSub, account.email);
@@ -3322,9 +3325,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const row = typeof body.overrideId === 'string' ? deps.store?.getAdminOverride?.(body.overrideId) : null;
       if (!context || !row || row.sessionId !== sessionId || row.status !== 'confirmed' || row.environment !== context.environment || row.labId !== context.labId || row.commandHash !== commandHash) return reply.code(403).send({ error: 'OVERRIDE_SCOPE_MISMATCH' });
       if (!terminalAdminController.isConfigured()) return reply.code(context.environment === 'production' ? 423 : 403).send({ error: 'ADMIN_OVERRIDE_DISABLED' });
+      if (context.environment === 'production' && terminalRuntimeEnv.CKA_TERMINAL_ADMIN_BREAK_GLASS !== 'true') return reply.code(423).send({ error: 'PRODUCTION_BREAK_GLASS_DISABLED' });
       const consumed = deps.store?.consumeAdminOverride?.(row.id, sha256Hex(body.token), { actorAccountId: authAccount.id, environment: context.environment, labId: context.labId ?? '', sessionId, commandHash });
       if (!consumed) return reply.code(401).send({ error: 'INVALID_OR_REPLAYED_OVERRIDE_TOKEN' });
       const result = terminalAdminController.activateSession(sessionId, () => broadcastAdminOverride(sessionId));
+      await auditAdmin(authAccount, 'terminal_override_activated', 'terminal_override', row.id, { actorAccountId: authAccount.id, environment: context.environment, labId: context.labId, sessionId, commandHash, outcome: 'activated', activatedAt: new Date().toISOString() });
       emitTerminalAudit({ event: 'terminal_admin_override_unlocked', sessionId, expiresAt: result.expiresAt });
       broadcastAdminOverride(sessionId);
       return reply.code(200).send({
