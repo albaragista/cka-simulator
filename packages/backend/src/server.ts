@@ -2398,6 +2398,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const account = await requireAdmin(request, reply); if (!account) return reply;
     const owner = account.id;
     const session = await deps.sessions.attachCluster(request.params.name, owner);
+    await auditAdmin(account, 'cluster_attached', 'cluster', request.params.name, { sessionId: session.id });
     return sessionView(session, deps.sessions.now().getTime());
   });
 
@@ -3847,6 +3848,27 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       terminalAdminController.isConfigured() &&
       liveAdminAuthorized &&
       ownsSessionForOverride;
+    let adminCapabilityValid = liveAdminAuthorized;
+    const revalidateTerminalCapability = async (): Promise<boolean> => {
+      if (authInfo?.account.provider !== 'neon_auth' || !deps.neonAuthUserLookup) return true;
+      try {
+        const live = await deps.neonAuthUserLookup(authInfo.account.providerSub, authInfo.account.email);
+        if (!live) return false;
+        const liveEmail = typeof live.email === 'string' ? live.email.trim().toLowerCase() : '';
+        const liveRole = live.role ?? null;
+        const liveBanned = live.banned === true;
+        const liveAdmin = liveRole === 'admin' && !liveBanned && terminalAdminController.isAdminEmail(liveEmail);
+        if (adminCapabilityValid && !liveAdmin) {
+          adminCapabilityValid = false;
+          terminalAdminController.lockSession(session.id);
+          return false;
+        }
+        const liveAccount = { ...authInfo.account, email: liveEmail || authInfo.account.email, role: liveRole, banned: liveBanned };
+        return isLabApprovedAccount(liveAccount);
+      } catch {
+        return false;
+      }
+    };
 
     const trackedEntry: TrackedTerminalSocket = {
       ws: socket,
@@ -3879,7 +3901,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       onMessage: (handler) => {
         const rateLimiter = new TerminalWsRateLimiter(wsRateLimitConfig, monotonicNowMs);
         let rateLimitRejected = false;
-        const onWsMessage = (data: import('ws').RawData) => {
+        const onWsMessage = async (data: import('ws').RawData) => {
           if (rateLimitRejected) return;
           const payloadByteLength = wsRawDataByteLength(data);
           if (payloadByteLength > TERMINAL_MAX_PAYLOAD_BYTES) {
@@ -3913,6 +3935,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             : Array.isArray(data)
               ? Buffer.concat(data)
               : Buffer.from(data);
+          if (!(await revalidateTerminalCapability())) {
+            metrics.recordWsRejection('unauthorized');
+            socket.close(1008, 'ADMIN_REVALIDATION_REQUIRED');
+            return;
+          }
           handler(payload.toString());
         };
         socket.on('message', onWsMessage);
