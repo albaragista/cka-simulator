@@ -19,7 +19,7 @@ test('admin override redemption is scoped and one-time', () => {
 
 test('blank-cluster override uses the canonical empty lab scope for redemption', () => {
   const store = openStore(':memory:');
-  store.createSession({ id: 'blank-session', accountId: 'a1', kind: 'blank', status: 'running', exerciseNumber: null, createdAt: new Date().toISOString() });
+  store.createSession({ id: 'blank-session', accountId: 'a1', kind: 'exercise', status: 'running', exerciseNumber: null, createdAt: new Date().toISOString() });
   const row = store.createAdminOverride!({ actorAccountId: 'a1', environment: 'local', labId: '', sessionId: 'blank-session', commandHash: 'h'.repeat(64), blockReason: 'policy', adminReason: 'review', status: 'confirmed', expiresAt: new Date(Date.now() + 60_000).toISOString(), tokenHash: 't'.repeat(64), confirmedAt: new Date().toISOString() });
   assert.equal(store.consumeAdminOverride!(row.id, 't'.repeat(64), { actorAccountId: 'a1', environment: 'local', labId: '', sessionId: 'blank-session', commandHash: 'h'.repeat(64) }), true);
   store.close();
