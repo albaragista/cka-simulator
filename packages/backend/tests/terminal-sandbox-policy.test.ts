@@ -307,6 +307,9 @@ test('SBXSTATIC-01: manifest redirections forward from read-only workstation to 
   );
   assert.match(rc, /cka_ssh control-plane "\$__forward_cmd"/);
   assert.match(rc, /return 1/);
+  assert.match(rc, /FUNCNAME\[1\]:-.*__cka_policy_debug/);
+  assert.equal(rc.includes('__CKA_IN_POLICY_TRAP'), false);
+  assert.equal(rc.includes('__CKA_IN_POLICY_TRAP=1'), false);
   assert.match(rc, /export do='--dry-run=client -o yaml'/);
   assert.equal(command.includes('/etc/kubernetes/manifests/static.yaml'), true);
   assert.match(nodeRc, /export do='--dry-run=client -o yaml'/);
