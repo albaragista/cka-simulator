@@ -888,6 +888,30 @@ type LabAuthoringPayload = {
   published?: unknown;
 };
 
+const SAFE_METADATA_REDACTED = '[REDACTED]';
+const SAFE_METADATA_SENSITIVE_KEY = /(?:pass(?:word|phrase)?|credential|secret|token|authorization|auth(?:orization)?[-_ ]?header|api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|cookie|session)/i;
+const SAFE_METADATA_EXECUTABLE_KEY = /^(?:script|scripts|executable|exec|shell|run|commandline|command[-_ ]?script)$/i;
+
+/**
+ * Keep metadata JSON-safe and declarative. Unknown fields are retained for
+ * forward compatibility, but credentials are replaced and executable/script
+ * payloads are omitted at every nesting level.
+ */
+export function safeMetadata(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((entry) => safeMetadata(entry));
+  if (!value || typeof value !== 'object') return value;
+  const output: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (SAFE_METADATA_EXECUTABLE_KEY.test(key)) continue;
+    if (SAFE_METADATA_SENSITIVE_KEY.test(key)) {
+      output[key] = SAFE_METADATA_REDACTED;
+      continue;
+    }
+    output[key] = safeMetadata(entry);
+  }
+  return output;
+}
+
 const LAB_COMMAND_FORBIDDEN = /[\r\n;`]|&&|\|\||\$\(|[<>]/;
 function parseLabPayload(raw: unknown, partial: boolean): import('./store.ts').UpdateLabInput | { title: string; taskSteps: string[]; commandValidations: import('./store.ts').LabRow['commandValidations']; references: import('./store.ts').LabRow['references']; domainId: string; notes: string; published: boolean } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('body must be an object');
@@ -906,7 +930,7 @@ function parseLabPayload(raw: unknown, partial: boolean): import('./store.ts').U
     if (!Array.isArray(body.commandValidations)) throw new Error('commandValidations must be an array');
     out.commandValidations = body.commandValidations.map((item) => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid command validation');
-      const value = item as Record<string, unknown>;
+      const value = safeMetadata(item) as Record<string, unknown>;
       if (typeof value.command !== 'string' || !value.command.trim() || LAB_COMMAND_FORBIDDEN.test(value.command)) throw new Error('invalid command validation command');
       const hasOutput = typeof value.expectedOutput === 'string' && value.expectedOutput.length > 0;
       const hasPattern = typeof value.pattern === 'string' && value.pattern.length > 0;
