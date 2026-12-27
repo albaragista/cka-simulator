@@ -770,6 +770,7 @@ export function createNeonBackedStore(
       adminAudit,
       adminLabs,
       adminOverrides,
+      labs,
     ] = await Promise.all([
       pool.query(`SELECT * FROM ${s}."auth_accounts"`),
       pool.query(`SELECT * FROM ${s}."auth_sessions"`),
@@ -782,6 +783,7 @@ export function createNeonBackedStore(
       pool.query(`SELECT * FROM ${s}."admin_audit_log"`),
       pool.query(`SELECT * FROM ${s}."admin_labs"`),
       pool.query(`SELECT * FROM ${s}."admin_override_requests"`),
+      pool.query(`SELECT * FROM ${s}."labs"`),
     ]);
 
     if (ctx.closed) return;

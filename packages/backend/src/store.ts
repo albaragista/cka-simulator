@@ -339,6 +339,54 @@ CREATE TABLE IF NOT EXISTS labs (
 CREATE INDEX IF NOT EXISTS labs_account_updated_idx ON labs(account_id, updated_at DESC);
 `;
 
+const SCHEMA_ADMIN = `
+CREATE TABLE IF NOT EXISTS admin_audit_log (
+  id TEXT PRIMARY KEY,
+  actor_account_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_id TEXT,
+  metadata_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS admin_audit_created_idx ON admin_audit_log(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS admin_labs (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  description TEXT,
+  domain TEXT,
+  metadata_json TEXT NOT NULL,
+  published INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS admin_lab_permissions (
+  lab_id TEXT NOT NULL REFERENCES admin_labs(id) ON DELETE CASCADE,
+  domain TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  PRIMARY KEY (lab_id, domain, resource)
+);
+
+CREATE TABLE IF NOT EXISTS admin_override_requests (
+  id TEXT PRIMARY KEY,
+  actor_account_id TEXT NOT NULL,
+  environment TEXT NOT NULL,
+  lab_id TEXT,
+  session_id TEXT,
+  command_hash TEXT NOT NULL,
+  block_reason TEXT NOT NULL,
+  admin_reason TEXT NOT NULL,
+  status TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  token_hash TEXT,
+  confirmed_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS admin_override_expiry_idx ON admin_override_requests(expires_at);
+`;
+
 export interface Store {
   /** Raw handle, exposed only for tests. */
   readonly db: DatabaseSync;
