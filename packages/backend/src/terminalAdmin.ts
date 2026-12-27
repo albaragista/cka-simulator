@@ -214,7 +214,7 @@ export class TerminalAdminController {
   }
 
   isAdminEmail(email: string | null | undefined): boolean {
-    if (!this.config.configured || typeof email !== 'string') return false;
+    if (typeof email !== 'string') return false;
     return this.config.adminEmails.has(email.trim().toLowerCase());
   }
 
@@ -226,6 +226,17 @@ export class TerminalAdminController {
       return false;
     }
     return true;
+  }
+
+  /** Activate a review-approved, server-issued one-time token. */
+  activateSession(sessionId: string, onExpire?: () => void, nowMs = this.nowMs()): TerminalAdminOverrideState {
+    this.clearSessionTimer(sessionId);
+    const expiresAtMs = nowMs + this.overrideTtlMs;
+    const expiresAtIso = new Date(expiresAtMs).toISOString();
+    const timer = setTimeout(() => this.expireSession(sessionId), this.overrideTtlMs);
+    timer.unref?.();
+    this.activeOverrides.set(sessionId, { expiresAtMs, expiresAtIso, timer, onExpire });
+    return { active: true, available: true, expiresAt: expiresAtIso };
   }
 
   getOverrideState(

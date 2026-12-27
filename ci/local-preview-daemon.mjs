@@ -74,7 +74,7 @@ export const VALID_MODES = new Set(['pr-preview', 'post-merge', 'rollback-develo
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const STRIPPED_PREVIEW_ENV_LINE_PATTERN =
-  /^\s*(?:export\s+)?(?:CKA_DB_PATH|CKA_PUBLIC_MODE|CKA_PREVIEW_AUTH_BYPASS|LOCAL_PREVIEW_HOOK_TOKEN[A-Za-z0-9_]*|CKA_PREVIEW_TUNNEL_[A-Za-z0-9_]*)\s*=/;
+  /^\s*(?:export\s+)?(?:CKA_DB_PATH|CKA_PUBLIC_MODE|CKA_PREVIEW_AUTH_BYPASS|CKA_ENVIRONMENT|CKA_PREVIEW_MOCK_RUNNER|CKA_PREVIEW_RUNNER_SIGNING_SECRET|CKA_PREVIEW_CALLBACK_SIGNING_SECRET|LOCAL_PREVIEW_HOOK_TOKEN[A-Za-z0-9_]*|CKA_PREVIEW_TUNNEL_[A-Za-z0-9_]*)\s*=/;
 const STRIPPED_TUNNEL_SANDBOX_ENV_LINE_PATTERN =
   /^\s*(?:export\s+)?(?:CKA_LOCKSCREEN_[A-Za-z0-9_]*|CKA_TERMINAL_ADMIN_[A-Za-z0-9_]*|CKA_TERMINAL_SANDBOX_MODE)\s*=/;
 const PREVIEW_TUNNEL_ENV_KEY_PATTERN = /^CKA_PREVIEW_TUNNEL_[A-Za-z0-9_]*$/;
@@ -405,6 +405,15 @@ export function prepareDatabaseEnvironment({
   ensurePrivateDir(worktreeCkaDir, fsModule);
 
   if (mode === 'pr-preview') {
+    // A PR preview is its own Neon preview boundary. The copied .env may
+    // select the Neon adapter, but must not leave the runtime environment
+    // ambiguous (the backend fails closed in that case).
+    childEnv.CKA_ENVIRONMENT = 'preview';
+    childEnv.CKA_PREVIEW_MOCK_RUNNER = 'true';
+    // Preview-only signing material is ephemeral and stays in the child
+    // process environment; never persist or log it.
+    childEnv.CKA_PREVIEW_RUNNER_SIGNING_SECRET = crypto.randomBytes(32).toString('hex');
+    childEnv.CKA_PREVIEW_CALLBACK_SIGNING_SECRET = crypto.randomBytes(32).toString('hex');
     const isolatedDbPath = path.join(worktreeCkaDir, 'simulator.db');
     if (fsModule.existsSync(primaryDbPath)) {
       snapshotSqliteAtomic(primaryDbPath, isolatedDbPath, {

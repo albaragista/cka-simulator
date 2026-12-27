@@ -316,6 +316,12 @@ export function buildNeonSchemaStatements(rawSchema: NeonSchema): string[] {
       first_failed_at TIMESTAMPTZ NOT NULL,
       locked_until TIMESTAMPTZ
     )`,
+    `CREATE TABLE IF NOT EXISTS ${s}."admin_audit_log" (id TEXT PRIMARY KEY, actor_account_id TEXT NOT NULL, action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT, metadata_json TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS admin_audit_created_idx ON ${s}."admin_audit_log" (created_at DESC)`,
+    `CREATE TABLE IF NOT EXISTS ${s}."admin_labs" (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, domain TEXT, metadata_json TEXT NOT NULL, published BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS ${s}."admin_lab_permissions" (lab_id TEXT NOT NULL REFERENCES ${s}."admin_labs"(id) ON DELETE CASCADE, domain TEXT NOT NULL, resource TEXT NOT NULL, PRIMARY KEY (lab_id, domain, resource))`,
+    `CREATE TABLE IF NOT EXISTS ${s}."admin_override_requests" (id TEXT PRIMARY KEY, actor_account_id TEXT NOT NULL, environment TEXT NOT NULL, lab_id TEXT, session_id TEXT, command_hash TEXT NOT NULL, block_reason TEXT NOT NULL, admin_reason TEXT NOT NULL, status TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, token_hash TEXT, confirmed_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS admin_override_expiry_idx ON ${s}."admin_override_requests" (expires_at)`,
   ];
 }
 
@@ -654,15 +660,19 @@ export interface NeonStoreSync {
 }
 
 /** Read the live Neon Auth user record from the same verified Postgres pool. */
-export function createNeonAuthUserLookup(pool: PgPoolLike): (subject: string, email: string) => Promise<{ role?: string | null; banned?: boolean } | null> {
+export function createNeonAuthUserLookup(pool: PgPoolLike): (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean } | null> {
   return async (subject, email) => {
-    const result = await pool.query<{ role?: unknown; banned?: unknown }>(
-      'SELECT role, banned FROM neon_auth."user" WHERE id = $1 OR lower(email) = lower($2) LIMIT 1',
-      [subject, email],
+    const result = await pool.query<{ email?: unknown; role?: unknown; banned?: unknown }>(
+      // The verified Neon subject is the stable identity binding. Never fall
+      // back to an email match: a stale local email must not authorize a
+      // different Neon user after an account change or session revocation.
+      'SELECT email, role, banned FROM neon_auth."user" WHERE id = $1 LIMIT 1',
+      [subject],
     );
     const row = result.rows[0];
     if (!row) return null;
     return {
+      email: typeof row.email === 'string' ? row.email : null,
       role: typeof row.role === 'string' ? row.role : null,
       banned: row.banned === true,
     };
@@ -730,6 +740,7 @@ export function createNeonBackedStore(
   };
 
   const val = <T>(v: T | null | undefined): T | null => (v === undefined || v === null ? null : v);
+  const normalizeTimestamp = (value: unknown): string => value instanceof Date ? value.toISOString() : value as string;
 
   const hydrateContextFromNeon = async (ctx: NeonRequestContext): Promise<void> => {
     await bootstrapper.ensureReady();
@@ -742,6 +753,9 @@ export function createNeonBackedStore(
       attempts,
       questionResults,
       learnerState,
+      adminAudit,
+      adminLabs,
+      adminOverrides,
     ] = await Promise.all([
       pool.query(`SELECT * FROM ${s}."auth_accounts"`),
       pool.query(`SELECT * FROM ${s}."auth_sessions"`),
@@ -751,6 +765,9 @@ export function createNeonBackedStore(
       pool.query(`SELECT * FROM ${s}."attempts"`),
       pool.query(`SELECT * FROM ${s}."question_results"`),
       pool.query(`SELECT * FROM ${s}."learner_state"`),
+      pool.query(`SELECT * FROM ${s}."admin_audit_log"`),
+      pool.query(`SELECT * FROM ${s}."admin_labs"`),
+      pool.query(`SELECT * FROM ${s}."admin_override_requests"`),
     ]);
 
     if (ctx.closed) return;
@@ -895,6 +912,12 @@ export function createNeonBackedStore(
       for (const r of learnerState.rows) {
         upsertLearner.run(r.key as string, r.value as string, r.updated_at as string);
       }
+      const insertAudit = db.prepare('INSERT OR REPLACE INTO admin_audit_log (id, actor_account_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+      for (const r of adminAudit.rows) insertAudit.run(r.id as string, r.actor_account_id as string, r.action as string, r.target_type as string, val(r.target_id as string | null), r.metadata_json as string, normalizeTimestamp(r.created_at));
+      const insertLab = db.prepare('INSERT OR REPLACE INTO admin_labs (id, title, description, domain, metadata_json, published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+      for (const r of adminLabs.rows) insertLab.run(r.id as string, r.title as string, val(r.description as string | null), val(r.domain as string | null), r.metadata_json as string, r.published === true ? 1 : 0, r.created_at as string, r.updated_at as string);
+      const insertOverride = db.prepare('INSERT OR REPLACE INTO admin_override_requests (id, actor_account_id, environment, lab_id, session_id, command_hash, block_reason, admin_reason, status, expires_at, token_hash, confirmed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      for (const r of adminOverrides.rows) insertOverride.run(r.id as string, r.actor_account_id as string, r.environment as string, val(r.lab_id as string | null), val(r.session_id as string | null), r.command_hash as string, r.block_reason as string, r.admin_reason as string, r.status as string, r.expires_at as string, val(r.token_hash as string | null), val(r.confirmed_at as string | null), r.created_at as string);
 
       db.exec('COMMIT');
     } catch (err) {
@@ -1300,6 +1323,43 @@ export function createNeonBackedStore(
         `UPDATE ${s}."auth_accounts" SET role = $1, banned = $2, updated_at = $3 WHERE id = $4`,
         [role, banned, updatedAt, id],
       );
+    },
+
+    listAuthAccounts: () => getInner().listAuthAccounts?.() ?? [],
+    listAuthSessions: () => getInner().listAuthSessions?.() ?? [],
+    revokeAuthSessions(accountId) {
+      const n = getInner().revokeAuthSessions?.(accountId) ?? 0;
+      enqueue(`DELETE FROM ${s}."auth_sessions" WHERE account_id = $1`, [accountId]);
+      return n;
+    },
+    appendAdminAudit(input) {
+      const row = getInner().appendAdminAudit!(input);
+      enqueue(`INSERT INTO ${s}."admin_audit_log" (id, actor_account_id, action, target_type, target_id, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)`, [row.id, row.actorAccountId, row.action, row.targetType, val(row.targetId), JSON.stringify(row.metadata ?? {}), row.createdAt]);
+      return row;
+    },
+    listAdminAudit: (limit) => getInner().listAdminAudit?.(limit) ?? [],
+    listAdminLabs: () => getInner().listAdminLabs?.() ?? [],
+    createAdminLab(input) {
+      const row = getInner().createAdminLab!(input);
+      enqueue(`INSERT INTO ${s}."admin_labs" (id,title,description,domain,metadata_json,published,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [row.id, row.title, val(row.description), val(row.domain), JSON.stringify(row.metadata ?? {}), row.published, row.createdAt, row.updatedAt]);
+      return row;
+    },
+    updateAdminLab(id, patch) {
+      const row = getInner().updateAdminLab!(id, patch); if (!row) return null;
+      enqueue(`UPDATE ${s}."admin_labs" SET title=COALESCE($1,title), description=COALESCE($2,description), domain=COALESCE($3,domain), metadata_json=COALESCE($4,metadata_json), published=COALESCE($5,published), updated_at=$6 WHERE id=$7`, [val(patch.title), val(patch.description), val(patch.domain), patch.metadata === undefined ? null : JSON.stringify(patch.metadata), patch.published === undefined ? null : patch.published, row.updatedAt, id]);
+      return row;
+    },
+    createAdminOverride(input) {
+      const row = getInner().createAdminOverride!(input);
+      enqueue(`INSERT INTO ${s}."admin_override_requests" (id,actor_account_id,environment,lab_id,session_id,command_hash,block_reason,admin_reason,status,expires_at,token_hash,confirmed_at,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, [row.id,row.actorAccountId,row.environment,val(row.labId),val(row.sessionId),row.commandHash,row.blockReason,row.adminReason,row.status,row.expiresAt,val(row.tokenHash),val(row.confirmedAt),row.createdAt]);
+      return row;
+    },
+    getAdminOverride: (id) => getInner().getAdminOverride?.(id) ?? null,
+    confirmAdminOverride(id, tokenHash, confirmedAt) {
+      const ok = getInner().confirmAdminOverride!(id, tokenHash, confirmedAt); if (ok) enqueue(`UPDATE ${s}."admin_override_requests" SET status='confirmed', token_hash=$1, confirmed_at=$2 WHERE id=$3 AND status='pending' AND expires_at>$2`, [tokenHash, confirmedAt, id], { requireRowCount: 1 }); return ok;
+    },
+    consumeAdminOverride(id, tokenHash, context) {
+      const ok = getInner().consumeAdminOverride!(id, tokenHash, context); if (ok) enqueue(`UPDATE ${s}."admin_override_requests" SET status='consumed', token_hash=NULL WHERE id=$1 AND actor_account_id=$2 AND environment=$3 AND lab_id=$4 AND session_id=$5 AND command_hash=$6 AND status='confirmed' AND expires_at>$7 AND token_hash=$8`, [id,context.actorAccountId,context.environment,context.labId,context.sessionId,context.commandHash,new Date().toISOString(),tokenHash], { requireRowCount: 1 }); return ok;
     },
 
     createAuthSession(row) {
