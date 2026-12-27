@@ -86,6 +86,26 @@ test('evaluateExpectation handles every expectation kind', () => {
   );
 });
 
+test('evaluateExpectation preserves one stdout newline without stderr', () => {
+  assert.equal(
+    evaluateExpectation(
+      { kind: 'matches', pattern: '^/etc/kubernetes/manifests\\n?$' },
+      { code: 0, stdout: '/etc/kubernetes/manifests\n', stderr: '' },
+    ),
+    true,
+  );
+});
+
+test('evaluateExpectation separates stdout and stderr when both are present', () => {
+  assert.equal(
+    evaluateExpectation(
+      { kind: 'matches', pattern: '^result\\nwarning$' },
+      { code: 0, stdout: 'result', stderr: 'warning' },
+    ),
+    true,
+  );
+});
+
 test('describeExpectation is human readable', () => {
   assert.equal(describeExpectation({ kind: 'exit-zero' }), 'command succeeds (exit 0)');
   assert.match(describeExpectation({ kind: 'contains', value: 'yes' }), /contains "yes"/);
@@ -432,6 +452,22 @@ test('Lab 10 remote checks parse through the generated shell bootstrap', () => {
     assert.equal(result.status, 0, `${id} must remain parseable: ${result.stderr}`);
     assert.doesNotMatch(byId.get(id)!.script!, /ssh control-plane/);
   }
+});
+
+test('Lab 10 path checks accept command output with one trailing newline', async () => {
+  const set = authoredCheckSet(10)!;
+  const pathCheck = set.checks.find((check) => check.id === '10-static-path')!;
+  const removedCheck = set.checks.find((check) => check.id === '10-manifest-removed')!;
+  const pathResult = await runSingleCheck(
+    pathCheck,
+    fakeClient({ [pathCheck.script!]: { code: 0, stdout: '/etc/kubernetes/manifests\n', stderr: '' } }),
+  );
+  assert.equal(pathResult.passed, true);
+  const removedResult = await runSingleCheck(
+    removedCheck,
+    fakeClient({ [removedCheck.script!]: { code: 0, stdout: '', stderr: '' } }),
+  );
+  assert.equal(removedResult.passed, true);
 });
 
 test('runSingleCheck reports pass and fail against a fake client', async () => {
