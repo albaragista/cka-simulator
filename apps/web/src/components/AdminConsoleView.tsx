@@ -5,13 +5,12 @@ import { DOMAIN_NAME } from '../lib/domains.ts';
 import {
   ADMIN_LAB_DOMAINS,
   buildAdminLabPayload,
-  metadataFromLab,
   validateAdminLab,
   type LabAuthoringForm,
 } from '../lib/adminLabAuthoring.ts';
 
 type User = { id: string; email: string; name?: string | null; role: string | null; banned: boolean; createdAt?: string };
-type Lab = { id: string; title: string; description: string | null; domain: string | null; metadata?: unknown; published: boolean; updatedAt?: string };
+type Lab = { id: string; title: string; taskSteps: string[]; commandValidations: Array<{ command: string; expectedOutput?: string; pattern?: string }>; references: Array<{ label: string; url: string }>; domainId: string; notes: string; published: boolean; updatedAt?: string; description?: string | null; domain?: string | null };
 type Session = { id: string; accountId?: string | null; status: string; clusterName?: string | null; kind?: string; updatedAt?: string };
 type Cluster = { name: string; status?: string; sessionId?: string | null; context?: string };
 type Activity = { id?: string; action: string; targetType?: string; targetId?: string | null; createdAt?: string };
@@ -40,11 +39,10 @@ const emptyData: AdminData = {
 
 const emptyLabForm: LabAuthoringForm = {
   title: '',
-  description: '',
   domain: '',
   notes: '',
   taskSteps: [],
-  commandChecks: [],
+  commandValidations: [],
   references: [],
 };
 
@@ -196,14 +194,14 @@ export function AdminConsoleView() {
   };
 
   const editLab = (lab: Lab) => {
-    const m = metadataFromLab(lab.metadata);
     setEditingLab(lab.id);
     setLabForm({
       title: lab.title,
-      description: lab.description ?? '',
-      domain: ADMIN_LAB_DOMAINS.includes(lab.domain as never) ? (lab.domain as LabAuthoringForm['domain']) : '',
-      ...m,
-      taskSteps: m.taskSteps.map((text) => ({ text })),
+      domain: ADMIN_LAB_DOMAINS.includes(lab.domainId as never) ? (lab.domainId as LabAuthoringForm['domain']) : '',
+      notes: lab.notes ?? '',
+      taskSteps: (lab.taskSteps ?? []).map((text) => ({ text })),
+      commandValidations: (lab.commandValidations ?? []).map((row) => ({ command: row.command ?? '', expectedOutput: row.expectedOutput ?? '', pattern: row.pattern ?? '' })),
+      references: lab.references ?? [],
     });
   };
 
@@ -454,16 +452,6 @@ export function AdminConsoleView() {
               </select>
             </label>
             <label className="text-sm">
-              Description
-              <textarea
-                aria-label="Lab description"
-                className="admin-input min-h-20"
-                maxLength={2000}
-                value={labForm.description}
-                onChange={(e) => setLabField('description', e.target.value)}
-              />
-            </label>
-            <label className="text-sm">
               Notes
               <textarea
                 aria-label="Lab notes"
@@ -543,13 +531,13 @@ export function AdminConsoleView() {
               <button
                 type="button"
                 className="admin-action"
-                onClick={() => setLabField('commandChecks', [...labForm.commandChecks, { command: '', expected: '' }])}
+                onClick={() => setLabField('commandValidations', [...labForm.commandValidations, { command: '', expectedOutput: '', pattern: '' }])}
               >
                 Add command validation
               </button>
             </div>
-            {labForm.commandChecks.map((row, i) => (
-              <div key={i} className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
+            {labForm.commandValidations.map((row, i) => (
+              <div key={i} className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
                 <input
                   aria-label={`Validation command ${i + 1}`}
                   className="admin-input !mt-0"
@@ -557,20 +545,32 @@ export function AdminConsoleView() {
                   value={row.command}
                   onChange={(e) =>
                     setLabField(
-                      'commandChecks',
-                      labForm.commandChecks.map((x, n) => (n === i ? { ...x, command: e.target.value } : x)),
+                      'commandValidations',
+                      labForm.commandValidations.map((x, n) => (n === i ? { ...x, command: e.target.value } : x)),
                     )
                   }
                 />
                 <input
-                  aria-label={`Expected output or pattern ${i + 1}`}
+                  aria-label={`Expected output ${i + 1}`}
                   className="admin-input !mt-0"
-                  placeholder="Expected output or pattern"
-                  value={row.expected}
+                  placeholder="Expected output (optional)"
+                  value={row.expectedOutput}
                   onChange={(e) =>
                     setLabField(
-                      'commandChecks',
-                      labForm.commandChecks.map((x, n) => (n === i ? { ...x, expected: e.target.value } : x)),
+                      'commandValidations',
+                      labForm.commandValidations.map((x, n) => (n === i ? { ...x, expectedOutput: e.target.value } : x)),
+                    )
+                  }
+                />
+                <input
+                  aria-label={`Validation pattern ${i + 1}`}
+                  className="admin-input !mt-0"
+                  placeholder="Pattern (optional)"
+                  value={row.pattern}
+                  onChange={(e) =>
+                    setLabField(
+                      'commandValidations',
+                      labForm.commandValidations.map((x, n) => (n === i ? { ...x, pattern: e.target.value } : x)),
                     )
                   }
                 />
@@ -579,8 +579,8 @@ export function AdminConsoleView() {
                   className="admin-action danger"
                   onClick={() =>
                     setLabField(
-                      'commandChecks',
-                      labForm.commandChecks.filter((_, n) => n !== i),
+                      'commandValidations',
+                      labForm.commandValidations.filter((_, n) => n !== i),
                     )
                   }
                 >
@@ -670,14 +670,14 @@ export function AdminConsoleView() {
                 <div>
                   <h4 className="font-medium">{lab.title}</h4>
                   <p className="mt-1 text-sm text-fg-muted">
-                    {lab.domain || 'No domain'} · updated {formatDate(lab.updatedAt)}
+                    {lab.domainId || 'No domain'} · updated {formatDate(lab.updatedAt)}
                   </p>
                 </div>
                 <span className={lab.published ? 'status-green' : 'status-muted'}>
                   {lab.published ? 'Published' : 'Draft'}
                 </span>
               </div>
-              <p className="mt-3 text-sm text-fg-muted">{lab.description || 'No description.'}</p>
+              <p className="mt-3 text-sm text-fg-muted">{lab.notes || 'No notes.'}</p>
               <div className="mt-4 flex flex-wrap gap-2">
                 {!lab.published ? (
                   <button type="button" className="admin-action primary" onClick={() => publishLab(lab)}>

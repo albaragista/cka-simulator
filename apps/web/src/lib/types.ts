@@ -514,6 +514,7 @@ export interface AuthUserWire {
   email: string;
   name: string | null;
   pictureUrl: string | null;
+  role?: string;
 }
 
 export interface DriveSyncStateWire {

@@ -9,23 +9,22 @@ export const ADMIN_LAB_DOMAINS: readonly DomainId[] = [
 ] as const;
 
 export interface LabTaskStep { text: string }
-export interface LabCommandCheck { command: string; expected: string }
+export interface LabCommandValidation { command: string; expectedOutput: string; pattern: string }
 export interface LabReference { label: string; url: string }
 
 export interface LabAuthoringForm {
   title: string;
-  description: string;
   domain: DomainId | '';
   notes: string;
   taskSteps: LabTaskStep[];
-  commandChecks: LabCommandCheck[];
+  commandValidations: LabCommandValidation[];
   references: LabReference[];
 }
 
 export interface AdminLabMetadata {
   notes: string;
   taskSteps: string[];
-  commandChecks: LabCommandCheck[];
+  commandValidations: LabCommandValidation[];
   references: LabReference[];
 }
 
@@ -38,22 +37,19 @@ export function metadataFromLab(metadata: unknown): AdminLabMetadata {
   return {
     notes: typeof value.notes === 'string' ? value.notes : '',
     taskSteps: strings(value.taskSteps).map((text) => text.trim()).filter(Boolean),
-    commandChecks: rows(value.commandChecks, ['command', 'expected']).map((row) => ({ command: row.command ?? '', expected: row.expected ?? '' })),
+    commandValidations: rows(value.commandValidations, ['command', 'expectedOutput', 'pattern']).map((row) => ({ command: row.command ?? '', expectedOutput: row.expectedOutput ?? '', pattern: row.pattern ?? '' })),
     references: rows(value.references, ['label', 'url']).map((row) => ({ label: row.label ?? '', url: row.url ?? '' })),
   };
 }
 
-export function buildAdminLabPayload(form: LabAuthoringForm): { title: string; description: string; domain: string; metadata: AdminLabMetadata } {
+export function buildAdminLabPayload(form: LabAuthoringForm): { title: string; taskSteps: string[]; commandValidations: Array<{ command: string; expectedOutput?: string; pattern?: string }>; references: LabReference[]; domainId: string; notes: string } {
   return {
     title: form.title.trim(),
-    description: form.description.trim(),
-    domain: form.domain,
-    metadata: {
-      notes: form.notes.trim(),
-      taskSteps: form.taskSteps.map((step) => step.text.trim()),
-      commandChecks: form.commandChecks.map((row) => ({ command: row.command.trim(), expected: row.expected.trim() })),
-      references: form.references.map((row) => ({ label: row.label.trim(), url: row.url.trim() })),
-    },
+    taskSteps: form.taskSteps.map((step) => step.text.trim()),
+    commandValidations: form.commandValidations.map((row) => ({ command: row.command.trim(), ...(row.expectedOutput.trim() ? { expectedOutput: row.expectedOutput.trim() } : {}), ...(row.pattern.trim() ? { pattern: row.pattern.trim() } : {}) })),
+    references: form.references.map((row) => ({ label: row.label.trim(), url: row.url.trim() })),
+    domainId: form.domain,
+    notes: form.notes.trim(),
   };
 }
 
@@ -62,7 +58,7 @@ export function validateAdminLab(form: LabAuthoringForm): string[] {
   if (!form.title.trim()) errors.push('A lab title is required.');
   if (!form.domain || !ADMIN_LAB_DOMAINS.includes(form.domain)) errors.push('Choose a canonical CKA domain.');
   if (form.taskSteps.some((step) => !step.text.trim())) errors.push('Every task step needs text.');
-  if (form.commandChecks.some((row) => !row.command.trim() || !row.expected.trim())) errors.push('Each command validation needs a command and expected output or pattern.');
+  if (form.commandValidations.some((row) => !row.command.trim() || (!row.expectedOutput.trim() && !row.pattern.trim()))) errors.push('Each command validation needs a command and expected output or pattern.');
   if (form.references.some((row) => !row.label.trim() || !row.url.trim())) errors.push('Each reference needs a label and URL.');
   for (const row of form.references) {
     try {
