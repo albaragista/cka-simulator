@@ -8,7 +8,7 @@
  *
  * Coverage is deliberately partial and reported as such (`checkSetFor` falls
  * back to `deriveChecks` for labs without an authored set). Labs with an
- * authored set here: 01, 03, 04, 05, 06, 12, 17, 18, 32.
+ * authored set here: 01, 03, 04, 05, 06, 10, 12, 17, 18, 32.
  */
 
 import type { Check, CheckSet, Expectation } from './types.ts';
@@ -271,6 +271,91 @@ const exercise12: Check[] = [
 ];
 
 // ---------------------------------------------------------------------------
+// 10 — Static Pod (Workloads & Scheduling)
+// ---------------------------------------------------------------------------
+
+const staticPodIdentity = [
+  "IDENTITY=$(kubectl get pods -A -o custom-columns='NAME:.metadata.name,NAMESPACE:.metadata.namespace' --no-headers | awk '$1 ~ /^static-web-/ { print $1 \"|\" $2; exit }')",
+  '[ -n "$IDENTITY" ] || { echo "FAIL: static-web mirror pod not found" >&2; exit 1; }',
+  'NAME=${IDENTITY%%|*}',
+  'NAMESPACE=${IDENTITY#*|}',
+].join('\n');
+
+const exercise10: Check[] = [
+  scriptCheck(
+    '10-static-path',
+    'kubelet staticPodPath is configured',
+    "ssh control-plane 'set -eu; path=$(awk -F: '/^[[:space:]]*staticPodPath:/{gsub(/[[:space:]]/,\"\",$2); print $2; exit}' /var/lib/kubelet/config.yaml); test -n \"$path\"; test -d \"$path\"; printf \"%s\\n\" \"$path\"'",
+    { kind: 'matches', pattern: '^/[^\\n]+\\n?$' },
+    { hint: 'Inspect the active kubelet config on the control-plane node and use its staticPodPath.' },
+  ),
+  scriptCheck(
+    '10-ready-image-port',
+    'static-web mirror pod is Ready with nginx:1.27 on port 80',
+    [
+      staticPodIdentity,
+      'READY=$(kubectl get pod "$NAME" -n "$NAMESPACE" -o jsonpath=\'{.status.containerStatuses[0].ready}\')',
+      'IMAGE=$(kubectl get pod "$NAME" -n "$NAMESPACE" -o jsonpath=\'{.spec.containers[0].image}\')',
+      'PORT=$(kubectl get pod "$NAME" -n "$NAMESPACE" -o jsonpath=\'{.spec.containers[0].ports[0].containerPort}\')',
+      '[ "$READY" = true ] && [ "$IMAGE" = nginx:1.27 ] && [ "$PORT" = 80 ]',
+    ].join('\n'),
+    { kind: 'exit-zero' },
+    { hint: 'The mirror pod must be Ready, use image nginx:1.27, and declare containerPort 80.' },
+  ),
+  scriptCheck(
+    '10-uid-node',
+    'static-web mirror pod has its own UID and node name',
+    [
+      staticPodIdentity,
+      'UID=$(kubectl get pod "$NAME" -n "$NAMESPACE" -o jsonpath=\'{.metadata.uid}\')',
+      'NODE=$(kubectl get pod "$NAME" -n "$NAMESPACE" -o jsonpath=\'{.spec.nodeName}\')',
+      '[ -n "$UID" ] && [ -n "$NODE" ] && printf "UID=%s NODE=%s\\n" "$UID" "$NODE"',
+    ].join('\n'),
+    { kind: 'matches', pattern: '^UID=\\S+ NODE=\\S+\\n?$' },
+    { hint: 'Record metadata.uid from the mirror pod itself and its spec.nodeName.' },
+  ),
+  scriptCheck(
+    '10-delete-recreate',
+    'deleting the mirror pod produces a replacement UID',
+    [
+      staticPodIdentity,
+      'OLD_UID=$(kubectl get pod "$NAME" -n "$NAMESPACE" -o jsonpath=\'{.metadata.uid}\')',
+      'kubectl delete pod "$NAME" -n "$NAMESPACE" --wait=false',
+      'for attempt in $(seq 1 20); do',
+      '  NEW_UID=$(kubectl get pod "$NAME" -n "$NAMESPACE" -o jsonpath=\'{.metadata.uid}\' 2>/dev/null || true)',
+      '  if [ -n "$NEW_UID" ] && [ "$NEW_UID" != "$OLD_UID" ]; then printf "replacement UID=%s\\n" "$NEW_UID"; exit 0; fi',
+      '  sleep 1',
+      'done',
+      'echo "FAIL: static-web mirror pod was not recreated" >&2; exit 1',
+    ].join('\n'),
+    { kind: 'exit-zero' },
+    { hint: 'Delete the mirror pod by its discovered name and wait for kubelet to recreate it with a new UID.' },
+  ),
+  scriptCheck(
+    '10-manifest-removed',
+    'static-web.yaml is removed from the configured manifest directory',
+    "ssh control-plane 'set -eu; path=$(awk -F: '/^[[:space:]]*staticPodPath:/{gsub(/[[:space:]]/,\"\",$2); print $2; exit}' /var/lib/kubelet/config.yaml); test -n \"$path\"; test ! -e \"$path/static-web.yaml\"'",
+    { kind: 'exit-zero' },
+    { hint: 'Remove only static-web.yaml from the actual kubelet staticPodPath.' },
+  ),
+  scriptCheck(
+    '10-mirror-absent',
+    'static-web mirror pod is absent after manifest removal',
+    [
+      'set -eu',
+      'for attempt in $(seq 1 20); do',
+      "  pods=$(kubectl get pods -A --no-headers -o custom-columns='NAME:.metadata.name' | awk '$1 ~ /^static-web-/ { print $1 }')",
+      '  if [ -z "$pods" ]; then exit 0; fi',
+      '  sleep 1',
+      'done',
+      'echo "FAIL: static-web mirror pod is still present" >&2; exit 1',
+    ].join('\n'),
+    { kind: 'exit-zero' },
+    { hint: 'Wait with bounded polling until no static-web mirror pod remains.' },
+  ),
+];
+
+// ---------------------------------------------------------------------------
 // 17 — kubectl debug (Troubleshooting)
 // ---------------------------------------------------------------------------
 
@@ -321,6 +406,7 @@ export const AUTHORED_CHECK_SETS: CheckSet[] = [
   { exerciseNumber: 4, source: 'authored', checks: exercise04 },
   { exerciseNumber: 5, source: 'authored', checks: exercise05 },
   { exerciseNumber: 6, source: 'authored', checks: exercise06 },
+  { exerciseNumber: 10, source: 'authored', checks: exercise10 },
   { exerciseNumber: 12, source: 'authored', checks: exercise12 },
   { exerciseNumber: 17, source: 'authored', checks: exercise17 },
   { exerciseNumber: 18, source: 'authored', checks: exercise18 },
