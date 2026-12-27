@@ -25,7 +25,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { WebSocketServer, type WebSocket } from 'ws';
 
 import { REPO_ROOT, type ContentBundle } from './content.ts';
-import { layoutStudyPath, pickBestPath, type Exercise, type LearnerProfile, type StudyPath } from '@cka/content';
+import { DOMAIN_IDS, layoutStudyPath, pickBestPath, type Exercise, type LearnerProfile, type StudyPath } from '@cka/content';
 import { examStatus, revealQuestion, submitExam, type SubmitReason } from './exam.ts';
 import { gradeCheckSet, runSingleCheck } from './grader/engine.ts';
 import { labTaskChecks, checkSetFor } from './grader/registry.ts';
@@ -872,7 +872,73 @@ function requiresSessionCookieBeforeDb(pathname: string): boolean {
     pathname === '/api/history' ||
     pathname.startsWith('/api/history/') ||
     pathname === '/api/admin/reset'
+    || pathname === '/api/admin/labs'
+    || pathname.startsWith('/api/admin/labs/')
   );
+}
+
+type LabAuthoringPayload = {
+  title?: unknown;
+  taskSteps?: unknown;
+  steps?: unknown;
+  commandValidations?: unknown;
+  references?: unknown;
+  domainId?: unknown;
+  notes?: unknown;
+  published?: unknown;
+};
+
+const LAB_COMMAND_FORBIDDEN = /[\r\n;`]|&&|\|\||\$\(|[<>]/;
+function parseLabPayload(raw: unknown, partial: boolean): import('./store.ts').UpdateLabInput | { title: string; taskSteps: string[]; commandValidations: import('./store.ts').LabRow['commandValidations']; references: import('./store.ts').LabRow['references']; domainId: string; notes: string; published: boolean } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('body must be an object');
+  const body = raw as LabAuthoringPayload;
+  const out: Record<string, unknown> = {};
+  if (!partial || body.title !== undefined) {
+    if (typeof body.title !== 'string' || !body.title.trim()) throw new Error('title must be non-empty text');
+    out.title = body.title.trim();
+  }
+  const stepsRaw = body.taskSteps ?? body.steps;
+  if (!partial || stepsRaw !== undefined) {
+    if (!Array.isArray(stepsRaw) || stepsRaw.length === 0 || stepsRaw.some((x) => typeof x !== 'string' || !x.trim())) throw new Error('taskSteps must contain non-empty text entries');
+    out.taskSteps = stepsRaw.map((x) => (x as string).trim());
+  }
+  if (!partial || body.commandValidations !== undefined) {
+    if (!Array.isArray(body.commandValidations)) throw new Error('commandValidations must be an array');
+    out.commandValidations = body.commandValidations.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid command validation');
+      const value = item as Record<string, unknown>;
+      if (typeof value.command !== 'string' || !value.command.trim() || LAB_COMMAND_FORBIDDEN.test(value.command)) throw new Error('invalid command validation command');
+      const hasOutput = typeof value.expectedOutput === 'string' && value.expectedOutput.length > 0;
+      const hasPattern = typeof value.pattern === 'string' && value.pattern.length > 0;
+      if (!hasOutput && !hasPattern || (value.expectedOutput !== undefined && typeof value.expectedOutput !== 'string') || (value.pattern !== undefined && typeof value.pattern !== 'string')) throw new Error('command validation requires expectedOutput or pattern');
+      return { command: value.command.trim(), ...(hasOutput ? { expectedOutput: value.expectedOutput as string } : {}), ...(hasPattern ? { pattern: value.pattern as string } : {}) };
+    });
+  }
+  if (!partial || body.references !== undefined) {
+    if (!Array.isArray(body.references)) throw new Error('references must be an array');
+    out.references = body.references.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid reference');
+      const value = item as Record<string, unknown>;
+      if (typeof value.label !== 'string' || !value.label.trim() || typeof value.url !== 'string' || !value.url.trim()) throw new Error('reference requires label and URL');
+      let parsed: URL;
+      try { parsed = new URL(value.url); } catch { throw new Error('reference URL is malformed'); }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('reference URL must use http or https');
+      return { label: value.label.trim(), url: parsed.toString() };
+    });
+  }
+  if (!partial || body.domainId !== undefined) {
+    if (typeof body.domainId !== 'string' || !DOMAIN_IDS.includes(body.domainId as typeof DOMAIN_IDS[number])) throw new Error('invalid domainId');
+    out.domainId = body.domainId;
+  }
+  if (!partial || body.notes !== undefined) {
+    if (typeof body.notes !== 'string') throw new Error('notes must be text');
+    out.notes = body.notes;
+  }
+  if (body.published !== undefined) {
+    if (typeof body.published !== 'boolean') throw new Error('published must be boolean');
+    out.published = body.published;
+  } else if (!partial) out.published = false;
+  return out as never;
 }
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
@@ -2269,6 +2335,44 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return { ...result, warnings };
     },
   );
+
+  function requireLabAuthorAdmin(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply): import('./store.ts').AuthAccountRow | null {
+    if (!deps.store) { reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); return null; }
+    if (!enforceLocalCsrf(request, reply)) return null;
+    const account = requireStudyAccount(request, reply);
+    if (!account) return null;
+    const configuredAdmin = terminalAdminController.isAdminEmail(account.email) || account.role === 'admin';
+    if (!configuredAdmin) {
+      reply.code(403).send({ error: 'FORBIDDEN', message: 'Administrator access required.' });
+      return null;
+    }
+    return account;
+  }
+
+  app.post<{ Body: LabAuthoringPayload }>('/api/admin/labs', async (request, reply) => {
+    const account = requireLabAuthorAdmin(request, reply);
+    if (!account) return reply;
+    let payload: ReturnType<typeof parseLabPayload>;
+    try { payload = parseLabPayload(request.body, false); } catch (error) {
+      return reply.code(400).send({ error: 'INVALID_LAB', message: error instanceof Error ? error.message : 'Invalid lab payload' });
+    }
+    const lab = deps.store!.createLab({ ...(payload as Record<string, unknown> as Omit<import('./store.ts').LabRow, 'id' | 'createdAt' | 'updatedAt'>), accountId: account.id });
+    emitLokiAudit({ event: 'admin_lab_created', accountId: account.id, labId: lab.id });
+    return reply.code(201).send(lab);
+  });
+
+  app.patch<{ Params: { id: string }; Body: LabAuthoringPayload }>('/api/admin/labs/:id', async (request, reply) => {
+    const account = requireLabAuthorAdmin(request, reply);
+    if (!account) return reply;
+    let payload: ReturnType<typeof parseLabPayload>;
+    try { payload = parseLabPayload(request.body, true); } catch (error) {
+      return reply.code(400).send({ error: 'INVALID_LAB', message: error instanceof Error ? error.message : 'Invalid lab payload' });
+    }
+    const lab = deps.store!.updateLab(request.params.id, account.id, payload as import('./store.ts').UpdateLabInput);
+    if (!lab) return reply.code(404).send({ error: 'LAB_NOT_FOUND' });
+    emitLokiAudit({ event: 'admin_lab_updated', accountId: account.id, labId: lab.id });
+    return reply.send(lab);
+  });
 
   /** List kind clusters matching prefix (default `cka-`) with session status. */
   app.get<{ Querystring: { prefix?: string } }>('/api/admin/clusters', async (request, reply) => {
