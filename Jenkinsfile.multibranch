@@ -1,4 +1,5 @@
-// Read-only PR validation/build pipeline for a Jenkins GitHub Branch Source
+// Read-only PR validation/build pipeline for a Jenkins GitHub Branch Source.
+// Keep this file at repository root: cka-pr-multibranch scans this exact path.
 // Multibranch project. The existing Jenkinsfile remains the manual,
 // owner-gated merge/deploy flow and is intentionally not used here.
 pipeline {
