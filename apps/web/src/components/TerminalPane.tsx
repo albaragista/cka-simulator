@@ -346,8 +346,8 @@ export function TerminalAdminOverrideModal({
           Terminal Admin Override
         </h2>
         <p className="mt-1.5 text-[12.5px] leading-relaxed text-inv-muted">
-          Enter the administrator override passphrase to temporarily lift terminal sandbox
-          command restrictions for 5 minutes. All override activity is audited.
+          Enter the exact blocked command for a two-step administrator review. The server
+          issues a scoped one-time token and consumes it for this session only; all activity is audited.
         </p>
 
         {activeError ? (
@@ -368,7 +368,7 @@ export function TerminalAdminOverrideModal({
               htmlFor="terminal-admin-passphrase"
               className="block text-[12.5px] font-medium text-inv"
             >
-              Admin override passphrase
+              Command for review
             </label>
             <input
               ref={inputRef}
@@ -383,7 +383,7 @@ export function TerminalAdminOverrideModal({
               disabled={modalState.submitting}
               aria-invalid={Boolean(activeError)}
               aria-describedby={activeError ? 'terminal-admin-error' : undefined}
-              placeholder="Enter admin override passphrase"
+              placeholder="Enter the blocked command"
               className="mt-1.5 block min-h-[44px] w-full rounded-lg border border-ink-line bg-ink px-3 py-2 text-base sm:text-base text-inv placeholder:text-inv-muted/75 focus:border-green focus-visible:outline-2 focus-visible:outline-green disabled:cursor-not-allowed disabled:opacity-60"
             />
           </div>

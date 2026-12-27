@@ -157,7 +157,7 @@ test('openStore migrates an existing user_version=1 database to user_version=2 n
   const store = openStore(dbPath);
   try {
     const version = (store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-  assert.equal(version, 3);
+  assert.equal(version, 4);
 
     const tables = (
       store.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]
@@ -208,6 +208,57 @@ test('Neon Auth moderation fields persist role and banned state without changing
     });
     assert.equal(banned.role, 'admin');
     assert.equal(banned.banned, true, 'banned must take precedence over an admin role');
+  } finally {
+    store.close();
+  }
+});
+
+test('Google re-login preserves stored moderation fields until explicit revocation', () => {
+  const store = openStore(':memory:');
+  try {
+    const first = store.upsertAuthAccount({
+      provider: 'google',
+      providerSub: 'google-moderation-preserve',
+      email: 'learner@example.test',
+      name: 'Learner',
+      pictureUrl: null,
+      scopes: 'openid profile',
+      accessTokenEnc: 'token-1',
+      refreshTokenEnc: null,
+      tokenExpiresAt: '2099-01-01T00:00:00.000Z',
+      role: 'admin',
+      banned: true,
+    });
+
+    const relogin = store.upsertAuthAccount({
+      provider: 'google',
+      providerSub: 'google-moderation-preserve',
+      email: 'learner@example.test',
+      name: 'Learner Updated',
+      pictureUrl: null,
+      scopes: 'openid profile',
+      accessTokenEnc: 'token-2',
+      refreshTokenEnc: null,
+      tokenExpiresAt: '2099-01-02T00:00:00.000Z',
+    });
+    assert.equal(relogin.id, first.id);
+    assert.equal(relogin.role, 'admin');
+    assert.equal(relogin.banned, true);
+
+    store.updateAuthAccountModeration(first.id, null, false, '2099-01-03T00:00:00.000Z');
+    const revoked = store.upsertAuthAccount({
+      provider: 'google',
+      providerSub: 'google-moderation-preserve',
+      email: 'learner@example.test',
+      name: 'Learner Updated',
+      pictureUrl: null,
+      scopes: 'openid profile',
+      accessTokenEnc: 'token-3',
+      refreshTokenEnc: null,
+      tokenExpiresAt: '2099-01-03T00:00:00.000Z',
+    });
+    assert.equal(revoked.role, null);
+    assert.equal(revoked.banned, false);
   } finally {
     store.close();
   }

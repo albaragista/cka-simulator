@@ -65,7 +65,9 @@ export default defineConfig({
   plugins: [legalRoutePlugin(), react(), tailwindcss()],
   define: previewDefine,
   server: {
-    port: 5173,
+    // Browser tests use an isolated port so an unrelated local dev server on
+    // 5173 cannot make the authenticated fixture attach to the wrong app.
+    port: Number(process.env.VITE_PORT ?? 5173),
     strictPort: true,
     host: '127.0.0.1',
     allowedHosts: ['host.docker.internal', '.vercel.run'],

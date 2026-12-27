@@ -43,6 +43,7 @@ import { CommandPalette } from '../components/CommandPalette.tsx';
 import { StatsStrip } from '../components/StatsStrip.tsx';
 import { StudyPathDetail } from '../components/StudyPathDetail.tsx';
 import { UsageSettings } from '../components/UsageSettings.tsx';
+import { AdminConsoleView } from '../components/AdminConsoleView.tsx';
 import type { AuthNoticeBanner } from '../components/GoogleDriveSyncCard.tsx';
 import { getCalendarPlanner, getMappingReport, getSession, getStudyPlan, listSessions, resumeSession } from '../lib/api.ts';
 import type { SessionSummaryWire } from '../lib/types.ts';
@@ -519,6 +520,12 @@ export function StartScreen({
               onAuthSessionChange={onAuthSessionChange}
               onRefreshAuthSession={onRefreshAuthSession}
             />
+          </Section>
+        );
+      case 'admin':
+        return (
+          <Section title="Admin Console" subtitle="Users, activity, labs, permissions and read-only infrastructure views">
+            <AdminConsoleView />
           </Section>
         );
       case 'progress':

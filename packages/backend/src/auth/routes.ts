@@ -112,7 +112,7 @@ export interface AuthSyncRouteDeps {
   productionBoundary?: PreviewBypassBoundaryContext;
   /** Optional observability hooks for Prometheus metrics & redacted Loki audit logs. */
   observability?: AuthSyncObservabilityHooks;
-  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ role?: string | null; banned?: boolean } | null>;
+  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean } | null>;
 }
 
 function decodeJwtPart(value: string): Record<string, unknown> | null {
@@ -999,15 +999,18 @@ export function registerAuthAndSyncRoutes(
     if (!identity || !deps.neonAuthUserLookup) return reply.code(401).send({ error: 'UNAUTHORIZED' });
     const liveUser = await deps.neonAuthUserLookup(identity.sub, identity.email);
     if (!liveUser) return reply.code(401).send({ error: 'UNAUTHORIZED' });
-    if (liveUser.banned === true) return reply.code(403).send({ error: 'ACCOUNT_BANNED' });
+    const liveBanned = liveUser.banned === true;
+    if (liveBanned) return reply.code(403).send({ error: 'ACCOUNT_BANNED' });
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
-    const linked = deps.store.db
-      .prepare('SELECT provider_sub AS providerSub FROM auth_accounts WHERE provider_sub = ? OR lower(email) = lower(?) LIMIT 1')
-      .get(identity.sub, identity.email) as { providerSub?: string } | undefined;
+    // Neon Auth subjects are the authoritative stable identity binding. Do
+    // not reuse a local account's provider_sub merely because its email
+    // matches: a prior Google account can otherwise bind this Neon session to
+    // the wrong subject, making live authorization fail closed with 401 (or,
+    // worse, consult the wrong identity).
     const account = deps.store.upsertAuthAccount({
       provider: 'neon_auth',
-      providerSub: linked?.providerSub ?? identity.sub,
+      providerSub: identity.sub,
       email: identity.email,
       name: null,
       pictureUrl: null,
@@ -1019,20 +1022,27 @@ export function registerAuthAndSyncRoutes(
       role: liveUser.role ?? null,
       banned: false,
     });
+    // Neon Auth is authoritative for moderation, so apply its explicit state
+    // through the dedicated mutation rather than the login upsert. This keeps
+    // Google re-login/flush payloads from implicitly revoking moderation.
+    deps.store.updateAuthAccountModeration(account.id, liveUser.role ?? null, Boolean(liveUser.banned), nowIso);
+    const moderatedAccount = deps.store.getAuthAccount(account.id) ?? account;
     const rawSessionToken = randomToken();
     deps.store.createAuthSession({
       id: sha256Hex(rawSessionToken),
-      accountId: account.id,
+      accountId: moderatedAccount.id,
       expiresAt: new Date(nowMs + SESSION_MAX_AGE_SECONDS * 1000).toISOString(),
       createdAt: nowIso,
       lastSeenAt: nowIso,
     });
-    const approved = config.allowedEmails.has(identity.email) || liveUser.role === 'admin' || liveUser.role === 'lab_approved';
+    const approved = !liveBanned && (
+      config.allowedEmails.has(identity.email) || liveUser.role === 'admin' || liveUser.role === 'lab_approved'
+    );
     reply.header('set-cookie', buildSessionCookie(rawSessionToken, isHttpsRequest(request.protocol, request.headers)));
     return {
       authenticated: true,
-      user: formatUserView(account),
-      ...formatLabAccessView(account, config, env),
+      user: formatUserView(moderatedAccount),
+      ...formatLabAccessView(moderatedAccount, config, env),
       labAccessApproved: approved,
       labAccessReason: approved ? 'approved' : 'pending_approval',
     };

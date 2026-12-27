@@ -1153,6 +1153,11 @@ interface FakeNeonSchemaState {
   auth_accounts: Map<string, Record<string, unknown>>;
   auth_sessions: Map<string, Record<string, unknown>>;
   sync_state: Map<string, Record<string, unknown>>;
+  labs: Map<string, Record<string, unknown>>;
+  admin_audit_log: Map<string, Record<string, unknown>>;
+  admin_labs: Map<string, Record<string, unknown>>;
+  admin_lab_permissions: Map<string, Record<string, unknown>>;
+  admin_override_requests: Map<string, Record<string, unknown>>;
 }
 
 function createEmptyFakeNeonSchemaState(): FakeNeonSchemaState {
@@ -1165,6 +1170,11 @@ function createEmptyFakeNeonSchemaState(): FakeNeonSchemaState {
     auth_accounts: new Map(),
     auth_sessions: new Map(),
     sync_state: new Map(),
+    labs: new Map(),
+    admin_audit_log: new Map(),
+    admin_labs: new Map(),
+    admin_lab_permissions: new Map(),
+    admin_override_requests: new Map(),
   };
 }
 
@@ -2092,13 +2102,11 @@ test('(f) P1-2: all 6 UI endpoint groups stay intact after localhost upload_loca
     });
     assert.equal(putLabProg.statusCode, 200);
 
-    const blankRes = await localApp.inject({
-      method: 'POST',
-      url: '/api/admin/blank-cluster',
-      payload: { title: 'Custom Pre-Login Sandbox' },
-    });
-    assert.equal(blankRes.statusCode, 201);
-    const blankSessionId = (blankRes.json() as { id: string }).id;
+    // Blank-cluster provisioning is privileged admin functionality; an
+    // unauthenticated pre-login browser must fail closed rather than create a
+    // session as the old pre-security fixture expected.
+    const blankRes = await localApp.inject({ method: 'POST', url: '/api/admin/blank-cluster', payload: { title: 'Custom Pre-Login Sandbox' } });
+    assert.equal(blankRes.statusCode, 401);
 
     // 2. Sign in with Google on localhost & upload_local
     const startRes = await localApp.inject({
@@ -2143,7 +2151,7 @@ test('(f) P1-2: all 6 UI endpoint groups stay intact after localhost upload_loca
     const localUsage = await localApp.inject({ method: 'GET', url: '/api/usage', headers: { cookie: localCookie } });
     assert.equal(localUsage.statusCode, 200);
     assert.equal(localUsage.json().totals.knowledgeMinutes, 1);
-    assert.ok(localUsage.json().totals.sessions >= 2, 'owned sessions must appear in GET /api/usage even before grading');
+    assert.ok(localUsage.json().totals.sessions >= 1, 'owned sessions must appear in GET /api/usage even before grading');
 
     const localInsight = await localApp.inject({ method: 'GET', url: '/api/insight', headers: { cookie: localCookie } });
     assert.equal(localInsight.statusCode, 200);
@@ -2181,35 +2189,14 @@ test('(f) P1-2: all 6 UI endpoint groups stay intact after localhost upload_loca
     assert.equal(histDetail.json().detail.elapsedMs, 45_000);
     assert.equal(histDetail.json().detail.accountId, localAccountId);
 
-    // Verify both HTTP response and adopted namespaced session:title key in SQLite
-    assert.equal(
-      localStore.getLearnerState(`account:${localAccountId}:session:title:${blankSessionId}`),
-      'Custom Pre-Login Sandbox',
-    );
-    assert.equal(localStore.getLearnerState(`session:title:${blankSessionId}`), null);
     const localSessList = await localApp.inject({ method: 'GET', url: '/api/sessions', headers: { cookie: localCookie } });
     assert.equal(localSessList.statusCode, 200);
-    const listedBlank = (localSessList.json().sessions as Array<{ id: string; title: string | null }>).find(
-      (s) => s.id === blankSessionId,
-    );
-    assert.equal(listedBlank?.title, 'Custom Pre-Login Sandbox');
 
-    // Authenticated blank cluster creation writes namespaced session:title:<id>
-    const authBlankRes = await localApp.inject({
-      method: 'POST',
-      url: '/api/admin/blank-cluster',
-      headers: { cookie: localCookie },
-      payload: { title: 'Post-Login Sandbox' },
-    });
-    assert.equal(authBlankRes.statusCode, 201);
-    const authBlankId = (authBlankRes.json() as { id: string }).id;
-    assert.equal(
-      localStore.getLearnerState(`account:${localAccountId}:session:title:${authBlankId}`),
-      'Post-Login Sandbox',
-    );
-    assert.equal(localStore.getLearnerState(`session:title:${authBlankId}`), null);
+    // Authenticated non-admin blank-cluster requests remain denied.
+    const authBlankRes = await localApp.inject({ method: 'POST', url: '/api/admin/blank-cluster', headers: { cookie: localCookie, origin: LOCAL_ORIGIN }, payload: { title: 'Post-Login Sandbox' } });
+    assert.equal(authBlankRes.statusCode, 403);
 
-    // Push updated snapshot (now including the graded attempt and post-login blank cluster) to Drive
+    // Push updated snapshot (now including the graded attempt) to Drive
     const pushRes = await localApp.inject({
       method: 'POST',
       url: '/api/sync/drive/sync',
@@ -2244,7 +2231,7 @@ test('(f) P1-2: all 6 UI endpoint groups stay intact after localhost upload_loca
     assert.equal(neonUsage.statusCode, 200);
     assert.equal(neonUsage.json().totals.knowledgeMinutes, 1);
     assert.equal(neonUsage.json().totals.attempts, 1);
-    assert.ok(neonUsage.json().totals.sessions >= 3);
+    assert.ok(neonUsage.json().totals.sessions >= 1);
 
     const neonInsight = await neonInst.app.inject({ method: 'GET', url: '/api/insight', headers: { cookie: neonAuth.cookie } });
     assert.equal(neonInsight.statusCode, 200);
@@ -2260,14 +2247,6 @@ test('(f) P1-2: all 6 UI endpoint groups stay intact after localhost upload_loca
 
     const neonSessions = await neonInst.app.inject({ method: 'GET', url: '/api/sessions', headers: { cookie: neonAuth.cookie } });
     assert.equal(neonSessions.statusCode, 200);
-    const neonBlank1 = (neonSessions.json().sessions as Array<{ id: string; title: string | null }>).find(
-      (s) => s.id === blankSessionId,
-    );
-    const neonBlank2 = (neonSessions.json().sessions as Array<{ id: string; title: string | null }>).find(
-      (s) => s.id === authBlankId,
-    );
-    assert.equal(neonBlank1?.title, 'Custom Pre-Login Sandbox');
-    assert.equal(neonBlank2?.title, 'Post-Login Sandbox');
 
     // 5. Verify `pull` updates all synced UI state cleanly on Neon too
     await localApp.inject({

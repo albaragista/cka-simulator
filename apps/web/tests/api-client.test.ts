@@ -44,6 +44,17 @@ function stubFetch(response: Response): { calls: FetchArgs[]; restore: () => voi
   return { calls, restore: () => (globalThis.fetch = original) };
 }
 
+function stubFetchSequence(responses: Response[]): { calls: FetchArgs[]; restore: () => void } {
+  const original = globalThis.fetch;
+  const calls: FetchArgs[] = [];
+  let index = 0;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    calls.push([url, init]);
+    return responses[Math.min(index++, responses.length - 1)]!;
+  }) as typeof fetch;
+  return { calls, restore: () => (globalThis.fetch = original) };
+}
+
 function jsonResponse(body: unknown, status: number, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 }
@@ -683,9 +694,11 @@ test('lockscreen endpoints enforce credentials: include, parse retryAfterSeconds
 test('terminal admin override API helpers handle 200, 401 remainingAttempts, 403, 429 Retry-After, 423 re-lock, and body-less lock POST', async () => {
   // 1. 200 unlockTerminalAdminOverride
   {
-    const stub = stubFetch(
+    const stub = stubFetchSequence([
+      jsonResponse({ id: 'review-1', status: 'pending', expiresAt: '2026-12-18T12:05:00.000Z' }, 201),
+      jsonResponse({ token: 'one-time-token' }, 200),
       jsonResponse({ active: true, available: true, expiresAt: '2026-12-18T12:05:00.000Z' }, 200),
-    );
+    ]);
     try {
       const state = await unlockTerminalAdminOverride(
         'sess/1',
@@ -698,10 +711,13 @@ test('terminal admin override API helpers handle 200, 401 remainingAttempts, 403
         available: true,
         expiresAt: '2026-12-18T12:05:00.000Z',
       });
-      assert.equal(stub.calls[0]![0], '/api/sessions/sess%2F1/terminal-admin-unlock');
+      assert.equal(stub.calls[0]![0], '/api/admin/terminal-overrides');
       assert.equal(stub.calls[0]![1]!.method, 'POST');
       assert.equal(stub.calls[0]![1]!.credentials, 'include');
-      assert.equal(stub.calls[0]![1]!.body, JSON.stringify({ passphrase: 'ephemeral-input' }));
+      assert.equal(stub.calls[0]![1]!.body, JSON.stringify({ sessionId: 'sess/1', command: 'ephemeral-input', blockReason: 'terminal policy review', adminReason: 'Interactive administrator review' }));
+      assert.equal(stub.calls[1]![0], '/api/admin/terminal-overrides/review-1/confirm');
+      assert.equal(stub.calls[2]![0], '/api/sessions/sess%2F1/terminal-admin-unlock');
+      assert.equal(stub.calls[2]![1]!.body, JSON.stringify({ overrideId: 'review-1', token: 'one-time-token', command: 'ephemeral-input' }));
     } finally {
       stub.restore();
     }

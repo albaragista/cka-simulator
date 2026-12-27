@@ -4,6 +4,15 @@ set -e
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
+# Preview deployments may intentionally filter terminal-admin and lockscreen
+# settings from the worktree .env. Clear inherited copies first so a stale or
+# malformed parent value cannot make the backend fail before it binds :5174;
+# a non-preview .env (when present) is still sourced immediately below.
+unset CKA_TERMINAL_ADMIN_PASSPHRASE_HASH CKA_TERMINAL_ADMIN_ENABLED
+for env_key in "${!CKA_LOCKSCREEN_@}"; do
+  unset "$env_key"
+done
+
 if [[ -f "$ROOT_DIR/.env" ]]; then
   set -a
   # shellcheck disable=SC1091

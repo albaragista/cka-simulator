@@ -59,6 +59,14 @@ CREATE TABLE IF NOT EXISTS "cka_preview"."auth_accounts" (
   ,banned BOOLEAN NOT NULL DEFAULT FALSE
 );
 
+-- Repair preview databases created before moderation fields were introduced.
+-- These additive operations preserve every existing account and default legacy
+-- rows to pending (NULL role) and not banned (FALSE).
+ALTER TABLE "cka_preview"."auth_accounts"
+  ADD COLUMN IF NOT EXISTS role TEXT;
+ALTER TABLE "cka_preview"."auth_accounts"
+  ADD COLUMN IF NOT EXISTS banned BOOLEAN NOT NULL DEFAULT FALSE;
+
 CREATE TABLE IF NOT EXISTS "cka_preview"."auth_sessions" (
   id TEXT PRIMARY KEY,
   account_id TEXT NOT NULL REFERENCES "cka_preview"."auth_accounts"(id) ON DELETE CASCADE,

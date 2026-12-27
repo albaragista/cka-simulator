@@ -31,6 +31,41 @@ export interface ContentBundle {
   strategyPlan: StrategyPlan;
 }
 
+/**
+ * Static-pod exercises edit the kubelet node filesystem. The learner terminal
+ * is deliberately a separate read-only container, so those commands must run
+ * through the broker's node shell rather than in the workstation shell.
+ * Normalize the legacy bundled exercise here because the content submodule is
+ * not present in every native checkout used to run the app.
+ */
+function normalizeNodeFilesystemExercise(exercise: Exercise): Exercise {
+  if (exercise.number !== 10) return exercise;
+
+  const solutionBlocks = exercise.solution.blocks.map((block) => {
+    if (!block.content.includes('/etc/kubernetes/manifests') || block.content.includes('ssh control-plane')) {
+      return block;
+    }
+    return {
+      ...block,
+      content: `ssh control-plane\n${block.content}\nexit`,
+    };
+  });
+  const cleanupBlocks = exercise.cleanupBlocks.map((block) => {
+    if (!block.content.includes('/etc/kubernetes/manifests') || block.content.includes('ssh control-plane')) {
+      return block;
+    }
+    return {
+      ...block,
+      content: `ssh control-plane "${block.content.replace(/\n/g, ' && ')}"`,
+    };
+  });
+  return {
+    ...exercise,
+    solution: { ...exercise.solution, blocks: solutionBlocks },
+    cleanupBlocks,
+  };
+}
+
 function readJson<T>(path: string): T {
   return JSON.parse(readFileSync(path, 'utf8')) as T;
 }
@@ -50,7 +85,7 @@ export function loadContent(dir: string = defaultContentDir()): ContentBundle {
     );
   }
 
-  const exercises = readJson<Exercise[]>(exercisesPath);
+  const exercises = readJson<Exercise[]>(exercisesPath).map(normalizeNodeFilesystemExercise);
   const byNumber = new Map<number, Exercise>();
   for (const exercise of exercises) byNumber.set(exercise.number, exercise);
 

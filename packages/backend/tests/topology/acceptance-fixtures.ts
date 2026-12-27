@@ -38,6 +38,11 @@ export interface FakeSchemaState {
   attempts: Map<string, Record<string, unknown>>;
   question_results: Map<string, Record<string, unknown>>;
   learner_state: Map<string, Record<string, unknown>>;
+  labs: Map<string, Record<string, unknown>>;
+  admin_audit_log: Map<string, Record<string, unknown>>;
+  admin_labs: Map<string, Record<string, unknown>>;
+  admin_lab_permissions: Map<string, Record<string, unknown>>;
+  admin_override_requests: Map<string, Record<string, unknown>>;
 }
 
 function emptySchemaState(): FakeSchemaState {
@@ -53,6 +58,11 @@ function emptySchemaState(): FakeSchemaState {
     attempts: new Map(),
     question_results: new Map(),
     learner_state: new Map(),
+    labs: new Map(),
+    admin_audit_log: new Map(),
+    admin_labs: new Map(),
+    admin_lab_permissions: new Map(),
+    admin_override_requests: new Map(),
   };
 }
 
@@ -255,6 +265,46 @@ export class TopologyFakeNeonPgPool implements PgPoolLike {
       }
     }
 
+    if (tableName === 'admin_audit_log' && sql.startsWith('INSERT INTO')) {
+      const [id, actor, action, targetType, targetId, metadata, createdAt] = params;
+      state.admin_audit_log.set(String(id), { id, actor_account_id: actor, action, target_type: targetType, target_id: targetId, metadata_json: metadata, created_at: createdAt });
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'admin_labs' && sql.startsWith('INSERT INTO')) {
+      const [id, title, description, domain, metadata, published, createdAt, updatedAt] = params;
+      state.admin_labs.set(String(id), { id, title, description, domain, metadata_json: metadata, published, created_at: createdAt, updated_at: updatedAt });
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'admin_override_requests' && sql.startsWith('INSERT INTO')) {
+      const [id, actor, environment, labId, sessionId, commandHash, blockReason, adminReason, status, expiresAt, tokenHash, confirmedAt, createdAt] = params;
+      state.admin_override_requests.set(String(id), { id, actor_account_id: actor, environment, lab_id: labId, session_id: sessionId, command_hash: commandHash, block_reason: blockReason, admin_reason: adminReason, status, expires_at: expiresAt, token_hash: tokenHash, confirmed_at: confirmedAt, created_at: createdAt });
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'admin_override_requests' && sql.startsWith('UPDATE')) {
+      const confirming = sql.includes("SET status='confirmed'");
+      const id = String(confirming ? params[2] : params[0]);
+      const row = state.admin_override_requests.get(id);
+      if (!row) return { rows: [], rowCount: 0 };
+      if (confirming) {
+        const [tokenHash, confirmedAt] = params;
+        if (row.status !== 'pending' || Date.parse(String(row.expires_at)) <= Date.parse(String(confirmedAt))) return { rows: [], rowCount: 0 };
+        row.status = 'confirmed'; row.token_hash = tokenHash; row.confirmed_at = confirmedAt;
+      } else {
+        const [, actor, environment, labId, sessionId, commandHash, now, tokenHash] = params;
+        if (row.actor_account_id !== actor || row.environment !== environment || row.lab_id !== labId || row.session_id !== sessionId || row.command_hash !== commandHash || row.status !== 'confirmed' || Date.parse(String(row.expires_at)) <= Date.parse(String(now)) || row.token_hash !== tokenHash) return { rows: [], rowCount: 0 };
+        row.status = 'consumed'; row.token_hash = null;
+      }
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'admin_labs' && sql.startsWith('UPDATE')) {
+      const id = String(params[params.length - 1]);
+      const row = state.admin_labs.get(id);
+      if (!row) return { rows: [], rowCount: 0 };
+      row.title = params[0] ?? row.title; row.description = params[1] ?? row.description; row.domain = params[2] ?? row.domain;
+      row.metadata_json = params[3] ?? row.metadata_json; row.published = params[4] ?? row.published; row.updated_at = params[5];
+      return { rows: [], rowCount: 1 };
+    }
+
     if (sql.startsWith('SELECT * FROM')) {
       return {
         rows: Array.from(state[tableName].values()).map((r) => ({ ...r })),
@@ -263,7 +313,7 @@ export class TopologyFakeNeonPgPool implements PgPoolLike {
     }
 
     if (tableName === 'auth_accounts' && sql.startsWith('INSERT INTO')) {
-      const [id, provider, providerSub, email, name, pictureUrl, scopes, accessEnc, refreshEnc, tokenExp, createdAt, updatedAt] = params;
+      const [id, provider, providerSub, email, name, pictureUrl, scopes, accessEnc, refreshEnc, tokenExp, createdAt, updatedAt, role, banned] = params;
       let existingKey: string | null = null;
       for (const [k, v] of state.auth_accounts.entries()) {
         if (v.provider_sub === providerSub) {
@@ -283,6 +333,8 @@ export class TopologyFakeNeonPgPool implements PgPoolLike {
           refresh_token_enc: refreshEnc ?? prev.refresh_token_enc,
           token_expires_at: tokenExp,
           updated_at: updatedAt,
+          role,
+          banned,
         });
       } else {
         state.auth_accounts.set(String(id), {
@@ -298,8 +350,17 @@ export class TopologyFakeNeonPgPool implements PgPoolLike {
           token_expires_at: tokenExp,
           created_at: createdAt,
           updated_at: updatedAt,
+          role,
+          banned,
         });
       }
+      return { rows: [], rowCount: 1 };
+    }
+    if (tableName === 'auth_accounts' && sql.startsWith('UPDATE')) {
+      const [role, banned, updatedAt, id] = params;
+      const row = state.auth_accounts.get(String(id));
+      if (!row) return { rows: [], rowCount: 0 };
+      row.role = role; row.banned = banned; row.updated_at = updatedAt;
       return { rows: [], rowCount: 1 };
     }
 
