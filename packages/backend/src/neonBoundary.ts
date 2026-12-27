@@ -310,6 +310,20 @@ export function buildNeonSchemaStatements(rawSchema: NeonSchema): string[] {
       value TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS ${s}."labs" (
+      id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      task_steps TEXT NOT NULL,
+      command_validations TEXT NOT NULL,
+      references_json TEXT NOT NULL,
+      domain_id TEXT NOT NULL,
+      notes TEXT NOT NULL,
+      published BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS labs_account_updated_idx ON ${s}."labs" (account_id, updated_at DESC)`,
     `CREATE TABLE IF NOT EXISTS ${s}."lockscreen_attempts" (
       ip_hash TEXT PRIMARY KEY,
       failed_count INTEGER NOT NULL,
@@ -756,6 +770,7 @@ export function createNeonBackedStore(
       adminAudit,
       adminLabs,
       adminOverrides,
+      labs,
     ] = await Promise.all([
       pool.query(`SELECT * FROM ${s}."auth_accounts"`),
       pool.query(`SELECT * FROM ${s}."auth_sessions"`),
@@ -768,6 +783,7 @@ export function createNeonBackedStore(
       pool.query(`SELECT * FROM ${s}."admin_audit_log"`),
       pool.query(`SELECT * FROM ${s}."admin_labs"`),
       pool.query(`SELECT * FROM ${s}."admin_override_requests"`),
+      pool.query(`SELECT * FROM ${s}."labs"`),
     ]);
 
     if (ctx.closed) return;
@@ -919,6 +935,17 @@ export function createNeonBackedStore(
       const insertOverride = db.prepare('INSERT OR REPLACE INTO admin_override_requests (id, actor_account_id, environment, lab_id, session_id, command_hash, block_reason, admin_reason, status, expires_at, token_hash, confirmed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
       for (const r of adminOverrides.rows) insertOverride.run(r.id as string, r.actor_account_id as string, r.environment as string, val(r.lab_id as string | null), val(r.session_id as string | null), r.command_hash as string, r.block_reason as string, r.admin_reason as string, r.status as string, r.expires_at as string, val(r.token_hash as string | null), val(r.confirmed_at as string | null), r.created_at as string);
 
+      const upsertLab = db.prepare(
+        `INSERT OR REPLACE INTO labs (id, account_id, title, task_steps, command_validations, references_json, domain_id, notes, published, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const r of labs.rows) {
+        upsertLab.run(r.id as string, r.account_id as string, r.title as string, r.task_steps as string,
+          r.command_validations as string, r.references_json as string, r.domain_id as string,
+          r.notes as string, r.published === true || r.published === 1 ? 1 : 0,
+          r.created_at as string, r.updated_at as string);
+      }
+
       db.exec('COMMIT');
     } catch (err) {
       try {
@@ -1054,6 +1081,34 @@ export function createNeonBackedStore(
       return getInner().db;
     },
     path: `neon:${schema}`,
+
+    createLab(input) {
+      const row = getInner().createLab(input);
+      enqueue(
+        `INSERT INTO ${s}."labs" (id, account_id, title, task_steps, command_validations, references_json, domain_id, notes, published, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, task_steps = EXCLUDED.task_steps,
+           command_validations = EXCLUDED.command_validations, references_json = EXCLUDED.references_json,
+           domain_id = EXCLUDED.domain_id, notes = EXCLUDED.notes, published = EXCLUDED.published, updated_at = EXCLUDED.updated_at`,
+        [row.id, row.accountId, row.title, JSON.stringify(row.taskSteps), JSON.stringify(row.commandValidations),
+          JSON.stringify(row.references), row.domainId, row.notes, row.published, row.createdAt, row.updatedAt],
+      );
+      return row;
+    },
+    getLab: (id) => getInner().getLab(id),
+    listLabs: (accountId) => getInner().listLabs(accountId),
+    updateLab(id, accountId, patch, updatedAt) {
+      const row = getInner().updateLab(id, accountId, patch, updatedAt);
+      if (row) {
+        enqueue(
+          `UPDATE ${s}."labs" SET title = $1, task_steps = $2, command_validations = $3, references_json = $4,
+             domain_id = $5, notes = $6, published = $7, updated_at = $8 WHERE id = $9 AND account_id = $10`,
+          [row.title, JSON.stringify(row.taskSteps), JSON.stringify(row.commandValidations), JSON.stringify(row.references),
+            row.domainId, row.notes, row.published, row.updatedAt, id, accountId],
+        );
+      }
+      return row;
+    },
 
     createSession(row) {
       const updatedAt = row.updatedAt ?? new Date().toISOString();

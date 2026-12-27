@@ -19,7 +19,29 @@ import { REPO_ROOT } from './content.ts';
 import type { GradeReport } from './grader/types.ts';
 import { isAllowedLearnerStateKey, mergeLearnerStateRow } from './sync/snapshot.ts';
 
-const CURRENT_VERSION = 3;
+const CURRENT_VERSION = 4;
+
+export interface LabRow {
+  id: string;
+  accountId: string;
+  title: string;
+  taskSteps: string[];
+  commandValidations: Array<{ command: string; expectedOutput?: string; pattern?: string }>;
+  references: Array<{ label: string; url: string }>;
+  domainId: string;
+  notes: string;
+  published: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateLabInput extends Omit<LabRow, 'id' | 'createdAt' | 'updatedAt'> {
+  id?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export type UpdateLabInput = Partial<Pick<LabRow, 'title' | 'taskSteps' | 'commandValidations' | 'references' | 'domainId' | 'notes' | 'published'>>;
 
 /** A graded attempt stored in history (exam or exercise). */
 export interface AttemptRow {
@@ -300,28 +322,68 @@ CREATE INDEX IF NOT EXISTS auth_sessions_expires_idx ON auth_sessions(expires_at
 CREATE INDEX IF NOT EXISTS oauth_states_expires_idx ON oauth_states(expires_at);
 `;
 
+const SCHEMA_V4 = `
+CREATE TABLE IF NOT EXISTS labs (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  task_steps TEXT NOT NULL,
+  command_validations TEXT NOT NULL,
+  references_json TEXT NOT NULL,
+  domain_id TEXT NOT NULL,
+  notes TEXT NOT NULL,
+  published INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS labs_account_updated_idx ON labs(account_id, updated_at DESC);
+`;
+
 const SCHEMA_ADMIN = `
 CREATE TABLE IF NOT EXISTS admin_audit_log (
-  id TEXT PRIMARY KEY, actor_account_id TEXT NOT NULL, action TEXT NOT NULL,
-  target_type TEXT NOT NULL, target_id TEXT, metadata_json TEXT NOT NULL,
+  id TEXT PRIMARY KEY,
+  actor_account_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_id TEXT,
+  metadata_json TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS admin_audit_created_idx ON admin_audit_log(created_at DESC);
+
 CREATE TABLE IF NOT EXISTS admin_labs (
-  id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, domain TEXT,
-  metadata_json TEXT NOT NULL, published INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  description TEXT,
+  domain TEXT,
+  metadata_json TEXT NOT NULL,
+  published INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );
+
 CREATE TABLE IF NOT EXISTS admin_lab_permissions (
   lab_id TEXT NOT NULL REFERENCES admin_labs(id) ON DELETE CASCADE,
-  domain TEXT NOT NULL, resource TEXT NOT NULL, PRIMARY KEY (lab_id, domain, resource)
+  domain TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  PRIMARY KEY (lab_id, domain, resource)
 );
+
 CREATE TABLE IF NOT EXISTS admin_override_requests (
-  id TEXT PRIMARY KEY, actor_account_id TEXT NOT NULL, environment TEXT NOT NULL,
-  lab_id TEXT, session_id TEXT, command_hash TEXT NOT NULL, block_reason TEXT NOT NULL,
-  admin_reason TEXT NOT NULL, status TEXT NOT NULL, expires_at TEXT NOT NULL,
-  token_hash TEXT, confirmed_at TEXT, created_at TEXT NOT NULL
+  id TEXT PRIMARY KEY,
+  actor_account_id TEXT NOT NULL,
+  environment TEXT NOT NULL,
+  lab_id TEXT,
+  session_id TEXT,
+  command_hash TEXT NOT NULL,
+  block_reason TEXT NOT NULL,
+  admin_reason TEXT NOT NULL,
+  status TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  token_hash TEXT,
+  confirmed_at TEXT,
+  created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS admin_audit_created_idx ON admin_audit_log(created_at DESC);
 CREATE INDEX IF NOT EXISTS admin_override_expiry_idx ON admin_override_requests(expires_at);
 `;
 
@@ -329,6 +391,12 @@ export interface Store {
   /** Raw handle, exposed only for tests. */
   readonly db: DatabaseSync;
   readonly path: string;
+
+  // ---- admin lab authoring -----------------------------------------------
+  createLab(input: CreateLabInput): LabRow;
+  getLab(id: string): LabRow | null;
+  listLabs(accountId?: string): LabRow[];
+  updateLab(id: string, accountId: string, patch: UpdateLabInput, updatedAt?: string): LabRow | null;
 
   // ---- sessions -----------------------------------------------------------
   /** Nullable columns may be omitted; they are stored as NULL. */
@@ -513,6 +581,13 @@ function migrate(db: DatabaseSync): void {
     version = 3;
   }
 
+  if (version < 4) {
+    db.exec(SCHEMA_V4);
+    version = 4;
+  } else {
+    db.exec(SCHEMA_V4);
+  }
+
   // Account moderation columns are additive and intentionally do not bump the
   // public store version used by existing migration tests.
   try { db.exec('ALTER TABLE auth_accounts ADD COLUMN role TEXT'); } catch { /* already migrated */ }
@@ -534,6 +609,16 @@ function makeStore(db: DatabaseSync, path: string): Store {
 
   // Prepared up front; `node:sqlite` caches by SQL text.
   const q = {
+    insertLab: db.prepare(
+      `INSERT INTO labs (id, account_id, title, task_steps, command_validations, references_json, domain_id, notes, published, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+    ),
+    getLab: db.prepare('SELECT * FROM labs WHERE id = ?'),
+    listLabs: db.prepare('SELECT * FROM labs WHERE (? IS NULL OR account_id = ?) ORDER BY updated_at DESC'),
+    updateLab: db.prepare(
+      `UPDATE labs SET title = ?, task_steps = ?, command_validations = ?, references_json = ?, domain_id = ?, notes = ?, published = ?, updated_at = ?
+       WHERE id = ? AND account_id = ? RETURNING *`,
+    ),
     insertSession: db.prepare(
       `INSERT INTO sessions (id, account_id, kind, exam_id, exercise_number, status, cluster_name, created_at, started_at, finished_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -677,6 +762,22 @@ function makeStore(db: DatabaseSync, path: string): Store {
     ),
   };
 
+  function labFromRow(row: Record<string, unknown>): LabRow {
+    const parse = <T>(value: unknown, fallback: T): T => {
+      if (typeof value !== 'string') return fallback;
+      try { return JSON.parse(value) as T; } catch { return fallback; }
+    };
+    return {
+      id: String(row.id), accountId: String(row.account_id), title: String(row.title),
+      taskSteps: parse<string[]>(row.task_steps, []),
+      commandValidations: parse<LabRow['commandValidations']>(row.command_validations, []),
+      references: parse<LabRow['references']>(row.references_json, []),
+      domainId: String(row.domain_id), notes: String(row.notes ?? ''),
+      published: row.published === true || row.published === 1,
+      createdAt: String(row.created_at), updatedAt: String(row.updated_at),
+    };
+  }
+
   function rowToSession(r: Record<string, unknown>): SessionRow {
     return {
       id: r.id as string,
@@ -781,6 +882,37 @@ function makeStore(db: DatabaseSync, path: string): Store {
   return {
     db,
     path,
+
+    createLab(input) {
+      const id = input.id ?? randomUUID();
+      const now = input.createdAt ?? nowIso();
+      const updatedAt = input.updatedAt ?? now;
+      const row = q.insertLab.get(
+        id, input.accountId, input.title, JSON.stringify(input.taskSteps),
+        JSON.stringify(input.commandValidations), JSON.stringify(input.references),
+        input.domainId, input.notes, input.published ? 1 : 0, now, updatedAt,
+      ) as Record<string, unknown>;
+      return labFromRow(row);
+    },
+    getLab(id) {
+      const row = q.getLab.get(id) as Record<string, unknown> | undefined;
+      return row ? labFromRow(row) : null;
+    },
+    listLabs(accountId) {
+      const value = accountId ?? null;
+      return (q.listLabs.all(value, value) as Record<string, unknown>[]).map(labFromRow);
+    },
+    updateLab(id, accountId, patch, updatedAt = nowIso()) {
+      const current = this.getLab(id);
+      if (!current || current.accountId !== accountId) return null;
+      const next = { ...current, ...patch, updatedAt };
+      const row = q.updateLab.get(
+        next.title, JSON.stringify(next.taskSteps), JSON.stringify(next.commandValidations),
+        JSON.stringify(next.references), next.domainId, next.notes, next.published ? 1 : 0,
+        updatedAt, id, accountId,
+      ) as Record<string, unknown> | undefined;
+      return row ? labFromRow(row) : null;
+    },
 
     createSession(row) {
       const now = row.updatedAt ?? nowIso();

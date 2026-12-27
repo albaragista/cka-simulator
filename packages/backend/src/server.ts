@@ -26,7 +26,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { WebSocketServer, type WebSocket } from 'ws';
 
 import { REPO_ROOT, type ContentBundle } from './content.ts';
-import { layoutStudyPath, pickBestPath, type Exercise, type LearnerProfile, type StudyPath } from '@cka/content';
+import { DOMAIN_IDS, layoutStudyPath, pickBestPath, type Exercise, type LearnerProfile, type StudyPath } from '@cka/content';
 import { examStatus, revealQuestion, submitExam, type SubmitReason } from './exam.ts';
 import { gradeCheckSet, runSingleCheck } from './grader/engine.ts';
 import { labTaskChecks, checkSetFor } from './grader/registry.ts';
@@ -873,7 +873,97 @@ function requiresSessionCookieBeforeDb(pathname: string): boolean {
     pathname === '/api/history' ||
     pathname.startsWith('/api/history/') ||
     pathname === '/api/admin/reset'
+    || pathname === '/api/admin/labs'
+    || pathname.startsWith('/api/admin/labs/')
   );
+}
+
+type LabAuthoringPayload = {
+  title?: unknown;
+  taskSteps?: unknown;
+  steps?: unknown;
+  commandValidations?: unknown;
+  references?: unknown;
+  domainId?: unknown;
+  notes?: unknown;
+  published?: unknown;
+};
+
+const SAFE_METADATA_REDACTED = '[REDACTED]';
+const SAFE_METADATA_SENSITIVE_KEY = /(?:pass(?:word|phrase)?|credential|secret|token|authorization|auth(?:orization)?[-_ ]?header|api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|cookie|session)/i;
+const SAFE_METADATA_EXECUTABLE_KEY = /^(?:script|scripts|executable|exec|shell|run|commandline|command[-_ ]?script)$/i;
+
+/**
+ * Keep metadata JSON-safe and declarative. Unknown fields are retained for
+ * forward compatibility, but credentials are replaced and executable/script
+ * payloads are omitted at every nesting level.
+ */
+export function safeMetadata(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((entry) => safeMetadata(entry));
+  if (!value || typeof value !== 'object') return value;
+  const output: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (SAFE_METADATA_EXECUTABLE_KEY.test(key)) continue;
+    if (SAFE_METADATA_SENSITIVE_KEY.test(key)) {
+      output[key] = SAFE_METADATA_REDACTED;
+      continue;
+    }
+    output[key] = safeMetadata(entry);
+  }
+  return output;
+}
+
+const LAB_COMMAND_FORBIDDEN = /[\r\n;`]|&&|\|\||\$\(|[<>]/;
+function parseLabPayload(raw: unknown, partial: boolean): import('./store.ts').UpdateLabInput | { title: string; taskSteps: string[]; commandValidations: import('./store.ts').LabRow['commandValidations']; references: import('./store.ts').LabRow['references']; domainId: string; notes: string; published: boolean } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('body must be an object');
+  const body = raw as LabAuthoringPayload;
+  const out: Record<string, unknown> = {};
+  if (!partial || body.title !== undefined) {
+    if (typeof body.title !== 'string' || !body.title.trim()) throw new Error('title must be non-empty text');
+    out.title = body.title.trim();
+  }
+  const stepsRaw = body.taskSteps ?? body.steps;
+  if (!partial || stepsRaw !== undefined) {
+    if (!Array.isArray(stepsRaw) || stepsRaw.length === 0 || stepsRaw.some((x) => typeof x !== 'string' || !x.trim())) throw new Error('taskSteps must contain non-empty text entries');
+    out.taskSteps = stepsRaw.map((x) => (x as string).trim());
+  }
+  if (!partial || body.commandValidations !== undefined) {
+    if (!Array.isArray(body.commandValidations)) throw new Error('commandValidations must be an array');
+    out.commandValidations = body.commandValidations.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid command validation');
+      const value = safeMetadata(item) as Record<string, unknown>;
+      if (typeof value.command !== 'string' || !value.command.trim() || LAB_COMMAND_FORBIDDEN.test(value.command)) throw new Error('invalid command validation command');
+      const hasOutput = typeof value.expectedOutput === 'string' && value.expectedOutput.length > 0;
+      const hasPattern = typeof value.pattern === 'string' && value.pattern.length > 0;
+      if (!hasOutput && !hasPattern || (value.expectedOutput !== undefined && typeof value.expectedOutput !== 'string') || (value.pattern !== undefined && typeof value.pattern !== 'string')) throw new Error('command validation requires expectedOutput or pattern');
+      return { command: value.command.trim(), ...(hasOutput ? { expectedOutput: value.expectedOutput as string } : {}), ...(hasPattern ? { pattern: value.pattern as string } : {}) };
+    });
+  }
+  if (!partial || body.references !== undefined) {
+    if (!Array.isArray(body.references)) throw new Error('references must be an array');
+    out.references = body.references.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid reference');
+      const value = item as Record<string, unknown>;
+      if (typeof value.label !== 'string' || !value.label.trim() || typeof value.url !== 'string' || !value.url.trim()) throw new Error('reference requires label and URL');
+      let parsed: URL;
+      try { parsed = new URL(value.url); } catch { throw new Error('reference URL is malformed'); }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('reference URL must use http or https');
+      return { label: value.label.trim(), url: parsed.toString() };
+    });
+  }
+  if (!partial || body.domainId !== undefined) {
+    if (typeof body.domainId !== 'string' || !DOMAIN_IDS.includes(body.domainId as typeof DOMAIN_IDS[number])) throw new Error('invalid domainId');
+    out.domainId = body.domainId;
+  }
+  if (!partial || body.notes !== undefined) {
+    if (typeof body.notes !== 'string') throw new Error('notes must be text');
+    out.notes = body.notes;
+  }
+  if (body.published !== undefined) {
+    if (typeof body.published !== 'boolean') throw new Error('published must be boolean');
+    out.published = body.published;
+  } else if (!partial) out.published = false;
+  return out as never;
 }
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
@@ -979,12 +1069,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     deps.lokiShipper !== undefined
       ? deps.lokiShipper
       : createLokiShipperFromConfig(
-          resolveLokiShipperConfigSafe(metricsRuntimeEnv, metricsConfig.environment),
-          {
-            fetchFn: deps.lokiFetchFn,
-            timeoutMs: deps.lokiTimeoutMs,
-          },
-        );
+        resolveLokiShipperConfigSafe(metricsRuntimeEnv, metricsConfig.environment),
+        {
+          fetchFn: deps.lokiFetchFn,
+          timeoutMs: deps.lokiTimeoutMs,
+        },
+      );
 
   const emitLokiAudit = (record: Record<string, unknown>): void => {
     lokiShipper?.enqueue({ env: metricsConfig.environment, ...record });
@@ -1423,8 +1513,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     app.setErrorHandler((error, _request, reply) => {
       const statusCode =
         typeof (error as { statusCode?: unknown }).statusCode === 'number' &&
-        (error as { statusCode: number }).statusCode >= 400 &&
-        (error as { statusCode: number }).statusCode < 500
+          (error as { statusCode: number }).statusCode >= 400 &&
+          (error as { statusCode: number }).statusCode < 500
           ? (error as { statusCode: number }).statusCode
           : 500;
       if (statusCode >= 500) {
@@ -1694,8 +1784,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const resolvedAuth = resolveSessionAuth(request, nowMs);
       const allowed = Boolean(
         resolvedAuth &&
-          isAllowedAuthenticatedAccount(request, resolvedAuth.account) &&
-          resolvedAuth.account.id === owner,
+        isAllowedAuthenticatedAccount(request, resolvedAuth.account) &&
+        resolvedAuth.account.id === owner,
       );
       if (deps.neonStoreSync?.isDirty()) {
         try {
@@ -1830,9 +1920,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const body = request.body as unknown;
     const passphrase =
       body !== null &&
-      typeof body === 'object' &&
-      !Array.isArray(body) &&
-      typeof (body as { passphrase?: unknown }).passphrase === 'string'
+        typeof body === 'object' &&
+        !Array.isArray(body) &&
+        typeof (body as { passphrase?: unknown }).passphrase === 'string'
         ? (body as { passphrase: string }).passphrase
         : null;
     const passphraseBytes = passphrase !== null ? Buffer.byteLength(passphrase, 'utf8') : 0;
@@ -2020,13 +2110,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     store: deps.store,
     ensureStoreHydrated: deps.neonStoreSync
       ? async () => {
-          try {
-            await deps.neonStoreSync!.ensureHydrated();
-          } catch (err) {
-            recordStorageError('neon', 'hydrate');
-            throw err;
-          }
+        try {
+          await deps.neonStoreSync!.ensureHydrated();
+        } catch (err) {
+          recordStorageError('neon', 'hydrate');
+          throw err;
         }
+      }
       : undefined,
     consumeOAuthStateAtomic: deps.neonStoreSync
       ? (state, nowIso) => deps.neonStoreSync!.consumeOAuthStateAtomic(state, nowIso)
@@ -2308,15 +2398,42 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get('/api/admin/sessions', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { sessions: deps.store?.listSessions() ?? [] }; });
   app.get('/api/admin/resources', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const rows = deps.store?.labKeyRows?.() ?? []; return { resources: rows.map((row) => ({ key: row.key.replace(/^(account:[^:]+:)?/, ''), updatedAt: row.updatedAt })) }; });
   app.get('/api/admin/labs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { labs: deps.store?.listAdminLabs?.() ?? [] }; });
-  app.post<{ Body?: { title?: string; description?: string; domain?: string; metadata?: unknown; published?: boolean } }>('/api/admin/labs', async (request, reply) => {
+  app.post<{ Body?: Record<string, unknown> }>('/api/admin/labs', async (request, reply) => {
+    const body = request.body ?? {};
+    const isStructuredLab = 'taskSteps' in body || 'commandValidations' in body || 'references' in body || 'domainId' in body || 'notes' in body;
+    if (isStructuredLab) {
+      const account = requireLabAuthorAdmin(request, reply);
+      if (!account) return reply;
+      let payload: ReturnType<typeof parseLabPayload>;
+      try { payload = parseLabPayload(body as LabAuthoringPayload, false); } catch (error) {
+        return reply.code(400).send({ error: 'INVALID_LAB', message: error instanceof Error ? error.message : 'Invalid lab payload' });
+      }
+      const lab = deps.store!.createLab({ ...(payload as Record<string, unknown> as Omit<import('./store.ts').LabRow, 'id' | 'createdAt' | 'updatedAt'>), accountId: account.id });
+      emitLokiAudit({ event: 'admin_lab_created', accountId: account.id, labId: lab.id });
+      return reply.code(201).send(lab);
+    }
     const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
-    const title = typeof request.body?.title === 'string' ? request.body.title.trim().slice(0, 200) : ''; if (!title) return reply.code(400).send({ error: 'INVALID_TITLE' });
-    const lab = deps.store?.createAdminLab?.({ title, description: typeof request.body?.description === 'string' ? request.body.description.slice(0, 2000) : null, domain: typeof request.body?.domain === 'string' ? request.body.domain.slice(0, 100) : null, metadata: safeMetadata(request.body?.metadata), published: false });
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : ''; if (!title) return reply.code(400).send({ error: 'INVALID_TITLE' });
+    const lab = deps.store?.createAdminLab?.({ title, description: typeof body.description === 'string' ? body.description.slice(0, 2000) : null, domain: typeof body.domain === 'string' ? body.domain.slice(0, 100) : null, metadata: safeMetadata(body.metadata), published: false });
     await auditAdmin(a, 'lab_created', 'lab', lab?.id ?? null, { title }); return reply.code(201).send({ lab });
   });
-  app.patch<{ Params: { id: string }; Body?: { title?: string; description?: string; domain?: string; metadata?: unknown; published?: boolean } }>('/api/admin/labs/:id', async (request, reply) => {
+  app.patch<{ Params: { id: string }; Body?: Record<string, unknown> }>('/api/admin/labs/:id', async (request, reply) => {
+    const body = request.body ?? {};
+    const isStructuredLab = 'taskSteps' in body || 'commandValidations' in body || 'references' in body || 'domainId' in body || 'notes' in body;
+    if (isStructuredLab) {
+      const account = requireLabAuthorAdmin(request, reply);
+      if (!account) return reply;
+      let payload: ReturnType<typeof parseLabPayload>;
+      try { payload = parseLabPayload(body as LabAuthoringPayload, true); } catch (error) {
+        return reply.code(400).send({ error: 'INVALID_LAB', message: error instanceof Error ? error.message : 'Invalid lab payload' });
+      }
+      const lab = deps.store!.updateLab(request.params.id, account.id, payload as import('./store.ts').UpdateLabInput);
+      if (!lab) return reply.code(404).send({ error: 'LAB_NOT_FOUND' });
+      emitLokiAudit({ event: 'admin_lab_updated', accountId: account.id, labId: lab.id });
+      return reply.send(lab);
+    }
     const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
-    const lab = deps.store?.updateAdminLab?.(request.params.id, { ...request.body, metadata: request.body?.metadata === undefined ? undefined : safeMetadata(request.body.metadata) }); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); await auditAdmin(a, 'lab_updated', 'lab', lab.id); return { lab };
+    const lab = deps.store?.updateAdminLab?.(request.params.id, { ...body, metadata: body.metadata === undefined ? undefined : safeMetadata(body.metadata) } as Parameters<NonNullable<NonNullable<typeof deps.store>['updateAdminLab']>>[1]); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); await auditAdmin(a, 'lab_updated', 'lab', lab.id); return { lab };
   });
   app.post<{ Params: { id: string } }>('/api/admin/labs/:id/publish', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply; const lab = deps.store?.updateAdminLab?.(request.params.id, { published: true }); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); await auditAdmin(a, 'lab_published', 'lab', lab.id); return { lab }; });
   app.get('/api/admin/costs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const cached = adminAwsCache.get('costs'); if (cached && Date.now() - cached.at < 900000) return cached.value; const value = { available: false, reason: 'AWS read-only integration unavailable', cachedForSeconds: 900 }; adminAwsCache.set('costs', { at: Date.now(), value }); return value; });
@@ -2387,6 +2504,19 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return { ...result, warnings };
     },
   );
+
+  function requireLabAuthorAdmin(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply): import('./store.ts').AuthAccountRow | null {
+    if (!deps.store) { reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); return null; }
+    if (!enforceLocalCsrf(request, reply)) return null;
+    const account = requireStudyAccount(request, reply);
+    if (!account) return null;
+    const configuredAdmin = terminalAdminController.isAdminEmail(account.email) || account.role === 'admin';
+    if (!configuredAdmin) {
+      reply.code(403).send({ error: 'FORBIDDEN', message: 'Administrator access required.' });
+      return null;
+    }
+    return account;
+  }
 
   /** List kind clusters matching prefix (default `cka-`) with session status. */
   app.get<{ Querystring: { prefix?: string } }>('/api/admin/clusters', async (request, reply) => {
@@ -3028,8 +3158,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const planPath =
         !exam && Array.isArray(body.planPath)
           ? body.planPath
-              .map((n) => Number(n))
-              .filter((n) => Number.isInteger(n) && deps.content.byNumber.has(n))
+            .map((n) => Number(n))
+            .filter((n) => Number.isInteger(n) && deps.content.byNumber.has(n))
           : undefined;
 
       // Plan Path guided session: spawn at most 1 session for the Plan Path
@@ -3082,13 +3212,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (!exam && exerciseNumber !== undefined) {
         const pausedIds: string[] = deps.store
           ? deps.store
-              .listSessions({ kind: 'exercise', status: ['paused'], exerciseNumber })
-              .filter((r) => matchesCallerOwnership(r.id, deps.sessions.get(r.id)))
-              .map((r) => r.id)
+            .listSessions({ kind: 'exercise', status: ['paused'], exerciseNumber })
+            .filter((r) => matchesCallerOwnership(r.id, deps.sessions.get(r.id)))
+            .map((r) => r.id)
           : deps.sessions
-              .list()
-              .filter((s) => s.status === 'paused' && s.exerciseNumber === exerciseNumber && matchesCallerOwnership(s.id, s))
-              .map((s) => s.id);
+            .list()
+            .filter((s) => s.status === 'paused' && s.exerciseNumber === exerciseNumber && matchesCallerOwnership(s.id, s))
+            .map((s) => s.id);
         if (pausedIds.length > 1) {
           request.log.warn(
             { exerciseNumber, pausedIds, chosen: pausedIds[0] },
@@ -3149,16 +3279,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         const rows = callerAccount
           ? storeForSessions.listSessions(filter)
           : deps.store
-              .listSessions(filter)
-              .filter((row) => resolveSessionOwnerId(row.id, deps.sessions.get(row.id)) === null);
+            .listSessions(filter)
+            .filter((row) => resolveSessionOwnerId(row.id, deps.sessions.get(row.id)) === null);
         return {
           sessions: rows.map((row) =>
             sessionSummaryWire(
               row,
               deps.sessions.get(row.id)?.planPath ?? null,
               deps.sessions.get(row.id)?.title ??
-                storeForSessions.getLearnerState<string>(`session:title:${row.id}`) ??
-                null,
+              storeForSessions.getLearnerState<string>(`session:title:${row.id}`) ??
+              null,
             ),
           ),
         };
@@ -3693,7 +3823,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const cleanups = pendingPtyCleanups.get(sessionId);
       if (!cleanups || cleanups.size === 0) break;
       const snapshot = [...cleanups];
-      await Promise.all(snapshot.map((p) => p.catch(() => {})));
+      await Promise.all(snapshot.map((p) => p.catch(() => { })));
       const remaining = pendingPtyCleanups.get(sessionId);
       if (!remaining || snapshot.every((p) => !remaining.has(p))) {
         if (!remaining || remaining.size === 0) break;
@@ -3715,7 +3845,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const handles = activePtys.get(sessionId);
       if (handles) {
         await Promise.all(
-          [...handles].map((handle) => handle.closeAndCleanup(code, reason).catch(() => {})),
+          [...handles].map((handle) => handle.closeAndCleanup(code, reason).catch(() => { })),
         );
       }
       const sockets = activeTerminalSockets.get(sessionId);
@@ -3742,7 +3872,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     while (true) {
       const inFlightOpen = sessionOpenChains.get(sessionId);
       if (!inFlightOpen) break;
-      await inFlightOpen.catch(() => {});
+      await inFlightOpen.catch(() => { });
       await closeAttached();
       if (sessionOpenChains.get(sessionId) === inFlightOpen) break;
     }
@@ -4337,7 +4467,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               ]);
             }
             if (launchedSandboxCleanup) {
-              await launchedSandboxCleanup().catch(() => {});
+              await launchedSandboxCleanup().catch(() => { });
             }
           })();
           let sessionCleanups = pendingPtyCleanups.get(session.id);
@@ -4401,43 +4531,43 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         // 0 docker exec calls, and unbalanced quotes / trailing `\` fail closed.
         const onDirectSshLine =
           activeBroker &&
-          (process.platform === 'darwin' || terminalRuntimeEnv.CKA_TERMINAL_DIRECT_SSH === 'true')
+            (process.platform === 'darwin' || terminalRuntimeEnv.CKA_TERMINAL_DIRECT_SSH === 'true')
             ? (line: string): boolean => {
-                if (currentContext !== 'workstation') return false;
-                const parsed = evaluateDirectSshLine(line);
-                if (parsed.kind === 'passthrough') return false;
-                if (parsed.kind === 'reject') {
-                  ptyDataSink?.(`\r\n${parsed.error}\r\n`);
-                  rawWorkstationPty.write('\r');
-                  return true;
-                }
-                const parts = parsed.args;
-                const pinned = parseAndPinSshArgs(parts, session.cluster.name);
-                if (!pinned.ok) {
-                  ptyDataSink?.(`\r\n${pinned.error}\r\n`);
-                  rawWorkstationPty.write('\r');
-                  return true;
-                }
-                if (pinned.remoteCommand === null) {
-                  void attachInteractiveNodePty(pinned.containerName).catch((err) => {
-                    ptyDataSink?.(`\r\nssh: ${(err as Error).message}\r\n`);
-                    rawWorkstationPty.write('\r');
-                  });
-                  return true;
-                }
-                void activeBroker!
-                  .executeSshArgs(parts)
-                  .then((res) => {
-                    const combined = `${res.stdout}${res.stderr}`.replace(/\r?\n/g, '\r\n');
-                    if (combined) ptyDataSink?.(`\r\n${combined}`);
-                    rawWorkstationPty.write('\r');
-                  })
-                  .catch((err) => {
-                    ptyDataSink?.(`\r\nssh: ${(err as Error).message}\r\n`);
-                    rawWorkstationPty.write('\r');
-                  });
+              if (currentContext !== 'workstation') return false;
+              const parsed = evaluateDirectSshLine(line);
+              if (parsed.kind === 'passthrough') return false;
+              if (parsed.kind === 'reject') {
+                ptyDataSink?.(`\r\n${parsed.error}\r\n`);
+                rawWorkstationPty.write('\r');
                 return true;
               }
+              const parts = parsed.args;
+              const pinned = parseAndPinSshArgs(parts, session.cluster.name);
+              if (!pinned.ok) {
+                ptyDataSink?.(`\r\n${pinned.error}\r\n`);
+                rawWorkstationPty.write('\r');
+                return true;
+              }
+              if (pinned.remoteCommand === null) {
+                void attachInteractiveNodePty(pinned.containerName).catch((err) => {
+                  ptyDataSink?.(`\r\nssh: ${(err as Error).message}\r\n`);
+                  rawWorkstationPty.write('\r');
+                });
+                return true;
+              }
+              void activeBroker!
+                .executeSshArgs(parts)
+                .then((res) => {
+                  const combined = `${res.stdout}${res.stderr}`.replace(/\r?\n/g, '\r\n');
+                  if (combined) ptyDataSink?.(`\r\n${combined}`);
+                  rawWorkstationPty.write('\r');
+                })
+                .catch((err) => {
+                  ptyDataSink?.(`\r\nssh: ${(err as Error).message}\r\n`);
+                  rawWorkstationPty.write('\r');
+                });
+              return true;
+            }
             : undefined;
 
         attachTerminal(terminalSocket, muxPty, {
@@ -4532,7 +4662,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           if (priorHandles) {
             await Promise.all(
               [...priorHandles].map((prior) =>
-                prior.closeAndCleanup(1000, 'SESSION_REPLACED').catch(() => {}),
+                prior.closeAndCleanup(1000, 'SESSION_REPLACED').catch(() => { }),
               ),
             );
           }
@@ -4561,7 +4691,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             },
           });
           if (isAbortedOrSuperseded()) {
-            await launch.cleanupContainerOnly().catch(() => {});
+            await launch.cleanupContainerOnly().catch(() => { });
             closeIfSupersededOrGone();
             return;
           }
@@ -4580,7 +4710,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               // with 409 name conflicts on rapid mid-launch tab switching.
               const created = await launch.createContainer();
               if (!created || isAbortedOrSuperseded()) {
-                await launch.cleanupContainerOnly().catch(() => {});
+                await launch.cleanupContainerOnly().catch(() => { });
                 closeIfSupersededOrGone();
                 return;
               }
@@ -4678,7 +4808,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
                     attempt += 1;
                     startupBuf = '';
                     void (async () => {
-                      await launch.clearContainerNameForRetry?.().catch(() => {});
+                      await launch.clearContainerNameForRetry?.().catch(() => { });
                       if (killed || isAbortedOrSuperseded()) {
                         emitExit(ev);
                         return;
@@ -4701,7 +4831,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
                         const recreated = await launch.createContainer().catch(() => null);
                         if (!recreated || killed || isAbortedOrSuperseded()) {
                           if (recreated) {
-                            await launch.clearContainerNameForRetry?.().catch(() => {});
+                            await launch.clearContainerNameForRetry?.().catch(() => { });
                           }
                           emitExit(ev);
                           return;
@@ -4786,7 +4916,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             }
           } catch (ptyErr) {
             terminalSandboxManager.invalidateSessionCache(session.id);
-            await launch.cleanupContainerOnly().catch(() => {});
+            await launch.cleanupContainerOnly().catch(() => { });
             if (isAbortedOrSuperseded()) {
               closeIfSupersededOrGone();
               return;
@@ -4811,7 +4941,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
                 }),
               ]);
             }
-            await launch.cleanupContainerOnly().catch(() => {});
+            await launch.cleanupContainerOnly().catch(() => { });
             closeIfSupersededOrGone();
             return;
           }
@@ -5390,11 +5520,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     wss.close();
     const openChains = [...sessionOpenChains.values()];
     if (openChains.length > 0) {
-      await Promise.all(openChains.map((p) => p.catch(() => {})));
+      await Promise.all(openChains.map((p) => p.catch(() => { })));
     }
     const pendingCleanups = [...pendingPtyCleanups.values()].flatMap((s) => [...s]);
     if (pendingCleanups.length > 0) {
-      await Promise.all(pendingCleanups.map((p) => p.catch(() => {})));
+      await Promise.all(pendingCleanups.map((p) => p.catch(() => { })));
     }
     if (ownsSandboxManager) {
       await terminalSandboxManager.close();

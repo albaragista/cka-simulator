@@ -371,6 +371,7 @@ interface FakePgSchema {
   auth_accounts: Map<string, Record<string, unknown>>;
   auth_sessions: Map<string, Record<string, unknown>>;
   sync_state: Map<string, Record<string, unknown>>;
+  labs: Map<string, Record<string, unknown>>;
   admin_audit_log: Map<string, Record<string, unknown>>;
   admin_labs: Map<string, Record<string, unknown>>;
   admin_override_requests: Map<string, Record<string, unknown>>;
@@ -386,6 +387,7 @@ function emptyFakePgSchema(): FakePgSchema {
     auth_accounts: new Map(),
     auth_sessions: new Map(),
     sync_state: new Map(),
+    labs: new Map(),
     admin_audit_log: new Map(),
     admin_labs: new Map(),
     admin_override_requests: new Map(),

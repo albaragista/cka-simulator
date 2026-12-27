@@ -157,7 +157,7 @@ test('openStore migrates an existing user_version=1 database to user_version=2 n
   const store = openStore(dbPath);
   try {
     const version = (store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-  assert.equal(version, 3);
+  assert.equal(version, 4);
 
     const tables = (
       store.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]
