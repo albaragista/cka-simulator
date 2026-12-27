@@ -740,6 +740,7 @@ export function createNeonBackedStore(
   };
 
   const val = <T>(v: T | null | undefined): T | null => (v === undefined || v === null ? null : v);
+  const normalizeTimestamp = (value: unknown): string => value instanceof Date ? value.toISOString() : value as string;
 
   const hydrateContextFromNeon = async (ctx: NeonRequestContext): Promise<void> => {
     await bootstrapper.ensureReady();
@@ -912,7 +913,7 @@ export function createNeonBackedStore(
         upsertLearner.run(r.key as string, r.value as string, r.updated_at as string);
       }
       const insertAudit = db.prepare('INSERT OR REPLACE INTO admin_audit_log (id, actor_account_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
-      for (const r of adminAudit.rows) insertAudit.run(r.id as string, r.actor_account_id as string, r.action as string, r.target_type as string, val(r.target_id as string | null), r.metadata_json as string, r.created_at as string);
+      for (const r of adminAudit.rows) insertAudit.run(r.id as string, r.actor_account_id as string, r.action as string, r.target_type as string, val(r.target_id as string | null), r.metadata_json as string, normalizeTimestamp(r.created_at));
       const insertLab = db.prepare('INSERT OR REPLACE INTO admin_labs (id, title, description, domain, metadata_json, published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
       for (const r of adminLabs.rows) insertLab.run(r.id as string, r.title as string, val(r.description as string | null), val(r.domain as string | null), r.metadata_json as string, r.published === true ? 1 : 0, r.created_at as string, r.updated_at as string);
       const insertOverride = db.prepare('INSERT OR REPLACE INTO admin_override_requests (id, actor_account_id, environment, lab_id, session_id, command_hash, block_reason, admin_reason, status, expires_at, token_hash, confirmed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');

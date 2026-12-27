@@ -11,6 +11,7 @@ import { createCliServer } from '../src/cli.ts';
 import { sha256Hex } from '../src/crypto.ts';
 import { loadContent, REPO_ROOT } from '../src/content.ts';
 import { createMainServer } from '../src/main.ts';
+import { SessionManager } from '../src/sessions.ts';
 import { getSharedTestSandboxRuntimeDir } from './helpers/sandboxRuntimeDir.ts';
 import {
   LazyPgPool,
@@ -1074,6 +1075,45 @@ test('NeonBackedStore persists admin audit and one-time override lifecycle', asy
   assert.equal(second.store.consumeAdminOverride!(override.id, 't'.repeat(64), { actorAccountId: 'admin', environment: 'production', labId: 'exercise:3', sessionId: 's3', commandHash: 'h'.repeat(64) }), true); await second.sync.flush();
   assert.equal(second.store.consumeAdminOverride!(override.id, 't'.repeat(64), { actorAccountId: 'admin', environment: 'production', labId: 'exercise:3', sessionId: 's3', commandHash: 'h'.repeat(64) }), false);
   second.store.close();
+});
+
+test('Neon admin activity hydrates Date-valued audit timestamps for authenticated reads', async () => {
+  const pool = new FakeNeonPgPool();
+  const token = 'neon-admin-date-token';
+  const now = '2026-12-27T00:00:00.000Z';
+  const auditCreatedAt = new Date('2026-12-26T23:59:00.000Z');
+  await pool.query(`INSERT INTO "cka_production"."auth_accounts" (id, provider, provider_sub, email, name, picture_url, scopes, access_token_enc, refresh_token_enc, token_expires_at, created_at, updated_at, role, banned) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, [
+    'neon-admin-date', 'google', 'neon-admin-date-sub', 'admin@example.test', 'Admin', null, 'profile', 'enc', null, '2099-01-01T00:00:00.000Z', now, now, 'admin', false,
+  ]);
+  await pool.query(`INSERT INTO "cka_production"."auth_sessions" (id, account_id, expires_at, created_at, last_seen_at) VALUES ($1,$2,$3,$4,$5)`, [
+    sha256Hex(token), 'neon-admin-date', '2099-01-01T00:00:00.000Z', now, now,
+  ]);
+  await pool.query(`INSERT INTO "cka_production"."admin_audit_log" (id, actor_account_id, action, target_type, target_id, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)`, [
+    'date-audit-row', 'neon-admin-date', 'lab_created', 'lab', 'lab-1', '{}', auditCreatedAt,
+  ]);
+
+  const { store, sync } = createNeonBackedStore(pool, 'cka_production');
+  const content = loadContent();
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'admin@example.test' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
+  try {
+    const first = await sync.runWithRequest(async () => {
+      await sync.ensureHydrated();
+      return app.inject({ method: 'GET', url: '/api/admin/activity', headers: { cookie: `cka_session=${token}` } });
+    });
+    assert.equal(first.statusCode, 200);
+    assert.equal(first.json().activity[0].createdAt, auditCreatedAt.toISOString());
+
+    const second = await sync.runWithRequest(async () => {
+      await sync.ensureHydrated();
+      return app.inject({ method: 'GET', url: '/api/admin/activity', headers: { cookie: `cka_session=${token}` } });
+    });
+    assert.equal(second.statusCode, 200);
+    assert.equal(second.json().activity[0].createdAt, auditCreatedAt.toISOString());
+  } finally {
+    await app.close();
+    store.close();
+  }
 });
 
 // ---------------------------------------------------------------------------
