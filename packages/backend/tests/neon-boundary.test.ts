@@ -332,8 +332,6 @@ class FakeNeonPgPool implements PgPoolLike {
           role: sql.includes('role = COALESCE(EXCLUDED.role') ? (role ?? prev.role ?? null) : role,
           banned: sql.includes('banned = "cka_') ? prev.banned : banned,
           updated_at: updatedAt,
-          role,
-          banned,
         });
       } else {
         state.auth_accounts.set(String(id), {
@@ -1308,7 +1306,7 @@ function makeFakePty(): { pty: PtyProcessLike; writes: string[] } {
       writes.push(data);
       for (const fn of dataListeners) fn(`echo:${data}`);
     },
-    resize() {},
+    resize() { },
     kill() {
       for (const fn of exitListeners) fn({ exitCode: 0 });
     },
@@ -1399,7 +1397,7 @@ test('full Neon + PR #13 + PR #21 integration: allowlist, job idempotency/callba
     neonStoreSync: neon.storeSync,
     sessions: {
       get: (id: string) => (id === sessionId ? liveSession : null),
-      attachSocket: () => () => {},
+      attachSocket: () => () => { },
       now: () => new Date('2026-06-01T00:00:00.000Z'),
     } as never,
     createPty: async () => {
@@ -2188,7 +2186,7 @@ test('SEC-21-03 & QA #1: two warm instances sharing Neon enforce immediate logou
           localRunningSessionId && id === localRunningSessionId
             ? ({ id, status: 'running', cluster: { name: 'cka-a', context: 'kind-cka-a', kubeconfig: '/tmp/k' }, createdAt: fixedNow.toISOString() } as never)
             : null,
-        attachSocket: () => () => {},
+        attachSocket: () => () => { },
         now: () => fixedNow,
       } as never,
       authEnv,
@@ -2505,13 +2503,13 @@ test('SEC-21-05: unauthenticated HTTP, static, bad-HMAC runner, missing-Origin, 
         get: (id: string) =>
           id === 'live-running-sess'
             ? ({
-                id,
-                status: 'running',
-                cluster: { name: 'cka-live', context: 'kind-cka-live', kubeconfig: '/tmp/k' },
-                createdAt: '2026-01-01T00:00:00.000Z',
-              } as never)
+              id,
+              status: 'running',
+              cluster: { name: 'cka-live', context: 'kind-cka-live', kubeconfig: '/tmp/k' },
+              createdAt: '2026-01-01T00:00:00.000Z',
+            } as never)
             : null,
-        attachSocket: () => () => {},
+        attachSocket: () => () => { },
         now: () => new Date('2026-06-01T00:00:00.000Z'),
       } as never,
       authEnv: {
@@ -2623,7 +2621,7 @@ test('SEC-21-05: /ws/terminal ticket handshake times out idle sockets with 1008 
     terminalTicketHandshakeTimeoutMs: 40,
     sessions: {
       get: (id: string) => (id === sessionId ? liveSession : null),
-      attachSocket: () => () => {},
+      attachSocket: () => () => { },
       now: () => new Date('2026-06-01T00:00:00.000Z'),
     } as never,
     createPty: async () => {
@@ -2789,7 +2787,7 @@ test('SEC-21-06: EnvelopeVerifier validates structural fields upfront and bounda
     content: loadContent(),
     store: neon.store,
     neonStoreSync: neon.storeSync,
-    sessions: { get: () => null, attachSocket: () => () => {}, now: () => new Date('2026-06-01T00:00:00.000Z') } as never,
+    sessions: { get: () => null, attachSocket: () => () => { }, now: () => new Date('2026-06-01T00:00:00.000Z') } as never,
     authEnv: {
       CKA_PUBLIC_MODE: 'true',
       CKA_AUTH_ALLOWED_EMAILS: 'allowed@example.com',
