@@ -12,6 +12,12 @@ mechanism for the backend or labs.
 
 GitHub Actions is the single authoritative runner for heavy CI validation (shell/config policy, `npm ci`, typecheck, unit tests, topology acceptance matrix, production web build, Docker backend/web image builds + container health check, Gitleaks secret scan, and `npm audit --audit-level=high`) across pull requests and pushes to `development` and `main`. The Dockerfile is a build and health artifact; it is not a deployment contract.
 
+For a read-only Jenkins Multibranch PR job that builds the source revision for
+PRs targeting `development` or `main`, use [`Jenkinsfile.multibranch`](Jenkinsfile.multibranch)
+and follow the [Multibranch setup guide](docs/jenkins-multibranch.md). The
+existing root `Jenkinsfile` remains a separate manually managed,
+owner-approved merge/deploy flow.
+
 `Jenkinsfile` is intended for a private/local Jenkins controller (`agent any` with `tools { nodejs 'NodeJS' }`, no `docker`/`jq`/`gh` required) and orchestrates dynamic parameterized (`PR`, `BRANCH_NAME`) preflight, GitHub/Vercel check verification, owner preview approval, and SHA-locked merging via `ci/jenkins-github-flow.mjs`:
 
 1. **Resolve PR / BRANCH_NAME & Pin SHA**: validates `PR` and `BRANCH_NAME` (failing closed if both are provided and mismatch `headRefName`), resolves open PRs or standalone branch commits via the GitHub API using the `github-pat-cka` Jenkins Secret Text credential (overridable via `GITHUB_CREDENTIAL_ID`), checks out the exact pinned 40-char `HEAD_SHA`, and initializes the content submodule.

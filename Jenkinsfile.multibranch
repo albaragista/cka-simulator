@@ -1,0 +1,51 @@
+// Read-only PR validation/build pipeline for a Jenkins GitHub Branch Source
+// Multibranch project. The existing Jenkinsfile remains the manual,
+// owner-gated merge/deploy flow and is intentionally not used here.
+pipeline {
+  agent any
+  tools {
+    nodejs 'NodeJS'
+  }
+  options {
+    buildDiscarder(logRotator(numToKeepStr: '20'))
+    disableConcurrentBuilds()
+    timestamps()
+    skipDefaultCheckout(true)
+    timeout(time: 60, unit: 'MINUTES')
+  }
+  environment {
+    GITHUB_REPO = 'albaragista/cka-simulator'
+  }
+  stages {
+    stage('Checkout PR revision') {
+      steps {
+        checkout scm
+        sh '''
+          set -eu
+          node ./ci/jenkins-multibranch-target.mjs
+          git submodule update --init --recursive
+        '''
+      }
+    }
+
+    stage('Validate and build PR branch') {
+      steps {
+        sh '''
+          set -eu
+          test -s vendor/CKA-Certified-Kubernetes-Administrator/cheatsheet/cka-cheatsheet.md
+          ./ci/validate-shell-config.sh
+          npm ci
+          npm run typecheck
+          npm test
+          npm run test:topology
+          npm run build
+        '''
+      }
+    }
+  }
+  post {
+    always {
+      deleteDir()
+    }
+  }
+}
