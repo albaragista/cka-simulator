@@ -1111,19 +1111,30 @@ export function lockLockscreen(
 
 export function unlockTerminalAdminOverride(
   sessionId: string,
-  passphrase: string,
+  command: string,
   currentOrigin = browserOrigin(),
   env: RuntimeEnv = runtimeEnv(),
 ): Promise<TerminalAdminOverrideState> {
-  return request<TerminalAdminOverrideState>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/terminal-admin-unlock`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ passphrase }),
-    },
-    currentOrigin,
-    env,
-  );
+  return (async () => {
+    const review = await request<{ id: string }>(
+      '/api/admin/terminal-overrides',
+      { method: 'POST', body: JSON.stringify({ sessionId, command, blockReason: 'terminal policy review', adminReason: 'Interactive administrator review' }) },
+      currentOrigin,
+      env,
+    );
+    const confirmed = await request<{ token: string }>(
+      `/api/admin/terminal-overrides/${encodeURIComponent(review.id)}/confirm`,
+      { method: 'POST', body: JSON.stringify({ command }) },
+      currentOrigin,
+      env,
+    );
+    return request<TerminalAdminOverrideState>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/terminal-admin-unlock`,
+      { method: 'POST', body: JSON.stringify({ overrideId: review.id, token: confirmed.token, command }) },
+      currentOrigin,
+      env,
+    );
+  })();
 }
 
 export function lockTerminalAdminOverride(
