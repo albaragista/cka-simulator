@@ -285,7 +285,7 @@ const exercise10: Check[] = [
   scriptCheck(
     '10-static-path',
     'kubelet staticPodPath is configured',
-    "ssh control-plane 'set -eu; path=$(awk -F: '/^[[:space:]]*staticPodPath:/{gsub(/[[:space:]]/,\"\",$2); print $2; exit}' /var/lib/kubelet/config.yaml); test -n \"$path\"; test -d \"$path\"; printf \"%s\\n\" \"$path\"'",
+    "ssh control-plane \"set -eu; path=\\$(awk -F: '/^[[:space:]]*staticPodPath:/{gsub(/[[:space:]]/,\\\"\\\",\\$2); print \\$2; exit}' /var/lib/kubelet/config.yaml); test -n \\\"\\$path\\\"; test -d \\\"\\$path\\\"; printf \\\"%s\\\\n\\\" \\\"\\$path\\\"\"",
     { kind: 'matches', pattern: '^/[^\\n]+\\n?$' },
     { hint: 'Inspect the active kubelet config on the control-plane node and use its staticPodPath.' },
   ),
@@ -334,7 +334,7 @@ const exercise10: Check[] = [
   scriptCheck(
     '10-manifest-removed',
     'static-web.yaml is removed from the configured manifest directory',
-    "ssh control-plane 'set -eu; path=$(awk -F: '/^[[:space:]]*staticPodPath:/{gsub(/[[:space:]]/,\"\",$2); print $2; exit}' /var/lib/kubelet/config.yaml); test -n \"$path\"; test ! -e \"$path/static-web.yaml\"'",
+    "ssh control-plane \"set -eu; path=\\$(awk -F: '/^[[:space:]]*staticPodPath:/{gsub(/[[:space:]]/,\\\"\\\",\\$2); print \\$2; exit}' /var/lib/kubelet/config.yaml); test -n \\\"\\$path\\\"; test ! -e \\\"\\$path/static-web.yaml\\\"\"",
     { kind: 'exit-zero' },
     { hint: 'Remove only static-web.yaml from the actual kubelet staticPodPath.' },
   ),
