@@ -657,6 +657,18 @@ test('verify-task passes a lab task against a satisfying client', async () => {
   }
 });
 
+test('static-pod lab routes manifest writes through the writable kubelet node shell', () => {
+  const exercise = loadContent().byNumber.get(10);
+  assert.ok(exercise, 'static-pod lab is present in the content bundle');
+  const solution = exercise.solution.blocks.map((block) => block.content).join('\n');
+  const cleanup = exercise.cleanupBlocks.map((block) => block.content).join('\n');
+
+  assert.match(solution, /^ssh control-plane\n/m);
+  assert.match(solution, /\/etc\/kubernetes\/manifests\/static-web\.yaml/);
+  assert.match(solution, /\nexit$/m);
+  assert.match(cleanup, /^ssh control-plane "sudo rm \/etc\/kubernetes\/manifests\/static-web\.yaml"$/m);
+});
+
 test('verify-task rejects an out-of-range task index', async () => {
   const { app } = await testServer();
   try {

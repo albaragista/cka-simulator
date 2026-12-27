@@ -284,6 +284,37 @@ test('Layer 1: EXAM_ALIASES removes d/de docker aliases while preserving all CKA
   assert.match(rc, /^k\(\) \{ kubectl "\$@"; \}/m);
 });
 
+test('SBXSTATIC-01: manifest redirections forward from read-only workstation to writable control-plane node', () => {
+  const command = 'kubectl run x --image=nginx --port=80 $do > /etc/kubernetes/manifests/static.yaml';
+  const rc = examShellBootstrap({
+    clusterName: 'cka-static-route',
+    kubeconfig: '/etc/cka-sandbox/kubeconfig',
+    sandboxBroker: {
+      socketPath: '/run/cka-ssh/broker.sock',
+      token: 'static-route-token',
+      context: 'workstation',
+    },
+  });
+  const nodeRc = buildNodePolicyBashrc();
+
+  // This is the exact preview command that previously redirected into the
+  // learner container's read-only root filesystem. The DEBUG trap forwards it
+  // as one remote command so the redirection is evaluated on the node.
+  assert.match(rc, /\*"\/etc\/kubernetes\/manifests\/"\*\)/);
+  assert.equal(
+    rc.includes('__forward_cmd=${__forward_cmd//\\$do/--dry-run=client -o yaml}'),
+    true,
+  );
+  assert.match(rc, /cka_ssh control-plane "\$__forward_cmd"/);
+  assert.match(rc, /return 1/);
+  assert.match(rc, /FUNCNAME\[1\]:-.*__cka_policy_debug/);
+  assert.equal(rc.includes('__CKA_IN_POLICY_TRAP'), false);
+  assert.equal(rc.includes('__CKA_IN_POLICY_TRAP=1'), false);
+  assert.match(rc, /export do='--dry-run=client -o yaml'/);
+  assert.equal(command.includes('/etc/kubernetes/manifests/static.yaml'), true);
+  assert.match(nodeRc, /export do='--dry-run=client -o yaml'/);
+});
+
 // ---------------------------------------------------------------------------
 // 2. Layer 1: TSB-EDGE-01 kubeconfig isolation, TSB-EDGE-02 SSH pinning & broker
 // ---------------------------------------------------------------------------
@@ -2406,6 +2437,8 @@ test('SEC-40-01 (b) & (c): global raw block-device & /proc kernel-interface guar
       '/etc/cka-node-policy/bin:',
       `${mockBin}:`,
     );
+    assert.equal(bashrc.includes('__CKA_IN_NODE_TRAP'), false, 'node trap reentrancy state must not be learner-mutable');
+    assert.match(bashrc, /FUNCNAME\[1\]:-.*__cka_node_policy_debug/);
     writeFileSync(rcPath, bashrc, 'utf8');
 
     // Bash only loads `--rcfile` in interactive mode without `-c`; feed commands on stdin!
