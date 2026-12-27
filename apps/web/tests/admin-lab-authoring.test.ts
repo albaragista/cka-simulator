@@ -1,0 +1,7 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { buildAdminLabPayload, validateAdminLab, type LabAuthoringForm } from '../src/lib/adminLabAuthoring.ts';
+
+const form: LabAuthoringForm = { title: ' RBAC ', description: ' desc ', domain: 'storage', notes: ' note ', taskSteps: [{ text: ' first ' }, { text: 'second' }], commandChecks: [{ command: 'kubectl get pods', expected: 'Running' }], references: [{ label: 'Docs', url: 'https://kubernetes.io/docs/' }] };
+test('builds ordered draft payload without published state', () => { const payload = buildAdminLabPayload(form); assert.deepEqual(payload, { title: 'RBAC', description: 'desc', domain: 'storage', metadata: { notes: 'note', taskSteps: ['first', 'second'], commandChecks: [{ command: 'kubectl get pods', expected: 'Running' }], references: [{ label: 'Docs', url: 'https://kubernetes.io/docs/' }] } }); assert.equal('published' in payload, false); });
+test('reports domain, row, and URL validation errors', () => { const errors = validateAdminLab({ ...form, title: '', domain: '', commandChecks: [{ command: '', expected: '' }], references: [{ label: 'Docs', url: 'ftp://bad' }] }); assert.ok(errors.some((error) => error.includes('title'))); assert.ok(errors.some((error) => error.includes('canonical'))); assert.ok(errors.some((error) => error.includes('command'))); assert.ok(errors.some((error) => error.includes('http'))); });
