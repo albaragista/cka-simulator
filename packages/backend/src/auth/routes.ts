@@ -1021,10 +1021,15 @@ export function registerAuthAndSyncRoutes(
       role: liveUser.role ?? null,
       banned: false,
     });
+    // Neon Auth is authoritative for moderation, so apply its explicit state
+    // through the dedicated mutation rather than the login upsert. This keeps
+    // Google re-login/flush payloads from implicitly revoking moderation.
+    deps.store.updateAuthAccountModeration(account.id, liveUser.role ?? null, Boolean(liveUser.banned), nowIso);
+    const moderatedAccount = deps.store.getAuthAccount(account.id) ?? account;
     const rawSessionToken = randomToken();
     deps.store.createAuthSession({
       id: sha256Hex(rawSessionToken),
-      accountId: account.id,
+      accountId: moderatedAccount.id,
       expiresAt: new Date(nowMs + SESSION_MAX_AGE_SECONDS * 1000).toISOString(),
       createdAt: nowIso,
       lastSeenAt: nowIso,
@@ -1033,8 +1038,8 @@ export function registerAuthAndSyncRoutes(
     reply.header('set-cookie', buildSessionCookie(rawSessionToken, isHttpsRequest(request.protocol, request.headers)));
     return {
       authenticated: true,
-      user: formatUserView(account),
-      ...formatLabAccessView(account, config, env),
+      user: formatUserView(moderatedAccount),
+      ...formatLabAccessView(moderatedAccount, config, env),
       labAccessApproved: approved,
       labAccessReason: approved ? 'approved' : 'pending_approval',
     };

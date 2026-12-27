@@ -329,9 +329,9 @@ class FakeNeonPgPool implements PgPoolLike {
           access_token_enc: accessEnc,
           refresh_token_enc: refreshEnc ?? prev.refresh_token_enc,
           token_expires_at: tokenExp,
+          role: sql.includes('role = COALESCE(EXCLUDED.role') ? (role ?? prev.role ?? null) : role,
+          banned: sql.includes('banned = "cka_') ? prev.banned : banned,
           updated_at: updatedAt,
-          role,
-          banned,
         });
       } else {
         state.auth_accounts.set(String(id), {
@@ -347,8 +347,8 @@ class FakeNeonPgPool implements PgPoolLike {
           token_expires_at: tokenExp,
           created_at: createdAt,
           updated_at: updatedAt,
-          role,
-          banned,
+          role: role ?? null,
+          banned: banned ?? false,
         });
       }
       return { rows: [], rowCount: 1 };
@@ -359,6 +359,17 @@ class FakeNeonPgPool implements PgPoolLike {
       if (!row) return { rows: [], rowCount: 0 };
       row.role = role; row.banned = banned; row.updated_at = updatedAt;
       return { rows: [], rowCount: 1 };
+    }
+
+    if (tableName === 'auth_accounts' && sql.startsWith('UPDATE')) {
+      const [role, banned, updatedAt, id] = params;
+      const row = state.auth_accounts.get(String(id));
+      if (row) {
+        row.role = role;
+        row.banned = banned;
+        row.updated_at = updatedAt;
+      }
+      return { rows: [], rowCount: row ? 1 : 0 };
     }
 
     if (tableName === 'auth_sessions') {
@@ -1114,6 +1125,53 @@ test('Neon admin activity hydrates Date-valued audit timestamps for authenticate
     await app.close();
     store.close();
   }
+});
+
+test('Neon flush and repeated Google login preserve moderation fields, while explicit revocation persists', async () => {
+  const pool = new FakeNeonPgPool();
+  const first = createNeonBackedStore(pool, 'cka_production');
+  const account = first.store.upsertAuthAccount({
+    provider: 'google',
+    providerSub: 'google-neon-moderation-preserve',
+    email: 'learner@example.test',
+    name: 'Learner',
+    pictureUrl: null,
+    scopes: 'openid profile',
+    accessTokenEnc: 'token-1',
+    refreshTokenEnc: null,
+    tokenExpiresAt: '2099-01-01T00:00:00.000Z',
+    role: 'admin',
+    banned: true,
+  });
+  await first.sync.flush();
+
+  const relogin = first.store.upsertAuthAccount({
+    provider: 'google',
+    providerSub: 'google-neon-moderation-preserve',
+    email: 'learner@example.test',
+    name: 'Learner Updated',
+    pictureUrl: null,
+    scopes: 'openid profile',
+    accessTokenEnc: 'token-2',
+    refreshTokenEnc: null,
+    tokenExpiresAt: '2099-01-02T00:00:00.000Z',
+  });
+  assert.equal(relogin.id, account.id);
+  assert.equal(relogin.role, 'admin');
+  assert.equal(relogin.banned, true);
+  await first.sync.flush();
+
+  const afterRelogin = createNeonBackedStore(pool, 'cka_production');
+  await afterRelogin.sync.ensureHydrated();
+  assert.equal(afterRelogin.store.getAuthAccount(account.id)?.role, 'admin');
+  assert.equal(afterRelogin.store.getAuthAccount(account.id)?.banned, true);
+
+  afterRelogin.store.updateAuthAccountModeration(account.id, null, false, '2099-01-03T00:00:00.000Z');
+  await afterRelogin.sync.flush();
+  const afterRevocation = createNeonBackedStore(pool, 'cka_production');
+  await afterRevocation.sync.ensureHydrated();
+  assert.equal(afterRevocation.store.getAuthAccount(account.id)?.role, null);
+  assert.equal(afterRevocation.store.getAuthAccount(account.id)?.banned, false);
 });
 
 // ---------------------------------------------------------------------------
