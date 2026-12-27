@@ -372,6 +372,9 @@ interface FakePgSchema {
   auth_sessions: Map<string, Record<string, unknown>>;
   sync_state: Map<string, Record<string, unknown>>;
   labs: Map<string, Record<string, unknown>>;
+  admin_audit_log: Map<string, Record<string, unknown>>;
+  admin_labs: Map<string, Record<string, unknown>>;
+  admin_override_requests: Map<string, Record<string, unknown>>;
 }
 
 function emptyFakePgSchema(): FakePgSchema {
@@ -385,6 +388,9 @@ function emptyFakePgSchema(): FakePgSchema {
     auth_sessions: new Map(),
     sync_state: new Map(),
     labs: new Map(),
+    admin_audit_log: new Map(),
+    admin_labs: new Map(),
+    admin_override_requests: new Map(),
   };
 }
 
@@ -2153,8 +2159,12 @@ test('Track B: public Neon role approval reaches session routes while pending an
         headers: { cookie: actor.cookie, origin: LOCAL_ORIGIN },
         ...(route.payload === undefined ? {} : { payload: route.payload }),
       });
-      assert.equal(denied.statusCode, 403, `${route.method} ${route.url} must be denied while pending`);
-      assert.equal(denied.json().error, 'LAB_ACCESS_PENDING_APPROVAL');
+      const adminRoute = route.url.startsWith('/api/admin/');
+      // The fixture's role-only Neon identity is outside CKA_AUTH_ALLOWED_EMAILS;
+      // the public boundary rejects it at the authentication gate with 401
+      // before requireAdmin, while learner routes retain pending approval 403.
+      assert.equal(denied.statusCode, adminRoute ? 401 : 403, `${route.method} ${route.url} must be denied while pending`);
+      assert.equal(denied.json().error, adminRoute ? 'UNAUTHORIZED' : 'LAB_ACCESS_PENDING_APPROVAL');
       assert.equal(srv.sessions.get(sessionId)?.status, 'running', `${route.method} ${route.url} must not touch lifecycle`);
     }
 
@@ -2166,8 +2176,9 @@ test('Track B: public Neon role approval reaches session routes while pending an
         headers: { cookie: actor.cookie, origin: LOCAL_ORIGIN },
         ...(route.payload === undefined ? {} : { payload: route.payload }),
       });
-      assert.equal(denied.statusCode, 403, `${route.method} ${route.url} must be denied while banned`);
-      assert.equal(denied.json().error, 'ACCOUNT_BANNED');
+      const adminRoute = route.url.startsWith('/api/admin/');
+      assert.equal(denied.statusCode, adminRoute ? 401 : 403, `${route.method} ${route.url} must be denied while banned`);
+      assert.equal(denied.json().error, adminRoute ? 'UNAUTHORIZED' : 'ACCOUNT_BANNED');
       assert.equal(srv.sessions.get(sessionId)?.status, 'running', `${route.method} ${route.url} must not touch lifecycle`);
     }
   } finally {

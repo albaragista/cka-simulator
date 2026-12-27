@@ -1,7 +1,6 @@
 import { expect, test } from '@playwright/test';
 
 test('authenticated admin can navigate to the Admin Console and load durable panels', async ({ page }) => {
-  await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, unlocked: true }) }));
   await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'agista.albar1@gmail.com', role: 'admin', banned: false }, neonAuthConfigured: true, drive: { scopeGranted: false, enabled: false, autoSync: true, lastSyncedAt: null, lastStatus: 'idle', lastError: null } }) }));
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: true, configured: true, unlocked: false, expiresAt: null }) }));
   await page.route('**/api/admin/users', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ users: [{ id: 'u-1', email: 'learner@example.com', role: 'lab_approved', banned: false }] }) }));
@@ -19,7 +18,6 @@ test('authenticated admin can navigate to the Admin Console and load durable pan
 });
 
 test('cancelled destructive actions do not call the admin API', async ({ page }) => {
-  await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, unlocked: true }) }));
   await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'agista.albar1@gmail.com', role: 'admin', banned: false }, neonAuthConfigured: true }) }));
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false, expiresAt: null }) }));
   await page.route('**/api/admin/users', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ users: [{ id: 'u-1', email: 'learner@example.com', role: null, banned: false }] }) }));

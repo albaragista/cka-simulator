@@ -156,6 +156,7 @@ export function App() {
     const valid: MainView[] = [
       'dashboard', 'labs', 'practice', 'session', 'plan', 'calendar', 'prediction',
       'insight', 'mapping', 'knowledge', 'progress', 'history', 'changelog', 'settings',
+      'admin',
     ];
     return valid.includes(h) ? h : 'dashboard';
   });

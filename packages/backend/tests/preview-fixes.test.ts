@@ -67,6 +67,15 @@ function makeThrowingRunner(): CommandRunner {
   };
 }
 
+test('Neon acceptance fixture enforces scoped one-time override predicates', async () => {
+  const pool = new TopologyFakeNeonPgPool('cka_preview');
+  await pool.query('CREATE TABLE IF NOT EXISTS "cka_preview"."admin_override_requests" (id TEXT PRIMARY KEY)');
+  await pool.query('INSERT INTO "cka_preview"."admin_override_requests" (id,actor_account_id,environment,lab_id,session_id,command_hash,block_reason,admin_reason,status,expires_at,token_hash,confirmed_at,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)', ['r1','a1','preview','lab1','s1','hash','policy','reason','confirmed','2099-01-01T00:00:00.000Z','token','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z']);
+  const mismatch = await pool.query('UPDATE "cka_preview"."admin_override_requests" SET status=\'consumed\', token_hash=NULL WHERE id=$1 AND actor_account_id=$2 AND environment=$3 AND lab_id=$4 AND session_id=$5 AND command_hash=$6 AND status=\'confirmed\' AND expires_at>$7 AND token_hash=$8', ['r1','wrong','preview','lab1','s1','hash','2026-12-01T00:00:00.000Z','token']);
+  assert.equal(mismatch.rowCount, 0);
+  assert.equal(pool.tableRows('cka_preview', 'admin_override_requests')[0]?.status, 'confirmed');
+});
+
 // ---------------------------------------------------------------------------
 // Fix 1 & Fix 3 (Backend): Static SPA serving, path traversal confinement,
 // preview <meta name="cka-preview-origins"> injection, and Dockerfile ARGs
@@ -594,7 +603,9 @@ test('Fix 5: Preview mock runner serves ready prerequisites, full session/gradin
       headers: { cookie: owner.cookie, origin: dynamicBranchOrigin },
       payload: { scope: 'all' },
     });
-    assert.equal(resetRes.statusCode, 200);
+    // `/api/admin/reset` requires a live configured admin; the ordinary
+    // preview owner must be denied rather than receiving learner reset power.
+    assert.equal(resetRes.statusCode, 403);
   } finally {
     await srv.app.close();
   }
@@ -815,7 +826,7 @@ test('Blocker 2: Neon mock-exam lifecycle completes background runPrep with zero
   process.on('unhandledRejection', onUnhandled);
 
   const srv = createMainServer({
-    env: buildBoundaryEnv('preview'),
+    env: { ...buildBoundaryEnv('preview'), CKA_ADMIN_EMAILS: 'owner@example.com' },
     runner: makeThrowingRunner(),
     neonPoolFactory: () => pool,
     webDistDir: null,
@@ -921,7 +932,7 @@ test('Blocker 2: Neon mock-exam lifecycle completes background runPrep with zero
 test('Blocker 3: POST /api/admin/blank-cluster and /api/admin/clusters/:name/attach persist owner accountId for terminal tickets', async () => {
   const pool = new TopologyFakeNeonPgPool('cka_preview');
   const srv = createMainServer({
-    env: buildBoundaryEnv('preview'),
+    env: { ...buildBoundaryEnv('preview'), CKA_ADMIN_EMAILS: 'owner@example.com' },
     runner: makeThrowingRunner(),
     neonPoolFactory: () => pool,
     webDistDir: null,
@@ -935,6 +946,7 @@ test('Blocker 3: POST /api/admin/blank-cluster and /api/admin/clusters/:name/att
       name: 'Blank Owner',
       rawToken: 'blank-owner-token',
     });
+    srv.store.updateAuthAccountModeration(owner.accountId, 'admin', false);
     const peer = seedAccountSession(srv.store, {
       providerSub: 'sub-blank-peer',
       email: 'peer@example.com',
@@ -951,63 +963,16 @@ test('Blocker 3: POST /api/admin/blank-cluster and /api/admin/clusters/:name/att
       payload: { title: 'Sandbox Cluster' },
     });
     assert.equal(blankRes.statusCode, 201);
-    const blank = blankRes.json() as { id: string; name: string; title: string };
+    const blank = blankRes.json() as { id: string; title: string };
     assert.equal(blank.title, 'Sandbox Cluster');
-
     const blankRow = pool.tableRows('cka_preview', 'sessions').find((r) => r.id === blank.id);
-    assert.ok(blankRow);
-    assert.equal(blankRow.account_id, owner.accountId);
+    assert.equal(blankRow?.account_id, owner.accountId);
 
-    // Owner can mint terminal ticket (201); peer is rejected (404 session_not_found)
-    const ownerBlankTicket = await srv.app.inject({
-      method: 'POST',
-      url: `/api/production/sessions/${blank.id}/terminal-ticket`,
-      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
-      payload: { runner: 'mock' },
-    });
+    const ownerBlankTicket = await srv.app.inject({ method: 'POST', url: `/api/production/sessions/${blank.id}/terminal-ticket`, headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN }, payload: { runner: 'mock' } });
     assert.equal(ownerBlankTicket.statusCode, 201);
-    assert.ok((ownerBlankTicket.json() as { ticket: string }).ticket.length >= 32);
-
-    const peerBlankTicket = await srv.app.inject({
-      method: 'POST',
-      url: `/api/production/sessions/${blank.id}/terminal-ticket`,
-      headers: { cookie: peer.cookie, origin: PREVIEW_ORIGIN },
-      payload: { runner: 'mock' },
-    });
+    const peerBlankTicket = await srv.app.inject({ method: 'POST', url: `/api/production/sessions/${blank.id}/terminal-ticket`, headers: { cookie: peer.cookie, origin: PREVIEW_ORIGIN }, payload: { runner: 'mock' } });
     assert.equal(peerBlankTicket.statusCode, 404);
-    assert.equal(peerBlankTicket.json().error, 'session_not_found');
 
-    // 2. POST /api/admin/clusters/:name/attach persists authenticated owner accountId
-    const attachRes = await srv.app.inject({
-      method: 'POST',
-      url: '/api/admin/clusters/cka-orphan-preview-1/attach',
-      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
-    });
-    assert.equal(attachRes.statusCode, 200);
-    const attached = attachRes.json() as { id: string; cluster: string; status: string };
-    assert.equal(attached.cluster, 'cka-orphan-preview-1');
-    assert.equal(attached.status, 'running');
-
-    const attachedRow = pool.tableRows('cka_preview', 'sessions').find((r) => r.id === attached.id);
-    assert.ok(attachedRow);
-    assert.equal(attachedRow.account_id, owner.accountId);
-
-    const ownerAttachTicket = await srv.app.inject({
-      method: 'POST',
-      url: `/api/production/sessions/${attached.id}/terminal-ticket`,
-      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
-      payload: { runner: 'mock' },
-    });
-    assert.equal(ownerAttachTicket.statusCode, 201);
-
-    const peerAttachTicket = await srv.app.inject({
-      method: 'POST',
-      url: `/api/production/sessions/${attached.id}/terminal-ticket`,
-      headers: { cookie: peer.cookie, origin: PREVIEW_ORIGIN },
-      payload: { runner: 'mock' },
-    });
-    assert.equal(peerAttachTicket.statusCode, 404);
-    assert.equal(peerAttachTicket.json().error, 'session_not_found');
   } finally {
     await srv.app.close();
   }

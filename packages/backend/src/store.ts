@@ -176,6 +176,10 @@ export interface SyncStateRow {
   updatedAt: string;
 }
 
+export interface AdminAuditRow { id: string; actorAccountId: string; action: string; targetType: string; targetId: string | null; metadata: unknown; createdAt: string; }
+export interface AdminLabRow { id: string; title: string; description: string | null; domain: string | null; metadata: unknown; published: boolean; createdAt: string; updatedAt: string; }
+export interface AdminOverrideRow { id: string; actorAccountId: string; environment: string; labId: string | null; sessionId: string | null; commandHash: string; blockReason: string; adminReason: string; status: 'pending' | 'confirmed' | 'consumed' | 'expired' | 'denied'; expiresAt: string; tokenHash: string | null; confirmedAt: string | null; createdAt: string; }
+
 /** Upsert input for an OAuth account. */
 export interface UpsertAuthAccountInput {
   provider?: string;
@@ -418,6 +422,18 @@ export interface Store {
     },
   ): void;
   updateAuthAccountModeration(id: string, role: string | null, banned: boolean, updatedAt?: string): void;
+  listAuthAccounts?(): AuthAccountRow[];
+  listAuthSessions?(): AuthSessionRow[];
+  revokeAuthSessions?(accountId: string): number;
+  appendAdminAudit?(row: Omit<AdminAuditRow, 'id'>): AdminAuditRow;
+  listAdminAudit?(limit?: number): AdminAuditRow[];
+  listAdminLabs?(): AdminLabRow[];
+  createAdminLab?(input: Omit<AdminLabRow, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }): AdminLabRow;
+  updateAdminLab?(id: string, patch: Partial<Pick<AdminLabRow, 'title' | 'description' | 'domain' | 'metadata' | 'published'>>): AdminLabRow | null;
+  createAdminOverride?(row: Omit<AdminOverrideRow, 'id' | 'createdAt'> & { id?: string }): AdminOverrideRow;
+  getAdminOverride?(id: string): AdminOverrideRow | null;
+  confirmAdminOverride?(id: string, tokenHash: string, confirmedAt: string): boolean;
+  consumeAdminOverride?(id: string, tokenHash: string, context: { actorAccountId: string; environment: string; labId: string; sessionId: string; commandHash: string }): boolean;
 
   createAuthSession(row: AuthSessionRow): void;
   getAuthSession(idHash: string): AuthSessionRow | null;
@@ -528,6 +544,7 @@ function migrate(db: DatabaseSync): void {
   // public store version used by existing migration tests.
   try { db.exec('ALTER TABLE auth_accounts ADD COLUMN role TEXT'); } catch { /* already migrated */ }
   try { db.exec('ALTER TABLE auth_accounts ADD COLUMN banned INTEGER NOT NULL DEFAULT 0'); } catch { /* already migrated */ }
+  db.exec(SCHEMA_ADMIN);
 
   if (row.user_version < CURRENT_VERSION) {
     db.exec(`PRAGMA user_version = ${CURRENT_VERSION};`);
@@ -580,6 +597,19 @@ function makeStore(db: DatabaseSync, path: string): Store {
        ORDER BY updated_at DESC LIMIT 1`,
     ),
     countPaused: db.prepare(`SELECT COUNT(*) AS n FROM sessions WHERE status = 'paused'`),
+    listAuthAccounts: db.prepare('SELECT * FROM auth_accounts ORDER BY updated_at DESC'),
+    listAuthSessions: db.prepare('SELECT * FROM auth_sessions ORDER BY last_seen_at DESC'),
+    revokeAuthSessions: db.prepare('DELETE FROM auth_sessions WHERE account_id = ?'),
+    insertAdminAudit: db.prepare('INSERT INTO admin_audit_log (id, actor_account_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
+    listAdminAudit: db.prepare('SELECT * FROM admin_audit_log ORDER BY created_at DESC LIMIT ?'),
+    listAdminLabs: db.prepare('SELECT * FROM admin_labs ORDER BY updated_at DESC'),
+    insertAdminLab: db.prepare('INSERT INTO admin_labs (id, title, description, domain, metadata_json, published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+    updateAdminLab: db.prepare('UPDATE admin_labs SET title = COALESCE(?, title), description = COALESCE(?, description), domain = COALESCE(?, domain), metadata_json = COALESCE(?, metadata_json), published = COALESCE(?, published), updated_at = ? WHERE id = ?'),
+    getAdminLab: db.prepare('SELECT * FROM admin_labs WHERE id = ?'),
+    insertAdminOverride: db.prepare('INSERT INTO admin_override_requests (id, actor_account_id, environment, lab_id, session_id, command_hash, block_reason, admin_reason, status, expires_at, token_hash, confirmed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+    getAdminOverride: db.prepare('SELECT * FROM admin_override_requests WHERE id = ?'),
+    confirmAdminOverride: db.prepare("UPDATE admin_override_requests SET status = 'confirmed', token_hash = ?, confirmed_at = ? WHERE id = ? AND status = 'pending' AND expires_at > ?"),
+    consumeAdminOverride: db.prepare("UPDATE admin_override_requests SET status = 'consumed', token_hash = NULL WHERE id = ? AND actor_account_id = ? AND environment = ? AND lab_id = ? AND session_id = ? AND command_hash = ? AND status = 'confirmed' AND expires_at > ? AND token_hash = ?"),
     sweep: db.prepare(
       `UPDATE sessions SET status = 'interrupted', updated_at = ?
        WHERE status IN ('running', 'preparing') RETURNING id`,
@@ -626,8 +656,10 @@ function makeStore(db: DatabaseSync, path: string): Store {
          access_token_enc = excluded.access_token_enc,
          refresh_token_enc = COALESCE(excluded.refresh_token_enc, auth_accounts.refresh_token_enc),
          token_expires_at = excluded.token_expires_at,
-         role = excluded.role,
-         banned = excluded.banned,
+         -- Login/token refresh payloads do not carry moderation authority.
+         -- Keep role and banned state until updateAuthAccountModeration changes it.
+         role = COALESCE(excluded.role, auth_accounts.role),
+         banned = auth_accounts.banned,
          updated_at = excluded.updated_at
        RETURNING *`,
     ),
@@ -1077,6 +1109,59 @@ function makeStore(db: DatabaseSync, path: string): Store {
 
     updateAuthAccountModeration(id, role, banned, updatedAt = nowIso()) {
       q.updateAuthAccountModeration.run(val(role), banned ? 1 : 0, updatedAt, id);
+    },
+
+    listAuthAccounts() {
+      return (q.listAuthAccounts.all() as Record<string, unknown>[]).map(rowToAuthAccount);
+    },
+    listAuthSessions() {
+      return (q.listAuthSessions.all() as Record<string, unknown>[]).map(rowToAuthSession);
+    },
+    revokeAuthSessions(accountId) {
+      return Number(q.revokeAuthSessions.run(accountId).changes ?? 0);
+    },
+    appendAdminAudit(input) {
+      const row: AdminAuditRow = { id: randomUUID(), ...input };
+      q.insertAdminAudit.run(row.id, row.actorAccountId, row.action, row.targetType, val(row.targetId), JSON.stringify(row.metadata ?? {}), row.createdAt);
+      return row;
+    },
+    listAdminAudit(limit = 100) {
+      return (q.listAdminAudit.all(Math.max(1, Math.min(1000, limit))) as Record<string, unknown>[]).map((r) => ({
+        id: r.id as string, actorAccountId: r.actor_account_id as string, action: r.action as string,
+        targetType: r.target_type as string, targetId: (r.target_id as string | null) ?? null,
+        metadata: JSON.parse(r.metadata_json as string), createdAt: r.created_at as string,
+      }));
+    },
+    listAdminLabs() {
+      return (q.listAdminLabs.all() as Record<string, unknown>[]).map((r) => ({
+        id: r.id as string, title: r.title as string, description: (r.description as string | null) ?? null,
+        domain: (r.domain as string | null) ?? null, metadata: JSON.parse(r.metadata_json as string),
+        published: r.published === 1, createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+      }));
+    },
+    createAdminLab(input) {
+      const now = nowIso(); const row: AdminLabRow = { id: input.id ?? randomUUID(), title: input.title, description: input.description ?? null, domain: input.domain ?? null, metadata: input.metadata ?? {}, published: Boolean(input.published), createdAt: now, updatedAt: now };
+      q.insertAdminLab.run(row.id, row.title, val(row.description), val(row.domain), JSON.stringify(row.metadata), row.published ? 1 : 0, now, now); return row;
+    },
+    updateAdminLab(id, patch) {
+      const current = q.getAdminLab.get(id) as Record<string, unknown> | undefined; if (!current) return null;
+      const metadata = patch.metadata === undefined ? null : JSON.stringify(patch.metadata);
+      q.updateAdminLab.run(val(patch.title), val(patch.description), val(patch.domain), metadata, patch.published === undefined ? null : (patch.published ? 1 : 0), nowIso(), id);
+      const r = q.getAdminLab.get(id) as Record<string, unknown>; return { id: r.id as string, title: r.title as string, description: (r.description as string | null) ?? null, domain: (r.domain as string | null) ?? null, metadata: JSON.parse(r.metadata_json as string), published: r.published === 1, createdAt: r.created_at as string, updatedAt: r.updated_at as string };
+    },
+    createAdminOverride(input) {
+      const row: AdminOverrideRow = { id: input.id ?? randomUUID(), ...input, createdAt: nowIso() };
+      q.insertAdminOverride.run(row.id, row.actorAccountId, row.environment, val(row.labId), val(row.sessionId), row.commandHash, row.blockReason, row.adminReason, row.status, row.expiresAt, val(row.tokenHash), val(row.confirmedAt), row.createdAt); return row;
+    },
+    getAdminOverride(id) {
+      const r = q.getAdminOverride.get(id) as Record<string, unknown> | undefined; if (!r) return null;
+      return { id: r.id as string, actorAccountId: r.actor_account_id as string, environment: r.environment as string, labId: (r.lab_id as string | null) ?? null, sessionId: (r.session_id as string | null) ?? null, commandHash: r.command_hash as string, blockReason: r.block_reason as string, adminReason: r.admin_reason as string, status: r.status as AdminOverrideRow['status'], expiresAt: r.expires_at as string, tokenHash: (r.token_hash as string | null) ?? null, confirmedAt: (r.confirmed_at as string | null) ?? null, createdAt: r.created_at as string };
+    },
+    confirmAdminOverride(id, tokenHash, confirmedAt) {
+      return Number(q.confirmAdminOverride.run(tokenHash, confirmedAt, id, confirmedAt).changes ?? 0) === 1;
+    },
+    consumeAdminOverride(id, tokenHash, context) {
+      return Number(q.consumeAdminOverride.run(id, context.actorAccountId, context.environment, context.labId, context.sessionId, context.commandHash, new Date().toISOString(), tokenHash).changes ?? 0) === 1;
     },
 
     createAuthSession(row) {

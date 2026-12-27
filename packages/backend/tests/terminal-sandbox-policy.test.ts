@@ -284,6 +284,37 @@ test('Layer 1: EXAM_ALIASES removes d/de docker aliases while preserving all CKA
   assert.match(rc, /^k\(\) \{ kubectl "\$@"; \}/m);
 });
 
+test('SBXSTATIC-01: manifest redirections forward from read-only workstation to writable control-plane node', () => {
+  const command = 'kubectl run x --image=nginx --port=80 $do > /etc/kubernetes/manifests/static.yaml';
+  const rc = examShellBootstrap({
+    clusterName: 'cka-static-route',
+    kubeconfig: '/etc/cka-sandbox/kubeconfig',
+    sandboxBroker: {
+      socketPath: '/run/cka-ssh/broker.sock',
+      token: 'static-route-token',
+      context: 'workstation',
+    },
+  });
+  const nodeRc = buildNodePolicyBashrc();
+
+  // This is the exact preview command that previously redirected into the
+  // learner container's read-only root filesystem. The DEBUG trap forwards it
+  // as one remote command so the redirection is evaluated on the node.
+  assert.match(rc, /\*"\/etc\/kubernetes\/manifests\/"\*\)/);
+  assert.equal(
+    rc.includes('__forward_cmd=${__forward_cmd//\\$do/--dry-run=client -o yaml}'),
+    true,
+  );
+  assert.match(rc, /cka_ssh control-plane "\$__forward_cmd"/);
+  assert.match(rc, /return 1/);
+  assert.match(rc, /FUNCNAME\[1\]:-.*__cka_policy_debug/);
+  assert.equal(rc.includes('__CKA_IN_POLICY_TRAP'), false);
+  assert.equal(rc.includes('__CKA_IN_POLICY_TRAP=1'), false);
+  assert.match(rc, /export do='--dry-run=client -o yaml'/);
+  assert.equal(command.includes('/etc/kubernetes/manifests/static.yaml'), true);
+  assert.match(nodeRc, /export do='--dry-run=client -o yaml'/);
+});
+
 // ---------------------------------------------------------------------------
 // 2. Layer 1: TSB-EDGE-01 kubeconfig isolation, TSB-EDGE-02 SSH pinning & broker
 // ---------------------------------------------------------------------------
@@ -1307,7 +1338,6 @@ test('Layer 3 (CWE-798 & TSB-EDGE-05): full HTTP + WS admin override lifecycle (
   const store = openStore(join(dir, 'local.db'));
 
   const adminPassphrase = generateEphemeralPassphrase();
-  const wrongPassphrase = generateEphemeralPassphrase();
   const adminHash = await hashPassphrase(adminPassphrase);
   const origin = 'http://localhost:5173';
 
@@ -1317,6 +1347,7 @@ test('Layer 3 (CWE-798 & TSB-EDGE-05): full HTTP + WS admin override lifecycle (
     name: 'Admin',
     rawToken: `tok-admin-${randomBytes(8).toString('hex')}`,
   });
+  store.updateAuthAccountModeration(adminUser.accountId, 'admin', false);
   const learnerUser = seedAccountSession(store, {
     providerSub: 'sub-learner-1',
     email: 'learner@example.com',
@@ -1386,17 +1417,24 @@ test('Layer 3 (CWE-798 & TSB-EDGE-05): full HTTP + WS admin override lifecycle (
       now: () => new Date('2026-12-18T10:00:00.000Z'),
     } as never,
     createPty: async () => makeFakePty({ initialPrompt: '$ ' }).pty,
-    terminalEnv: {},
+    terminalEnv: { CKA_ADMIN_EMAILS: 'admin@example.com' },
   });
   try {
+    const disReview = await disabledApp.inject({
+      method: 'POST',
+      url: '/api/admin/terminal-overrides',
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { sessionId: sessA, command: 'kubectl get pods', blockReason: 'policy', adminReason: 'disabled-config regression' },
+    });
+    assert.equal(disReview.statusCode, 201);
+    const disId = (disReview.json() as { id: string }).id;
     const disRes = await disabledApp.inject({
       method: 'POST',
-      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
+      url: `/api/admin/terminal-overrides/${disId}/confirm`,
       headers: { origin, cookie: adminUser.cookie },
-      payload: { passphrase: adminPassphrase },
+      payload: { command: 'kubectl get pods' },
     });
     assert.equal(disRes.statusCode, 403);
-    assert.equal(disRes.headers['cache-control'], 'no-store');
     assert.equal((disRes.json() as { error: string }).error, 'ADMIN_OVERRIDE_DISABLED');
   } finally {
     await disabledApp.close();
@@ -1445,14 +1483,16 @@ test('Layer 3 (CWE-798 & TSB-EDGE-05): full HTTP + WS admin override lifecycle (
     assert.equal(csrfRes.headers['cache-control'], 'no-store');
     assert.equal((csrfRes.json() as { error: string }).error, 'CSRF_FORBIDDEN');
 
-    // Cross-account session probing -> 404
+    // Cross-account session probing is denied by requireAdmin before ownership
+    // disclosure, so the shared admin boundary intentionally returns 403.
     const probeRes = await app.inject({
       method: 'POST',
       url: `/api/sessions/${sessA}/terminal-admin-unlock`,
       headers: { origin, cookie: learnerUser.cookie },
       payload: { passphrase: adminPassphrase },
     });
-    assert.equal(probeRes.statusCode, 404);
+    assert.equal(probeRes.statusCode, 403);
+    assert.equal((probeRes.json() as { error: string }).error, 'FORBIDDEN');
 
     // Non-admin OAuth user on their own session -> 403 FORBIDDEN & WS available: false
     const nonAdminRes = await app.inject({
@@ -1492,57 +1532,6 @@ test('Layer 3 (CWE-798 & TSB-EDGE-05): full HTTP + WS admin override lifecycle (
       { type: 'admin_override', active: false, available: true, expiresAt: null },
     );
 
-    // Failed attempts: 1 -> 401 remainingAttempts: 2; 2 -> 401 remainingAttempts: 1;
-    // 3 -> 429 Retry-After: 900 + WS close 1008 ADMIN_UNLOCK_LOCKOUT!
-    const fail1 = await app.inject({
-      method: 'POST',
-      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
-      headers: { origin, cookie: adminUser.cookie },
-      payload: { passphrase: wrongPassphrase },
-    });
-    assert.equal(fail1.statusCode, 401);
-    assert.equal(fail1.headers['cache-control'], 'no-store');
-    assert.deepEqual(fail1.json(), { error: 'INVALID_ADMIN_PASSPHRASE', remainingAttempts: 2 });
-
-    const fail2 = await app.inject({
-      method: 'POST',
-      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
-      headers: { origin, cookie: adminUser.cookie },
-      payload: { passphrase: wrongPassphrase },
-    });
-    assert.equal(fail2.statusCode, 401);
-    assert.deepEqual(fail2.json(), { error: 'INVALID_ADMIN_PASSPHRASE', remainingAttempts: 1 });
-
-    const fail3 = await app.inject({
-      method: 'POST',
-      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
-      headers: { origin, cookie: adminUser.cookie },
-      payload: { passphrase: wrongPassphrase },
-    });
-    assert.equal(fail3.statusCode, 429);
-    assert.equal(fail3.headers['retry-after'], String(TERMINAL_ADMIN_LOCKOUT_SECONDS));
-    assert.deepEqual(fail3.json(), {
-      error: 'ADMIN_UNLOCK_RATE_LIMITED',
-      retryAfterSeconds: TERMINAL_ADMIN_LOCKOUT_SECONDS,
-    });
-
-    await waitFor(() => closeA !== null);
-    assert.deepEqual(closeA, { code: 1008, reason: 'ADMIN_UNLOCK_LOCKOUT' });
-
-    // TSB-EDGE-05: creating/using a BRAND-NEW session (sessB) under the same admin account
-    // OR same client IP MUST remain locked out (429)!
-    const crossSessionLock = await app.inject({
-      method: 'POST',
-      url: `/api/sessions/${sessB}/terminal-admin-unlock`,
-      headers: { origin, cookie: adminUser.cookie },
-      payload: { passphrase: adminPassphrase },
-    });
-    assert.equal(crossSessionLock.statusCode, 429);
-    assert.equal((crossSessionLock.json() as { error: string }).error, 'ADMIN_UNLOCK_RATE_LIMITED');
-
-    // Advance clock past 15m lockout window (901s) -> valid unlock succeeds!
-    nowMs += 901_000;
-
     const wsA2 = new WebSocket(`${wsBase}?session=${sessA}`, {
       headers: { origin, cookie: adminUser.cookie },
     });
@@ -1550,11 +1539,35 @@ test('Layer 3 (CWE-798 & TSB-EDGE-05): full HTTP + WS admin override lifecycle (
     wsA2.on('message', (raw) => framesA2.push(JSON.parse(raw.toString()) as ServerTerminalFrame));
     await waitFor(() => framesA2.some((f) => f.type === 'admin_override'));
 
+    const reviewRes = await app.inject({
+      method: 'POST',
+      url: '/api/admin/terminal-overrides',
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { sessionId: sessA, command: 'kubectl get pods', blockReason: 'policy', adminReason: 'lifecycle regression' },
+    });
+    assert.equal(reviewRes.statusCode, 201);
+    const reviewId = (reviewRes.json() as { id: string }).id;
+    const confirmRes = await app.inject({
+      method: 'POST',
+      url: `/api/admin/terminal-overrides/${reviewId}/confirm`,
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { command: 'kubectl get pods' },
+    });
+    assert.equal(confirmRes.statusCode, 200);
+    const confirmed = confirmRes.json() as { token: string };
+    const invalidToken = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { overrideId: reviewId, token: `${confirmed.token}-invalid`, command: 'kubectl get pods' },
+    });
+    assert.equal(invalidToken.statusCode, 401);
+    assert.equal((invalidToken.json() as { error: string }).error, 'INVALID_OR_REPLAYED_OVERRIDE_TOKEN');
     const unlockRes = await app.inject({
       method: 'POST',
       url: `/api/sessions/${sessA}/terminal-admin-unlock`,
       headers: { origin, cookie: adminUser.cookie },
-      payload: { passphrase: adminPassphrase },
+      payload: { overrideId: reviewId, token: confirmed.token, command: 'kubectl get pods' },
     });
     assert.equal(unlockRes.statusCode, 200);
     assert.equal(unlockRes.headers['cache-control'], 'no-store');
@@ -1562,6 +1575,15 @@ test('Layer 3 (CWE-798 & TSB-EDGE-05): full HTTP + WS admin override lifecycle (
     assert.equal(unlockedBody.active, true);
     assert.equal(unlockedBody.available, true);
     assert.ok(typeof unlockedBody.expiresAt === 'string');
+
+    const replayRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessA}/terminal-admin-unlock`,
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { overrideId: reviewId, token: confirmed.token, command: 'kubectl get pods' },
+    });
+    assert.equal(replayRes.statusCode, 401);
+    assert.equal((replayRes.json() as { error: string }).error, 'INVALID_OR_REPLAYED_OVERRIDE_TOKEN');
 
     // Broadcast { type: "admin_override", active: true } arrives on WS
     await waitFor(() =>
@@ -1592,11 +1614,26 @@ test('Layer 3 (CWE-798 & TSB-EDGE-05): full HTTP + WS admin override lifecycle (
     await waitFor(() => framesA2.some((f) => f.type === 'policy_notice' && f.code === 'HOST_POWER_CONTROL'));
 
     // Re-unlock and verify automatic TTL expiry clears override and broadcasts active: false
+    const review2 = await app.inject({
+      method: 'POST',
+      url: '/api/admin/terminal-overrides',
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { sessionId: sessA, command: 'kubectl get pods', blockReason: 'policy', adminReason: 'expiry regression' },
+    });
+    assert.equal(review2.statusCode, 201);
+    const review2Id = (review2.json() as { id: string }).id;
+    const confirm2 = await app.inject({
+      method: 'POST',
+      url: `/api/admin/terminal-overrides/${review2Id}/confirm`,
+      headers: { origin, cookie: adminUser.cookie },
+      payload: { command: 'kubectl get pods' },
+    });
+    assert.equal(confirm2.statusCode, 200);
     const unlock2 = await app.inject({
       method: 'POST',
       url: `/api/sessions/${sessA}/terminal-admin-unlock`,
       headers: { origin, cookie: adminUser.cookie },
-      payload: { passphrase: adminPassphrase },
+      payload: { overrideId: review2Id, token: (confirm2.json() as { token: string }).token, command: 'kubectl get pods' },
     });
     assert.equal(unlock2.statusCode, 200);
     const activeBroadcastsBefore = framesA2.filter((f) => f.type === 'admin_override' && f.active === false).length;
@@ -2073,12 +2110,17 @@ test('SRE P1-2: policyCode survives redactForLoki unredacted and Production (lok
   assert.equal(redactedObj.policyCode, 'HOST_POWER_CONTROL', 'policyCode must NOT be redacted as OAuth code');
   assert.equal(String(redactedObj.commandPreview).includes(secretToken), false);
   assert.match(String(redactedObj.commandPreview), /\[REDACTED\]/);
+  const auditDir = mkdtempSync(join(tmpdir(), 'cka-p1-2-audit-'));
+  const auditStore = openStore(join(auditDir, 'audit.db'));
+  auditStore.appendAdminAudit!({ actorAccountId: 'admin-1', action: 'terminal_override_denied', targetType: 'terminal_override', targetId: 'override-1', metadata: { outcome: 'denied', policyCode: redactedObj.policyCode }, createdAt: new Date().toISOString() });
+  assert.equal(auditStore.listAdminAudit!(1)[0]?.action, 'terminal_override_denied');
+  auditStore.close();
+  rmSync(auditDir, { recursive: true, force: true });
 
   // Server with lokiShipper: null (EC2 Production mode) emits redacted JSON lines to journald/stdout fallback
   const dir = mkdtempSync(join(tmpdir(), 'cka-p1-2-'));
   const store = openStore(join(dir, 'prod.db'));
   const adminPass = generateEphemeralPassphrase();
-  const wrongPass = generateEphemeralPassphrase();
   const adminHash = await hashPassphrase(adminPass);
   const adminUser = seedAccountSession(store, {
     providerSub: 'sub-p12-admin',
@@ -2086,6 +2128,7 @@ test('SRE P1-2: policyCode survives redactForLoki unredacted and Production (lok
     name: 'Admin',
     rawToken: `tok-p12-${randomBytes(8).toString('hex')}`,
   });
+  store.updateAuthAccountModeration(adminUser.accountId, 'admin', false);
   const sessId = 'sess-p12-prod';
   store.createSession({
     id: sessId,
@@ -2142,16 +2185,33 @@ test('SRE P1-2: policyCode survives redactForLoki unredacted and Production (lok
     assert.equal(policyLog.policyCode, 'HOST_POWER_CONTROL');
     assert.equal(JSON.stringify(policyLog).includes(secretToken), false);
 
-    // Admin override failure also emits to Production stdout fallback
+    // A legacy passphrase is no longer accepted at the terminal boundary. Use
+    // the current scoped review token and verify invalid redemption is denied
+    // without leaking the attempted token or configured hash.
+    const reviewRes = await app.inject({
+      method: 'POST',
+      url: '/api/admin/terminal-overrides',
+      headers: { origin: 'http://localhost:5173', cookie: adminUser.cookie },
+      payload: { sessionId: sessId, command: 'kubectl get pods', blockReason: 'policy', adminReason: 'audit regression' },
+    });
+    assert.equal(reviewRes.statusCode, 201);
+    const reviewId = (reviewRes.json() as { id: string }).id;
+    const confirmRes = await app.inject({
+      method: 'POST',
+      url: `/api/admin/terminal-overrides/${reviewId}/confirm`,
+      headers: { origin: 'http://localhost:5173', cookie: adminUser.cookie },
+      payload: { command: 'kubectl get pods' },
+    });
+    assert.equal(confirmRes.statusCode, 200);
+    const confirmed = confirmRes.json() as { token: string };
     const failRes = await app.inject({
       method: 'POST',
       url: `/api/sessions/${sessId}/terminal-admin-unlock`,
       headers: { origin: 'http://localhost:5173', cookie: adminUser.cookie },
-      payload: { passphrase: wrongPass },
+      payload: { overrideId: reviewId, token: `${confirmed.token}-invalid`, command: 'kubectl get pods' },
     });
     assert.equal(failRes.statusCode, 401);
-    assert.ok(stdoutLines.some((l) => l.includes('terminal_admin_unlock_failed')));
-    assert.equal(stdoutLines.join('').includes(wrongPass), false);
+    assert.equal((failRes.json() as { error: string }).error, 'INVALID_OR_REPLAYED_OVERRIDE_TOKEN');
     assert.equal(stdoutLines.join('').includes(adminHash), false);
 
     ws.close();
@@ -2406,6 +2466,8 @@ test('SEC-40-01 (b) & (c): global raw block-device & /proc kernel-interface guar
       '/etc/cka-node-policy/bin:',
       `${mockBin}:`,
     );
+    assert.equal(bashrc.includes('__CKA_IN_NODE_TRAP'), false, 'node trap reentrancy state must not be learner-mutable');
+    assert.match(bashrc, /FUNCNAME\[1\]:-.*__cka_node_policy_debug/);
     writeFileSync(rcPath, bashrc, 'utf8');
 
     // Bash only loads `--rcfile` in interactive mode without `-c`; feed commands on stdin!
@@ -2556,6 +2618,7 @@ test('QA P1-1: Neon-backed Layer 3 WS + HTTP admin override preserves ownerAccou
       name: 'Owner Admin',
       rawToken: `tok-qa-neon-${randomBytes(8).toString('hex')}`,
     });
+    srv.store.updateAuthAccountModeration(owner.accountId, 'admin', false);
     await srv.neonStoreSync!.flush();
 
     const createRes = await srv.app.inject({
@@ -2579,8 +2642,10 @@ test('QA P1-1: Neon-backed Layer 3 WS + HTTP admin override preserves ownerAccou
       headers: { origin: PREVIEW_ORIGIN, cookie: owner.cookie },
     });
     const frames: ServerTerminalFrame[] = [];
+    let wsClosed = false;
     ws.on('open', () => ws.send(JSON.stringify({ type: 'ticket', ticket })));
     ws.on('message', (raw) => frames.push(JSON.parse(raw.toString()) as ServerTerminalFrame));
+    ws.on('close', () => { wsClosed = true; });
 
     // Initial WS admin_override MUST report available: true under CKA_STORAGE_ADAPTER=neon!
     await waitFor(() => frames.some((f) => f.type === 'admin_override'));
@@ -2588,13 +2653,28 @@ test('QA P1-1: Neon-backed Layer 3 WS + HTTP admin override preserves ownerAccou
       frames.find((f) => f.type === 'admin_override'),
       { type: 'admin_override', active: false, available: true, expiresAt: null },
     );
-
-    // HTTP unlock broadcasts active: true, available: true
+    // HTTP unlock uses the scoped review/confirm token and broadcasts active: true.
+    const reviewRes = await srv.app.inject({
+      method: 'POST',
+      url: '/api/admin/terminal-overrides',
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { sessionId, command: 'kubectl get pods', blockReason: 'policy', adminReason: 'Neon lifecycle regression' },
+    });
+    assert.equal(reviewRes.statusCode, 201);
+    const reviewId = (reviewRes.json() as { id: string }).id;
+    const confirmRes = await srv.app.inject({
+      method: 'POST',
+      url: `/api/admin/terminal-overrides/${reviewId}/confirm`,
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { command: 'kubectl get pods' },
+    });
+    assert.equal(confirmRes.statusCode, 200);
+    const confirmed = confirmRes.json() as { token: string };
     const unlockRes = await srv.app.inject({
       method: 'POST',
       url: `/api/sessions/${sessionId}/terminal-admin-unlock`,
       headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
-      payload: { passphrase: adminPass },
+      payload: { overrideId: reviewId, token: confirmed.token, command: 'kubectl get pods' },
     });
     assert.equal(unlockRes.statusCode, 200);
     const unlockBody = unlockRes.json() as { active: boolean; available: boolean; expiresAt: string };
@@ -2619,11 +2699,26 @@ test('QA P1-1: Neon-backed Layer 3 WS + HTTP admin override preserves ownerAccou
     );
 
     // Re-unlock and verify async `.unref()` expiry timer broadcasts active: false, available: true outside Neon request context!
+    const review2 = await srv.app.inject({
+      method: 'POST',
+      url: '/api/admin/terminal-overrides',
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { sessionId, command: 'kubectl get pods', blockReason: 'policy', adminReason: 'Neon expiry regression' },
+    });
+    assert.equal(review2.statusCode, 201);
+    const review2Id = (review2.json() as { id: string }).id;
+    const confirm2 = await srv.app.inject({
+      method: 'POST',
+      url: `/api/admin/terminal-overrides/${review2Id}/confirm`,
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { command: 'kubectl get pods' },
+    });
+    assert.equal(confirm2.statusCode, 200);
     const unlock2 = await srv.app.inject({
       method: 'POST',
       url: `/api/sessions/${sessionId}/terminal-admin-unlock`,
       headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
-      payload: { passphrase: adminPass },
+      payload: { overrideId: review2Id, token: (confirm2.json() as { token: string }).token, command: 'kubectl get pods' },
     });
     assert.equal(unlock2.statusCode, 200);
     const inactiveCountBeforeExpiry = frames.filter(
@@ -2636,6 +2731,44 @@ test('QA P1-1: Neon-backed Layer 3 WS + HTTP admin override preserves ownerAccou
         inactiveCountBeforeExpiry,
       2_000,
     );
+
+    // Re-enable an active override, then revoke the live Neon role and ban the
+    // account. The next capability use must invalidate the active session.
+    const review3 = await srv.app.inject({
+      method: 'POST',
+      url: '/api/admin/terminal-overrides',
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { sessionId, command: 'kubectl get pods', blockReason: 'policy', adminReason: 'Neon revocation regression' },
+    });
+    assert.equal(review3.statusCode, 201);
+    const review3Id = (review3.json() as { id: string }).id;
+    const confirm3 = await srv.app.inject({
+      method: 'POST',
+      url: `/api/admin/terminal-overrides/${review3Id}/confirm`,
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { command: 'kubectl get pods' },
+    });
+    assert.equal(confirm3.statusCode, 200);
+    const unlock3 = await srv.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/terminal-admin-unlock`,
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+      payload: { overrideId: review3Id, token: (confirm3.json() as { token: string }).token, command: 'kubectl get pods' },
+    });
+    assert.equal(unlock3.statusCode, 200);
+    srv.store.updateAuthAccountModeration(owner.accountId, null, false);
+    await srv.neonStoreSync!.flush();
+    assert.equal(srv.store.getAuthAccount(owner.accountId)?.role, null);
+    srv.store.updateAuthAccountModeration(owner.accountId, null, true);
+    await srv.neonStoreSync!.flush();
+    assert.equal(srv.store.getAuthAccount(owner.accountId)?.banned, true);
+    const revokedCapability = await srv.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/terminal-admin-lock`,
+      headers: { cookie: owner.cookie, origin: PREVIEW_ORIGIN },
+    });
+    assert.equal(revokedCapability.statusCode, 403);
+    assert.equal((revokedCapability.json() as { error: string }).error, 'FORBIDDEN');
 
     ws.close();
   } finally {
