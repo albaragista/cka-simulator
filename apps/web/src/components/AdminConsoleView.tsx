@@ -7,11 +7,17 @@ import {
   buildAdminLabPayload,
   metadataFromLab,
   validateAdminLab,
+  buildCanonicalLabPayload,
+  canonicalFormFromLab,
+  emptyCanonicalLabForm,
+  validateCanonicalLab,
+  type CanonicalLabForm,
   type LabAuthoringForm,
 } from '../lib/adminLabAuthoring.ts';
 
 type User = { id: string; email: string; name?: string | null; role: string | null; banned: boolean; createdAt?: string };
 type Lab = { id: string; title: string; description: string | null; domain: string | null; metadata?: unknown; published: boolean; updatedAt?: string };
+type CanonicalLab = { sourceLabId: string; number: number; source: { title: string; domain: string }; effective: Record<string, unknown> | null; override: { id: string; title: string; description?: string | null; domain?: string | null; published: boolean; archived?: boolean; metadata?: unknown } | null };
 type Session = { id: string; accountId?: string | null; status: string; clusterName?: string | null; kind?: string; updatedAt?: string };
 type Cluster = { name: string; status?: string; sessionId?: string | null; context?: string };
 type Activity = { id?: string; action: string; targetType?: string; targetId?: string | null; createdAt?: string };
@@ -19,6 +25,7 @@ type LockscreenStatus = { enabled: boolean; configured: boolean; unlocked: boole
 type AdminData = {
   users: User[];
   labs: Lab[];
+  canonicalLabs: CanonicalLab[];
   activity: Activity[];
   sessions: Session[];
   clusters: Cluster[];
@@ -30,6 +37,7 @@ type AdminData = {
 const emptyData: AdminData = {
   users: [],
   labs: [],
+  canonicalLabs: [],
   activity: [],
   sessions: [],
   clusters: [],
@@ -72,6 +80,9 @@ export function AdminConsoleView() {
 
   const [labForm, setLabForm] = useState<LabAuthoringForm>(emptyLabForm);
   const [editingLab, setEditingLab] = useState<string | null>(null);
+  const [canonicalForm, setCanonicalForm] = useState<CanonicalLabForm>(emptyCanonicalLabForm);
+  const [editingCanonical, setEditingCanonical] = useState<number | null>(null);
+  const [canonicalJson, setCanonicalJson] = useState({ hints: '[]', solution: '{}', actionableChecks: '[]', setupBlocks: '[]', cleanupBlocks: '[]' });
   const [overrideForm, setOverrideForm] = useState({ sessionId: '', command: '', blockReason: '', adminReason: '' });
   const [overrideResult, setOverrideResult] = useState<{ token?: string; expiresAt?: string } | null>(null);
 
@@ -80,9 +91,10 @@ export function AdminConsoleView() {
     else setLoading(true);
     setError(null);
     try {
-      const [users, labs, activity, sessions, clusters, resources, awsResources, lockscreen] = await Promise.all([
+      const [users, labs, canonicalLabs, activity, sessions, clusters, resources, awsResources, lockscreen] = await Promise.all([
         request<{ users: User[] }>('/api/admin/users'),
         request<{ labs: Lab[] }>('/api/admin/labs'),
+        request<{ labs: CanonicalLab[] }>('/api/admin/canonical-labs').catch(() => ({ labs: [] })),
         request<{ activity: Activity[] }>('/api/admin/activity'),
         request<{ sessions: Session[] }>('/api/admin/sessions'),
         request<{ clusters: Cluster[] }>('/api/admin/clusters'),
@@ -93,6 +105,7 @@ export function AdminConsoleView() {
       setData({
         users: users.users ?? [],
         labs: labs.labs ?? [],
+        canonicalLabs: canonicalLabs.labs ?? [],
         activity: activity.activity ?? [],
         sessions: sessions.sessions ?? [],
         clusters: clusters.clusters ?? [],
@@ -213,6 +226,54 @@ export function AdminConsoleView() {
       `publish-${lab.id}`,
       () => request(`/api/admin/labs/${encodeURIComponent(lab.id)}/publish`, { method: 'POST' }),
       'Lab published.',
+    );
+  };
+
+  const editCanonicalLab = (lab: CanonicalLab) => {
+    const form = canonicalFormFromLab(lab);
+    setEditingCanonical(lab.number);
+    setCanonicalForm(form);
+    setCanonicalJson({
+      hints: JSON.stringify(form.hints, null, 2),
+      solution: JSON.stringify(form.solution, null, 2),
+      actionableChecks: JSON.stringify(form.actionableChecks, null, 2),
+      setupBlocks: JSON.stringify(form.setupBlocks, null, 2),
+      cleanupBlocks: JSON.stringify(form.cleanupBlocks, null, 2),
+    });
+  };
+
+  const setCanonicalField = <K extends keyof CanonicalLabForm>(key: K, value: CanonicalLabForm[K]) => {
+    setCanonicalForm((old) => ({ ...old, [key]: value }));
+  };
+
+  const submitCanonical = async (event: FormEvent) => {
+    event.preventDefault();
+    let parsed: Partial<CanonicalLabForm> = {};
+    try {
+      parsed = {
+        hints: JSON.parse(canonicalJson.hints), solution: JSON.parse(canonicalJson.solution), actionableChecks: JSON.parse(canonicalJson.actionableChecks), setupBlocks: JSON.parse(canonicalJson.setupBlocks), cleanupBlocks: JSON.parse(canonicalJson.cleanupBlocks),
+      };
+    } catch {
+      setError('Hints, solution, checks, setup, and cleanup fields must contain valid JSON.');
+      return;
+    }
+    const form = { ...canonicalForm, ...parsed };
+    const errors = validateCanonicalLab(form);
+    if (errors.length) { setError(errors.join(' ')); return; }
+    if (editingCanonical === null) return;
+    await mutate(
+      `canonical-${editingCanonical}`,
+      () => request(`/api/admin/canonical-labs/${editingCanonical}/override`, { method: 'POST', body: JSON.stringify(buildCanonicalLabPayload(form)) }),
+      'Canonical lab override saved and audited.',
+    );
+  };
+
+  const archiveCanonical = (lab: CanonicalLab, archived: boolean) => {
+    if (!confirmAction(`${archived ? 'Archive' : 'Unarchive'} “${lab.effective && typeof lab.effective.title === 'string' ? lab.effective.title : lab.source.title}”?`)) return;
+    void mutate(
+      `canonical-archive-${lab.number}`,
+      () => request(`/api/admin/canonical-labs/${lab.number}`, { method: 'PATCH', body: JSON.stringify({ archived, published: !archived }) }),
+      archived ? 'Canonical lab archived; source content was preserved.' : 'Canonical lab unarchived.',
     );
   };
 
@@ -409,6 +470,32 @@ export function AdminConsoleView() {
           </table>
           {data.users.length === 0 ? <p className="py-5 text-sm text-fg-muted">No accounts found.</p> : null}
         </div>
+      </section>
+
+      <section aria-labelledby="canonical-labs-heading" className="rounded-card border border-ink-line bg-ink-2 p-4 sm:p-5">
+        <div className="mb-4">
+          <h3 id="canonical-labs-heading" className="text-base font-semibold">Canonical learner labs</h3>
+          <p className="text-sm text-fg-muted">Effective learner-facing labs. Overrides are database-backed, audited, and never modify repository Markdown.</p>
+        </div>
+        <div className="grid gap-3 md:grid-cols-2">
+          {data.canonicalLabs.map((lab) => {
+            const archived = Boolean(lab.override?.archived) || !lab.override?.published;
+            return <article key={lab.sourceLabId} className="rounded-chip border border-ink-line p-4" data-testid={`canonical-lab-${lab.number}`}>
+              <div className="flex items-start justify-between gap-3"><div><h4 className="font-medium">Lab {lab.number}: {lab.effective && typeof lab.effective.title === 'string' ? lab.effective.title : lab.source.title}</h4><p className="mt-1 text-sm text-fg-muted">{lab.sourceLabId} · {lab.effective && typeof lab.effective.domain === 'string' ? lab.effective.domain : lab.source.domain}</p></div><span className={archived ? 'status-muted' : 'status-green'}>{archived ? 'Archived / unpublished' : 'Effective'}</span></div>
+              <p className="mt-3 text-sm text-fg-muted">{lab.effective && typeof lab.effective.summary === 'string' ? lab.effective.summary : 'Repository baseline; no override yet.'}</p>
+              <div className="mt-4 flex flex-wrap gap-2"><button type="button" className="admin-action primary" onClick={() => editCanonicalLab(lab)}>{lab.override ? 'Edit override' : 'Create override'}</button>{lab.override ? <button type="button" className="admin-action" onClick={() => archiveCanonical(lab, !archived)}>{archived ? 'Unarchive' : 'Archive / unpublish'}</button> : null}</div>
+            </article>;
+          })}
+        </div>
+        {editingCanonical !== null ? <form onSubmit={(event) => void submitCanonical(event)} aria-label="Edit canonical lab" className="mt-5 space-y-4 rounded-chip border border-ink-line bg-ink p-4">
+          <div className="grid gap-3 md:grid-cols-2"><label className="text-sm">Title<input aria-label="Canonical lab title" className="admin-input" value={canonicalForm.title} onChange={(e) => setCanonicalField('title', e.target.value)} /></label><label className="text-sm">Domain<select aria-label="Canonical lab domain" className="admin-input" value={canonicalForm.domain} onChange={(e) => setCanonicalField('domain', e.target.value as CanonicalLabForm['domain'])}><option value="">Choose a CKA domain</option>{ADMIN_LAB_DOMAINS.map((d) => <option key={d} value={d}>{DOMAIN_NAME[d]}</option>)}</select></label><label className="text-sm md:col-span-2">Description<textarea aria-label="Canonical lab description" className="admin-input min-h-20" value={canonicalForm.description} onChange={(e) => setCanonicalField('description', e.target.value)} /></label></div>
+          <label className="text-sm">Materials (one per line)<textarea aria-label="Canonical lab materials" className="admin-input min-h-20" value={canonicalForm.materials.join('\n')} onChange={(e) => setCanonicalField('materials', e.target.value.split('\n'))} /></label>
+          <div><div className="mb-2 flex items-center justify-between"><h4 className="text-sm font-medium">Ordered task instructions</h4><button type="button" className="admin-action" onClick={() => setCanonicalField('taskSteps', [...canonicalForm.taskSteps, ''])}>Add instruction</button></div><ol className="space-y-2">{canonicalForm.taskSteps.map((step, i) => <li key={i} className="flex gap-2"><input aria-label={`Canonical task ${i + 1}`} className="admin-input !mt-0 flex-1" value={step} onChange={(e) => setCanonicalField('taskSteps', canonicalForm.taskSteps.map((x, n) => n === i ? e.target.value : x))} /><button type="button" className="admin-action danger" onClick={() => setCanonicalField('taskSteps', canonicalForm.taskSteps.filter((_, n) => n !== i))}>Remove</button></li>)}</ol></div>
+          <div><h4 className="mb-2 text-sm font-medium">Verification / evidence commands</h4>{canonicalForm.verificationCommands.map((row, i) => <div key={i} className="mb-2 grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]"><input aria-label={`Canonical verification command ${i + 1}`} className="admin-input !mt-0" placeholder="Command" value={row.command} onChange={(e) => setCanonicalField('verificationCommands', canonicalForm.verificationCommands.map((x, n) => n === i ? { ...x, command: e.target.value } : x))} /><input aria-label={`Canonical expected output ${i + 1}`} className="admin-input !mt-0" placeholder="Expected output" value={row.expectedOutput ?? ''} onChange={(e) => setCanonicalField('verificationCommands', canonicalForm.verificationCommands.map((x, n) => n === i ? { ...x, expectedOutput: e.target.value } : x))} /><input aria-label={`Canonical expected pattern ${i + 1}`} className="admin-input !mt-0" placeholder="Pattern" value={row.pattern ?? ''} onChange={(e) => setCanonicalField('verificationCommands', canonicalForm.verificationCommands.map((x, n) => n === i ? { ...x, pattern: e.target.value } : x))} /><button type="button" className="admin-action danger" onClick={() => setCanonicalField('verificationCommands', canonicalForm.verificationCommands.filter((_, n) => n !== i))}>Remove</button></div>)}<button type="button" className="admin-action" onClick={() => setCanonicalField('verificationCommands', [...canonicalForm.verificationCommands, { command: '', expectedOutput: '' }])}>Add verification command</button></div>
+          <div className="grid gap-3 md:grid-cols-2">{(['hints', 'solution', 'actionableChecks', 'setupBlocks', 'cleanupBlocks'] as const).map((key) => <label key={key} className="text-sm">{key === 'actionableChecks' ? 'Actionable item checks' : key === 'solution' ? 'Solution-facing content' : key}<textarea aria-label={`Canonical ${key}`} className="admin-input min-h-28 font-mono text-xs" value={canonicalJson[key]} onChange={(e) => setCanonicalJson((old) => ({ ...old, [key]: e.target.value }))} /></label>)}</div>
+          <div><h4 className="mb-2 text-sm font-medium">References</h4>{canonicalForm.references.map((row, i) => <div key={i} className="mb-2 grid gap-2 sm:grid-cols-[1fr_1fr_auto]"><input aria-label={`Canonical reference label ${i + 1}`} className="admin-input !mt-0" placeholder="Label" value={row.label} onChange={(e) => setCanonicalField('references', canonicalForm.references.map((x, n) => n === i ? { ...x, label: e.target.value } : x))} /><input aria-label={`Canonical reference URL ${i + 1}`} className="admin-input !mt-0" placeholder="https://..." value={row.url} onChange={(e) => setCanonicalField('references', canonicalForm.references.map((x, n) => n === i ? { ...x, url: e.target.value } : x))} /><button type="button" className="admin-action danger" onClick={() => setCanonicalField('references', canonicalForm.references.filter((_, n) => n !== i))}>Remove</button></div>)}<button type="button" className="admin-action" onClick={() => setCanonicalField('references', [...canonicalForm.references, { label: '', url: '' }])}>Add reference</button></div>
+          <div className="flex gap-2"><button className="admin-action primary" disabled={busy?.startsWith('canonical-')}>Save canonical override</button><button type="button" className="admin-action" onClick={() => { setEditingCanonical(null); setCanonicalForm(emptyCanonicalLabForm); }}>Cancel</button></div>
+        </form> : null}
       </section>
 
       <section aria-labelledby="labs-heading" className="rounded-card border border-ink-line bg-ink-2 p-4 sm:p-5">

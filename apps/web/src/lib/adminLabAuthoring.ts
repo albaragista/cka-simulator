@@ -12,6 +12,79 @@ export interface LabTaskStep { text: string }
 export interface LabCommandCheck { command: string; expected: string }
 export interface LabReference { label: string; url: string }
 
+export interface CanonicalLabForm {
+  title: string;
+  description: string;
+  domain: DomainId | '';
+  materials: string[];
+  taskSteps: string[];
+  hints: unknown[];
+  solution: unknown;
+  verificationCommands: Array<{ command: string; expectedOutput?: string; pattern?: string }>;
+  actionableChecks: unknown[];
+  references: LabReference[];
+  setupProse: string[];
+  setupBlocks: unknown[];
+  cleanupBlocks: unknown[];
+}
+
+export const emptyCanonicalLabForm: CanonicalLabForm = {
+  title: '', description: '', domain: '', materials: [], taskSteps: [], hints: [], solution: { summary: '', prose: [], blocks: [] },
+  verificationCommands: [], actionableChecks: [], references: [], setupProse: [], setupBlocks: [], cleanupBlocks: [],
+};
+
+function asArray<T>(value: unknown): T[] { return Array.isArray(value) ? value as T[] : []; }
+function asTextArray(value: unknown): string[] { return asArray<unknown>(value).filter((item): item is string => typeof item === 'string'); }
+
+export function canonicalFormFromLab(input: unknown): CanonicalLabForm {
+  const row = input && typeof input === 'object' ? input as Record<string, unknown> : {};
+  const source = row.effective && typeof row.effective === 'object' ? row.effective as Record<string, unknown> : row;
+  const override = row.override && typeof row.override === 'object' ? row.override as Record<string, unknown> : row;
+  const metadata = override.metadata && typeof override.metadata === 'object' ? override.metadata as Record<string, unknown> : {};
+  const content = metadata.content && typeof metadata.content === 'object' ? metadata.content as Record<string, unknown> : metadata;
+  const frontMatter = source.frontMatter && typeof source.frontMatter === 'object' ? source.frontMatter as Record<string, unknown> : {};
+  const refs = asArray<unknown>(content.references ?? frontMatter.links ?? []).filter((item): item is Record<string, unknown> => !!item && typeof item === 'object');
+  return {
+    title: typeof override.title === 'string' ? override.title : typeof source.title === 'string' ? source.title : '',
+    description: typeof override.description === 'string' ? override.description : typeof source.summary === 'string' ? source.summary : '',
+    domain: (typeof override.domain === 'string' ? override.domain : typeof source.domain === 'string' ? source.domain : '') as DomainId | '',
+    materials: asTextArray(content.materials ?? source.resources),
+    taskSteps: asTextArray(content.taskText ?? source.taskText ?? content.tasks),
+    hints: asArray(content.hints ?? source.hints),
+    solution: content.solution ?? source.solution ?? { summary: '', prose: [], blocks: [] },
+    verificationCommands: asArray<unknown>(content.commandValidations ?? []).filter((item): item is Record<string, unknown> => !!item && typeof item === 'object').map((item) => ({ command: typeof item.command === 'string' ? item.command : '', ...(typeof item.expectedOutput === 'string' ? { expectedOutput: item.expectedOutput } : {}), ...(typeof item.pattern === 'string' ? { pattern: item.pattern } : {}) })),
+    actionableChecks: asArray(content.actionableChecks ?? content.taskChecks),
+    references: refs.map((item) => ({ label: typeof item.label === 'string' ? item.label : '', url: typeof item.url === 'string' ? item.url : typeof item.href === 'string' ? item.href : '' })),
+    setupProse: asTextArray(content.setupProse ?? source.setupProse),
+    setupBlocks: asArray(content.setupBlocks ?? source.setupBlocks),
+    cleanupBlocks: asArray(content.cleanupBlocks ?? source.cleanupBlocks),
+  };
+}
+
+export function buildCanonicalLabPayload(form: CanonicalLabForm): Record<string, unknown> {
+  return {
+    title: form.title.trim(), description: form.description.trim(), domain: form.domain,
+    content: {
+      title: form.title.trim(), summary: form.description.trim(), materials: form.materials.map((x) => x.trim()).filter(Boolean),
+      taskText: form.taskSteps.map((x) => x.trim()), hints: form.hints, solution: form.solution,
+      commandValidations: form.verificationCommands.map((row) => ({ command: row.command.trim(), ...(row.expectedOutput ? { expectedOutput: row.expectedOutput.trim() } : {}), ...(row.pattern ? { pattern: row.pattern.trim() } : {}) })),
+      actionableChecks: form.actionableChecks, references: form.references.map((row) => ({ label: row.label.trim(), url: row.url.trim() })),
+      setupProse: form.setupProse.map((x) => x.trim()), setupBlocks: form.setupBlocks, cleanupBlocks: form.cleanupBlocks,
+    },
+  };
+}
+
+export function validateCanonicalLab(form: CanonicalLabForm): string[] {
+  const errors: string[] = [];
+  if (!form.title.trim()) errors.push('A canonical lab title is required.');
+  if (!form.domain || !ADMIN_LAB_DOMAINS.includes(form.domain)) errors.push('Choose a canonical CKA domain.');
+  if (form.taskSteps.some((step) => !step.trim())) errors.push('Every task instruction needs text.');
+  if (form.verificationCommands.some((row) => !row.command.trim() || (!row.expectedOutput?.trim() && !row.pattern?.trim()))) errors.push('Each verification command needs expected output or a pattern.');
+  if (form.references.some((row) => !row.label.trim() || !row.url.trim())) errors.push('Each reference needs a label and URL.');
+  for (const row of form.references) { try { const url = new URL(row.url.trim()); if (!['http:', 'https:'].includes(url.protocol)) errors.push('Reference URLs must use http or https.'); } catch { if (row.url.trim()) errors.push('Reference URLs must be valid http or https URLs.'); } }
+  return [...new Set(errors)];
+}
+
 export interface LabAuthoringForm {
   title: string;
   description: string;

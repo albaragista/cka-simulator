@@ -5,6 +5,7 @@ test('authenticated admin can navigate to the Admin Console and load durable pan
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: true, configured: true, unlocked: false, expiresAt: null }) }));
   await page.route('**/api/admin/users', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ users: [{ id: 'u-1', email: 'learner@example.com', role: 'lab_approved', banned: false }] }) }));
   await page.route('**/api/admin/labs', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ labs: [{ id: 'lab-1', title: 'RBAC lab', published: true }] }) }));
+  await page.route('**/api/admin/canonical-labs', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ labs: [{ sourceLabId: 'exercise:7', number: 7, source: { title: 'Source RBAC', domain: 'storage' }, effective: { title: 'Effective RBAC', summary: 'Edited learner content', domain: 'storage' }, override: { id: 'canonical:7', title: 'Effective RBAC', published: true, archived: false } }] }) }));
   await page.route('**/api/admin/activity', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ activity: [{ action: 'lab_created' }] }) }));
   await page.route('**/api/admin/sessions', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ sessions: [{ id: 'session-fixture', status: 'paused' }] }) }));
   await page.route('**/api/admin/clusters', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ clusters: [{ name: 'cka-fixture', status: 'running' }] }) }));
@@ -15,6 +16,8 @@ test('authenticated admin can navigate to the Admin Console and load durable pan
   await expect(page.getByTestId('admin-console')).toBeVisible();
   await expect(page.getByText('learner@example.com', { exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Clusters' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Canonical learner labs' })).toBeVisible();
+  await expect(page.getByTestId('canonical-lab-7')).toContainText('Effective RBAC');
 });
 
 test('cancelled destructive actions do not call the admin API', async ({ page }) => {

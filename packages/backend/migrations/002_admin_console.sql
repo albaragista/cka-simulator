@@ -16,6 +16,7 @@ BEGIN
     EXECUTE format('CREATE TABLE IF NOT EXISTS %I.admin_labs (
       id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, domain TEXT,
       metadata_json TEXT NOT NULL, published BOOLEAN NOT NULL DEFAULT FALSE,
+      archived BOOLEAN NOT NULL DEFAULT FALSE, source_lab_id TEXT UNIQUE,
       created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL
     )', schema_name);
     EXECUTE format('CREATE TABLE IF NOT EXISTS %I.admin_lab_permissions (
@@ -29,5 +30,14 @@ BEGIN
       token_hash TEXT, confirmed_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL
     )', schema_name);
     EXECUTE format('CREATE INDEX IF NOT EXISTS admin_override_expiry_idx ON %I.admin_override_requests (expires_at)', schema_name);
+  END LOOP;
+END $$;
+DO $$
+DECLARE schema_name TEXT;
+BEGIN
+  FOREACH schema_name IN ARRAY ARRAY['cka_preview', 'cka_production'] LOOP
+    EXECUTE format('ALTER TABLE %I.admin_labs ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE', schema_name);
+    EXECUTE format('ALTER TABLE %I.admin_labs ADD COLUMN IF NOT EXISTS source_lab_id TEXT', schema_name);
+    EXECUTE format('CREATE UNIQUE INDEX IF NOT EXISTS admin_labs_source_lab_idx ON %I.admin_labs(source_lab_id) WHERE source_lab_id IS NOT NULL', schema_name);
   END LOOP;
 END $$;

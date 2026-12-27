@@ -1398,12 +1398,12 @@ export function createNeonBackedStore(
     listAdminLabs: () => getInner().listAdminLabs?.() ?? [],
     createAdminLab(input) {
       const row = getInner().createAdminLab!(input);
-      enqueue(`INSERT INTO ${s}."admin_labs" (id,title,description,domain,metadata_json,published,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [row.id, row.title, val(row.description), val(row.domain), JSON.stringify(row.metadata ?? {}), row.published, row.createdAt, row.updatedAt]);
+      enqueue(`INSERT INTO ${s}."admin_labs" (id,title,description,domain,metadata_json,published,archived,source_lab_id,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [row.id, row.title, val(row.description), val(row.domain), JSON.stringify(row.metadata ?? {}), row.published, row.archived, val(row.sourceLabId), row.createdAt, row.updatedAt]);
       return row;
     },
     updateAdminLab(id, patch) {
       const row = getInner().updateAdminLab!(id, patch); if (!row) return null;
-      enqueue(`UPDATE ${s}."admin_labs" SET title=COALESCE($1,title), description=COALESCE($2,description), domain=COALESCE($3,domain), metadata_json=COALESCE($4,metadata_json), published=COALESCE($5,published), updated_at=$6 WHERE id=$7`, [val(patch.title), val(patch.description), val(patch.domain), patch.metadata === undefined ? null : JSON.stringify(patch.metadata), patch.published === undefined ? null : patch.published, row.updatedAt, id]);
+      enqueue(`UPDATE ${s}."admin_labs" SET title=COALESCE($1,title), description=COALESCE($2,description), domain=COALESCE($3,domain), metadata_json=COALESCE($4,metadata_json), published=COALESCE($5,published), archived=COALESCE($6,archived), updated_at=$7 WHERE id=$8`, [val(patch.title), val(patch.description), val(patch.domain), patch.metadata === undefined ? null : JSON.stringify(patch.metadata), patch.published === undefined ? null : patch.published, patch.archived === undefined ? null : patch.archived, row.updatedAt, id]);
       return row;
     },
     createAdminOverride(input) {
