@@ -1,0 +1,18 @@
+[Unit]
+Description=Safe threshold-driven host cleanup for CKA Simulator EC2 (Docker/disk/memory)
+Documentation=https://github.com/albaragista/cka-simulator
+After=local-fs.target
+# Intentionally does NOT Require/After docker.service so cleanup can still
+# vacuum journal logs / temp files even if docker.service is hung or stopped.
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+# Optional overrides (create /etc/cka-simulator/host-cleanup.env if desired)
+EnvironmentFile=-/etc/cka-simulator/host-cleanup.env
+ExecStart=/usr/local/sbin/host-cleanup.sh --mem-threshold 80 --disk-threshold 80 --max-container-age-hours 24 --journal-max-size 200M --tmp-max-age-days 7
+TimeoutStartSec=180
+Nice=19
+IOSchedulingClass=idle

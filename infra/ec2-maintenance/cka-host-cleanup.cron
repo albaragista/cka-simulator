@@ -1,0 +1,16 @@
+# Install to /etc/cron.d/cka-host-cleanup (mode 0644, owned by root:root).
+# Runs every 15 minutes with flock protection inside host-cleanup.sh so overlapping
+# runs never pile up. Adjust thresholds to match EC2 host capacity (t3.small: 2 GiB RAM).
+#
+# Use EITHER this cron file OR cka-host-cleanup.timer — not both.
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=""
+
+# Safe defaults: prunes old stopped containers & dangling images always,
+# vacuums journal & cleans old temp files only when disk >= 80%,
+# and logs top memory consumers without killing kind clusters or dropping caches.
+# To opt into stopping stale kind/cka-sandbox containers (>24h old) under pressure,
+# append --stop-stale-kind (and optionally --drop-caches as a last resort).
+*/15 * * * * root /usr/local/sbin/host-cleanup.sh --mem-threshold 80 --disk-threshold 80 --max-container-age-hours 24 --journal-max-size 200M --tmp-max-age-days 7
