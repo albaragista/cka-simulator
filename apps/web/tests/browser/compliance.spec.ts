@@ -1,9 +1,9 @@
 import { expect, test } from '@playwright/test';
 
-const localOrigin = 'http://127.0.0.1:5173';
+const localOrigin = 'http://127.0.0.1:4174';
 
 async function proxyLocalApp(page: import('@playwright/test').Page) {
-  await page.route('https://cka-sigma.vercel.app/**', async (route) => {
+  await page.route(`${localOrigin}/api/**`, async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     if (url.pathname === '/api/lockscreen/status') {
@@ -27,12 +27,7 @@ async function proxyLocalApp(page: import('@playwright/test').Page) {
       await route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: 'UNAUTHORIZED' }) });
       return;
     }
-    const upstream = await fetch(`${localOrigin}${url.pathname}${url.search}`);
-    await route.fulfill({
-      status: upstream.status,
-      headers: { 'content-type': upstream.headers.get('content-type') ?? 'text/plain' },
-      body: Buffer.from(await upstream.arrayBuffer()),
-    });
+    await route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: 'UNAUTHORIZED' }) });
   });
 }
 

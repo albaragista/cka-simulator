@@ -18,7 +18,8 @@ export type MainView =
   | 'progress'
   | 'history'
   | 'changelog'
-  | 'settings';
+  | 'settings'
+  | 'admin';
 
 export type SidebarTab = MainView;
 
@@ -185,13 +186,22 @@ const NAV_ITEMS: { id: MainView; label: string; icon: ReactNode }[] = [
       </svg>
     ),
   },
+  {
+    id: 'admin',
+    label: 'Admin Console',
+    icon: (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
+        <path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4z" /><path d="M9 12l2 2 4-4" />
+      </svg>
+    ),
+  },
 ];
 
 const NAV_GROUPS: { label: string; items: MainView[] }[] = [
   { label: 'Overview', items: ['dashboard'] },
   { label: 'Study & Practice', items: ['labs', 'practice', 'session', 'knowledge'] },
   { label: 'Planning & Insights', items: ['plan', 'calendar', 'prediction', 'insight', 'progress', 'history'] },
-  { label: 'Workspace', items: ['mapping', 'changelog', 'settings'] },
+  { label: 'Workspace', items: ['mapping', 'changelog', 'settings', 'admin'] },
 ];
 
 /**

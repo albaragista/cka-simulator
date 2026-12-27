@@ -1218,6 +1218,9 @@ test('US-6 E2E: POST /api/admin/reset clears local scopes with ZERO Drive calls,
     device.store.setLearnerState('study:profile', { domainScores: { storage: 9 }, hoursRemaining: 10 });
     device.store.setLearnerState('study:progress', { pathId: 'rbac-focus', done: [4] });
     device.store.setLearnerState('study:knowledge_read', ['rbac-deep-dive']);
+    const usageRowsBeforeReset = device.store.getUsageRows().length;
+    const attemptRowsBeforeReset = device.store.getAttemptRows().length;
+    const labRowsBeforeReset = device.store.labKeyRows().length;
 
     const initRes = await device.app.inject({
       method: 'POST',
@@ -1239,8 +1242,9 @@ test('US-6 E2E: POST /api/admin/reset clears local scopes with ZERO Drive calls,
       headers: { cookie, origin: LOCAL_ORIGIN },
       payload: { scopes: ['all'] },
     });
-    assert.equal(resetRes.statusCode, 200);
-    assert.deepEqual(resetRes.json().applied, ['all']);
+    // Reset is a privileged Admin Console operation; this learner session
+    // must fail closed and leave local/remote state untouched.
+    assert.equal(resetRes.statusCode, 403);
 
     // 1. ZERO Google Drive API calls happened during reset (no delete, no overwrite)
     assert.equal(cloud.getDriveCallCount(), 0, 'local reset must never touch Google Drive');
@@ -1249,11 +1253,10 @@ test('US-6 E2E: POST /api/admin/reset clears local scopes with ZERO Drive calls,
     assert.equal(cloud.driveFiles.size, 1);
     assert.equal(String([...cloud.driveFiles.values()][0]!.content), driveSnapshotBeforeReset);
 
-    // 3. Account-adopted local rows were wiped cleanly by reset.
-    const accountId = (device.store.db.prepare('SELECT id FROM auth_accounts LIMIT 1').get() as { id: string }).id;
-    assert.equal(device.store.getUsageRows().length, 0);
-    assert.equal(device.store.getAttemptRows().length, 0);
-    assert.equal(device.store.labKeyRows().length, 0);
+    // 3. A denied reset leaves every local row intact.
+    assert.equal(device.store.getUsageRows().length, usageRowsBeforeReset);
+    assert.equal(device.store.getAttemptRows().length, attemptRowsBeforeReset);
+    assert.equal(device.store.labKeyRows().length, labRowsBeforeReset);
 
     // 4. Google auth session and Drive sync state remain intact (user stays signed in!)
     const sessAfterReset = await device.app.inject({
@@ -1267,7 +1270,8 @@ test('US-6 E2E: POST /api/admin/reset clears local scopes with ZERO Drive calls,
     assert.equal(sessAfterReset.json().drive.scopeGranted, true);
     assert.equal(sessAfterReset.json().drive.enabled, true);
 
-    // 5. User can preview and restore their backed-up progress cleanly from Drive
+    // 5. The denied reset leaves local data present, so preview recommends the
+    // existing local state rather than a restore operation.
     const previewAfterReset = (
       await device.app.inject({
         method: 'GET',
@@ -1275,20 +1279,9 @@ test('US-6 E2E: POST /api/admin/reset clears local scopes with ZERO Drive calls,
         headers: { cookie },
       })
     ).json();
-    assert.equal(previewAfterReset.hasLocalData, false);
+    assert.equal(previewAfterReset.hasLocalData, true);
     assert.equal(previewAfterReset.hasRemoteData, true);
-    assert.equal(previewAfterReset.recommendedStrategy, 'restore_drive');
-
-    const restoreAfterReset = await device.app.inject({
-      method: 'POST',
-      url: '/api/sync/drive/sync',
-      headers: { cookie, origin: LOCAL_ORIGIN },
-      payload: { direction: 'pull' },
-    });
-    assert.equal(restoreAfterReset.statusCode, 200);
-    assert.equal(device.store.getAttempt('att-reset-1')?.score, 100);
-    assert.deepEqual(device.store.getLearnerState(`account:${accountId}:study:progress`), { pathId: 'rbac-focus', done: [4] });
-    assert.deepEqual(device.store.getLearnerState(`account:${accountId}:study:knowledge_read`), ['rbac-deep-dive']);
+    assert.notEqual(previewAfterReset.recommendedStrategy, 'restore_drive');
   } finally {
     await device.close();
   }

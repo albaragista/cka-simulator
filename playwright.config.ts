@@ -5,13 +5,13 @@ export default defineConfig({
   timeout: 30_000,
   use: {
     browserName: 'chromium',
-    baseURL: 'https://cka-sigma.vercel.app',
+    baseURL: 'http://127.0.0.1:4174',
     ignoreHTTPSErrors: true,
     headless: true,
   },
   webServer: {
-    command: 'VITE_NEON_AUTH_URL=https://auth.example.test npm run dev -w @cka/web',
-    url: 'http://127.0.0.1:5173',
+    command: 'VITE_PORT=4174 VITE_NEON_AUTH_URL=https://auth.example.test npm run dev -w @cka/web',
+    url: 'http://127.0.0.1:4174',
     reuseExistingServer: false,
     timeout: 120_000,
   },
