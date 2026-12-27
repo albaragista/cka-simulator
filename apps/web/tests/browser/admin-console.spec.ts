@@ -3,6 +3,7 @@ import { expect, test } from '@playwright/test';
 test('authenticated admin can navigate to the Admin Console and load durable panels', async ({ page }) => {
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, unlocked: true }) }));
   await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'agista.albar1@gmail.com', role: 'admin', banned: false }, neonAuthConfigured: true, drive: { scopeGranted: false, enabled: false, autoSync: true, lastSyncedAt: null, lastStatus: 'idle', lastError: null } }) }));
+  await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: true, configured: true, unlocked: false, expiresAt: null }) }));
   await page.route('**/api/admin/users', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ users: [{ id: 'u-1', email: 'learner@example.com', role: 'lab_approved', banned: false }] }) }));
   await page.route('**/api/admin/labs', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ labs: [{ id: 'lab-1', title: 'RBAC lab', published: true }] }) }));
   await page.route('**/api/admin/activity', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ activity: [{ action: 'lab_created' }] }) }));
@@ -20,6 +21,7 @@ test('authenticated admin can navigate to the Admin Console and load durable pan
 test('cancelled destructive actions do not call the admin API', async ({ page }) => {
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, unlocked: true }) }));
   await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'agista.albar1@gmail.com', role: 'admin', banned: false }, neonAuthConfigured: true }) }));
+  await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false, expiresAt: null }) }));
   await page.route('**/api/admin/users', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ users: [{ id: 'u-1', email: 'learner@example.com', role: null, banned: false }] }) }));
   await page.route('**/api/admin/labs', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ labs: [] }) }));
   await page.route('**/api/admin/activity', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ activity: [] }) }));
@@ -34,4 +36,14 @@ test('cancelled destructive actions do not call the admin API', async ({ page })
   await page.getByRole('button', { name: 'Delete' }).click();
   await expect(page.getByRole('heading', { name: 'Clusters' })).toBeVisible();
   expect(deleteCalls).toBe(0);
+});
+
+test('shows read-only lockscreen protection state for enabled and disabled startup configuration', async ({ page }) => {
+  await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: true, configured: true, unlocked: true, expiresAt: '2026-12-27T12:00:00.000Z' }) }));
+  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false } }) }));
+  for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
+  await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
+  await page.goto('/#admin');
+  await expect(page.getByTestId('lockscreen-protection-status')).toContainText('Protected');
+  await expect(page.getByTestId('lockscreen-protection-status')).toContainText('Configuration present');
 });
