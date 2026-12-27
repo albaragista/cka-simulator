@@ -29,7 +29,7 @@ export interface AdminLabMetadata {
   references: LabReference[];
 }
 
-export function metadataFromLab(metadata: unknown): Pick<LabAuthoringForm, 'notes' | 'taskSteps' | 'commandChecks' | 'references'> {
+export function metadataFromLab(metadata: unknown): AdminLabMetadata {
   const value = metadata && typeof metadata === 'object' ? metadata as Record<string, unknown> : {};
   const strings = (input: unknown): string[] => Array.isArray(input) ? input.filter((item): item is string => typeof item === 'string') : [];
   const rows = (input: unknown, fields: string[]): Array<Record<string, string>> => Array.isArray(input)
@@ -38,8 +38,8 @@ export function metadataFromLab(metadata: unknown): Pick<LabAuthoringForm, 'note
   return {
     notes: typeof value.notes === 'string' ? value.notes : '',
     taskSteps: strings(value.taskSteps).map((text) => text.trim()).filter(Boolean),
-    commandChecks: rows(value.commandChecks, ['command', 'expected']).map((row) => ({ command: row.command, expected: row.expected })),
-    references: rows(value.references, ['label', 'url']).map((row) => ({ label: row.label, url: row.url })),
+    commandChecks: rows(value.commandChecks, ['command', 'expected']).map((row) => ({ command: row.command ?? '', expected: row.expected ?? '' })),
+    references: rows(value.references, ['label', 'url']).map((row) => ({ label: row.label ?? '', url: row.url ?? '' })),
   };
 }
 
