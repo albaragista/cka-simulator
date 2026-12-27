@@ -18,6 +18,12 @@ test('authenticated admin can navigate to the Admin Console and load durable pan
   await expect(page.getByRole('heading', { name: 'Clusters' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Canonical learner labs' })).toBeVisible();
   await expect(page.getByTestId('canonical-lab-7')).toContainText('Effective RBAC');
+  await page.getByTestId('canonical-lab-7').getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByRole('dialog', { name: 'Edit effective content' })).toBeVisible();
+  await expect(page.getByText('Verification evidence')).toBeVisible();
+  await expect(page.getByText('Actionable checks')).toBeVisible();
+  await page.getByRole('button', { name: 'Close' }).click();
+  await expect(page.getByRole('dialog', { name: 'Edit effective content' })).toHaveCount(0);
 });
 
 test('cancelled destructive actions do not call the admin API', async ({ page }) => {
