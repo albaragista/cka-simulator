@@ -213,6 +213,57 @@ test('Neon Auth moderation fields persist role and banned state without changing
   }
 });
 
+test('Google re-login preserves stored moderation fields until explicit revocation', () => {
+  const store = openStore(':memory:');
+  try {
+    const first = store.upsertAuthAccount({
+      provider: 'google',
+      providerSub: 'google-moderation-preserve',
+      email: 'learner@example.test',
+      name: 'Learner',
+      pictureUrl: null,
+      scopes: 'openid profile',
+      accessTokenEnc: 'token-1',
+      refreshTokenEnc: null,
+      tokenExpiresAt: '2099-01-01T00:00:00.000Z',
+      role: 'admin',
+      banned: true,
+    });
+
+    const relogin = store.upsertAuthAccount({
+      provider: 'google',
+      providerSub: 'google-moderation-preserve',
+      email: 'learner@example.test',
+      name: 'Learner Updated',
+      pictureUrl: null,
+      scopes: 'openid profile',
+      accessTokenEnc: 'token-2',
+      refreshTokenEnc: null,
+      tokenExpiresAt: '2099-01-02T00:00:00.000Z',
+    });
+    assert.equal(relogin.id, first.id);
+    assert.equal(relogin.role, 'admin');
+    assert.equal(relogin.banned, true);
+
+    store.updateAuthAccountModeration(first.id, null, false, '2099-01-03T00:00:00.000Z');
+    const revoked = store.upsertAuthAccount({
+      provider: 'google',
+      providerSub: 'google-moderation-preserve',
+      email: 'learner@example.test',
+      name: 'Learner Updated',
+      pictureUrl: null,
+      scopes: 'openid profile',
+      accessTokenEnc: 'token-3',
+      refreshTokenEnc: null,
+      tokenExpiresAt: '2099-01-03T00:00:00.000Z',
+    });
+    assert.equal(revoked.role, null);
+    assert.equal(revoked.banned, false);
+  } finally {
+    store.close();
+  }
+});
+
 test('Store.resetState never deletes auth_accounts, auth_sessions, oauth_states, or sync_state', () => {
   const store = openStore(tempDbPath());
   try {

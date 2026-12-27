@@ -1254,8 +1254,10 @@ export function createNeonBackedStore(
            access_token_enc = EXCLUDED.access_token_enc,
            refresh_token_enc = COALESCE(EXCLUDED.refresh_token_enc, ${s}."auth_accounts".refresh_token_enc),
            token_expires_at = EXCLUDED.token_expires_at,
-           role = EXCLUDED.role,
-           banned = EXCLUDED.banned,
+           -- Login/token refresh payloads do not carry moderation authority.
+           -- Keep role and banned state until updateAuthAccountModeration changes it.
+           role = COALESCE(EXCLUDED.role, ${s}."auth_accounts".role),
+           banned = ${s}."auth_accounts".banned,
            updated_at = EXCLUDED.updated_at`,
         [
           row.id,

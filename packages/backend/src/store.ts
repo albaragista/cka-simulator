@@ -564,8 +564,10 @@ function makeStore(db: DatabaseSync, path: string): Store {
          access_token_enc = excluded.access_token_enc,
          refresh_token_enc = COALESCE(excluded.refresh_token_enc, auth_accounts.refresh_token_enc),
          token_expires_at = excluded.token_expires_at,
-         role = excluded.role,
-         banned = excluded.banned,
+         -- Login/token refresh payloads do not carry moderation authority.
+         -- Keep role and banned state until updateAuthAccountModeration changes it.
+         role = COALESCE(excluded.role, auth_accounts.role),
+         banned = auth_accounts.banned,
          updated_at = excluded.updated_at
        RETURNING *`,
     ),
