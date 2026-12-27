@@ -170,3 +170,31 @@ CREATE TABLE IF NOT EXISTS "cka_preview"."lockscreen_attempts" (
   first_failed_at TIMESTAMPTZ NOT NULL,
   locked_until TIMESTAMPTZ
 );
+
+CREATE TABLE IF NOT EXISTS "cka_preview"."labs" (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  task_steps TEXT NOT NULL,
+  command_validations TEXT NOT NULL,
+  references_json TEXT NOT NULL,
+  domain_id TEXT NOT NULL,
+  notes TEXT NOT NULL,
+  published BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS labs_account_updated_idx ON "cka_preview"."labs" (account_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS "cka_preview"."admin_audit_log" (
+  id TEXT PRIMARY KEY, actor_account_id TEXT NOT NULL, action TEXT NOT NULL,
+  target_type TEXT NOT NULL, target_id TEXT, metadata_json TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS "cka_preview"."admin_labs" (
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, domain TEXT, metadata_json TEXT NOT NULL,
+  published BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS "cka_preview"."admin_lab_permissions" (
+  lab_id TEXT NOT NULL REFERENCES "cka_preview"."admin_labs"(id) ON DELETE CASCADE,
+  domain TEXT NOT NULL, resource TEXT NOT NULL, PRIMARY KEY (lab_id, domain, resource)
+);

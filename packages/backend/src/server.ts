@@ -892,6 +892,14 @@ type LabAuthoringPayload = {
 const SAFE_METADATA_REDACTED = '[REDACTED]';
 const SAFE_METADATA_SENSITIVE_KEY = /(?:pass(?:word|phrase)?|credential|secret|token|authorization|auth(?:orization)?[-_ ]?header|api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|cookie|session)/i;
 const SAFE_METADATA_EXECUTABLE_KEY = /^(?:script|scripts|executable|exec|shell|run|commandline|command[-_ ]?script)$/i;
+const SAFE_METADATA_EMBEDDED_SECRET = /((?:password|passphrase|secret|token|api[-_ ]?key|access[-_ ]?key|credential|authorization|cookie)\s*[:=]\s*)([^\s,;]+)/gi;
+const SAFE_METADATA_BEARER = /((?:authorization\s*:\s*)?(?:bearer|basic)\s+)([^\s,;]+)/gi;
+
+function redactSensitiveText(value: string): string {
+  return value
+    .replace(SAFE_METADATA_EMBEDDED_SECRET, `$1${SAFE_METADATA_REDACTED}`)
+    .replace(SAFE_METADATA_BEARER, `$1${SAFE_METADATA_REDACTED}`);
+}
 
 /**
  * Keep metadata JSON-safe and declarative. Unknown fields are retained for
@@ -900,6 +908,7 @@ const SAFE_METADATA_EXECUTABLE_KEY = /^(?:script|scripts|executable|exec|shell|r
  */
 export function safeMetadata(value: unknown): unknown {
   if (Array.isArray(value)) return value.map((entry) => safeMetadata(entry));
+  if (typeof value === 'string') return redactSensitiveText(value);
   if (!value || typeof value !== 'object') return value;
   const output: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
@@ -948,6 +957,7 @@ function parseLabPayload(raw: unknown, partial: boolean): import('./store.ts').U
       let parsed: URL;
       try { parsed = new URL(value.url); } catch { throw new Error('reference URL is malformed'); }
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('reference URL must use http or https');
+      if (parsed.username || parsed.password) throw new Error('reference URL must not contain credentials');
       return { label: value.label.trim(), url: parsed.toString() };
     });
   }
@@ -957,7 +967,7 @@ function parseLabPayload(raw: unknown, partial: boolean): import('./store.ts').U
   }
   if (!partial || body.notes !== undefined) {
     if (typeof body.notes !== 'string') throw new Error('notes must be text');
-    out.notes = body.notes;
+    out.notes = redactSensitiveText(body.notes);
   }
   if (body.published !== undefined) {
     if (typeof body.published !== 'boolean') throw new Error('published must be boolean');
@@ -2362,17 +2372,21 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     // metadata; SQLite/Neon redemption compare this value byte-for-byte.
     return { environment: adminEnvironment, labId: session.exerciseNumber === null ? '' : `exercise:${session.exerciseNumber}`, sessionId };
   };
-  const safeMetadata = (value: unknown): Record<string, unknown> => {
-    const redact = (input: unknown, key = ''): unknown => {
-      if (/(pass|token|secret|credential|command|authorization)/i.test(key)) return '[REDACTED]';
-      if (typeof input === 'string') return input.slice(0, 500);
-      if (Array.isArray(input)) return input.slice(0, 100).map((item) => redact(item));
-      if (!input || typeof input !== 'object') return input;
-      const out: Record<string, unknown> = {};
-      for (const [childKey, childValue] of Object.entries(input as Record<string, unknown>)) out[childKey] = redact(childValue, childKey);
-      return out;
-    };
-    const result = redact(value);
+  const sanitizeAdminMetadata = (value: unknown): Record<string, unknown> => {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const references = (value as Record<string, unknown>).references;
+      if (Array.isArray(references)) {
+        for (const reference of references) {
+          if (!reference || typeof reference !== 'object') continue;
+          const rawUrl = (reference as Record<string, unknown>).url;
+          if (typeof rawUrl !== 'string') continue;
+          let url: URL;
+          try { url = new URL(rawUrl); } catch { throw new Error('reference URL is malformed'); }
+          if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('reference URL must not contain credentials');
+        }
+      }
+    }
+    const result = safeMetadata(value);
     return result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : {};
   };
 
@@ -2397,7 +2411,50 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get('/api/admin/activity', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { activity: deps.store?.listAdminAudit?.(200) ?? [] }; });
   app.get('/api/admin/sessions', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { sessions: deps.store?.listSessions() ?? [] }; });
   app.get('/api/admin/resources', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const rows = deps.store?.labKeyRows?.() ?? []; return { resources: rows.map((row) => ({ key: row.key.replace(/^(account:[^:]+:)?/, ''), updatedAt: row.updatedAt })) }; });
-  app.get('/api/admin/labs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { labs: deps.store?.listAdminLabs?.() ?? [] }; });
+  const adminLabView = (lab: import('./store.ts').LabRow) => ({
+    ...lab,
+    description: null,
+    domain: lab.domainId,
+    metadata: {
+      notes: lab.notes,
+      taskSteps: lab.taskSteps,
+      commandChecks: lab.commandValidations.map((check) => ({
+        command: check.command,
+        expected: check.expectedOutput ?? check.pattern ?? '',
+        ...(check.expectedOutput ? { expectedOutput: check.expectedOutput } : {}),
+        ...(check.pattern ? { pattern: check.pattern } : {}),
+      })),
+      references: lab.references,
+    },
+  });
+  app.get('/api/admin/labs', async (request, reply) => {
+    const structuredAccount = requireLabAuthorAdmin(request, reply, false);
+    if (!structuredAccount) return reply;
+    const structured = deps.store?.listLabs(structuredAccount.id).map(adminLabView) ?? [];
+    const structuredIds = new Set(structured.map((lab) => lab.id));
+    const legacy = (deps.store?.listAdminLabs?.() ?? []).filter((lab) => !structuredIds.has(lab.id)).map((lab) => {
+      const metadata = sanitizeAdminMetadata(lab.metadata);
+      const rawSteps = Array.isArray(metadata.taskSteps) ? metadata.taskSteps.filter((step): step is string => typeof step === 'string') : [];
+      const rawChecks = Array.isArray(metadata.commandChecks) ? metadata.commandChecks : [];
+      const commandValidations = rawChecks.flatMap((check) => {
+        if (!check || typeof check !== 'object') return [];
+        const row = check as Record<string, unknown>;
+        if (typeof row.command !== 'string' || !row.command.trim()) return [];
+        const expected = typeof row.expectedOutput === 'string' ? row.expectedOutput : typeof row.pattern === 'string' ? row.pattern : typeof row.expected === 'string' ? row.expected : '';
+        if (!expected) return [];
+        return [{ command: row.command, ...(row.expectedOutput ? { expectedOutput: expected } : { pattern: expected }) }];
+      });
+      return {
+        id: lab.id, accountId: structuredAccount.id, title: redactSensitiveText(lab.title),
+        taskSteps: rawSteps, commandValidations,
+        references: Array.isArray(metadata.references) ? metadata.references : [],
+        domainId: lab.domain ?? '', notes: typeof metadata.notes === 'string' ? metadata.notes : '',
+        published: lab.published, createdAt: lab.createdAt, updatedAt: lab.updatedAt,
+        description: lab.description, domain: lab.domain, metadata,
+      };
+    });
+    return { labs: [...structured, ...legacy] };
+  });
   app.post<{ Body?: Record<string, unknown> }>('/api/admin/labs', async (request, reply) => {
     const body = request.body ?? {};
     const isStructuredLab = 'taskSteps' in body || 'commandValidations' in body || 'references' in body || 'domainId' in body || 'notes' in body;
@@ -2414,7 +2471,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
     const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
     const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : ''; if (!title) return reply.code(400).send({ error: 'INVALID_TITLE' });
-    const lab = deps.store?.createAdminLab?.({ title, description: typeof body.description === 'string' ? body.description.slice(0, 2000) : null, domain: typeof body.domain === 'string' ? body.domain.slice(0, 100) : null, metadata: safeMetadata(body.metadata), published: false });
+    let metadata: Record<string, unknown>;
+    try { metadata = sanitizeAdminMetadata(body.metadata); } catch (error) { return reply.code(400).send({ error: 'INVALID_METADATA', message: error instanceof Error ? error.message : 'Invalid metadata' }); }
+    const lab = deps.store?.createAdminLab?.({ title, description: typeof body.description === 'string' ? redactSensitiveText(body.description).slice(0, 2000) : null, domain: typeof body.domain === 'string' ? body.domain.slice(0, 100) : null, metadata, published: false });
     await auditAdmin(a, 'lab_created', 'lab', lab?.id ?? null, { title }); return reply.code(201).send({ lab });
   });
   app.patch<{ Params: { id: string }; Body?: Record<string, unknown> }>('/api/admin/labs/:id', async (request, reply) => {
@@ -2433,7 +2492,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return reply.send(lab);
     }
     const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
-    const lab = deps.store?.updateAdminLab?.(request.params.id, { ...body, metadata: body.metadata === undefined ? undefined : safeMetadata(body.metadata) } as Parameters<NonNullable<NonNullable<typeof deps.store>['updateAdminLab']>>[1]); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); await auditAdmin(a, 'lab_updated', 'lab', lab.id); return { lab };
+    let metadata: Record<string, unknown> | undefined;
+    try { metadata = body.metadata === undefined ? undefined : sanitizeAdminMetadata(body.metadata); } catch (error) { return reply.code(400).send({ error: 'INVALID_METADATA', message: error instanceof Error ? error.message : 'Invalid metadata' }); }
+    const lab = deps.store?.updateAdminLab?.(request.params.id, { ...body, description: typeof body.description === 'string' ? redactSensitiveText(body.description) : body.description, metadata } as Parameters<NonNullable<NonNullable<typeof deps.store>['updateAdminLab']>>[1]); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); await auditAdmin(a, 'lab_updated', 'lab', lab.id); return { lab };
   });
   app.post<{ Params: { id: string } }>('/api/admin/labs/:id/publish', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply; const lab = deps.store?.updateAdminLab?.(request.params.id, { published: true }); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); await auditAdmin(a, 'lab_published', 'lab', lab.id); return { lab }; });
   app.get('/api/admin/costs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const cached = adminAwsCache.get('costs'); if (cached && Date.now() - cached.at < 900000) return cached.value; const value = { available: false, reason: 'AWS read-only integration unavailable', cachedForSeconds: 900 }; adminAwsCache.set('costs', { at: Date.now(), value }); return value; });
@@ -2505,9 +2566,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     },
   );
 
-  function requireLabAuthorAdmin(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply): import('./store.ts').AuthAccountRow | null {
+  function requireLabAuthorAdmin(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply, mutate = true): import('./store.ts').AuthAccountRow | null {
     if (!deps.store) { reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); return null; }
-    if (!enforceLocalCsrf(request, reply)) return null;
+    if (mutate && !enforceLocalCsrf(request, reply)) return null;
     const account = requireStudyAccount(request, reply);
     if (!account) return null;
     const configuredAdmin = terminalAdminController.isAdminEmail(account.email) || account.role === 'admin';

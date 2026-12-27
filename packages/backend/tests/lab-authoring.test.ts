@@ -46,18 +46,27 @@ test('admin lab API validates domain, URL, entries, and keeps command data decla
   const app = buildServer({ content, sessions, store, authEnv: { CKA_AUTH_ALLOWED_EMAILS: 'admin@example.test', CKA_ALLOWED_ORIGINS: 'http://localhost:5173' } });
   const headers = { cookie: `cka_session=${token}`, origin: 'http://localhost:5173' };
   try {
+    const credentialUrl = await app.inject({ method: 'POST', url: '/api/admin/labs', headers, payload: { title: 'x', taskSteps: ['ok'], commandValidations: [{ command: 'kubectl get pods', expectedOutput: 'Running' }], references: [{ label: 'bad', url: 'https://user:password@example.test/docs' }], domainId: 'storage', notes: '' } });
+    assert.equal(credentialUrl.statusCode, 400);
     const bad = await app.inject({ method: 'POST', url: '/api/admin/labs', headers, payload: { title: 'x', taskSteps: ['ok'], commandValidations: [{ command: 'echo x; rm -rf /', expectedOutput: 'x' }], references: [{ label: 'bad', url: 'javascript:alert(1)' }], domainId: 'invalid', notes: '' } });
     assert.equal(bad.statusCode, 400);
-    const created = await app.inject({ method: 'POST', url: '/api/admin/labs', headers, payload: { title: 'x', taskSteps: ['one', 'two'], commandValidations: [{ command: 'kubectl get pods', expectedOutput: 'Running', authorization: 'Bearer should-not-return', nested: { token: 'sensitive', script: 'echo bad' } }], references: [{ label: 'Docs', url: 'https://kubernetes.io/docs/' }], domainId: 'storage', notes: '' } });
+    const created = await app.inject({ method: 'POST', url: '/api/admin/labs', headers, payload: { title: 'x', taskSteps: ['one', 'two'], commandValidations: [{ command: 'kubectl get pods --token=secret-command', expectedOutput: 'token=secret-output', authorization: 'Bearer should-not-return', nested: { token: 'sensitive', script: 'echo bad' } }], references: [{ label: 'Docs', url: 'https://kubernetes.io/docs/' }], domainId: 'storage', notes: 'password=secret-note' } });
     assert.equal(created.statusCode, 201);
     assert.equal(created.json().published, false);
-    assert.deepEqual(created.json().commandValidations, [{ command: 'kubectl get pods', expectedOutput: 'Running' }]);
+    assert.deepEqual(created.json().commandValidations, [{ command: 'kubectl get pods --token=[REDACTED]', expectedOutput: 'token=[REDACTED]' }]);
     assert.equal(JSON.stringify(created.json()).includes('should-not-return'), false);
     assert.equal(JSON.stringify(created.json()).includes('sensitive'), false);
+    assert.equal(JSON.stringify(created.json()).includes('secret-note'), false);
     const id = created.json().id as string;
     const edited = await app.inject({ method: 'PATCH', url: `/api/admin/labs/${id}`, headers, payload: { taskSteps: ['two', 'one'], commandValidations: [{ command: 'kubectl describe pods', pattern: 'Ready' }], domainId: 'services-networking' } });
     assert.equal(edited.statusCode, 200);
     assert.deepEqual(edited.json().taskSteps, ['two', 'one']);
     assert.deepEqual(edited.json().commandValidations, [{ command: 'kubectl describe pods', pattern: 'Ready' }]);
+    const listed = await app.inject({ method: 'GET', url: '/api/admin/labs', headers });
+    assert.equal(listed.statusCode, 200);
+    const listedLab = (listed.json() as { labs: Array<Record<string, unknown>> }).labs.find((lab) => lab.id === id)!;
+    assert.deepEqual(listedLab.taskSteps, ['two', 'one']);
+    assert.equal(listedLab.domainId, 'services-networking');
+    assert.deepEqual(listedLab.commandValidations, [{ command: 'kubectl describe pods', pattern: 'Ready' }]);
   } finally { await app.close(); store.close(); }
 });
