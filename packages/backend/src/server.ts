@@ -2404,8 +2404,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       ? body.content as Record<string, unknown> : body;
     const output: Record<string, unknown> = {};
     const copy = ['title', 'summary', 'tasks', 'taskText', 'hints', 'solution', 'materials', 'gotchas', 'keyLearning', 'conventions', 'context', 'setupProse', 'setupBlocks', 'verifyBlocks', 'cleanupBlocks', 'resources', 'requirements', 'actionableChecks', 'references'];
-    for (const key of copy) if (content[key] !== undefined) output[key] = safeMetadata(content[key]);
-    if (content.commandValidations !== undefined) output.commandValidations = safeMetadata(content.commandValidations);
+    // Canonical overrides are the durable learner-facing content, so executable
+    // command strings must remain intact for the grader. Redaction is applied
+    // when metadata is returned to admin/audit consumers, not at write time.
+    for (const key of copy) if (content[key] !== undefined) output[key] = content[key];
+    if (content.commandValidations !== undefined) output.commandValidations = content.commandValidations;
     return output;
   };
   const validateCanonicalContent = (content: Record<string, unknown>) => {
@@ -2418,6 +2421,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         if (!reference || typeof reference !== 'object' || typeof (reference as Record<string, unknown>).label !== 'string' || typeof (reference as Record<string, unknown>).url !== 'string') throw new Error('invalid reference');
         let parsed: URL; try { parsed = new URL((reference as Record<string, unknown>).url as string); } catch { throw new Error('reference URL is malformed'); }
         if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('reference URL must use http or https');
+      }
+    }
+    if (content.actionableChecks !== undefined) {
+      if (!Array.isArray(content.actionableChecks)) throw new Error('actionableChecks must be an array');
+      for (const check of content.actionableChecks) {
+        if (!check || typeof check !== 'object' || typeof (check as Record<string, unknown>).command !== 'string' || !(check as Record<string, unknown>).command || LAB_COMMAND_FORBIDDEN.test((check as Record<string, unknown>).command as string)) throw new Error('invalid actionable check command');
       }
     }
     const checks = content.commandValidations;
@@ -3195,6 +3204,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       cleanupBlocks: exercise.cleanupBlocks,
       resources: exercise.resources,
       commandValidations: (exercise as Exercise & { commandValidations?: unknown[] }).commandValidations ?? [],
+      actionableChecks: (exercise as Exercise & { actionableChecks?: unknown[] }).actionableChecks ?? [],
       runnableReason: exercise.runnableReason,
       taskChecks: labTaskChecks(exercise).map((task) => task.title),
       links: resolveExerciseLinks(exercise),

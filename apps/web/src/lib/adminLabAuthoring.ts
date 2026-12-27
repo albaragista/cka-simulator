@@ -21,6 +21,7 @@ export interface CanonicalLabForm {
   hints: unknown[];
   solution: unknown;
   verificationCommands: Array<{ command: string; expectedOutput?: string; pattern?: string }>;
+  verifyBlocks: unknown[];
   actionableChecks: unknown[];
   references: LabReference[];
   setupProse: string[];
@@ -30,7 +31,7 @@ export interface CanonicalLabForm {
 
 export const emptyCanonicalLabForm: CanonicalLabForm = {
   title: '', description: '', domain: '', materials: [], taskSteps: [], hints: [], solution: { summary: '', prose: [], blocks: [] },
-  verificationCommands: [], actionableChecks: [], references: [], setupProse: [], setupBlocks: [], cleanupBlocks: [],
+  verificationCommands: [], verifyBlocks: [], actionableChecks: [], references: [], setupProse: [], setupBlocks: [], cleanupBlocks: [],
 };
 
 function asArray<T>(value: unknown): T[] { return Array.isArray(value) ? value as T[] : []; }
@@ -53,6 +54,7 @@ export function canonicalFormFromLab(input: unknown): CanonicalLabForm {
     hints: asArray(content.hints ?? source.hints),
     solution: content.solution ?? source.solution ?? { summary: '', prose: [], blocks: [] },
     verificationCommands: asArray<unknown>(content.commandValidations ?? []).filter((item): item is Record<string, unknown> => !!item && typeof item === 'object').map((item) => ({ command: typeof item.command === 'string' ? item.command : '', ...(typeof item.expectedOutput === 'string' ? { expectedOutput: item.expectedOutput } : {}), ...(typeof item.pattern === 'string' ? { pattern: item.pattern } : {}) })),
+    verifyBlocks: asArray(content.verifyBlocks ?? source.verifyBlocks),
     actionableChecks: asArray(content.actionableChecks ?? content.taskChecks),
     references: refs.map((item) => ({ label: typeof item.label === 'string' ? item.label : '', url: typeof item.url === 'string' ? item.url : typeof item.href === 'string' ? item.href : '' })),
     setupProse: asTextArray(content.setupProse ?? source.setupProse),
@@ -68,6 +70,7 @@ export function buildCanonicalLabPayload(form: CanonicalLabForm): Record<string,
       title: form.title.trim(), summary: form.description.trim(), materials: form.materials.map((x) => x.trim()).filter(Boolean),
       taskText: form.taskSteps.map((x) => x.trim()), hints: form.hints, solution: form.solution,
       commandValidations: form.verificationCommands.map((row) => ({ command: row.command.trim(), ...(row.expectedOutput ? { expectedOutput: row.expectedOutput.trim() } : {}), ...(row.pattern ? { pattern: row.pattern.trim() } : {}) })),
+      verifyBlocks: form.verifyBlocks,
       actionableChecks: form.actionableChecks, references: form.references.map((row) => ({ label: row.label.trim(), url: row.url.trim() })),
       setupProse: form.setupProse.map((x) => x.trim()), setupBlocks: form.setupBlocks, cleanupBlocks: form.cleanupBlocks,
     },

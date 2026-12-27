@@ -13,7 +13,7 @@ import { commandOf, describeExpectation, evaluateExpectation, gradeCheckSet, run
 import { AUTHORED_CHECK_SETS, AUTHORED_EXERCISE_NUMBERS } from '../src/grader/checks.ts';
 import { AUTHORED_EXAM_CHECK_SETS, authoredExamCheckSet } from '../src/grader/exam-checks.ts';
 import { examTaskChecks } from '../src/grader/exam-task-checks.ts';
-import { authoredCheckSet, checkSetFor, deriveChecks, labTaskChecks } from '../src/grader/registry.ts';
+import { authoredCheckSet, checkSetFor, deriveChecks, labTaskChecks, normalizeActionableChecks } from '../src/grader/registry.ts';
 import { loadContent } from '../src/content.ts';
 import type { Check, CheckSet, ClusterClient, CommandResult } from '../src/grader/types.ts';
 
@@ -182,6 +182,29 @@ test('checkSetFor prefers the authored set', () => {
   const set = checkSetFor(exerciseWith(1, []));
   assert.equal(set.source, 'authored');
   assert.ok(set.checks.length > 0);
+});
+
+test('explicit actionable checks normalize into grader checks without promoting evidence', async () => {
+  const command = 'kubectl get namespace exercise-01';
+  const exercise = { ...exerciseWith(99, []), actionableChecks: [{ id: '99-namespace', title: 'Namespace exists', command, expectedOutput: 'namespace/exercise-01', hint: 'Create the namespace first.', weight: 2 }] };
+  const normalized = normalizeActionableChecks(99, exercise.actionableChecks);
+  assert.deepEqual(normalized[0]?.args, ['get', 'namespace', 'exercise-01']);
+  assert.equal(normalized[0]?.weight, 2);
+  const set = checkSetFor(exercise);
+  assert.equal(set.checks.length, 1);
+  assert.equal(set.checks[0]?.id, '99-namespace');
+  const pass = await gradeCheckSet(set, fakeClient({ [command]: 'namespace/exercise-01' }));
+  assert.equal(pass.passed, 1);
+  const fail = await gradeCheckSet(set, fakeClient({ [command]: { code: 1, stdout: '', stderr: 'NotFound' } }));
+  assert.equal(fail.passed, 0);
+});
+
+test('actionable checks deduplicate existing authored commands and reject unsafe commands', () => {
+  const duplicate = { command: 'kubectl get namespace exercise-01', title: 'Duplicate namespace' };
+  const unsafe = { command: 'kubectl get namespace exercise-01; echo leaked', title: 'Unsafe' };
+  const set = checkSetFor({ number: 1, verifyBlocks: [], actionableChecks: [duplicate, unsafe] });
+  assert.equal(set.checks.filter((check) => check.title === 'Duplicate namespace').length, 0);
+  assert.equal(normalizeActionableChecks(1, [unsafe]).length, 0);
 });
 
 test('checkSetFor derives from verify commands for unreviewed labs', () => {

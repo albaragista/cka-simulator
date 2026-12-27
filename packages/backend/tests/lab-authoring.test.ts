@@ -43,7 +43,7 @@ test('admin lab API validates domain, URL, entries, and keeps command data decla
   store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'admin-1', '2099-01-01T00:00:00.000Z', now, now);
   const content = loadContent();
   const sessions = new SessionManager({ clusters: new ClusterManager({ workDir: '/tmp/cka-lab-authoring-test', runner: { async run() { return { code: 0, stdout: '', stderr: '' }; } } }), content, makeClient: () => ({ async kubectl() { return { code: 0, stdout: '', stderr: '' }; }, async shell() { return { code: 0, stdout: '', stderr: '' }; } }), store });
-  const app = buildServer({ content, sessions, store, authEnv: { CKA_AUTH_ALLOWED_EMAILS: 'admin@example.test', CKA_ALLOWED_ORIGINS: 'http://localhost:5173' } });
+  const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'admin@example.test' }, authEnv: { CKA_AUTH_ALLOWED_EMAILS: 'admin@example.test', CKA_ALLOWED_ORIGINS: 'http://localhost:5173' } });
   const headers = { cookie: `cka_session=${token}`, origin: 'http://localhost:5173' };
   try {
     const bad = await app.inject({ method: 'POST', url: '/api/admin/labs', headers, payload: { title: 'x', taskSteps: ['ok'], commandValidations: [{ command: 'echo x; rm -rf /', expectedOutput: 'x' }], references: [{ label: 'bad', url: 'javascript:alert(1)' }], domainId: 'invalid', notes: '' } });
@@ -59,5 +59,27 @@ test('admin lab API validates domain, URL, entries, and keeps command data decla
     assert.equal(edited.statusCode, 200);
     assert.deepEqual(edited.json().taskSteps, ['two', 'one']);
     assert.deepEqual(edited.json().commandValidations, [{ command: 'kubectl describe pods', pattern: 'Ready' }]);
+  } finally { await app.close(); store.close(); }
+});
+
+test('canonical override persists actionable checks and exposes them in effective learner content', async () => {
+  const store = openStore(':memory:');
+  const token = 'canonical-actionable-test-token';
+  const now = new Date().toISOString();
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run('admin-canonical', 'google', 'canonical-sub', 'admin@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin');
+  store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'admin-canonical', '2099-01-01T00:00:00.000Z', now, now);
+  const content = loadContent();
+  const sessions = new SessionManager({ clusters: new ClusterManager({ workDir: '/tmp/cka-canonical-actionable-test', runner: { async run() { return { code: 0, stdout: '', stderr: '' }; } } }), content, makeClient: () => ({ async kubectl() { return { code: 0, stdout: '', stderr: '' }; }, async shell() { return { code: 0, stdout: '', stderr: '' }; } }), store });
+  const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'admin@example.test' }, authEnv: { CKA_AUTH_ALLOWED_EMAILS: 'admin@example.test', CKA_ALLOWED_ORIGINS: 'http://localhost:5173' } });
+  const headers = { cookie: `cka_session=${token}`, origin: 'http://localhost:5173' };
+  try {
+    const created = await app.inject({ method: 'POST', url: '/api/admin/canonical-labs/1/override', headers, payload: { title: 'Pod Basics', domain: 'workloads-scheduling', content: { actionableChecks: [{ id: '01-custom-ns', title: 'Namespace exists', command: 'kubectl get namespace exercise-01', expectedOutput: 'namespace/exercise-01', hint: 'Create it first.', weight: 2 }], commandValidations: [{ command: 'kubectl get pods', expectedOutput: 'Running' }] } } });
+    assert.equal(created.statusCode, 201);
+    const stored = store.listAdminLabs!().find((row) => row.sourceLabId === 'exercise:1');
+    assert.deepEqual((stored?.metadata as { content: { actionableChecks: unknown[] } }).content.actionableChecks, [{ id: '01-custom-ns', title: 'Namespace exists', command: 'kubectl get namespace exercise-01', expectedOutput: 'namespace/exercise-01', hint: 'Create it first.', weight: 2 }]);
+    const exercises = await app.inject({ method: 'GET', url: '/api/exercises' });
+    const effective = exercises.json().find((row: { number: number }) => row.number === 1);
+    assert.deepEqual(effective.actionableChecks, [{ id: '01-custom-ns', title: 'Namespace exists', command: 'kubectl get namespace exercise-01', expectedOutput: 'namespace/exercise-01', hint: 'Create it first.', weight: 2 }]);
+    assert.deepEqual(effective.commandValidations, [{ command: 'kubectl get pods', expectedOutput: 'Running' }]);
   } finally { await app.close(); store.close(); }
 });

@@ -28,3 +28,11 @@ test('canonical task rows expose numbered reorder and remove controls', () => {
   assert.match(source, /Move task \$\{i \+ 1\} down/);
   assert.match(source, /Remove task \$\{i \+ 1\}/);
 });
+
+test('verify blocks require explicit promotion and remain independent from actionable rows', () => {
+  assert.match(source, /promoteVerifyBlock/);
+  assert.match(source, /Promote to actionable/);
+  assert.match(source, /form\.verifyBlocks\.map/);
+  assert.match(source, /form\.actionableChecks\.map/);
+  assert.match(source, /commands and expected output\/patterns; evidence does not grade by itself/);
+});
