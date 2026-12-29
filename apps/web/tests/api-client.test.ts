@@ -18,12 +18,14 @@ import {
   lockTerminalAdminOverride,
   onLockscreenRequired,
   pauseSession,
+  preflightTerminalWorkspace,
   request,
   resumeSession,
   requestTerminalTicket,
   configuredBaseUrl,
   runtimeEnvironment,
   runtimeOrigin,
+  syncTerminalWorkspace,
   terminalUrl,
   terminalTicketFrame,
   unlockLockscreen,
@@ -538,6 +540,54 @@ test('a successful read returns the payload', async () => {
     assert.equal(stub.calls[0]![0], '/api/sessions/s1');
   } finally {
     stub.restore();
+  }
+});
+
+test('terminal workspace preflight and sync helpers use owned routes and preserve conflict metadata', async () => {
+  const preflightStub = stubFetch(jsonResponse({ ok: true, status: 'ready', revision: 'rev-1', fileCount: 2, byteCount: 12 }, 200));
+  try {
+    const result = await preflightTerminalWorkspace('session/one', 12);
+    assert.deepEqual(result, { ok: true, status: 'ready', revision: 'rev-1', fileCount: 2, byteCount: 12 });
+    assert.equal(preflightStub.calls[0]![0], '/api/sessions/session%2Fone/workspace/preflight');
+    assert.equal(preflightStub.calls[0]![1]!.method, 'POST');
+    assert.equal(preflightStub.calls[0]![1]!.body, JSON.stringify({ exerciseNumber: 12 }));
+  } finally {
+    preflightStub.restore();
+  }
+
+  const conflictStub = stubFetch(jsonResponse({
+    error: 'WORKSPACE_CONFLICT',
+    remoteRevision: 'rev-2',
+    conflicts: [{
+      path: 'manifests/pod.yaml',
+      local: { sha256: 'a'.repeat(64), modifiedAt: '2026-06-15T10:00:00.000Z' },
+      drive: { sha256: 'b'.repeat(64), modifiedAt: '2026-06-15T10:05:00.000Z' },
+    }],
+  }, 409));
+  try {
+    await assert.rejects(
+      syncTerminalWorkspace('session-one', {
+        exerciseNumber: 12,
+        baseRevision: 'rev-1',
+        resolutions: [{ path: 'manifests/pod.yaml', action: 'keep_local' }],
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof ApiRequestError);
+        assert.equal(error.status, 409);
+        assert.equal(error.code, 'WORKSPACE_CONFLICT');
+        assert.equal(error.details?.remoteRevision, 'rev-2');
+        assert.deepEqual(error.details?.conflicts?.[0], {
+          path: 'manifests/pod.yaml',
+          local: { sha256: 'a'.repeat(64), modifiedAt: '2026-06-15T10:00:00.000Z' },
+          drive: { sha256: 'b'.repeat(64), modifiedAt: '2026-06-15T10:05:00.000Z' },
+        });
+        return true;
+      },
+    );
+    assert.equal(conflictStub.calls[0]![0], '/api/sessions/session-one/workspace/sync');
+    assert.equal(conflictStub.calls[0]![1]!.method, 'POST');
+  } finally {
+    conflictStub.restore();
   }
 });
 

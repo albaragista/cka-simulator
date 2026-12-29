@@ -633,6 +633,8 @@ export interface WorkspaceSyncResponse {
 }
 export interface WorkspaceConflict {
   path: string;
+  local: { sha256: string; modifiedAt: string } | null;
+  drive: { sha256: string; modifiedAt: string } | null;
 }
 
 // ---- Calendar Planner Exam & Score Prediction ------------------------------

@@ -214,7 +214,14 @@ export async function request<T>(
         ? Math.floor(obj.remainingAttempts)
         : undefined;
     const details = {
-      ...(Array.isArray(obj?.conflicts) ? { conflicts: obj.conflicts.filter((item): item is WorkspaceConflict => Boolean(item) && typeof item === 'object' && typeof (item as { path?: unknown }).path === 'string') } : {}),
+      ...(Array.isArray(obj?.conflicts) ? {
+        conflicts: obj.conflicts.filter((item): item is WorkspaceConflict => {
+          if (!item || typeof item !== 'object' || typeof (item as { path?: unknown }).path !== 'string') return false;
+          const row = item as { local?: unknown; drive?: unknown };
+          const validMeta = (value: unknown): boolean => value === null || (typeof value === 'object' && typeof (value as { sha256?: unknown }).sha256 === 'string' && typeof (value as { modifiedAt?: unknown }).modifiedAt === 'string');
+          return validMeta(row.local) && validMeta(row.drive);
+        }),
+      } : {}),
       ...(typeof obj?.remoteRevision === 'string' ? { remoteRevision: obj.remoteRevision } : {}),
     };
     const statusText = response.statusText?.trim();

@@ -949,12 +949,12 @@ export function TerminalPane({
 
       <div className="relative min-h-0 flex-1">
         <div ref={hostRef} className="absolute inset-0 px-2 py-2" />
-        {workspaceGate !== 'ready' && exerciseNumber ? (
+        {(workspaceGate !== 'ready' || workspaceState === 'restoring' || workspaceState === 'error' || workspaceState === 'blocked') && exerciseNumber ? (
           <div className="absolute inset-0 z-30 grid place-items-center bg-term/95 px-5 text-center">
             <div className="max-w-md rounded-lg border border-ink-line bg-ink-2 px-5 py-5 shadow-lift">
               <p className="font-mono text-xs uppercase tracking-[0.12em] text-caution">Google Drive workspace</p>
-              <p className="mt-2 text-sm text-inv">{workspaceGate === 'checking' ? 'Checking Drive access before opening the terminal…' : workspaceMessage ?? 'Drive persistence is required for this lab.'}</p>
-              {workspaceGate !== 'checking' ? (
+              <p className="mt-2 text-sm text-inv">{workspaceGate === 'checking' ? 'Checking Drive access before opening the terminal…' : workspaceState === 'restoring' ? 'Restoring your Drive workspace before terminal readiness…' : workspaceMessage ?? 'Drive persistence is required for this lab.'}</p>
+              {workspaceGate !== 'checking' && workspaceState !== 'restoring' ? (
                 <button type="button" onClick={() => setWorkspaceAttempt((attempt) => attempt + 1)} className="mt-4 rounded-md bg-green px-3 py-2 text-xs font-semibold text-ink">Retry Drive access</button>
               ) : null}
             </div>
@@ -967,7 +967,7 @@ export function TerminalPane({
             <div className="mt-2 space-y-2">
               {workspaceConflicts.map((conflict) => (
                 <div key={conflict.path} className="flex flex-wrap items-center gap-1.5 text-[12px]">
-                  <code className="min-w-0 flex-1 truncate text-inv">{conflict.path}</code>
+                  <div className="min-w-0 flex-1 truncate text-inv"><code>{conflict.path}</code><span className="ml-2 text-[10px] text-inv-muted">local {conflict.local?.sha256.slice(0, 8) ?? 'missing'} · Drive {conflict.drive?.sha256.slice(0, 8) ?? 'missing'}</span></div>
                   {(['keep_local', 'keep_drive', 'skip'] as const).map((action) => (
                     <button key={action} type="button" onClick={() => resolveWorkspaceConflict(conflict.path, action)} className="rounded border border-ink-line bg-ink-3 px-2 py-1 text-[11px] text-inv hover:bg-surface-hover">
                       {action === 'keep_local' ? 'Keep local' : action === 'keep_drive' ? 'Keep Drive' : 'Skip'}

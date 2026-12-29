@@ -99,7 +99,22 @@ type WorkspaceSnapshot = {
 
 The existing Drive snapshot envelope remains the transport envelope. Workspace data is optional so existing v1/v2 snapshots continue to restore learner progress.
 
-### Terminal preflight
+### Terminal preflight and restore
+
+`POST /api/sessions/:id/workspace/preflight`
+
+Request:
+
+```json
+{
+  "exerciseNumber": 12
+}
+```
+
+The preflight is the mandatory gate before the terminal becomes interactive. It
+authenticates the Google account, verifies the Drive app-data scope, loads the
+account/lab snapshot, and returns the remote revision and file/byte counts. It
+does not mutate the sandbox or Drive.
 
 `POST /api/sessions/:id/workspace/restore`
 
@@ -112,7 +127,13 @@ Request:
 }
 ```
 
-Success returns the restored file count, revision, byte count, and sync status. Missing auth/scope returns `428 WORKSPACE_SYNC_REQUIRED`. A conflict returns `409 WORKSPACE_CONFLICT` with conflict metadata and no mutation.
+Success returns the restored file count, revision, byte count, and sync status.
+Missing auth/scope, unavailable Drive configuration, or an unavailable durable
+workspace returns `428 WORKSPACE_SYNC_REQUIRED`; the terminal remains blocked
+and no interactive session is exposed. Restore is atomic and only runs after a
+successful preflight. A conflict returns `409 WORKSPACE_CONFLICT` with per-path
+local/Drive SHA-256 and modification timestamps; neither version is silently
+overwritten.
 
 ### Workspace checkpoint
 
@@ -130,7 +151,13 @@ Request:
 }
 ```
 
-Success returns the new revision, file count, byte count, and Drive sync timestamp. The endpoint is account-owned, CSRF-protected, and session-owned.
+Success returns the new revision, file count, byte count, and Drive sync timestamp.
+The endpoint is account-owned, CSRF-protected, and session-owned. Conflict
+responses include `conflicts[]` entries shaped as `{ path, local, drive }`, where
+`local` and `drive` are either `{ sha256, modifiedAt }` or `null`. The client
+must present explicit `keep_local`, `keep_drive`, or `skip` choices, then retry
+with those resolutions; resolved files are applied to the active sandbox before
+the merged snapshot is uploaded.
 
 ## Security and privacy
 

@@ -873,7 +873,7 @@ export function registerAuthAndSyncRoutes(
   ): { store: Store; config: ConfiguredAuthConfig; account: AuthAccountRow } | null {
     const workspaceRequired = options.workspaceRequired === true;
     const sendWorkspaceRequired = (status: number, message: string, fallbackError: string): null => {
-      reply.code(status).send({
+      reply.code(workspaceRequired ? 428 : status).send({
         error: workspaceRequired ? 'WORKSPACE_SYNC_REQUIRED' : fallbackError,
         message: workspaceRequired ? `Terminal workspace persistence is required: ${message}` : message,
       });
@@ -2187,7 +2187,17 @@ export function registerAuthAndSyncRoutes(
           const conflicts = baseRevision && baseRevision !== remoteRevision
             ? [...new Set([...localByPath.keys(), ...remoteByPath.keys()])].filter((path) => localByPath.get(path)?.sha256 !== remoteByPath.get(path)?.sha256).filter((path) => !resolutions.has(path))
             : [];
-          if (conflicts.length > 0) return { conflict: true as const, conflicts, remoteRevision };
+          if (conflicts.length > 0) {
+            return {
+              conflict: true as const,
+              conflicts: conflicts.map((path) => ({
+                path,
+                local: localByPath.get(path) ? { sha256: localByPath.get(path)!.sha256, modifiedAt: localByPath.get(path)!.modifiedAt } : null,
+                drive: remoteByPath.get(path) ? { sha256: remoteByPath.get(path)!.sha256, modifiedAt: remoteByPath.get(path)!.modifiedAt } : null,
+              })),
+              remoteRevision,
+            };
+          }
           const mergedLab = new Map(remoteByPath);
           for (const [path, file] of localByPath) {
             const action = resolutions.get(path);
@@ -2200,11 +2210,15 @@ export function registerAuthAndSyncRoutes(
           const localData = extractLocalSnapshotData(ctx.store, undefined, ctx.account.id, { snapshotAccountId: ownerKey });
           const data: SyncSnapshotData = { ...(remote?.data ?? localData), workspaceFiles: mergedFiles };
           const snapshot = buildSnapshot(data, nowIso);
+          // Apply the resolved set atomically to the active sandbox before
+          // publishing it to Drive. A failed restore therefore cannot result
+          // in a Drive snapshot that the learner's terminal did not receive.
+          await deps.workspaceSandbox!.restoreWorkspace(request.params.id, labNumber, [...mergedLab.values()]);
           const uploaded = await uploadDriveSnapshot({ accessToken, fileId: remote ? canonicalUploadFileId(remote.primaryFile) : syncState.driveFileId, snapshot, fetchFn, timeoutMs: driveTimeoutMs });
           return { conflict: false as const, uploaded, snapshot, files: [...mergedLab.values()] };
         },
       });
-      if (outcome.conflict) return reply.code(409).send({ error: 'WORKSPACE_CONFLICT', conflicts: outcome.conflicts.map((path) => ({ path })), remoteRevision: outcome.remoteRevision });
+      if (outcome.conflict) return reply.code(409).send({ error: 'WORKSPACE_CONFLICT', conflicts: outcome.conflicts, remoteRevision: outcome.remoteRevision });
       ctx.store.upsertSyncState(ctx.account.id, { driveEnabled: 1, driveFileId: outcome.uploaded.id, lastSyncedAt: nowIso, lastSnapshotSha256: outcome.snapshot.checksumSha256, lastStatus: 'synced', lastError: null, updatedAt: nowIso });
       return { ok: true, revision: workspaceRevision(outcome.files), syncedAt: nowIso, fileCount: outcome.files.length, byteCount: outcome.files.reduce((sum, file) => sum + Buffer.byteLength(file.contentBase64, 'base64'), 0), status: 'synced' };
     } catch (err) {
