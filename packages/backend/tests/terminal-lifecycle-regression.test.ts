@@ -354,9 +354,26 @@ test('container workspace restore uses allowlisted atomic staging for empty and 
     for (const script of scripts) {
       assert.doesNotMatch(script, /rm\s+-rf/);
       assert.match(script, /stage=\/workspace\/.cka-restore-\$\$/);
+      assert.match(script, /cleanup_stage\(\) \{ if \[ -d "\$stage" \]\;/);
       assert.match(script, /-type f -delete/);
       assert.match(script, /-type d -empty -delete/);
       assert.match(script, /mv --/);
+    }
+    const cleanupScript = scripts[0]!.replaceAll('\\n', '\n');
+    const cleanupStage = cleanupScript.split('\n').find((line) => line.startsWith('cleanup_stage()'));
+    assert.ok(cleanupStage);
+    const cleanupRoot = mkdtempSync(join(tmpdir(), 'cka-restore-cleanup-'));
+    try {
+      execFileSync('/bin/bash', ['-lc', [
+        'set -euo pipefail',
+        `stage=${cleanupRoot}/stage`,
+        'mkdir -m 700 -- "$stage"',
+        cleanupStage,
+        'find "$stage" -depth -type d -empty -delete',
+        'cleanup_stage',
+      ].join('\n')], { stdio: 'pipe' });
+    } finally {
+      rmSync(cleanupRoot, { recursive: true, force: true });
     }
   } finally {
     await manager.close();

@@ -2702,7 +2702,7 @@ export class TerminalSandboxManager {
       'set -euo pipefail',
       'stage=/workspace/.cka-restore-$$',
       'mkdir -m 700 -- "$stage"',
-      'cleanup_stage() { find "$stage" -depth -type f -delete; find "$stage" -depth -type d -empty -delete; }',
+      'cleanup_stage() { if [ -d "$stage" ]; then find "$stage" -depth -type f -delete; find "$stage" -depth -type d -empty -delete; fi; }',
       'trap cleanup_stage EXIT',
       'while IFS=$"\\t" read -r path mode content; do',
       '  [ -n "$path" ] || continue',
