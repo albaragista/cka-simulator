@@ -104,3 +104,36 @@ test('canonical override save accepts arbitrary references and round-trips norma
     assert.deepEqual(lab.override.metadata.content.references[0], { label: 'Pod skeleton', url: '../../skeletons/pod.yaml' });
   } finally { await app.close(); store.close(); }
 });
+
+test('canonical API preserves actionable expectation fields by kind', async () => {
+  const store = openStore(':memory:');
+  const now = new Date().toISOString();
+  const token = 'canonical-expectations-admin-token';
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run('canonical-expectations-admin', 'google', 'canonical-expectations-sub', 'canonical-expectations@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
+  store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)')
+    .run(createHash('sha256').update(token).digest('hex'), 'canonical-expectations-admin', '2099-01-01T00:00:00.000Z', now, now);
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'canonical-expectations@example.test' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
+  const headers = { cookie: `cka_session=${token}`, origin: 'http://localhost:5173' };
+  try {
+    const saved = await app.inject({ method: 'POST', url: '/api/admin/canonical-labs/1/override', headers, payload: {
+      content: { verifyBlocks: [{ lang: 'bash', content: 'kubectl get pods' }], actionableChecks: [
+        { id: 'match-row', title: 'Match', command: 'kubectl get pods', pattern: '^web', flags: 'i', expectedExitCode: 0 },
+        { id: 'equals-row', title: 'Equals', command: 'kubectl get pods -o name', expectedOutput: 'pod/web', expectedExitCode: 0 },
+        { id: 'contains-row', title: 'Contains', command: 'kubectl get pods -A', expected: 'web', expectedExitCode: 0 },
+        { id: 'exit-row', title: 'Exit', command: 'kubectl get namespaces', expectedExitCode: 0 },
+      ] },
+    } });
+    assert.equal(saved.statusCode, 201);
+    const checks = saved.json().effective.actionableChecks as Array<Record<string, unknown>>;
+    assert.deepEqual(checks.find((row) => row.id === 'match-row'), { id: 'match-row', title: 'Match', command: 'kubectl get pods', expectedExitCode: 0, expected: 'output matches /^web/i', pattern: '^web', flags: 'i' });
+    assert.equal(checks.find((row) => row.id === 'equals-row')?.expectedOutput, 'pod/web');
+    assert.equal(checks.find((row) => row.id === 'equals-row')?.pattern, undefined);
+    assert.equal(checks.find((row) => row.id === 'contains-row')?.expectedOutput, 'web');
+    assert.equal(checks.find((row) => row.id === 'exit-row')?.expectedExitCode, 0);
+    const listed = await app.inject({ method: 'GET', url: '/api/admin/canonical-labs', headers });
+    const lab = listed.json().labs.find((item: { number: number }) => item.number === 1);
+    assert.equal(lab.effective.actionableChecks.find((row: { id: string }) => row.id === 'match-row').pattern, '^web');
+  } finally { await app.close(); store.close(); }
+});

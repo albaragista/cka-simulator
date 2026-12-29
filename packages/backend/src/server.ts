@@ -2396,7 +2396,17 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const effective = applyCanonicalOverride(source, row);
     const projection = projectCanonicalLabs([effective])[0]!;
     const commandValidations = projection.verificationRows.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, gradeable: !item.evidenceOnly, ...(item.condition ? { expectedOutput: item.condition } : {}) }));
-    const actionableChecks = projection.actionableChecks.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, expected: item.expected, expectation: item.expectation }));
+    const actionableChecks = projection.actionableChecks.map((item) => {
+      const expectation = item.expectation && typeof item.expectation === 'object' ? item.expectation as Record<string, unknown> : {};
+      const normalized: Record<string, unknown> = { id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, expected: item.expected };
+      if (expectation.kind === 'matches' && typeof expectation.pattern === 'string') {
+        normalized.pattern = expectation.pattern;
+        if (typeof expectation.flags === 'string') normalized.flags = expectation.flags;
+      } else if ((expectation.kind === 'equals' || expectation.kind === 'contains') && typeof expectation.value === 'string') {
+        normalized.expectedOutput = expectation.value;
+      }
+      return normalized;
+    });
     return { effective: { ...effective, commandValidations, actionableChecks }, projection, override: row ?? null };
   };
 
@@ -3141,33 +3151,28 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.get('/api/exercises', async () =>
-    deps.content.exercises.map((exercise) => {
-      const effective = canonicalPayload(exercise, canonicalOverride(exercise.number)).effective;
-      return {
-        ...exerciseSummary(effective),
-        summary: effective.summary,
-        hints: effective.hints,
-        setupBlocks: effective.setupBlocks,
-        solution: effective.solution,
-        tasks: effective.tasks,
-        taskText: effective.taskText,
-        gotchas: effective.gotchas,
-        keyLearning: effective.keyLearning,
-        conventions: effective.conventions,
-        context: effective.context,
-        setupProse: effective.setupProse,
-        verifyBlocks: effective.verifyBlocks,
-        cleanupBlocks: effective.cleanupBlocks,
-        resources: effective.resources,
-        runnableReason: effective.runnableReason,
-        commandValidations: effective.commandValidations,
-        actionableChecks: effective.actionableChecks,
-        taskChecks: labTaskChecks(effective).map((task) => task.title),
-        taskCheckDetails: labTaskChecks(effective).map((task) => ({ id: task.check.id, title: task.title, command: commandOf(task.check), expected: describeExpectation(task.check.expect) })),
-        links: resolveExerciseLinks(effective),
-        cheatsheetHref: '/api/docs/cheatsheet/cka-cheatsheet.md',
-      };
-    }),
+    deps.content.exercises.map((exercise) => ({
+      ...exerciseSummary(exercise),
+      summary: exercise.summary,
+      hints: exercise.hints,
+      setupBlocks: exercise.setupBlocks,
+      solution: exercise.solution,
+      tasks: exercise.tasks,
+      taskText: exercise.taskText,
+      gotchas: exercise.gotchas,
+      keyLearning: exercise.keyLearning,
+      conventions: exercise.conventions,
+      context: exercise.context,
+      setupProse: exercise.setupProse,
+      verifyBlocks: exercise.verifyBlocks,
+      cleanupBlocks: exercise.cleanupBlocks,
+      resources: exercise.resources,
+      runnableReason: exercise.runnableReason,
+      taskChecks: labTaskChecks(exercise).map((task) => task.title),
+      taskCheckDetails: labTaskChecks(exercise).map((task) => ({ id: task.check.id, title: task.title, command: commandOf(task.check), expected: describeExpectation(task.check.expect) })),
+      links: resolveExerciseLinks(exercise),
+      cheatsheetHref: '/api/docs/cheatsheet/cka-cheatsheet.md',
+    })),
   );
 
   app.get('/api/mock-exams', async () => deps.content.mockExams.map((exam) => examSummary(exam)));
