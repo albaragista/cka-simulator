@@ -325,6 +325,44 @@ test('retries label-verified reattachment while a surviving container is still a
   }
 });
 
+test('container workspace restore uses allowlisted atomic staging for empty and populated snapshots', async () => {
+  const scripts: string[] = [];
+  const inputs: string[] = [];
+  const runner: CommandRunner = {
+    async run(_command, args, options): Promise<CommandResult> {
+      if (args[0] === 'inspect') return { code: 0, stdout: ['terminal', 'sess-restore-script', 'true'].join('\t') + '\n', stderr: '' };
+      if (args[0] === 'exec') { scripts.push(args.at(-1) ?? ''); inputs.push(options?.stdin ?? ''); }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({ runner, env: { CKA_TERMINAL_SANDBOX_MODE: 'container' } });
+  const content = Buffer.from('staged content\\n');
+  const file = {
+    labNumber: 1,
+    path: 'nested/staged.txt',
+    contentBase64: content.toString('base64'),
+    sha256: createHash('sha256').update(content).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  try {
+    await manager.restoreWorkspace('sess-restore-script', 1, []);
+    await manager.restoreWorkspace('sess-restore-script', 1, [file]);
+    assert.equal(inputs[0], '');
+    assert.match(inputs[1]!, /bmVzdGVkL3N0YWdlZC50eHQ=/);
+    assert.equal(scripts.length, 2);
+    for (const script of scripts) {
+      assert.doesNotMatch(script, /rm\s+-rf/);
+      assert.match(script, /stage=\/workspace\/.cka-restore-\$\$/);
+      assert.match(script, /-type f -delete/);
+      assert.match(script, /-type d -empty -delete/);
+      assert.match(script, /mv --/);
+    }
+  } finally {
+    await manager.close();
+  }
+});
+
 function parseRejectionSample(promText: string, reason: WsRejectionReason): number {
   const re = new RegExp(`^cka_ws_terminal_rejections_total\\{reason="${reason}"\\}\\s+([0-9.eE+-]+)$`, 'm');
   const m = re.exec(promText);

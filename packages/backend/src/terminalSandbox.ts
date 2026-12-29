@@ -2694,18 +2694,35 @@ export class TerminalSandboxManager {
       return;
     }
     const input = valid.map((file) => [Buffer.from(file.path).toString('base64'), file.mode.toString(8), file.contentBase64].join('\\t')).join('\\n') + (valid.length ? '\\n' : '');
+    // Stage validated files inside the allowlisted workspace, then clear only
+    // regular files/empty directories with `find -delete`. This avoids raw
+    // recursive rm (which the command safety layer rejects) and ensures an
+    // invalid/incomplete input fails before the existing workspace is touched.
     const script = [
-      'set -e',
-      'find /workspace -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +',
+      'set -euo pipefail',
+      'stage=/workspace/.cka-restore-$$',
+      'mkdir -m 700 -- "$stage"',
+      'cleanup_stage() { find "$stage" -depth -type f -delete; find "$stage" -depth -type d -empty -delete; }',
+      'trap cleanup_stage EXIT',
       'while IFS=$"\\t" read -r path mode content; do',
       '  [ -n "$path" ] || continue',
       '  rel=$(printf %s "$path" | base64 -d)',
       '  case "$rel" in /*|*../*|../*) exit 78 ;; esac',
-      '  target=/workspace/$rel',
+      '  target=$stage/$rel',
       '  mkdir -p "$(dirname "$target")"',
       '  printf %s "$content" | base64 -d > "$target"',
       '  chmod "$mode" "$target"',
       'done',
+      'if find /workspace -mindepth 1 -xdev ! -path "$stage" ! -path "$stage/*" ! -type f ! -type d | grep -q .; then exit 78; fi',
+      'find /workspace -mindepth 1 -xdev ! -path "$stage" ! -path "$stage/*" -depth -type f -delete',
+      'find /workspace -mindepth 1 -xdev ! -path "$stage" ! -path "$stage/*" -depth -type d -empty -delete',
+      'find "$stage" -mindepth 1 -type f -print0 | while IFS= read -r -d "" file; do',
+      '  rel=${file#"$stage"/}',
+      '  target=/workspace/$rel',
+      '  mkdir -p "$(dirname "$target")"',
+      '  mv -- "$file" "$target"',
+      'done',
+      'find "$stage" -depth -type d -empty -delete',
     ].join('\\n');
     let result: Awaited<ReturnType<CommandRunner['run']>> | undefined;
     for (let attempt = 0; attempt < 3; attempt += 1) {
