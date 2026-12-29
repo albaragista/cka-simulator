@@ -5,6 +5,7 @@ import { ApiRequestError } from '../src/lib/api.ts';
 import {
   connectTerminalSession,
   RESIZE_DEBOUNCE_MS,
+  TERMINAL_HANDSHAKE_TIMEOUT_MS,
   type TerminalAdminOverrideState,
   type TerminalLike,
   type TerminalPolicyDisconnectReason,
@@ -379,6 +380,46 @@ test('local mode connects directly without terminal-ticket API or ticket frame a
     assert.equal(ws.closed, true);
     assert.deepEqual(ws.closeCalls, [{ code: 1000, reason: 'client_dispose' }]);
   }
+});
+
+test('unresponsive terminal handshake times out instead of leaving the UI in connecting forever', () => {
+  const term = new FakeTerminal();
+  const statuses: TerminalStatus[] = [];
+  const disconnects: Array<{ code: number | null; reason: string; suppressed: boolean }> = [];
+  const fakeTimers = createFakeTimers();
+  let socket: FakeSocket | null = null;
+
+  const handle = connectTerminalSession({
+    sessionId: 'local-timeout',
+    term,
+    refit: () => {},
+    onStatus: (status) => statuses.push(status),
+    onDisconnect: (detail) => disconnects.push(detail),
+    currentOrigin: 'http://localhost:5173',
+    env: { PROD: true },
+    createWebSocket: (url) => {
+      socket = new FakeSocket(url);
+      return socket;
+    },
+    openReadyState: WS_OPEN,
+    handshakeTimeoutMs: TERMINAL_HANDSHAKE_TIMEOUT_MS,
+    setTimeoutFn: fakeTimers.setTimeoutFn,
+    clearTimeoutFn: fakeTimers.clearTimeoutFn,
+  });
+
+  assert.deepEqual(statuses, ['connecting']);
+  assert.ok(socket);
+  socket!.triggerOpen();
+  fakeTimers.advance(TERMINAL_HANDSHAKE_TIMEOUT_MS - 1);
+  assert.deepEqual(statuses, ['connecting']);
+
+  fakeTimers.advance(1);
+  assert.deepEqual(statuses, ['connecting', 'error']);
+  assert.deepEqual(disconnects, [{ code: null, reason: 'terminal_handshake_timeout', suppressed: false }]);
+  assert.deepEqual(socket!.closeCalls, [{ code: 1000, reason: 'terminal_handshake_timeout' }]);
+  assert.equal(fakeTimers.activeCount(), 0);
+
+  handle.dispose();
 });
 
 test('terminal connection invokes onLockRequired and halts immediately on ticket 423 or WS close 1008 LOCKSCREEN_REQUIRED', async () => {

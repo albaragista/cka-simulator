@@ -200,7 +200,7 @@ test('1. Initial connect sends resize once immediately in both local and tickete
     ws.triggerMessage('learner@cka-sandbox:~$ ');
     assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 96, rows: 28 }]);
     assert.equal(timers.activeCount(), 0);
-    assert.equal(timers.scheduledCount(), 0);
+    assert.equal(timers.scheduledCount(), 1, 'only the handshake timeout was scheduled');
 
     handle.dispose();
   }
@@ -245,7 +245,7 @@ test('1. Initial connect sends resize once immediately in both local and tickete
     handle.sendResize(84, 24);
     handle.sendResize(90, 30);
     assert.equal(resizeFrames(ws).length, 0);
-    assert.equal(timers.activeCount(), 0);
+    assert.equal(timers.activeCount(), 1, 'the handshake timeout remains armed before the first server frame');
 
     // Server confirms handshake -> flushes latest pending resize once immediately
     ws.triggerMessage('root@controlplane:~# ');
@@ -257,7 +257,7 @@ test('1. Initial connect sends resize once immediately in both local and tickete
   }
 });
 
-test('2. Rapid identical (cols, rows) spam emits 0 extra WS frames and schedules 0 timers, and invalid dimensions are rejected', () => {
+test('2. Rapid identical (cols, rows) spam emits 0 extra WS frames and schedules no resize timers, and invalid dimensions are rejected', () => {
   assert.equal(normalizeResizeDimensions(0, 24), null);
   assert.equal(normalizeResizeDimensions(80, 0), null);
   assert.equal(normalizeResizeDimensions(-1, 24), null);
@@ -305,7 +305,7 @@ test('2. Rapid identical (cols, rows) spam emits 0 extra WS frames and schedules
   timers.advance(500);
   assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 80, rows: 24 }]);
   assert.equal(timers.activeCount(), 0);
-  assert.equal(timers.scheduledCount(), 0);
+  assert.equal(timers.scheduledCount(), 1, 'only the handshake timeout was scheduled');
 
   handle.dispose();
 });

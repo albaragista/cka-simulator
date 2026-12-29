@@ -614,6 +614,12 @@ export function TerminalPane({
   }, [terminalSessionId, exerciseNumber, status, workspaceAttempt, onWorkspaceRevisionChange]);
 
   useEffect(() => {
+    if (!exerciseNumber || (status !== 'error' && status !== 'closed') || workspaceState !== 'restoring') return;
+    setWorkspaceState('error');
+    setWorkspaceMessage('Terminal sandbox did not become ready. Retry restore or leave the session.');
+  }, [exerciseNumber, status, workspaceState]);
+
+  useEffect(() => {
     if (!terminalSessionId || !exerciseNumber || status !== 'open' || workspaceState !== 'synced') return;
     let cancelled = false;
     const checkpoint = () => {

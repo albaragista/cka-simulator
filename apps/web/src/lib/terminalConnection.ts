@@ -28,6 +28,7 @@ export type {
 export { parseServerTerminalFrame };
 
 export const RESIZE_DEBOUNCE_MS = 100;
+export const TERMINAL_HANDSHAKE_TIMEOUT_MS = 15_000;
 
 export type TerminalStatus = 'connecting' | 'open' | 'closed' | 'error' | 'policy_locked';
 
@@ -94,6 +95,8 @@ export interface TerminalConnectionOptions {
   /** Optional timer injection for deterministic unit tests. */
   setTimeoutFn?: (fn: () => void, ms: number) => TimeoutHandle;
   clearTimeoutFn?: (handle: TimeoutHandle) => void;
+  /** Maximum time to wait for the first server frame proving sandbox readiness. */
+  handshakeTimeoutMs?: number;
 }
 
 export interface TerminalConnectionHandle {
@@ -289,6 +292,7 @@ export function connectTerminalSession(
     resizeDebounceMs = RESIZE_DEBOUNCE_MS,
     setTimeoutFn = (fn: () => void, ms: number) => globalThis.setTimeout(fn, ms),
     clearTimeoutFn = (handle: TimeoutHandle) => globalThis.clearTimeout(handle),
+    handshakeTimeoutMs = TERMINAL_HANDSHAKE_TIMEOUT_MS,
   } = options;
 
   const debounceMs =
@@ -315,6 +319,12 @@ export function connectTerminalSession(
   let lastSentResize: ResizeDimensions | null = null;
   let pendingResize: ResizeDimensions | null = null;
   let resizeTimer: TimeoutHandle | null = null;
+  let handshakeTimer: TimeoutHandle | null = null;
+
+  const handshakeTimeout =
+    typeof handshakeTimeoutMs === 'number' && Number.isFinite(handshakeTimeoutMs) && handshakeTimeoutMs >= 0
+      ? handshakeTimeoutMs
+      : TERMINAL_HANDSHAKE_TIMEOUT_MS;
 
   const clearPendingResizeTimer = (): void => {
     if (resizeTimer !== null) {
@@ -327,6 +337,13 @@ export function connectTerminalSession(
     clearPendingResizeTimer();
     lastSentResize = null;
     pendingResize = null;
+  };
+
+  const clearHandshakeTimer = (): void => {
+    if (handshakeTimer !== null) {
+      clearTimeoutFn(handshakeTimer);
+      handshakeTimer = null;
+    }
   };
 
   const isSocketReady = (): boolean =>
@@ -406,6 +423,7 @@ export function connectTerminalSession(
   };
 
   const completeHandshake = (): void => {
+    clearHandshakeTimer();
     handshakeComplete = true;
     clearPendingResizeTimer();
     lastSentResize = null;
@@ -448,6 +466,21 @@ export function connectTerminalSession(
       return;
     }
     socket = ws;
+    clearHandshakeTimer();
+    handshakeTimer = setTimeoutFn(() => {
+      if (cancelled || closed || socket !== ws || handshakeComplete) return;
+      handshakeTimer = null;
+      handshakeComplete = false;
+      closed = true;
+      socket = null;
+      onDisconnect?.({ code: null, reason: 'terminal_handshake_timeout', suppressed: false });
+      onStatus?.('error');
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      ws.close(1000, 'terminal_handshake_timeout');
+    }, handshakeTimeout);
 
     ws.onopen = () => {
       if (cancelled || closed || socket !== ws) return;
@@ -487,6 +520,7 @@ export function connectTerminalSession(
 
     ws.onclose = (event) => {
       if (cancelled || socket !== ws) return;
+      clearHandshakeTimer();
       closed = true;
       resetResizeState();
       const closeCode = typeof event?.code === 'number' ? event.code : null;
@@ -545,6 +579,7 @@ export function connectTerminalSession(
 
     ws.onerror = () => {
       if (cancelled || socket !== ws) return;
+      clearHandshakeTimer();
       clearPendingResizeTimer();
       if (shouldSuppressTransientDisconnect?.()) {
         return;
@@ -599,6 +634,7 @@ export function connectTerminalSession(
       cancelled = true;
       closed = true;
       handshakeComplete = false;
+      clearHandshakeTimer();
       resetResizeState();
       const activeSocket = socket;
       socket = null;
