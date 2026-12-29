@@ -20,7 +20,7 @@ export interface CanonicalLabForm {
   taskSteps: string[];
   hints: unknown[];
   solution: unknown;
-  verificationCommands: Array<{ command: string; expectedOutput?: string; pattern?: string }>;
+  verificationCommands: Array<{ command: string; expectedOutput?: string; pattern?: string; gradeable?: boolean }>;
   verifyBlocks: unknown[];
   actionableChecks: unknown[];
   references: LabReference[];
@@ -53,7 +53,7 @@ export function canonicalFormFromLab(input: unknown): CanonicalLabForm {
     taskSteps: asTextArray(content.taskText ?? source.taskText ?? content.tasks),
     hints: asArray(content.hints ?? source.hints),
     solution: content.solution ?? source.solution ?? { summary: '', prose: [], blocks: [] },
-    verificationCommands: asArray<unknown>(content.commandValidations ?? []).filter((item): item is Record<string, unknown> => !!item && typeof item === 'object').map((item) => ({ command: typeof item.command === 'string' ? item.command : '', ...(typeof item.expectedOutput === 'string' ? { expectedOutput: item.expectedOutput } : {}), ...(typeof item.pattern === 'string' ? { pattern: item.pattern } : {}) })),
+    verificationCommands: asArray<unknown>(content.commandValidations ?? []).filter((item): item is Record<string, unknown> => !!item && typeof item === 'object').map((item) => ({ command: typeof item.command === 'string' ? item.command : '', ...(typeof item.expectedOutput === 'string' ? { expectedOutput: item.expectedOutput } : {}), ...(typeof item.pattern === 'string' ? { pattern: item.pattern } : {}), ...(item.gradeable === false ? { gradeable: false } : {}) })),
     verifyBlocks: asArray(content.verifyBlocks ?? source.verifyBlocks),
     actionableChecks: asArray(content.actionableChecks ?? content.taskChecks),
     references: refs.map((item) => ({ label: typeof item.label === 'string' ? item.label : '', url: typeof item.url === 'string' ? item.url : typeof item.href === 'string' ? item.href : '' })),
@@ -69,7 +69,7 @@ export function buildCanonicalLabPayload(form: CanonicalLabForm): Record<string,
     content: {
       title: form.title.trim(), summary: form.description.trim(), materials: form.materials.map((x) => x.trim()).filter(Boolean),
       taskText: form.taskSteps.map((x) => x.trim()), hints: form.hints, solution: form.solution,
-      commandValidations: form.verificationCommands.map((row) => ({ command: row.command.trim(), ...(row.expectedOutput ? { expectedOutput: row.expectedOutput.trim() } : {}), ...(row.pattern ? { pattern: row.pattern.trim() } : {}) })),
+      commandValidations: form.verificationCommands.map((row) => ({ command: row.command.trim(), gradeable: row.gradeable !== false, ...(row.expectedOutput ? { expectedOutput: row.expectedOutput.trim() } : {}), ...(row.pattern ? { pattern: row.pattern.trim() } : {}) })),
       verifyBlocks: form.verifyBlocks,
       actionableChecks: form.actionableChecks, references: form.references.map((row) => ({ label: row.label.trim(), url: row.url.trim() })),
       setupProse: form.setupProse.map((x) => x.trim()), setupBlocks: form.setupBlocks, cleanupBlocks: form.cleanupBlocks,

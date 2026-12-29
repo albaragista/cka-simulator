@@ -13,7 +13,7 @@ import { commandOf, describeExpectation, evaluateExpectation, gradeCheckSet, run
 import { AUTHORED_CHECK_SETS, AUTHORED_EXERCISE_NUMBERS } from '../src/grader/checks.ts';
 import { AUTHORED_EXAM_CHECK_SETS, authoredExamCheckSet } from '../src/grader/exam-checks.ts';
 import { examTaskChecks } from '../src/grader/exam-task-checks.ts';
-import { authoredCheckSet, checkSetFor, deriveChecks, labTaskChecks, normalizeActionableChecks } from '../src/grader/registry.ts';
+import { authoredCheckSet, checkSetFor, deriveChecks, labTaskChecks, normalizeActionableChecks, normalizeVerificationChecks } from '../src/grader/registry.ts';
 import { loadContent } from '../src/content.ts';
 import type { Check, CheckSet, ClusterClient, CommandResult } from '../src/grader/types.ts';
 
@@ -205,6 +205,22 @@ test('actionable checks deduplicate existing authored commands and reject unsafe
   const set = checkSetFor({ number: 1, verifyBlocks: [], actionableChecks: [duplicate, unsafe] });
   assert.equal(set.checks.filter((check) => check.title === 'Duplicate namespace').length, 0);
   assert.equal(normalizeActionableChecks(1, [unsafe]).length, 0);
+});
+
+test('verification command rows are grading source by default and support explicit evidence-only rows', async () => {
+  const rows = normalizeVerificationChecks(99, [
+    { id: 'verify-ns', title: 'Namespace exists', command: 'kubectl get namespace exercise-01', expectedOutput: 'namespace/exercise-01' },
+    { id: 'evidence-only', command: 'kubectl get pods', expectedOutput: 'Running', gradeable: false },
+    { id: 'unsafe', command: 'kubectl get pods; echo leaked', expectedOutput: 'Running' },
+  ]);
+  assert.deepEqual(rows.map((row) => row.id), ['verify-ns']);
+  const exercise = { number: 99, verifyBlocks: [], commandValidations: [{ command: 'kubectl get namespace exercise-01', pattern: 'namespace\\/exercise-01' }] };
+  const set = checkSetFor(exercise);
+  assert.equal(set.checks.length, 1);
+  const pass = await gradeCheckSet(set, fakeClient({ 'kubectl get namespace exercise-01': 'namespace/exercise-01' }));
+  const fail = await gradeCheckSet(set, fakeClient({}));
+  assert.equal(pass.passed, 1);
+  assert.equal(fail.passed, 0);
 });
 
 test('checkSetFor derives from verify commands for unreviewed labs', () => {

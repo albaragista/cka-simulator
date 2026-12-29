@@ -2433,7 +2433,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (checks !== undefined) {
       if (!Array.isArray(checks)) throw new Error('commandValidations must be an array');
       for (const check of checks) {
-        if (!check || typeof check !== 'object' || typeof (check as Record<string, unknown>).command !== 'string' || LAB_COMMAND_FORBIDDEN.test((check as Record<string, unknown>).command as string)) throw new Error('invalid command validation command');
+        const row = check as Record<string, unknown>;
+        if (!check || typeof check !== 'object' || typeof row.command !== 'string' || !row.command.trim() || LAB_COMMAND_FORBIDDEN.test(row.command)) throw new Error('invalid command validation command');
+        if (row.gradeable !== false && !((typeof row.expectedOutput === 'string' && row.expectedOutput.trim()) || (typeof row.pattern === 'string' && row.pattern.trim()) || (row.expect && typeof row.expect === 'object') || row.exitStatus === 0 || row.exitStatus === 1)) throw new Error('verification command needs expected output, pattern, or exit status');
       }
     }
   };

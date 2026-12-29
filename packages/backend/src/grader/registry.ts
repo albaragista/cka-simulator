@@ -21,6 +21,8 @@ export interface DerivableExercise {
   verifyBlocks: { lang: string; content: string }[];
   /** Explicitly authored grading checks; verifyBlocks are never promoted implicitly. */
   actionableChecks?: unknown[];
+  /** Structured verification rows authored in the Admin Console. */
+  commandValidations?: unknown[];
 }
 
 const AUTHORED_BY_NUMBER = new Map<number, CheckSet>(
@@ -90,18 +92,24 @@ function actionableExpectation(row: Record<string, unknown>): Expectation {
   return { kind: 'exit-zero' };
 }
 
-/** Normalize only explicit actionable rows; malformed rows are ignored fail-closed. */
-export function normalizeActionableChecks(exerciseNumber: number, rows: unknown[] = []): Check[] {
+/** Normalize explicit verification rows. Rows are gradeable by default; an
+ * explicit `gradeable: false` keeps a row as evidence-only. */
+export function normalizeVerificationChecks(exerciseNumber: number, rows: unknown[] = []): Check[] {
+  return normalizeRows(exerciseNumber, rows, 'verification');
+}
+
+function normalizeRows(exerciseNumber: number, rows: unknown[], kind: 'verification' | 'actionable'): Check[] {
   const normalized: Check[] = [];
   rows.forEach((raw, index) => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
     const row = raw as Record<string, unknown>;
+    if (kind === 'verification' && row.gradeable === false) return;
     const command = typeof row.command === 'string' ? row.command.trim() : '';
     if (!command || ACTIONABLE_UNSAFE.test(command)) return;
     const args = tokenizeKubectl(command);
     const idRaw = typeof row.id === 'string' ? row.id.trim() : '';
-    const id = idRaw || `${String(exerciseNumber).padStart(2, '0')}-actionable-${index + 1}`;
-    const title = typeof row.title === 'string' && row.title.trim() ? row.title.trim() : `Actionable check ${index + 1}`;
+    const id = idRaw || `${String(exerciseNumber).padStart(2, '0')}-${kind}-${index + 1}`;
+    const title = typeof row.title === 'string' && row.title.trim() ? row.title.trim() : `${kind === 'verification' ? 'Verification' : 'Actionable check'} ${index + 1}`;
     const check: Check = { id, title, args: args ?? [], expect: actionableExpectation(row) };
     if (!args) check.script = command;
     if (typeof row.hint === 'string' && row.hint.trim()) check.hint = row.hint.trim();
@@ -109,6 +117,11 @@ export function normalizeActionableChecks(exerciseNumber: number, rows: unknown[
     normalized.push(check);
   });
   return normalized;
+}
+
+/** Normalize only explicit actionable rows; malformed rows are ignored fail-closed. */
+export function normalizeActionableChecks(exerciseNumber: number, rows: unknown[] = []): Check[] {
+  return normalizeRows(exerciseNumber, rows, 'actionable');
 }
 
 /**
@@ -133,11 +146,12 @@ export function deriveChecks(exercise: DerivableExercise): CheckSet {
 /** The applicable check set for an exercise: authored when reviewed, else derived. */
 export function checkSetFor(exercise: DerivableExercise): CheckSet {
   const base = AUTHORED_BY_NUMBER.get(exercise.number) ?? deriveChecks(exercise);
+  const authoredVerification = normalizeVerificationChecks(exercise.number, exercise.commandValidations);
   const actionable = normalizeActionableChecks(exercise.number, exercise.actionableChecks);
-  if (actionable.length === 0) return base;
+  if (authoredVerification.length === 0 && actionable.length === 0) return base;
   const seen = new Set(base.checks.map((check) => `${check.id}\n${commandOfCheck(check)}`));
   const checks = [...base.checks];
-  for (const check of actionable) {
+  for (const check of [...authoredVerification, ...actionable]) {
     const key = `${check.id}\n${commandOfCheck(check)}`;
     if (seen.has(key) || [...seen].some((entry) => entry.endsWith(`\n${commandOfCheck(check)}`))) continue;
     seen.add(key); checks.push(check);
