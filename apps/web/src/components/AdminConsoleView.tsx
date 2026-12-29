@@ -94,7 +94,7 @@ function CanonicalEditor({ form, setField, onSubmit, onCancel, saving }: Canonic
     const content = textValue(asRecord(block).content);
     const command = content.split('\n').map((line) => line.trim()).find((line) => /^(?:kubectl|k)\s/.test(line) && !/[;|&<>`$]/.test(line));
     if (!command || form.verificationCommands.some((row) => row.command === command)) return;
-    setField('verificationCommands', [...form.verificationCommands, { command, expectedOutput: '', gradeable: true }]);
+    setField('verificationCommands', [...form.verificationCommands, { command, expectedOutput: '', exitStatus: 0, gradeable: true }]);
   };
   const solution = asRecord(form.solution);
   const solutionProse = Array.isArray(solution.prose) ? solution.prose.map(textValue) : [];

@@ -21,6 +21,12 @@ export interface CanonicalVerificationCommand {
   expect?: unknown;
 }
 
+function isBlankActionableCheck(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return true;
+  const row = value as Record<string, unknown>;
+  return !['title', 'command', 'expectedOutput', 'pattern', 'expected'].some((key) => typeof row[key] === 'string' && row[key].trim());
+}
+
 export interface CanonicalLabForm {
   title: string;
   description: string;
@@ -95,7 +101,7 @@ export function canonicalFormFromLab(input: unknown): CanonicalLabForm {
       ? verificationRows(content.commandValidations ?? source.commandValidations)
       : projectedVerificationRows(source.verificationRows),
     verifyBlocks: asArray(content.verifyBlocks ?? source.verifyBlocks),
-    actionableChecks: asArray(content.actionableChecks ?? source.actionableChecks).map((item) => {
+    actionableChecks: asArray(content.actionableChecks ?? source.actionableChecks).filter((item) => !isBlankActionableCheck(item)).map((item) => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
       const check = item as Record<string, unknown>;
       return { ...check, ...(typeof check.expected === 'string' && check.expectedOutput === undefined ? { expectedOutput: check.expected } : {}) };
@@ -115,7 +121,7 @@ export function buildCanonicalLabPayload(form: CanonicalLabForm): Record<string,
       taskText: form.taskSteps.map((x) => x.trim()), hints: form.hints, solution: form.solution,
       commandValidations: form.verificationCommands.map((row) => ({ command: row.command.trim(), gradeable: row.gradeable !== false, ...(row.expectedOutput ? { expectedOutput: row.expectedOutput.trim() } : {}), ...(row.pattern ? { pattern: row.pattern.trim() } : {}), ...(typeof row.exitStatus === 'number' ? { exitStatus: row.exitStatus } : {}), ...(row.expect ? { expect: row.expect } : {}) })),
       verifyBlocks: form.verifyBlocks,
-      actionableChecks: form.actionableChecks, references: form.references.map((row) => ({ label: row.label.trim(), url: row.url.trim() })),
+      actionableChecks: form.actionableChecks.filter((item) => !isBlankActionableCheck(item)), references: form.references.map((row) => ({ label: row.label, url: row.url })),
       setupProse: form.setupProse.map((x) => x.trim()), setupBlocks: form.setupBlocks, cleanupBlocks: form.cleanupBlocks,
     },
   };
@@ -128,7 +134,6 @@ export function validateCanonicalLab(form: CanonicalLabForm): string[] {
   if (form.taskSteps.some((step) => !step.trim())) errors.push('Every task instruction needs text.');
   if (form.verificationCommands.some((row) => !row.command.trim() || (!row.expectedOutput?.trim() && !row.pattern?.trim() && row.exitStatus !== 0 && row.exitStatus !== 1 && !row.expect))) errors.push('Each verification command needs expected output, a pattern, or an exit status.');
   if (form.references.some((row) => !row.label.trim() || !row.url.trim())) errors.push('Each reference needs a label and URL.');
-  for (const row of form.references) { try { const url = new URL(row.url.trim()); if (!['http:', 'https:'].includes(url.protocol)) errors.push('Reference URLs must use http or https.'); } catch { if (row.url.trim()) errors.push('Reference URLs must be valid http or https URLs.'); } }
   return [...new Set(errors)];
 }
 

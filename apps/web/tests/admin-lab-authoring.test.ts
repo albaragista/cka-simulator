@@ -42,7 +42,18 @@ test('canonical mapping reads backend provenance projection rows when effective 
   assert.deepEqual(form.actionableChecks, [{ id: '10-derived-1', title: 'Verify pods', command: 'kubectl get pods', expected: 'exit status 0', expectedOutput: 'exit status 0' }]);
 });
 
-test('canonical validation requires safe verification expectations and references', () => {
-  const errors = validateCanonicalLab({ ...canonicalFormFromLab({}), title: '', domain: '', taskSteps: [''], verificationCommands: [{ command: 'kubectl get pods' }], references: [{ label: 'Docs', url: 'ftp://bad' }] });
-  assert.ok(errors.some((error) => error.includes('title'))); assert.ok(errors.some((error) => error.includes('verification'))); assert.ok(errors.some((error) => error.includes('http')));
+test('canonical validation accepts arbitrary reference text while retaining verification gating', () => {
+  const errors = validateCanonicalLab({ ...canonicalFormFromLab({}), title: '', domain: '', taskSteps: [''], verificationCommands: [{ command: 'kubectl get pods' }], references: [{ label: 'Docs', url: 'not-a-url' }] });
+  assert.ok(errors.some((error) => error.includes('title'))); assert.ok(errors.some((error) => error.includes('verification'))); assert.equal(errors.some((error) => error.includes('http')), false);
+});
+
+test('canonical payload drops persisted blank actionable rows but preserves valid checks and reference text', () => {
+  const form = canonicalFormFromLab({
+    effective: { title: 'Effective', summary: 'Description', domain: 'storage' },
+    override: { title: 'Override', metadata: { content: { actionableChecks: [{ title: '', command: '', expectedOutput: '', pattern: '' }, { title: 'Keep', command: 'kubectl get pods' }], references: [{ label: 'Internal', url: 'not-a-url' }] } } },
+  });
+  assert.deepEqual(form.actionableChecks, [{ title: 'Keep', command: 'kubectl get pods' }]);
+  const payload = buildCanonicalLabPayload(form);
+  assert.deepEqual((payload.content as Record<string, unknown>).actionableChecks, [{ title: 'Keep', command: 'kubectl get pods' }]);
+  assert.deepEqual((payload.content as Record<string, unknown>).references, [{ label: 'Internal', url: 'not-a-url' }]);
 });

@@ -46,6 +46,24 @@ test('existing canonical overrides populate verification evidence and actionable
   }
 });
 
+test('imported verification defaults exit code to zero and persisted blank actionable rows stay hidden', async ({ page }) => {
+  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false } }) }));
+  await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false, expiresAt: null }) }));
+  for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
+  await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
+  await page.route('**/api/admin/canonical-labs', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ labs: [{
+    sourceLabId: 'exercise:1', number: 1, source: { title: 'Pods', domain: 'storage' },
+    effective: { title: 'Pods', summary: 'source', domain: 'storage', verifyBlocks: [{ lang: 'bash', content: 'kubectl get pods' }], actionableChecks: [{ title: '', command: '', expectedOutput: '', pattern: '' }] },
+    override: { id: 'canonical:1', title: 'Pods override', published: true, metadata: { content: {} } },
+  }] }) }));
+  await page.goto('/#admin');
+  await page.getByTestId('canonical-lab-1').getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByLabel('Actionable check 1 title')).toHaveCount(0);
+  await page.getByText('Verification evidence / Verification commands').click();
+  await page.getByRole('button', { name: 'Import as verification' }).click();
+  await expect(page.getByLabel('Verification command 1 exit code')).toHaveValue('0');
+});
+
 test('cancelled destructive actions do not call the admin API', async ({ page }) => {
   await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'agista.albar1@gmail.com', role: 'admin', banned: false }, neonAuthConfigured: true }) }));
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false, expiresAt: null }) }));
