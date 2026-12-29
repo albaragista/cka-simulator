@@ -8,7 +8,8 @@ import {
   type TerminalPolicyNotice,
   type TerminalStatus,
 } from '../hooks/useTerminal.ts';
-import { lockTerminalAdminOverride, restoreTerminalWorkspace, unlockTerminalAdminOverride } from '../lib/api.ts';
+import { lockTerminalAdminOverride, preflightTerminalWorkspace, restoreTerminalWorkspace, syncTerminalWorkspace, unlockTerminalAdminOverride } from '../lib/api.ts';
+import type { WorkspaceConflict } from '../lib/types.ts';
 import { MOBILE_TERMINAL_SHORTCUT_KEYS, useMobileMode } from '../lib/mobileMode.ts';
 import {
   applyPolicyNoticeToStrikeCount,
@@ -479,13 +480,48 @@ export function TerminalPane({
     () => initialAdminModalState ?? createInitialTerminalAdminModalState(),
   );
   const [nowMs, setNowMs] = useState<number>(() => initialNowMs ?? Date.now());
-  const [workspaceState, setWorkspaceState] = useState<'restoring' | 'synced' | 'error' | 'blocked'>('restoring');
+  const [workspaceState, setWorkspaceState] = useState<'restoring' | 'synced' | 'syncing' | 'error' | 'blocked' | 'conflict'>('restoring');
   const [workspaceMessage, setWorkspaceMessage] = useState<string | null>(null);
+  const [workspaceGate, setWorkspaceGate] = useState<'checking' | 'ready' | 'blocked' | 'error'>(exerciseNumber ? 'checking' : 'ready');
+  const [workspaceAttempt, setWorkspaceAttempt] = useState(0);
+  const [workspaceConflicts, setWorkspaceConflicts] = useState<WorkspaceConflict[]>([]);
+  const [workspaceResolutions, setWorkspaceResolutions] = useState<Record<string, 'keep_local' | 'keep_drive' | 'skip'>>({});
+  const workspaceRevisionRef = useRef<string | undefined>(undefined);
 
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
 
   const adminControllerRef = useRef<TerminalAdminController | null>(null);
+
+  useEffect(() => {
+    if (!exerciseNumber) {
+      setWorkspaceGate('ready');
+      workspaceRevisionRef.current = undefined;
+      return;
+    }
+    if (!sessionId) {
+      setWorkspaceGate('checking');
+      return;
+    }
+    let cancelled = false;
+    setWorkspaceGate('checking');
+    setWorkspaceMessage('Checking Google Drive workspace…');
+    void preflightTerminalWorkspace(sessionId, exerciseNumber).then((result) => {
+      if (cancelled) return;
+      workspaceRevisionRef.current = result.revision ?? undefined;
+      setWorkspaceGate('ready');
+      setWorkspaceMessage(result.fileCount > 0 ? `${result.fileCount} file${result.fileCount === 1 ? '' : 's'} ready to restore` : 'Drive workspace ready');
+    }).catch((error: unknown) => {
+      if (cancelled) return;
+      const code = (error as { code?: string })?.code;
+      const required = code === 'WORKSPACE_SYNC_REQUIRED' || code === 'DRIVE_SCOPE_REQUIRED' || code === 'UNAUTHORIZED' || code === 'OAUTH_NOT_CONFIGURED';
+      setWorkspaceGate(required ? 'blocked' : 'error');
+      setWorkspaceMessage(required ? 'Connect Google Drive with app-data access before opening the terminal.' : (error instanceof Error ? error.message : 'Google Drive workspace unavailable'));
+    });
+    return () => { cancelled = true; };
+  }, [sessionId, exerciseNumber, workspaceAttempt]);
+
+  const terminalSessionId = exerciseNumber ? (workspaceGate === 'ready' ? sessionId : null) : sessionId;
 
   useEffect(() => {
     const controller = createTerminalAdminController({
@@ -538,22 +574,85 @@ export function TerminalPane({
   );
 
   useEffect(() => {
-    if (!sessionId || !exerciseNumber || status !== 'open') return;
+    if (!terminalSessionId || !exerciseNumber || status !== 'open') return;
     let cancelled = false;
     setWorkspaceState('restoring');
     setWorkspaceMessage(null);
-    void restoreTerminalWorkspace(sessionId, exerciseNumber).then((result) => {
+    void restoreTerminalWorkspace(terminalSessionId, exerciseNumber).then((result) => {
       if (cancelled) return;
+      workspaceRevisionRef.current = result.revision ?? undefined;
       setWorkspaceState('synced');
+      setWorkspaceConflicts([]);
       setWorkspaceMessage(`${result.restoredFileCount} file${result.restoredFileCount === 1 ? '' : 's'} restored`);
     }).catch((error: unknown) => {
       if (cancelled) return;
       const code = (error as { code?: string })?.code;
-      setWorkspaceState(code === 'DRIVE_SCOPE_REQUIRED' || code === 'UNAUTHORIZED' || code === 'OAUTH_NOT_CONFIGURED' ? 'blocked' : 'error');
+      setWorkspaceState(code === 'DRIVE_SCOPE_REQUIRED' || code === 'UNAUTHORIZED' || code === 'OAUTH_NOT_CONFIGURED' || code === 'WORKSPACE_SYNC_REQUIRED' ? 'blocked' : 'error');
       setWorkspaceMessage(code === 'DRIVE_SCOPE_REQUIRED' || code === 'UNAUTHORIZED' ? 'Connect Google Drive to persist terminal files.' : (error instanceof Error ? error.message : 'Workspace restore failed'));
     });
     return () => { cancelled = true; };
-  }, [sessionId, exerciseNumber, status]);
+  }, [terminalSessionId, exerciseNumber, status]);
+
+  useEffect(() => {
+    if (!terminalSessionId || !exerciseNumber || status !== 'open' || workspaceState !== 'synced') return;
+    let cancelled = false;
+    const checkpoint = () => {
+      setWorkspaceState('syncing');
+      void syncTerminalWorkspace(terminalSessionId, {
+        exerciseNumber,
+        baseRevision: workspaceRevisionRef.current,
+      }).then((result) => {
+        if (cancelled) return;
+        workspaceRevisionRef.current = result.revision;
+        setWorkspaceState('synced');
+        setWorkspaceMessage(`${result.fileCount} file${result.fileCount === 1 ? '' : 's'} checkpointed`);
+      }).catch((error: unknown) => {
+        if (cancelled) return;
+        const apiError = error as { code?: string; details?: { conflicts?: WorkspaceConflict[]; remoteRevision?: string } };
+        if (apiError.code === 'WORKSPACE_CONFLICT' && apiError.details?.conflicts?.length) {
+          setWorkspaceConflicts(apiError.details.conflicts);
+          setWorkspaceState('conflict');
+          setWorkspaceMessage('Resolve Drive conflicts before continuing sync.');
+          return;
+        }
+        setWorkspaceState('error');
+        setWorkspaceMessage(error instanceof Error ? error.message : 'Workspace checkpoint failed; retry available.');
+      });
+    };
+    const interval = window.setInterval(checkpoint, 30_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [terminalSessionId, exerciseNumber, status, workspaceState]);
+
+  const resolveWorkspaceConflict = useCallback((path: string, action: 'keep_local' | 'keep_drive' | 'skip') => {
+    if (!terminalSessionId || !exerciseNumber) return;
+    const next = { ...workspaceResolutions, [path]: action };
+    setWorkspaceResolutions(next);
+    setWorkspaceState('syncing');
+    void syncTerminalWorkspace(terminalSessionId, {
+      exerciseNumber,
+      baseRevision: workspaceRevisionRef.current,
+      resolutions: Object.entries(next).map(([conflictPath, conflictAction]) => ({ path: conflictPath, action: conflictAction })),
+    }).then((result) => {
+      workspaceRevisionRef.current = result.revision;
+      setWorkspaceConflicts([]);
+      setWorkspaceResolutions({});
+      setWorkspaceState('synced');
+      setWorkspaceMessage(`${result.fileCount} file${result.fileCount === 1 ? '' : 's'} checkpointed`);
+    }).catch((error: unknown) => {
+      const apiError = error as { code?: string; details?: { conflicts?: WorkspaceConflict[] } };
+      if (apiError.code === 'WORKSPACE_CONFLICT' && apiError.details?.conflicts?.length) {
+        setWorkspaceConflicts(apiError.details.conflicts);
+        setWorkspaceState('conflict');
+        setWorkspaceMessage('Choose a resolution for each conflicting file.');
+      } else {
+        setWorkspaceState('error');
+        setWorkspaceMessage(error instanceof Error ? error.message : 'Conflict resolution failed; retry available.');
+      }
+    });
+  }, [exerciseNumber, terminalSessionId, workspaceResolutions]);
 
   const handleDisconnect = useCallback((detail: TerminalDisconnectDetail) => {
     setConnectionState((prev) => ({
@@ -593,7 +692,7 @@ export function TerminalPane({
     hideKeyboard,
   } = useTerminalSession(
     hostRef,
-    sessionId,
+    terminalSessionId,
     handleStatusChange,
     reconnectKey,
     {
@@ -762,11 +861,11 @@ export function TerminalPane({
           {sessionId && exerciseNumber ? (
             <span
               data-testid="terminal-workspace-status"
-              role={workspaceState === 'error' || workspaceState === 'blocked' ? 'alert' : 'status'}
-              className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] uppercase tracking-[0.08em] ${workspaceState === 'synced' ? 'bg-green/15 text-green' : workspaceState === 'blocked' ? 'bg-critical/20 text-critical' : workspaceState === 'error' ? 'bg-critical/20 text-critical' : 'bg-caution/15 text-caution'}`}
+              role={workspaceState === 'error' || workspaceState === 'blocked' || workspaceState === 'conflict' ? 'alert' : 'status'}
+              className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] uppercase tracking-[0.08em] ${workspaceState === 'synced' ? 'bg-green/15 text-green' : workspaceState === 'blocked' || workspaceState === 'error' || workspaceState === 'conflict' ? 'bg-critical/20 text-critical' : 'bg-caution/15 text-caution'}`}
               title={workspaceMessage ?? undefined}
             >
-              {workspaceState === 'synced' ? `DRIVE · ${workspaceMessage ?? 'SYNCED'}` : workspaceState === 'blocked' ? 'DRIVE · REQUIRED' : workspaceState === 'error' ? 'DRIVE · RETRY' : 'DRIVE · RESTORING'}
+              {workspaceState === 'synced' ? `DRIVE · ${workspaceMessage ?? 'SYNCED'}` : workspaceState === 'blocked' ? 'DRIVE · REQUIRED' : workspaceState === 'conflict' ? 'DRIVE · CONFLICT' : workspaceState === 'error' ? 'DRIVE · RETRY' : workspaceState === 'syncing' ? 'DRIVE · SYNCING' : 'DRIVE · RESTORING'}
             </span>
           ) : null}
           {effectiveAdminOverride.active ? (
@@ -850,6 +949,35 @@ export function TerminalPane({
 
       <div className="relative min-h-0 flex-1">
         <div ref={hostRef} className="absolute inset-0 px-2 py-2" />
+        {workspaceGate !== 'ready' && exerciseNumber ? (
+          <div className="absolute inset-0 z-30 grid place-items-center bg-term/95 px-5 text-center">
+            <div className="max-w-md rounded-lg border border-ink-line bg-ink-2 px-5 py-5 shadow-lift">
+              <p className="font-mono text-xs uppercase tracking-[0.12em] text-caution">Google Drive workspace</p>
+              <p className="mt-2 text-sm text-inv">{workspaceGate === 'checking' ? 'Checking Drive access before opening the terminal…' : workspaceMessage ?? 'Drive persistence is required for this lab.'}</p>
+              {workspaceGate !== 'checking' ? (
+                <button type="button" onClick={() => setWorkspaceAttempt((attempt) => attempt + 1)} className="mt-4 rounded-md bg-green px-3 py-2 text-xs font-semibold text-ink">Retry Drive access</button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+        {workspaceConflicts.length > 0 ? (
+          <div className="absolute inset-x-3 bottom-3 z-20 rounded-lg border border-time/50 bg-ink-2/95 p-3 shadow-lift backdrop-blur" role="alert">
+            <p className="font-mono text-xs font-semibold uppercase tracking-[0.08em] text-caution">Drive conflicts need a choice</p>
+            <p className="mt-1 text-[12px] text-inv-muted">These files changed locally and in Drive. Nothing is overwritten until you choose.</p>
+            <div className="mt-2 space-y-2">
+              {workspaceConflicts.map((conflict) => (
+                <div key={conflict.path} className="flex flex-wrap items-center gap-1.5 text-[12px]">
+                  <code className="min-w-0 flex-1 truncate text-inv">{conflict.path}</code>
+                  {(['keep_local', 'keep_drive', 'skip'] as const).map((action) => (
+                    <button key={action} type="button" onClick={() => resolveWorkspaceConflict(conflict.path, action)} className="rounded border border-ink-line bg-ink-3 px-2 py-1 text-[11px] text-inv hover:bg-surface-hover">
+                      {action === 'keep_local' ? 'Keep local' : action === 'keep_drive' ? 'Keep Drive' : 'Skip'}
+                    </button>
+                  ))}
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
         {policyDisconnect ? (
           <TerminalPolicyDisconnectCallout
             reason={policyDisconnect}

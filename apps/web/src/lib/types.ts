@@ -609,6 +609,13 @@ export interface DriveSyncSettingsPatch {
 }
 
 export type WorkspaceSyncStatus = 'restoring' | 'synced' | 'syncing' | 'error' | 'blocked';
+export interface WorkspacePreflightResponse {
+  ok: true;
+  status: 'ready';
+  revision: string | null;
+  fileCount: number;
+  byteCount: number;
+}
 export interface WorkspaceRestoreResponse {
   ok: true;
   restoredFileCount: number;
@@ -623,6 +630,9 @@ export interface WorkspaceSyncResponse {
   fileCount: number;
   byteCount: number;
   status: 'synced';
+}
+export interface WorkspaceConflict {
+  path: string;
 }
 
 // ---- Calendar Planner Exam & Score Prediction ------------------------------

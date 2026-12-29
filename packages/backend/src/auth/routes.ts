@@ -869,14 +869,18 @@ export function registerAuthAndSyncRoutes(
     request: FastifyRequest,
     reply: FastifyReply,
     config: AuthConfig,
-    options: { requireDriveScope?: boolean } = {},
+    options: { requireDriveScope?: boolean; workspaceRequired?: boolean } = {},
   ): { store: Store; config: ConfiguredAuthConfig; account: AuthAccountRow } | null {
-    if (!deps.store) {
-      reply.code(503).send({
-        error: 'OAUTH_NOT_CONFIGURED',
-        message: 'Durable store is not configured.',
+    const workspaceRequired = options.workspaceRequired === true;
+    const sendWorkspaceRequired = (status: number, message: string, fallbackError: string): null => {
+      reply.code(status).send({
+        error: workspaceRequired ? 'WORKSPACE_SYNC_REQUIRED' : fallbackError,
+        message: workspaceRequired ? `Terminal workspace persistence is required: ${message}` : message,
       });
       return null;
+    };
+    if (!deps.store) {
+      return sendWorkspaceRequired(503, 'Durable store is not configured.', 'OAUTH_NOT_CONFIGURED');
     }
     const env = getEnv();
     const previewBypassAvailable = isPreviewAuthBypassAvailable(request, env, deps.productionBoundary);
@@ -885,33 +889,17 @@ export function registerAuthAndSyncRoutes(
       allowPreviewBypass: previewBypassAvailable,
     });
     if (!auth) {
-      reply.code(401).send({
-        error: 'UNAUTHORIZED',
-        message: 'Authentication required.',
-      });
-      return null;
+      return sendWorkspaceRequired(401, 'Google authentication is required.', 'UNAUTHORIZED');
     }
     // PBG-EDGE-04: Always block Preview Bypass sessions BEFORE checking config.configured.
     if (isPreviewProviderAccount(auth.account)) {
-      reply.code(403).send({
-        error: 'PREVIEW_BYPASS_NO_DRIVE',
-        message: 'Google Drive sync is disabled for Preview Bypass sessions.',
-      });
-      return null;
+      return sendWorkspaceRequired(403, 'Google Drive sync is disabled for Preview Bypass sessions.', 'PREVIEW_BYPASS_NO_DRIVE');
     }
     if (!config.configured) {
-      reply.code(503).send({
-        error: 'OAUTH_NOT_CONFIGURED',
-        message: 'Google OAuth is not configured on this server.',
-      });
-      return null;
+      return sendWorkspaceRequired(503, 'Google OAuth is not configured on this server.', 'OAUTH_NOT_CONFIGURED');
     }
     if (options.requireDriveScope !== false && !hasDriveScope(auth.account.scopes)) {
-      reply.code(403).send({
-        error: 'DRIVE_SCOPE_REQUIRED',
-        message: 'Google Drive appDataFolder permission is required.',
-      });
-      return null;
+      return sendWorkspaceRequired(403, 'Google Drive appDataFolder permission is required.', 'DRIVE_SCOPE_REQUIRED');
     }
     return { store: deps.store, config, account: auth.account };
   }
@@ -2068,12 +2056,56 @@ export function registerAuthAndSyncRoutes(
 
   app.post<{
     Params: { id: string };
+    Body?: { exerciseNumber?: number };
+  }>('/api/sessions/:id/workspace/preflight', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const config = getConfig();
+    if (!enforceCsrf(request, reply, config)) return reply;
+    const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true, workspaceRequired: true });
+    if (!ctx) return reply;
+    const labNumber = Number(request.body?.exerciseNumber);
+    if (!Number.isInteger(labNumber) || labNumber <= 0) return reply.code(400).send({ error: 'INVALID_EXERCISE_NUMBER' });
+    if (!resolveWorkspaceSession(ctx, request.params.id, labNumber, reply)) return reply;
+    const nowMs = getNow().getTime();
+    const nowIso = new Date(nowMs).toISOString();
+    const syncState = ctx.store.ensureSyncState(ctx.account.id, nowIso);
+    try {
+      const result = await withValidAccessToken({
+        store: ctx.store,
+        account: ctx.account,
+        config: ctx.config,
+        fetchFn,
+        nowMs,
+        fn: async (accessToken) => loadAndCoalesceRemoteSnapshots({
+          accessToken,
+          preferredFileId: syncState.driveFileId,
+          accountId: ctx.account.id,
+          ownerKey: portableOwnerId(ctx.account),
+          fetchFn,
+          timeoutMs: driveTimeoutMs,
+        }),
+      });
+      const files = result?.data.workspaceFiles?.filter((file) => file.labNumber === labNumber) ?? [];
+      return {
+        ok: true,
+        status: 'ready',
+        revision: result?.data.workspaceFiles ? workspaceRevision(files) : null,
+        fileCount: files.length,
+        byteCount: files.reduce((sum, file) => sum + Buffer.byteLength(file.contentBase64, 'base64'), 0),
+      };
+    } catch (err) {
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, 'restore_drive', deps.observability);
+    }
+  });
+
+  app.post<{
+    Params: { id: string };
     Body?: { exerciseNumber?: number; resolution?: 'restore_drive' };
   }>('/api/sessions/:id/workspace/restore', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const config = getConfig();
     if (!enforceCsrf(request, reply, config)) return reply;
-    const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
+    const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true, workspaceRequired: true });
     if (!ctx) return reply;
     if (!deps.workspaceSandbox) return reply.code(503).send({ error: 'WORKSPACE_UNAVAILABLE' });
     const labNumber = Number(request.body?.exerciseNumber);
@@ -2119,7 +2151,7 @@ export function registerAuthAndSyncRoutes(
     reply.header('cache-control', 'no-store');
     const config = getConfig();
     if (!enforceCsrf(request, reply, config)) return reply;
-    const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
+    const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true, workspaceRequired: true });
     if (!ctx) return reply;
     if (!deps.workspaceSandbox) return reply.code(503).send({ error: 'WORKSPACE_UNAVAILABLE' });
     const labNumber = Number(request.body?.exerciseNumber);

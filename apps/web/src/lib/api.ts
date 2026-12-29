@@ -44,6 +44,8 @@ import type {
   SessionView,
   SetupReportWire,
   WorkspaceRestoreResponse,
+  WorkspacePreflightResponse,
+  WorkspaceConflict,
   WorkspaceSyncResponse,
   SolutionBlock,
   StudyPathSummary,
@@ -61,6 +63,7 @@ export class ApiRequestError extends Error {
   readonly retryAfterSeconds?: number;
   /** Optional non-negative integer remaining attempts before lockout (e.g., 401 admin unlock). */
   readonly remainingAttempts?: number;
+  readonly details?: { conflicts?: WorkspaceConflict[]; remoteRevision?: string };
   /** Set when the backend no longer knows the session (it restarted). */
   sessionsLost = false;
 
@@ -70,6 +73,7 @@ export class ApiRequestError extends Error {
     code?: string,
     retryAfterSeconds?: number,
     remainingAttempts?: number,
+    details?: { conflicts?: WorkspaceConflict[]; remoteRevision?: string },
   ) {
     super(message);
     this.name = 'ApiRequestError';
@@ -77,6 +81,7 @@ export class ApiRequestError extends Error {
     this.code = code;
     this.retryAfterSeconds = retryAfterSeconds;
     this.remainingAttempts = remainingAttempts;
+    this.details = details;
   }
 }
 
@@ -179,6 +184,8 @@ export async function request<T>(
             code?: unknown;
             retryAfterSeconds?: unknown;
             remainingAttempts?: unknown;
+            conflicts?: unknown;
+            remoteRevision?: unknown;
           })
         : null;
     const rawMessage =
@@ -206,6 +213,10 @@ export async function request<T>(
       obj.remainingAttempts >= 0
         ? Math.floor(obj.remainingAttempts)
         : undefined;
+    const details = {
+      ...(Array.isArray(obj?.conflicts) ? { conflicts: obj.conflicts.filter((item): item is WorkspaceConflict => Boolean(item) && typeof item === 'object' && typeof (item as { path?: unknown }).path === 'string') } : {}),
+      ...(typeof obj?.remoteRevision === 'string' ? { remoteRevision: obj.remoteRevision } : {}),
+    };
     const statusText = response.statusText?.trim();
     const statusFallback = statusText
       ? `request failed (${response.status} ${statusText})`
@@ -218,6 +229,7 @@ export async function request<T>(
       code,
       retryAfterSeconds,
       remainingAttempts,
+      details,
     );
 
     // The backend keeps sessions in memory: a restart makes every held session
@@ -1282,6 +1294,13 @@ export function restoreTerminalWorkspace(sessionId: string, exerciseNumber: numb
   return request<WorkspaceRestoreResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/restore`, {
     method: 'POST',
     body: JSON.stringify({ exerciseNumber, resolution: 'restore_drive' }),
+  });
+}
+
+export function preflightTerminalWorkspace(sessionId: string, exerciseNumber: number): Promise<WorkspacePreflightResponse> {
+  return request<WorkspacePreflightResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/preflight`, {
+    method: 'POST',
+    body: JSON.stringify({ exerciseNumber }),
   });
 }
 
