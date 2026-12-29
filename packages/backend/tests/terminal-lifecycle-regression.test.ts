@@ -355,6 +355,7 @@ test('container workspace restore uses allowlisted atomic staging for empty and 
       assert.doesNotMatch(script, /rm\s+-rf/);
       assert.match(script, /stage=\/workspace\/.cka-restore-\$\$/);
       assert.match(script, /cleanup_stage\(\) \{ if \[ -d "\$stage" \]\;/);
+      assert.match(script, /while IFS=\$'\\t' read -r path mode content; do/);
       assert.match(script, /-type f -delete/);
       assert.match(script, /-type d -empty -delete/);
       assert.match(script, /mv --/);
@@ -374,6 +375,16 @@ test('container workspace restore uses allowlisted atomic staging for empty and 
       ].join('\n')], { stdio: 'pipe' });
     } finally {
       rmSync(cleanupRoot, { recursive: true, force: true });
+    }
+
+    const restoreRoot = mkdtempSync(join(tmpdir(), 'cka-restore-parser-'));
+    try {
+      const restoreScript = scripts[1]!.replaceAll('\\n', '\n').replaceAll('/workspace', restoreRoot);
+      const tabDelimitedInput = inputs[1]!.replaceAll('\\t', '\t').replaceAll('\\n', '\n');
+      execFileSync('/bin/bash', ['-lc', restoreScript], { input: tabDelimitedInput, stdio: ['pipe', 'pipe', 'pipe'] });
+      assert.equal(readFileSync(join(restoreRoot, 'nested/staged.txt'), 'utf8'), 'staged content\\n');
+    } finally {
+      rmSync(restoreRoot, { recursive: true, force: true });
     }
   } finally {
     await manager.close();

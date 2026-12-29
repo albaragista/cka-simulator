@@ -2704,7 +2704,7 @@ export class TerminalSandboxManager {
       'mkdir -m 700 -- "$stage"',
       'cleanup_stage() { if [ -d "$stage" ]; then find "$stage" -depth -type f -delete; find "$stage" -depth -type d -empty -delete; fi; }',
       'trap cleanup_stage EXIT',
-      'while IFS=$"\\t" read -r path mode content; do',
+      "while IFS=$'\\t' read -r path mode content; do",
       '  [ -n "$path" ] || continue',
       '  rel=$(printf %s "$path" | base64 -d)',
       '  case "$rel" in /*|*../*|../*) exit 78 ;; esac',
