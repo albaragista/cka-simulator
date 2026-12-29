@@ -74,3 +74,33 @@ test('GET /api/admin/canonical-labs exposes effective Lab 1 and Lab 10 projectio
     assert.equal(lab10.source.path, content.byNumber.get(10)!.sourcePath);
   } finally { await app.close(); store.close(); }
 });
+
+test('canonical override save accepts arbitrary references and round-trips normalized Verify rows', async () => {
+  const store = openStore(':memory:');
+  const now = new Date().toISOString();
+  const token = 'canonical-override-admin-token';
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run('canonical-override-admin', 'google', 'canonical-override-sub', 'canonical-override@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
+  store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)')
+    .run(createHash('sha256').update(token).digest('hex'), 'canonical-override-admin', '2099-01-01T00:00:00.000Z', now, now);
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'canonical-override@example.test' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
+  const headers = { cookie: `cka_session=${token}`, origin: 'http://localhost:5173' };
+  try {
+    const saved = await app.inject({ method: 'POST', url: '/api/admin/canonical-labs/1/override', headers, payload: {
+      title: 'Pod Basics effective',
+      content: {
+        verifyBlocks: [{ lang: 'bash', content: '# Should be Running\nk get pod web -n exercise-01' }],
+        references: [{ label: 'Opaque', url: '%%% malformed reference %%%' }],
+      },
+    } });
+    assert.equal(saved.statusCode, 201);
+    const body = saved.json();
+    assert.equal(body.effective.commandValidations[0].expectedExitCode, 0);
+    assert.ok(body.effective.actionableChecks.some((check: { command: string }) => check.command === 'k get pod web -n exercise-01'));
+    const listed = await app.inject({ method: 'GET', url: '/api/admin/canonical-labs', headers });
+    const lab = listed.json().labs.find((item: { number: number }) => item.number === 1);
+    assert.equal(lab.effective.commandValidations[0].command, 'k get pod web -n exercise-01');
+    assert.equal(lab.override.metadata.content.references[0].url, '%%% malformed reference %%%');
+  } finally { await app.close(); store.close(); }
+});

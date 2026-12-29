@@ -28,7 +28,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { REPO_ROOT, type ContentBundle } from './content.ts';
 import { DOMAIN_IDS, layoutStudyPath, pickBestPath, type Exercise, type LearnerProfile, type StudyPath } from '@cka/content';
 import { examStatus, revealQuestion, submitExam, type SubmitReason } from './exam.ts';
-import { gradeCheckSet, runSingleCheck } from './grader/engine.ts';
+import { gradeCheckSet, runSingleCheck, commandOf, describeExpectation } from './grader/engine.ts';
 import { labTaskChecks, checkSetFor } from './grader/registry.ts';
 import { projectCanonicalLabs } from './canonicalLabs.ts';
 import { normalizeVerificationCommand } from './verification.ts';
@@ -323,25 +323,6 @@ function exerciseSummary(exercise: ContentBundle['exercises'][number]) {
   };
 }
 
-/** Apply the durable canonical-lab override without mutating imported source. */
-function applyCanonicalOverride(exercise: Exercise, row: import('./store.ts').AdminLabRow | undefined): Exercise | null {
-  if (!row || row.archived || !row.published) return row ? null : exercise;
-  const raw = row.metadata && typeof row.metadata === 'object' ? row.metadata as Record<string, unknown> : {};
-  const content = raw.content && typeof raw.content === 'object' ? raw.content as Record<string, unknown> : raw;
-  const out = { ...exercise } as Exercise;
-  const text = (key: string, fallback: string): string => typeof content[key] === 'string' ? content[key] as string : fallback;
-  out.title = row.title || text('title', exercise.title);
-  out.summary = row.description ?? text('summary', exercise.summary);
-  if (row.domain && DOMAIN_IDS.includes(row.domain as typeof DOMAIN_IDS[number])) out.domain = row.domain as Exercise['domain'];
-  const arrays = ['tasks', 'taskText', 'hints', 'solution', 'materials', 'gotchas', 'keyLearning', 'conventions', 'context', 'setupProse', 'setupBlocks', 'verifyBlocks', 'cleanupBlocks', 'resources', 'requirements', 'actionableChecks'] as const;
-  for (const key of arrays) if (content[key] !== undefined) (out as unknown as Record<string, unknown>)[key] = content[key];
-  if (content.commandValidations !== undefined) (out as unknown as Record<string, unknown>).commandValidations = content.commandValidations;
-  if (Array.isArray(content.references)) {
-    out.frontMatter = { ...exercise.frontMatter, links: content.references.filter((item): item is { label: string; url: string } => !!item && typeof item === 'object' && typeof (item as Record<string, unknown>).label === 'string' && typeof (item as Record<string, unknown>).url === 'string').map((item) => ({ label: item.label, href: item.url })) };
-  }
-  return out;
-}
-
 /** Mock exam list entry: header fields only, no questions. */
 function examSummary(exam: ContentBundle['mockExams'][number]) {
   return {
@@ -377,6 +358,7 @@ function questionFor(
     // The per-task checklist is finer-grained than the markdown steps, so the
     // client needs the server's ordered row titles to render it.
     taskChecks: examTaskChecks(question.number)?.map((task) => task.title) ?? [],
+      taskCheckDetails: examTaskChecks(question.number)?.map((task) => ({ id: task.check.id, title: task.title, command: commandOf(task.check), expected: describeExpectation(task.check.expect) })) ?? [],
   };
   return withSolution ? { ...base, solution: question.solution } : base;
 }
@@ -2396,49 +2378,26 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : {};
   };
   const canonicalOverride = (number: number) => deps.store?.listAdminLabs?.().find((row) => row.sourceLabId === `exercise:${number}`);
-  const effectiveExercise = (number: number) => {
-    const source = deps.content.byNumber.get(number);
-    return source ? applyCanonicalOverride(source, canonicalOverride(number)) : undefined;
+  const applyCanonicalOverride = (source: Exercise, row: import('./store.ts').AdminLabRow | undefined): Exercise => {
+    if (!row || row.archived || !row.published) return source;
+    const metadata = row.metadata && typeof row.metadata === 'object' ? row.metadata as Record<string, unknown> : {};
+    const content = metadata.content && typeof metadata.content === 'object' ? metadata.content as Record<string, unknown> : metadata;
+    const effective = { ...source } as Exercise;
+    if (row.title) effective.title = row.title;
+    if (row.description) effective.summary = row.description;
+    if (row.domain && DOMAIN_IDS.includes(row.domain as typeof DOMAIN_IDS[number])) effective.domain = row.domain as Exercise['domain'];
+    for (const key of ['tasks', 'taskText', 'hints', 'solution', 'gotchas', 'keyLearning', 'conventions', 'context', 'setupProse', 'setupBlocks', 'verifyBlocks', 'cleanupBlocks', 'resources', 'requirements', 'actionableChecks', 'commandValidations'] as const) {
+      if (content[key] !== undefined) (effective as unknown as Record<string, unknown>)[key] = content[key];
+    }
+    if (Array.isArray(content.references)) effective.frontMatter = { ...effective.frontMatter, links: content.references.filter((item): item is { label: string; url: string } => !!item && typeof item === 'object' && typeof (item as Record<string, unknown>).label === 'string' && typeof (item as Record<string, unknown>).url === 'string').map((item) => ({ label: item.label, href: item.url })) };
+    return effective;
   };
-  const canonicalContent = (body: Record<string, unknown>): Record<string, unknown> => {
-    const content = body.content && typeof body.content === 'object' && !Array.isArray(body.content)
-      ? body.content as Record<string, unknown> : body;
-    const output: Record<string, unknown> = {};
-    const copy = ['title', 'summary', 'tasks', 'taskText', 'hints', 'solution', 'materials', 'gotchas', 'keyLearning', 'conventions', 'context', 'setupProse', 'setupBlocks', 'verifyBlocks', 'cleanupBlocks', 'resources', 'requirements', 'actionableChecks', 'references'];
-    // Canonical overrides are the durable learner-facing content, so executable
-    // command strings must remain intact for the grader. Redaction is applied
-    // when metadata is returned to admin/audit consumers, not at write time.
-    for (const key of copy) if (content[key] !== undefined) output[key] = content[key];
-    if (content.commandValidations !== undefined) output.commandValidations = content.commandValidations;
-    return output;
-  };
-  const validateCanonicalContent = (content: Record<string, unknown>) => {
-    for (const key of ['tasks', 'taskText', 'hints', 'solution', 'materials', 'gotchas', 'keyLearning', 'conventions', 'context', 'setupProse', 'setupBlocks', 'verifyBlocks', 'cleanupBlocks', 'resources', 'requirements', 'actionableChecks']) {
-      if (content[key] !== undefined && (!Array.isArray(content[key]) && key !== 'solution')) throw new Error(`${key} must be an array`);
-    }
-    if (content.references !== undefined) {
-      if (!Array.isArray(content.references)) throw new Error('references must be an array');
-      for (const reference of content.references) {
-        if (!reference || typeof reference !== 'object' || typeof (reference as Record<string, unknown>).label !== 'string' || typeof (reference as Record<string, unknown>).url !== 'string') throw new Error('invalid reference');
-        let parsed: URL; try { parsed = new URL((reference as Record<string, unknown>).url as string); } catch { throw new Error('reference URL is malformed'); }
-        if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('reference URL must use http or https');
-      }
-    }
-    if (content.actionableChecks !== undefined) {
-      if (!Array.isArray(content.actionableChecks)) throw new Error('actionableChecks must be an array');
-      for (const check of content.actionableChecks) {
-        if (!check || typeof check !== 'object' || typeof (check as Record<string, unknown>).command !== 'string' || !(check as Record<string, unknown>).command || LAB_COMMAND_FORBIDDEN.test((check as Record<string, unknown>).command as string)) throw new Error('invalid actionable check command');
-      }
-    }
-    const checks = content.commandValidations;
-    if (checks !== undefined) {
-      if (!Array.isArray(checks)) throw new Error('commandValidations must be an array');
-      for (const check of checks) {
-        const row = check as Record<string, unknown>;
-        if (!check || typeof check !== 'object' || typeof row.command !== 'string' || !row.command.trim() || LAB_COMMAND_FORBIDDEN.test(row.command)) throw new Error('invalid command validation command');
-        if (row.gradeable !== false && !((typeof row.expectedOutput === 'string' && row.expectedOutput.trim()) || (typeof row.pattern === 'string' && row.pattern.trim()) || (row.expect && typeof row.expect === 'object') || row.exitStatus === 0 || row.exitStatus === 1)) throw new Error('verification command needs expected output, pattern, or exit status');
-      }
-    }
+  const canonicalPayload = (source: Exercise, row: import('./store.ts').AdminLabRow | undefined) => {
+    const effective = applyCanonicalOverride(source, row);
+    const projection = projectCanonicalLabs([effective])[0]!;
+    const commandValidations = projection.verificationRows.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, gradeable: !item.evidenceOnly, ...(item.condition ? { expectedOutput: item.condition } : {}) }));
+    const actionableChecks = projection.actionableChecks.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, expected: item.expected }));
+    return { effective: { ...effective, commandValidations, actionableChecks }, projection, override: row ?? null };
   };
 
   app.get('/api/admin/users', async (request, reply) => {
@@ -2465,41 +2424,29 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get('/api/admin/canonical-labs', async (request, reply) => {
     const a = await requireAdmin(request, reply); if (!a) return reply;
     return { labs: deps.content.exercises.map((source) => {
-      const effective = effectiveExercise(source.number) ?? source;
-      const projection = projectCanonicalLabs([effective])[0]!;
-      return { ...projection, sourceLabId: `exercise:${source.number}`, source: { ...projection.source, ...exerciseSummary(source) }, effective, override: canonicalOverride(source.number) ?? null };
+      const override = canonicalOverride(source.number);
+      const payload = canonicalPayload(source, override);
+      return { ...payload.projection, sourceLabId: `exercise:${source.number}`, source: { ...payload.projection.source, ...exerciseSummary(source) }, effective: payload.effective, override };
     }) };
   });
-  app.get('/api/admin/labs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { labs: deps.store?.listAdminLabs?.() ?? [] }; });
   app.post<{ Params: { number: string }; Body?: Record<string, unknown> }>('/api/admin/canonical-labs/:number/override', async (request, reply) => {
     const a = await requireAdmin(request, reply); if (!a) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
-    if (!deps.store?.createAdminLab || !deps.store.updateAdminLab) return reply.code(503).send({ error: 'STORE_UNAVAILABLE' });
     const number = Number(request.params.number); const source = deps.content.byNumber.get(number);
-    if (!source) return reply.code(404).send({ error: 'LAB_NOT_FOUND' });
-    const body = request.body ?? {}; const content = canonicalContent(body);
-    try { validateCanonicalContent(content); } catch (error) { return reply.code(400).send({ error: 'INVALID_LAB', message: error instanceof Error ? error.message : 'Invalid canonical lab' }); }
+    if (!source || !deps.store?.createAdminLab) return reply.code(source ? 503 : 404).send({ error: source ? 'STORE_UNAVAILABLE' : 'LAB_NOT_FOUND' });
+    const body = request.body ?? {};
+    const content = body.content && typeof body.content === 'object' && !Array.isArray(body.content) ? body.content as Record<string, unknown> : body;
+    if (content.references !== undefined && (!Array.isArray(content.references) || content.references.some((item) => !item || typeof item !== 'object' || typeof (item as Record<string, unknown>).label !== 'string' || typeof (item as Record<string, unknown>).url !== 'string'))) return reply.code(400).send({ error: 'INVALID_LAB', message: 'invalid reference' });
     const existing = canonicalOverride(number);
-    const row = existing
-      ? deps.store!.updateAdminLab(existing.id, { title: typeof body.title === 'string' ? body.title.trim().slice(0, 200) : existing.title, description: typeof body.description === 'string' ? body.description.slice(0, 4000) : existing.description, domain: typeof body.domain === 'string' ? body.domain : existing.domain, metadata: { ...((existing.metadata ?? {}) as Record<string, unknown>), content }, published: body.published === undefined ? true : Boolean(body.published), archived: false })
-      : deps.store!.createAdminLab({ id: `canonical:${number}`, sourceLabId: `exercise:${number}`, title: typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 200) : source.title, description: typeof body.description === 'string' ? body.description.slice(0, 4000) : source.summary, domain: typeof body.domain === 'string' ? body.domain : source.domain, metadata: { content }, published: body.published === undefined ? true : Boolean(body.published), archived: false });
-    if (!row) return reply.code(500).send({ error: 'STORE_UNAVAILABLE' });
+    const metadata = existing?.metadata && typeof existing.metadata === 'object' ? existing.metadata as Record<string, unknown> : {};
+    const row = existing && deps.store.updateAdminLab
+      ? deps.store.updateAdminLab(existing.id, { title: typeof body.title === 'string' ? body.title.trim() : undefined, description: typeof body.description === 'string' ? body.description : undefined, domain: typeof body.domain === 'string' ? body.domain : undefined, metadata: { ...metadata, content }, published: true, archived: false })
+      : deps.store.createAdminLab({ id: `canonical:${number}`, sourceLabId: `exercise:${number}`, title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : source.title, description: typeof body.description === 'string' ? body.description : source.summary, domain: typeof body.domain === 'string' ? body.domain : source.domain, metadata: { content }, published: true, archived: false });
+    if (!row) return reply.code(503).send({ error: 'STORE_UNAVAILABLE' });
     await auditAdmin(a, existing ? 'canonical_lab_updated' : 'canonical_lab_override_created', 'canonical_lab', `exercise:${number}`);
-    return reply.code(existing ? 200 : 201).send({ lab: row, effective: effectiveExercise(number) });
+    return reply.code(existing ? 200 : 201).send({ lab: row, ...canonicalPayload(source, row) });
   });
-  app.patch<{ Params: { number: string }; Body?: Record<string, unknown> }>('/api/admin/canonical-labs/:number', async (request, reply) => {
-    const a = await requireAdmin(request, reply); if (!a) return reply;
-    if (!enforceLocalCsrf(request, reply)) return reply;
-    if (!deps.store?.updateAdminLab) return reply.code(503).send({ error: 'STORE_UNAVAILABLE' });
-    const number = Number(request.params.number); const source = deps.content.byNumber.get(number); const existing = canonicalOverride(number);
-    if (!source || !existing) return reply.code(404).send({ error: 'OVERRIDE_NOT_FOUND' });
-    const body = request.body ?? {}; const content = canonicalContent(body);
-    try { validateCanonicalContent(content); } catch (error) { return reply.code(400).send({ error: 'INVALID_LAB', message: error instanceof Error ? error.message : 'Invalid canonical lab' }); }
-    const previous = existing.metadata && typeof existing.metadata === 'object' ? existing.metadata as Record<string, unknown> : {};
-    const row = deps.store!.updateAdminLab(existing.id, { title: typeof body.title === 'string' ? body.title.trim().slice(0, 200) : undefined, description: typeof body.description === 'string' ? body.description.slice(0, 4000) : undefined, domain: typeof body.domain === 'string' ? body.domain : undefined, metadata: { ...previous, content: { ...(previous.content as Record<string, unknown> ?? {}), ...content } }, published: body.published === undefined ? undefined : Boolean(body.published), archived: body.archived === undefined ? undefined : Boolean(body.archived) });
-    await auditAdmin(a, row?.archived ? 'canonical_lab_archived' : 'canonical_lab_updated', 'canonical_lab', `exercise:${number}`);
-    return { lab: row, effective: effectiveExercise(number) };
-  });
+  app.get('/api/admin/labs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { labs: deps.store?.listAdminLabs?.() ?? [] }; });
   app.post<{ Body?: Record<string, unknown> }>('/api/admin/labs', async (request, reply) => {
     const body = request.body ?? {};
     const isStructuredLab = 'taskSteps' in body || 'commandValidations' in body || 'references' in body || 'domainId' in body || 'notes' in body;
@@ -2516,7 +2463,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
     const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
     const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : ''; if (!title) return reply.code(400).send({ error: 'INVALID_TITLE' });
-    const lab = deps.store?.createAdminLab?.({ title, description: typeof body.description === 'string' ? body.description.slice(0, 2000) : null, domain: typeof body.domain === 'string' ? body.domain.slice(0, 100) : null, metadata: safeMetadata(body.metadata), published: false });
+    const lab = deps.store?.createAdminLab?.({ title, description: typeof body.description === 'string' ? body.description.slice(0, 2000) : null, domain: typeof body.domain === 'string' ? body.domain.slice(0, 100) : null, metadata: safeMetadata(body.metadata), published: false, archived: false, sourceLabId: null });
     await auditAdmin(a, 'lab_created', 'lab', lab?.id ?? null, { title }); return reply.code(201).send({ lab });
   });
   app.patch<{ Params: { id: string }; Body?: Record<string, unknown> }>('/api/admin/labs/:id', async (request, reply) => {
@@ -3194,7 +3141,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.get('/api/exercises', async () =>
-    deps.content.exercises.map((source) => effectiveExercise(source.number)).filter((exercise): exercise is Exercise => Boolean(exercise)).map((exercise) => ({
+    deps.content.exercises.map((exercise) => ({
       ...exerciseSummary(exercise),
       summary: exercise.summary,
       hints: exercise.hints,
@@ -3210,10 +3157,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       verifyBlocks: exercise.verifyBlocks,
       cleanupBlocks: exercise.cleanupBlocks,
       resources: exercise.resources,
-      commandValidations: (exercise as Exercise & { commandValidations?: unknown[] }).commandValidations ?? [],
-      actionableChecks: (exercise as Exercise & { actionableChecks?: unknown[] }).actionableChecks ?? [],
       runnableReason: exercise.runnableReason,
       taskChecks: labTaskChecks(exercise).map((task) => task.title),
+      taskCheckDetails: labTaskChecks(exercise).map((task) => ({ id: task.check.id, title: task.title, command: commandOf(task.check), expected: describeExpectation(task.check.expect) })),
       links: resolveExerciseLinks(exercise),
       cheatsheetHref: '/api/docs/cheatsheet/cka-cheatsheet.md',
     })),
@@ -3263,7 +3209,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         !exam && Array.isArray(body.planPath)
           ? body.planPath
             .map((n) => Number(n))
-            .filter((n) => Number.isInteger(n) && Boolean(effectiveExercise(n)))
+            .filter((n) => Number.isInteger(n) && deps.content.byNumber.has(n))
           : undefined;
 
       // Plan Path guided session: spawn at most 1 session for the Plan Path
@@ -3289,7 +3235,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           }
         }
         const initialLab =
-          body.exerciseNumber !== undefined && Boolean(effectiveExercise(Number(body.exerciseNumber)))
+          body.exerciseNumber !== undefined && deps.content.byNumber.has(Number(body.exerciseNumber))
             ? Number(body.exerciseNumber)
             : planPath[0];
         const session = await provisionWithMetrics(() =>
@@ -3303,7 +3249,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       let exerciseNumber: number | undefined;
       if (!exam && body.exerciseNumber !== undefined) {
         const number = Number(body.exerciseNumber);
-        if (!effectiveExercise(number)) {
+        if (!deps.content.byNumber.get(number)) {
           return reply.code(404).send({ error: `exercise ${body.exerciseNumber} not found` });
         }
         exerciseNumber = number;
@@ -3765,7 +3711,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (!session) return reply.code(404).send({ error: 'session not found' });
 
       const number = Number(request.body?.exerciseNumber);
-      const exercise = effectiveExercise(number);
+      const exercise = deps.content.byNumber.get(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
 
       return setupExercise(exercise, session.client);
@@ -3795,7 +3741,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
 
       const number = Number(request.body?.exerciseNumber);
-      const exercise = effectiveExercise(number);
+      const exercise = deps.content.byNumber.get(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
 
       let report: import('./grader/types.ts').GradeReport;
@@ -3848,7 +3794,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (!tasks) return reply.code(404).send({ error: `exam question ${questionNumber} not found` });
     } else {
       const number = Number(request.body?.exerciseNumber);
-      const exercise = effectiveExercise(number);
+      const exercise = deps.content.byNumber.get(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
       tasks = labTaskChecks(exercise);
     }
