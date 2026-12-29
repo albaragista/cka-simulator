@@ -1182,8 +1182,22 @@ export function startGoogleAuth(scope: GoogleAuthScope, returnTo?: string): void
   window.location.assign(buildGoogleAuthStartUrl(scope, returnTo));
 }
 
-export function getAuthSession(): Promise<AuthSessionWire> {
-  return request<AuthSessionWire>('/api/auth/session');
+export async function getAuthSession(): Promise<AuthSessionWire> {
+  const session = await request<AuthSessionWire>('/api/auth/session');
+  // Keep older preview fixtures/backends usable while the Drive fields are
+  // being rolled out. An authenticated session without a Drive object is
+  // still authenticated; it simply cannot auto-sync or restore a workspace.
+  return {
+    ...session,
+    drive: session.drive ?? {
+      scopeGranted: false,
+      enabled: false,
+      autoSync: false,
+      lastSyncedAt: null,
+      lastStatus: 'idle',
+      lastError: null,
+    },
+  };
 }
 
 /**
