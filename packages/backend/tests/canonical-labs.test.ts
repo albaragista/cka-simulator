@@ -29,7 +29,7 @@ test('canonical Lab 1 projects conditional Verify rows and preserves grading par
   assert.equal(projection.actionableChecks.every((check) => check.source === effective.source), true);
 });
 
-test('canonical Lab 10 keeps static-pod Verify provenance while excluding non-actionable variable evidence', () => {
+test('canonical Lab 10 materializes static-pod Verify commands with provenance', () => {
   const exercise = content.byNumber.get(10)!;
   const projection = projectCanonicalLab(exercise);
   assert.equal(projection.id, '10-static-pod');
@@ -37,10 +37,11 @@ test('canonical Lab 10 keeps static-pod Verify provenance while excluding non-ac
   assert.equal(projection.verificationRows[0]!.command.startsWith('kubectl get pods'), true);
   assert.equal(projection.verificationRows[0]!.actionable, true);
   assert.equal(projection.verificationRows[1]!.command.includes('$STATIC_POD'), true);
-  assert.equal(projection.verificationRows[1]!.actionable, false);
+  assert.equal(projection.verificationRows[1]!.actionable, true);
   assert.equal(projection.verificationRows[1]!.source.path, exercise.sourcePath);
   const effective = checkSetFor(exercise);
   assert.equal(effective.source, 'derived');
+  assert.equal(effective.checks.length, 2);
   assert.deepEqual(projection.actionableChecks.map((check) => check.id), effective.checks.map((check) => check.id));
 });
 

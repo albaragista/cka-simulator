@@ -252,7 +252,7 @@ test('deriveChecks keeps simple commands and drops unsafe or duplicated ones', (
   ]);
 });
 
-test('deriveChecks skips non-shell code blocks and caps the number of checks', () => {
+test('deriveChecks skips non-shell code blocks and retains every safe command', () => {
   const lines = Array.from({ length: 12 }, (_, i) => `k get pod p${i}`);
   const exercise = {
     number: 77,
@@ -262,7 +262,7 @@ test('deriveChecks skips non-shell code blocks and caps the number of checks', (
     ],
   };
   const set = deriveChecks(exercise);
-  assert.equal(set.checks.length, 8);
+  assert.equal(set.checks.length, 12);
   assert.equal(set.checks[0]!.script, 'k get pod p0');
 });
 
@@ -393,7 +393,7 @@ test('every approved lab exposes at least one actionable checklist row', () => {
   const exercises = loadContent().exercises;
   const empty = exercises.filter((exercise) => labTaskChecks(exercise).length === 0).map((exercise) => exercise.number);
   assert.deepEqual(empty, []);
-  assert.equal(labTaskChecks(exercises.find((exercise) => exercise.number === 10)!).length, 1);
+  assert.equal(labTaskChecks(exercises.find((exercise) => exercise.number === 10)!).length, 2);
   assert.equal(labTaskChecks(exercises.find((exercise) => exercise.number === 17)!).length, 1);
   const lab18Rows = labTaskChecks(exercises.find((exercise) => exercise.number === 18)!);
   assert.equal(lab18Rows.length, 2);
