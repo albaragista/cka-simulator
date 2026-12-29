@@ -84,7 +84,11 @@ registerHooks({
 });
 
 const { SessionTabs } = await import('../src/components/SessionTabs.tsx');
-const { TerminalPane, shouldReconnectForWorkspaceRetry } = await import('../src/components/TerminalPane.tsx');
+const {
+  TerminalPane,
+  shouldReconnectForWorkspaceRetry,
+  shouldMarkWorkspaceRestoreUnavailable,
+} = await import('../src/components/TerminalPane.tsx');
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WS_OPEN = 1;
@@ -852,6 +856,9 @@ test('Fix 4: shouldShowTerminalDisconnectCallout and TerminalPane SSR suppress t
 
   assert.equal(shouldReconnectForWorkspaceRetry('open'), false);
   assert.equal(shouldReconnectForWorkspaceRetry('closed'), true);
+  assert.equal(shouldMarkWorkspaceRestoreUnavailable('closed', 'restoring', true), false);
+  assert.equal(shouldMarkWorkspaceRestoreUnavailable('closed', 'restoring', false), true);
+  assert.equal(shouldMarkWorkspaceRestoreUnavailable('open', 'restoring', false), false);
 
   // useTerminal source guard: suppressTransientDisconnect is NOT in main effect deps and unload events are wired
   const useTerminalSrc = readFileSync(path.join(WEB_ROOT, 'src/hooks/useTerminal.ts'), 'utf8');

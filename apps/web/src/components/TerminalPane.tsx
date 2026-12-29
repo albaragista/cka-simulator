@@ -83,6 +83,19 @@ export function shouldReconnectForWorkspaceRetry(status: TerminalStatus): boolea
   return status !== 'open';
 }
 
+/** Do not report the transient closed state while an explicit reconnect is pending. */
+export function shouldMarkWorkspaceRestoreUnavailable(
+  status: TerminalStatus,
+  workspaceState: 'restoring' | 'synced' | 'syncing' | 'error' | 'blocked' | 'conflict',
+  reconnectPending: boolean,
+): boolean {
+  return (
+    (status === 'error' || status === 'closed') &&
+    workspaceState === 'restoring' &&
+    !reconnectPending
+  );
+}
+
 export interface TerminalRestrictionInfoBannerProps {
   onDismiss: () => void;
   mobileMode?: boolean;
@@ -497,6 +510,7 @@ export function TerminalPane({
   const [workspaceConflicts, setWorkspaceConflicts] = useState<WorkspaceConflict[]>([]);
   const [workspaceResolutions, setWorkspaceResolutions] = useState<Record<string, 'keep_local' | 'keep_drive' | 'skip'>>({});
   const workspaceRevisionRef = useRef<string | undefined>(undefined);
+  const workspaceReconnectPendingRef = useRef(false);
 
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
@@ -573,6 +587,13 @@ export function TerminalPane({
 
   const handleStatusChange = useCallback(
     (nextStatus: TerminalStatus) => {
+      if (nextStatus === 'open') {
+        workspaceReconnectPendingRef.current = false;
+      } else if ((nextStatus === 'closed' || nextStatus === 'error') && workspaceReconnectPendingRef.current) {
+        // A failed retry should become actionable again; a closed state from a
+        // successful retry is handled by the workspace restore effect instead.
+        workspaceReconnectPendingRef.current = false;
+      }
       setConnectionState((prev) => ({
         sessionId: sessionIdRef.current,
         status: nextStatus,
@@ -622,7 +643,7 @@ export function TerminalPane({
   }, [terminalSessionId, exerciseNumber, status, workspaceAttempt, onWorkspaceRevisionChange]);
 
   useEffect(() => {
-    if (!exerciseNumber || (status !== 'error' && status !== 'closed') || workspaceState !== 'restoring') return;
+    if (!exerciseNumber || !shouldMarkWorkspaceRestoreUnavailable(status, workspaceState, workspaceReconnectPendingRef.current)) return;
     setWorkspaceState('error');
     setWorkspaceMessage('Terminal sandbox did not become ready. Retry restore or leave the session.');
   }, [exerciseNumber, status, workspaceState]);
@@ -835,6 +856,7 @@ export function TerminalPane({
   }, []);
 
   const handleWorkspaceRetry = useCallback(() => {
+    workspaceReconnectPendingRef.current = shouldReconnectForWorkspaceRetry(status);
     setWorkspaceState('restoring');
     setWorkspaceMessage('Retrying Google Drive workspace restore…');
     setWorkspaceConflicts([]);
