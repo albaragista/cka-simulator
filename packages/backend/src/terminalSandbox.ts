@@ -2748,10 +2748,55 @@ export class TerminalSandboxManager {
   private async waitForWorkspaceState(sessionId: string): Promise<SessionSandboxState | undefined> {
     const deadline = Date.now() + 2_000;
     let state = this.sessions.get(sessionId);
+    // A backend restart clears the in-memory manager state while the durable
+    // session and its managed Docker sandbox may still be alive. Reattach only
+    // after verifying the deterministic container's ownership labels; never
+    // trust a same-name container without both sandbox and session labels.
+    if (!state) {
+      state = await this.recoverExistingContainerState(sessionId);
+    }
     while ((!state || !state.workspaceRoot) && Date.now() < deadline) {
       await new Promise<void>((resolve) => setTimeout(resolve, 50));
       state = this.sessions.get(sessionId);
     }
+    return state;
+  }
+
+  private async recoverExistingContainerState(sessionId: string): Promise<SessionSandboxState | undefined> {
+    const containerName = sandboxContainerNameFor(sessionId);
+    const result = await this.runner.run(
+      'docker',
+      [
+        'inspect',
+        '--format',
+        '{{index .Config.Labels "cka.sandbox"}}\t{{index .Config.Labels "cka.session"}}\t{{.State.Running}}',
+        containerName,
+      ],
+      { timeoutMs: 4_000 },
+    ).catch(() => null);
+    if (!result || result.code !== 0) return undefined;
+    const [sandboxLabel, ownerLabel, running] = result.stdout.trim().split('\t');
+    if (sandboxLabel !== SANDBOX_LABEL_VALUE || ownerLabel !== sessionId || running !== 'true') return undefined;
+    const state: SessionSandboxState = {
+      sessionId,
+      clusterName: '',
+      containerName,
+      networkName: null,
+      networkConnectedControlPlane: false,
+      cachedImage: null,
+      cachedControlPlaneIp: undefined,
+      launchGeneration: 0,
+      launchToken: Symbol(`sandbox-recovered-${sessionId}`),
+      usedContainer: true,
+      createdContainerIds: new Set<string>(),
+      active: true,
+      broker: null,
+      artifactDir: null,
+      idleTimer: null,
+      workspaceRoot: '/workspace',
+    };
+    this.sessions.set(sessionId, state);
+    this.reservedContainerSlots.add(sessionId);
     return state;
   }
 

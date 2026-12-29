@@ -213,6 +213,49 @@ test('preview PTY writes session-scoped virtual files that capture and restore a
   }
 });
 
+test('reattaches a surviving managed sandbox after backend state loss before Drive restore', async () => {
+  const sessionId = 'sess-restart-recovery';
+  const fileContent = Buffer.from('restored after restart\n');
+  const contentBase64 = fileContent.toString('base64');
+  const file = {
+    labNumber: 1,
+    path: 'restart.txt',
+    contentBase64,
+    sha256: createHash('sha256').update(fileContent).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  const calls: string[][] = [];
+  let restoreInput = '';
+  const runner: CommandRunner = {
+    async run(_command, args, options): Promise<CommandResult> {
+      calls.push([...args]);
+      if (args[0] === 'exec' && args.includes('-i')) restoreInput = options?.stdin ?? '';
+      if (args[0] === 'inspect' && args[1] === '--format') {
+        return { code: 0, stdout: `terminal\t${sessionId}\ttrue\n`, stderr: '' };
+      }
+      if (args[0] === 'exec' && args.includes('-i')) {
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'exec') {
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({
+    runner,
+    env: { CKA_TERMINAL_SANDBOX_MODE: 'container' },
+  });
+  try {
+    await manager.restoreWorkspace(sessionId, 1, [file]);
+    assert.ok(calls.some((args) => args[0] === 'inspect' && args.at(-1) === 'cka-sbx-sess-restart-recovery'));
+    assert.match(restoreInput, /cmVzdGFydC50eHQ=/);
+  } finally {
+    await manager.close();
+  }
+});
+
 function parseRejectionSample(promText: string, reason: WsRejectionReason): number {
   const re = new RegExp(`^cka_ws_terminal_rejections_total\\{reason="${reason}"\\}\\s+([0-9.eE+-]+)$`, 'm');
   const m = re.exec(promText);
