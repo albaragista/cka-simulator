@@ -13,6 +13,8 @@ export interface LabCommandCheck { command: string; expected: string }
 export interface LabReference { label: string; url: string }
 
 export interface CanonicalVerificationCommand {
+  id?: string;
+  title?: string;
   command: string;
   expectedOutput?: string;
   pattern?: string;
@@ -66,6 +68,8 @@ function verificationRows(value: unknown): CanonicalVerificationCommand[] {
   return asArray<unknown>(value)
     .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object' && !Array.isArray(item))
     .map((item) => ({
+      ...(typeof item.id === 'string' ? { id: item.id } : {}),
+      ...(typeof item.title === 'string' ? { title: item.title } : {}),
       command: typeof item.command === 'string' ? item.command : '',
       ...expectationFields(item),
       ...(item.gradeable === false ? { gradeable: false } : {}),
@@ -75,19 +79,21 @@ function verificationRows(value: unknown): CanonicalVerificationCommand[] {
 
 function projectedVerificationRows(value: unknown): CanonicalVerificationCommand[] {
   return asArray<unknown>(value).filter((item): item is Record<string, unknown> => !!item && typeof item === 'object' && !Array.isArray(item)).map((item) => ({
+    ...(typeof item.id === 'string' ? { id: item.id } : {}),
+    ...(typeof item.title === 'string' ? { title: item.title } : {}),
     command: typeof item.command === 'string' ? item.command : '',
     ...(typeof item.condition === 'string' && item.condition ? { expectedOutput: item.condition } : {}),
-    exitStatus: 0,
+    exitStatus: typeof item.expectedExitCode === 'number' ? item.expectedExitCode : 0,
     ...(item.evidenceOnly === true ? { gradeable: false } : {}),
   }));
 }
 
 function verifyBlockRows(value: unknown): CanonicalVerificationCommand[] {
-  return asArray<unknown>(value).flatMap((block) => {
+  return asArray<unknown>(value).flatMap((block, blockIndex) => {
     if (!block || typeof block !== 'object' || Array.isArray(block)) return [];
     const content = (block as Record<string, unknown>).content;
     if (typeof content !== 'string') return [];
-    return content.split('\n').map((line) => line.trim()).filter((line) => /^(?:kubectl|k)\s/.test(line) && !/[;|&<>`$]/.test(line)).map((command) => ({ command, exitStatus: 0 }));
+    return content.split('\n').map((line) => line.trim()).filter((line) => /^(?:kubectl|k)\s/.test(line) && !/[;|&<>`$]/.test(line)).map((command, lineIndex) => ({ id: `verify-block-${blockIndex + 1}-${lineIndex + 1}`, title: 'Verify command', command, exitStatus: 0 }));
   });
 }
 
@@ -103,7 +109,7 @@ function actionableRows(value: unknown): unknown[] {
       command: typeof check.command === 'string' ? check.command : '',
       expectedOutput: typeof check.expectedOutput === 'string' ? check.expectedOutput : typeof check.expected === 'string' ? check.expected : typeof expect.value === 'string' ? expect.value : '',
       pattern: typeof check.pattern === 'string' ? check.pattern : typeof expect.pattern === 'string' ? expect.pattern : '',
-      exitStatus: typeof check.exitStatus === 'number' ? check.exitStatus : kind === 'exit-nonzero' ? 1 : 0,
+      exitStatus: typeof check.exitStatus === 'number' ? check.exitStatus : typeof check.expectedExitCode === 'number' ? check.expectedExitCode : kind === 'exit-nonzero' ? 1 : 0,
     };
   });
 }
@@ -142,7 +148,7 @@ export function buildCanonicalLabPayload(form: CanonicalLabForm): Record<string,
     content: {
       title: form.title.trim(), summary: form.description.trim(), materials: form.materials.map((x) => x.trim()).filter(Boolean),
       taskText: form.taskSteps.map((x) => x.trim()), hints: form.hints, solution: form.solution,
-      commandValidations: form.verificationCommands.map((row) => ({ command: row.command.trim(), gradeable: row.gradeable !== false, ...(row.expectedOutput ? { expectedOutput: row.expectedOutput.trim() } : {}), ...(row.pattern ? { pattern: row.pattern.trim() } : {}), ...(typeof row.exitStatus === 'number' ? { exitStatus: row.exitStatus } : {}), ...(row.expect ? { expect: row.expect } : {}) })),
+      commandValidations: form.verificationCommands.map((row) => ({ ...(row.id ? { id: row.id } : {}), ...(row.title ? { title: row.title } : {}), command: row.command.trim(), gradeable: row.gradeable !== false, ...(row.expectedOutput ? { expectedOutput: row.expectedOutput.trim() } : {}), ...(row.pattern ? { pattern: row.pattern.trim() } : {}), ...(typeof row.exitStatus === 'number' ? { exitStatus: row.exitStatus } : {}), ...(row.expect ? { expect: row.expect } : {}) })),
       verifyBlocks: form.verifyBlocks,
       actionableChecks: form.actionableChecks.filter((item) => !isBlankActionableCheck(item)), references: form.references.map((row) => ({ label: row.label, url: row.url })),
       setupProse: form.setupProse.map((x) => x.trim()), setupBlocks: form.setupBlocks, cleanupBlocks: form.cleanupBlocks,

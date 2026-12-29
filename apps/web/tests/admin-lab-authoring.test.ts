@@ -67,6 +67,6 @@ test('canonical open materializes Verify blocks with exit status zero and comple
     },
     override: { title: 'Lab 1 override', metadata: { content: {} } },
   });
-  assert.deepEqual(form.verificationCommands, [{ command: 'kubectl get pods', exitStatus: 0 }]);
+  assert.deepEqual(form.verificationCommands, [{ id: 'verify-block-1-1', title: 'Verify command', command: 'kubectl get pods', exitStatus: 0 }]);
   assert.deepEqual(form.actionableChecks, [{ title: 'Pods run', command: 'kubectl get pods', expected: 'Running', expectation: { kind: 'contains', value: 'Running' }, expectedOutput: 'Running', pattern: '', exitStatus: 0 }]);
 });
