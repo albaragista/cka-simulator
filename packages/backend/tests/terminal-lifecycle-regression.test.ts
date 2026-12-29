@@ -291,6 +291,40 @@ test('reattaches when an existing sandbox record lost its workspace root', async
   }
 });
 
+test('retries label-verified reattachment while a surviving container is still appearing', async () => {
+  const sessionId = 'sess-delayed-recovery';
+  const fileContent = Buffer.from('delayed recovery\n');
+  const file = {
+    labNumber: 1,
+    path: 'delayed.txt',
+    contentBase64: fileContent.toString('base64'),
+    sha256: createHash('sha256').update(fileContent).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  let inspectCalls = 0;
+  let restoreInput = '';
+  const runner: CommandRunner = {
+    async run(_command, args, options): Promise<CommandResult> {
+      if (args[0] === 'inspect' && args[1] === '--format') {
+        inspectCalls += 1;
+        if (inspectCalls < 3) return { code: 1, stdout: '', stderr: 'No such container' };
+        return { code: 0, stdout: `terminal\t${sessionId}\ttrue\n`, stderr: '' };
+      }
+      if (args[0] === 'exec' && args.includes('-i')) restoreInput = options?.stdin ?? '';
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({ runner, env: { CKA_TERMINAL_SANDBOX_MODE: 'container' } });
+  try {
+    await manager.restoreWorkspace(sessionId, 1, [file]);
+    assert.ok(inspectCalls >= 3);
+    assert.match(restoreInput, /ZGVsYXllZC50eHQ=/);
+  } finally {
+    await manager.close();
+  }
+});
+
 function parseRejectionSample(promText: string, reason: WsRejectionReason): number {
   const re = new RegExp(`^cka_ws_terminal_rejections_total\\{reason="${reason}"\\}\\s+([0-9.eE+-]+)$`, 'm');
   const m = re.exec(promText);
