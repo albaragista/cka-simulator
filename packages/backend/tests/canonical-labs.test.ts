@@ -1,0 +1,75 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { loadContent } from '../src/content.ts';
+import { projectCanonicalLab } from '../src/canonicalLabs.ts';
+import { checkSetFor } from '../src/grader/registry.ts';
+import { openStore } from '../src/store.ts';
+import { buildServer } from '../src/server.ts';
+import { SessionManager } from '../src/sessions.ts';
+
+const content = loadContent();
+
+test('canonical Lab 1 projects conditional Verify rows and preserves grading parity', () => {
+  const exercise = content.byNumber.get(1)!;
+  const projection = projectCanonicalLab(exercise);
+  assert.equal(projection.id, '01-pod-basics');
+  assert.equal(projection.title, 'Pod Basics');
+  assert.equal(projection.source.path, exercise.sourcePath);
+  assert.equal(projection.verificationRows.length, 3);
+  assert.ok(projection.verificationRows.every((row) => row.actionable && !row.evidenceOnly));
+  assert.deepEqual(projection.verificationRows.map((row) => row.id), [
+    '01-pod-basics:verify:1:2',
+    '01-pod-basics:verify:1:5',
+    '01-pod-basics:verify:1:8',
+  ]);
+  const effective = checkSetFor(exercise);
+  assert.equal(projection.actionableChecks.length, effective.checks.length);
+  assert.deepEqual(projection.actionableChecks.map((check) => check.id), effective.checks.map((check) => check.id));
+  assert.equal(projection.actionableChecks.every((check) => check.source === effective.source), true);
+});
+
+test('canonical Lab 10 keeps static-pod Verify provenance while excluding non-actionable variable evidence', () => {
+  const exercise = content.byNumber.get(10)!;
+  const projection = projectCanonicalLab(exercise);
+  assert.equal(projection.id, '10-static-pod');
+  assert.equal(projection.verificationRows.length, 2);
+  assert.equal(projection.verificationRows[0]!.command.startsWith('kubectl get pods'), true);
+  assert.equal(projection.verificationRows[0]!.actionable, true);
+  assert.equal(projection.verificationRows[1]!.command.includes('$STATIC_POD'), true);
+  assert.equal(projection.verificationRows[1]!.actionable, false);
+  assert.equal(projection.verificationRows[1]!.source.path, exercise.sourcePath);
+  const effective = checkSetFor(exercise);
+  assert.equal(effective.source, 'derived');
+  assert.deepEqual(projection.actionableChecks.map((check) => check.id), effective.checks.map((check) => check.id));
+});
+
+test('evidence-only Verify rows remain visible and never become actionable checks', () => {
+  const exercise = { ...content.byNumber.get(10)!, verifyBlocks: [{ lang: 'bash', content: '# evidence-only\nk get pods', role: 'verify' as const, section: 'Verify' }] };
+  const projection = projectCanonicalLab(exercise);
+  assert.equal(projection.verificationRows.length, 1);
+  assert.equal(projection.verificationRows[0]!.evidenceOnly, true);
+  assert.equal(projection.verificationRows[0]!.actionable, false);
+});
+
+test('GET /api/admin/canonical-labs exposes effective Lab 1 and Lab 10 projections', async () => {
+  const store = openStore(':memory:');
+  const now = new Date().toISOString();
+  const token = 'canonical-labs-admin-token';
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run('canonical-admin', 'google', 'canonical-admin-sub', 'canonical-admin@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
+  store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)')
+    .run(createHash('sha256').update(token).digest('hex'), 'canonical-admin', '2099-01-01T00:00:00.000Z', now, now);
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'canonical-admin@example.test' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
+  try {
+    const response = await app.inject({ method: 'GET', url: '/api/admin/canonical-labs', headers: { cookie: `cka_session=${token}` } });
+    assert.equal(response.statusCode, 200);
+    const labs = response.json().labs as ReturnType<typeof projectCanonicalLab>[];
+    const lab1 = labs.find((lab) => lab.number === 1)!;
+    const lab10 = labs.find((lab) => lab.number === 10)!;
+    assert.equal(lab1.verificationRows.length, 3);
+    assert.equal(lab10.actionableChecks[0]!.id, '10-derived-1');
+    assert.equal(lab10.source.path, content.byNumber.get(10)!.sourcePath);
+  } finally { await app.close(); store.close(); }
+});

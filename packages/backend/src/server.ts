@@ -30,6 +30,7 @@ import { DOMAIN_IDS, layoutStudyPath, pickBestPath, type Exercise, type LearnerP
 import { examStatus, revealQuestion, submitExam, type SubmitReason } from './exam.ts';
 import { gradeCheckSet, runSingleCheck } from './grader/engine.ts';
 import { labTaskChecks, checkSetFor } from './grader/registry.ts';
+import { projectCanonicalLabs } from './canonicalLabs.ts';
 import { authoredExamCheckSet } from './grader/exam-checks.ts';
 import { examTaskChecks } from './grader/exam-task-checks.ts';
 import type { Session, SessionManager } from './sessions.ts';
@@ -894,6 +895,7 @@ function requiresSessionCookieBeforeDb(pathname: string): boolean {
     pathname === '/api/admin/reset'
     || pathname === '/api/admin/labs'
     || pathname.startsWith('/api/admin/labs/')
+    || pathname === '/api/admin/canonical-labs'
   );
 }
 
@@ -2461,6 +2463,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get('/api/admin/activity', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { activity: deps.store?.listAdminAudit?.(200) ?? [] }; });
   app.get('/api/admin/sessions', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { sessions: deps.store?.listSessions() ?? [] }; });
   app.get('/api/admin/resources', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const rows = deps.store?.labKeyRows?.() ?? []; return { resources: rows.map((row) => ({ key: row.key.replace(/^(account:[^:]+:)?/, ''), updatedAt: row.updatedAt })) }; });
+  app.get('/api/admin/canonical-labs', async (request, reply) => {
+    const a = await requireAdmin(request, reply); if (!a) return reply;
+    return { labs: projectCanonicalLabs(deps.content.exercises) };
+  });
   app.get('/api/admin/labs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { labs: deps.store?.listAdminLabs?.() ?? [] }; });
   app.get('/api/admin/canonical-labs', async (request, reply) => {
     const a = await requireAdmin(request, reply); if (!a) return reply;
