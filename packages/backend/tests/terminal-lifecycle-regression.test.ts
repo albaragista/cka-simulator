@@ -26,6 +26,7 @@ import {
   sandboxNetworkNameFor,
 } from '../src/terminalSandbox.ts';
 import { labWorkspaceSubpath, resolveWorkspaceRoot } from '../src/workspace.ts';
+import { workspaceRevision } from '../src/sync/workspace.ts';
 import { createTestSandboxRuntimeDir } from './helpers/sandboxRuntimeDir.ts';
 import { makeFakePty } from './topology/acceptance-fixtures.ts';
 
@@ -125,6 +126,34 @@ test('retains the last workspace snapshot across terminal transport cleanup for 
     await manager.close();
     rmSync(workspaceDir, { recursive: true, force: true });
     rt.cleanup();
+  }
+});
+
+test('preview virtual terminals retain Drive workspace snapshots without a managed sandbox state', async () => {
+  const manager = new TerminalSandboxManager({
+    env: { CKA_TERMINAL_SANDBOX_MODE: 'host' },
+    previewMockRunner: true,
+  });
+  const sessionId = 'preview-workspace-session';
+  const contentBase64 = Buffer.from('persisted in Drive\n').toString('base64');
+  const file = {
+    labNumber: 1,
+    path: 'lab-1.txt',
+    contentBase64,
+    sha256: createHash('sha256').update(Buffer.from(contentBase64, 'base64')).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+
+  try {
+    await manager.restoreWorkspace(sessionId, 1, [file]);
+    const captured = await manager.captureWorkspace(sessionId, 1);
+    assert.deepEqual(captured.files, [file]);
+    assert.equal(captured.revision, workspaceRevision([file]));
+    manager.clearRetainedWorkspaceSnapshot(sessionId);
+    assert.deepEqual((await manager.captureWorkspace(sessionId, 1)).files, []);
+  } finally {
+    await manager.close();
   }
 });
 

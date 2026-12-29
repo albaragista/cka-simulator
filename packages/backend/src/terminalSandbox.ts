@@ -2604,6 +2604,21 @@ export class TerminalSandboxManager {
 
   /** Capture only regular files below the sandbox's learner workspace. */
   async captureWorkspace(sessionId: string, labNumber: number): Promise<WorkspaceSnapshot> {
+    // Preview terminals use a virtual `/preview-workspace/...` cwd and never
+    // launch a managed sandbox. Keep the Drive handoff in the same bounded,
+    // session-scoped snapshot store used after normal terminal transport
+    // cleanup instead of treating the virtual path as a host directory.
+    if (this.previewMockRunner) {
+      const retained = this.retainedWorkspaceSnapshots.get(sessionId);
+      if (retained) return retained;
+      const snapshot: WorkspaceSnapshot = {
+        revision: workspaceRevision([]),
+        updatedAt: new Date().toISOString(),
+        files: [],
+      };
+      this.retainedWorkspaceSnapshots.set(sessionId, snapshot);
+      return snapshot;
+    }
     const retained = this.retainedWorkspaceSnapshots.get(sessionId);
     const state = await this.waitForWorkspaceState(sessionId);
     if (!state || !state.workspaceRoot || (!state.active && state.artifactDir === null)) {
@@ -2655,6 +2670,15 @@ export class TerminalSandboxManager {
 
   /** Restore validated workspace files atomically into an active sandbox. */
   async restoreWorkspace(sessionId: string, labNumber: number, files: readonly WorkspaceFileRecord[]): Promise<void> {
+    if (this.previewMockRunner) {
+      const valid = files.map((file) => validateWorkspaceFileRecord(file, labNumber));
+      this.retainedWorkspaceSnapshots.set(sessionId, {
+        revision: workspaceRevision(valid),
+        updatedAt: new Date().toISOString(),
+        files: valid,
+      });
+      return;
+    }
     const state = await this.waitForWorkspaceState(sessionId);
     if (!state || !state.workspaceRoot) throw new SandboxUnavailableError('Terminal workspace is not ready');
     const valid = files.map((file) => validateWorkspaceFileRecord(file, labNumber));
