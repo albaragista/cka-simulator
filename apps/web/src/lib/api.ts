@@ -761,6 +761,11 @@ export function resumeSession(id: string, options?: { signal?: AbortSignal }): P
   return request<SessionView>(`/api/sessions/${encodeURIComponent(id)}/resume`, init);
 }
 
+/** Rehydrate a session marked interrupted after backend restart, if its cluster survives. */
+export function recoverInterruptedSession(id: string): Promise<SessionView> {
+  return request<SessionView>(`/api/sessions/${encodeURIComponent(id)}/recover`, { method: 'POST' });
+}
+
 // ---- Usage, insight & admin reset -----------------------------------------
 
 /** Aggregated study usage (totals + per-day activity). */

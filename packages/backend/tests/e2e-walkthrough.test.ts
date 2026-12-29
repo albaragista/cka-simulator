@@ -309,6 +309,36 @@ test('E2E mock-user: paused session survives backend restart when cluster lives,
   }
 });
 
+test('E2E mock-user: interrupted session can recover the surviving cluster after backend restart', async () => {
+  const sharedClusters = new Set<string>();
+  const run1 = makeServer({ liveClusters: sharedClusters });
+  let sessionId = '';
+  try {
+    const created = await run1.app.inject({ method: 'POST', url: '/api/sessions', payload: { exerciseNumber: 1 } });
+    sessionId = (created.json() as { id: string }).id;
+  } finally {
+    await run1.app.close();
+    run1.store.close();
+  }
+
+  const run2 = makeServer({ dbPath: run1.dbPath, liveClusters: sharedClusters });
+  try {
+    run2.store.sweepInterrupted(new Date().toISOString());
+    assert.equal(run2.store.getSession(sessionId)?.status, 'interrupted');
+    const recovered = await run2.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/recover`,
+    });
+    assert.equal(recovered.statusCode, 200);
+    assert.equal((recovered.json() as { id: string; status: string }).id, sessionId);
+    assert.equal((recovered.json() as { status: string }).status, 'running');
+    assert.equal(run2.getCreateCalls(), 0);
+  } finally {
+    await run2.app.close();
+    run2.store.close();
+  }
+});
+
 test('E2E mock-user: multiple paused sessions for the same lab resume the newest updatedAt without creating a third', async () => {
   const sharedClusters = new Set<string>(['cka-older', 'cka-newer']);
   const { app, store, getCreateCalls } = makeServer({ liveClusters: sharedClusters });

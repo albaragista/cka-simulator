@@ -1746,6 +1746,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     '/api/sessions/:id/resume',
     '/api/session/:id/resume',
     '/api/session/resume/:id',
+    '/api/sessions/:id/recover',
     '/api/sessions/:id/prep',
     '/api/sessions/:id/submit',
     '/api/sessions/:id/reveal',
@@ -3448,6 +3449,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string } }>('/api/sessions/:id/resume', handleResume);
   app.post<{ Params: { id: string } }>('/api/session/:id/resume', handleResume);
   app.post<{ Params: { id: string } }>('/api/session/resume/:id', handleResume);
+
+  const handleRecoverInterrupted = async (request: import('fastify').FastifyRequest<{ Params: { id: string } }>, reply: import('fastify').FastifyReply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
+    const active = deps.sessions.get(request.params.id);
+    if (!assertCallerOwnsSession(request, reply, request.params.id, active)) return reply;
+    const recovered = await deps.sessions.recoverInterrupted(request.params.id);
+    if (!recovered) return reply.code(410).send({ error: 'SESSION_UNAVAILABLE', message: 'This session no longer has a surviving cluster. Start a new lab to continue.' });
+    return sessionView(recovered, deps.sessions.now().getTime());
+  };
+  app.post<{ Params: { id: string } }>('/api/sessions/:id/recover', handleRecoverInterrupted);
 
   app.get<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
     if (!enforceLabAccess(request, reply)) return reply;

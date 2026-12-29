@@ -8,7 +8,7 @@ import {
   type TerminalPolicyNotice,
   type TerminalStatus,
 } from '../hooks/useTerminal.ts';
-import { lockTerminalAdminOverride, preflightTerminalWorkspace, restoreTerminalWorkspace, syncTerminalWorkspace, unlockTerminalAdminOverride } from '../lib/api.ts';
+import { lockTerminalAdminOverride, preflightTerminalWorkspace, recoverInterruptedSession, restoreTerminalWorkspace, syncTerminalWorkspace, unlockTerminalAdminOverride } from '../lib/api.ts';
 import type { WorkspaceConflict } from '../lib/types.ts';
 import { MOBILE_TERMINAL_SHORTCUT_KEYS, useMobileMode } from '../lib/mobileMode.ts';
 import {
@@ -855,6 +855,23 @@ export function TerminalPane({
     setReconnectKey((k) => k + 1);
   }, []);
 
+  const handleTerminalReconnect = useCallback(async () => {
+    if (sessionId && shouldReconnectForWorkspaceRetry(status)) {
+      try {
+        await recoverInterruptedSession(sessionId);
+      } catch (error) {
+        const code = (error as { code?: string })?.code;
+        if (code === 'SESSION_UNAVAILABLE' || (error as { status?: number })?.status === 410) {
+          setWorkspaceState('error');
+          setWorkspaceMessage('This lab session ended after the backend restart. Return home and start a new Lab 1 session; Drive workspace data is unchanged.');
+          return;
+        }
+        // A transient recovery failure can still be retried through the WS.
+      }
+    }
+    setReconnectKey((key) => key + 1);
+  }, [sessionId, status]);
+
   const handleWorkspaceRetry = useCallback(() => {
     workspaceReconnectPendingRef.current = shouldReconnectForWorkspaceRetry(status);
     setWorkspaceState('restoring');
@@ -862,9 +879,9 @@ export function TerminalPane({
     setWorkspaceConflicts([]);
     setWorkspaceAttempt((attempt) => attempt + 1);
     if (shouldReconnectForWorkspaceRetry(status)) {
-      setReconnectKey((key) => key + 1);
+      void handleTerminalReconnect();
     }
-  }, [status]);
+  }, [handleTerminalReconnect, status]);
 
   const handleOpenAdminModal = useCallback(() => {
     adminControllerRef.current?.open();
@@ -1071,7 +1088,7 @@ export function TerminalPane({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setReconnectKey((k) => k + 1)}
+                onClick={() => void handleTerminalReconnect()}
                 className="rounded-md bg-green px-2.5 py-1 text-[11.5px] font-semibold text-ink transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-green"
               >
                 Reconnect

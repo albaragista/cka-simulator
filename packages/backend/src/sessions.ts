@@ -539,6 +539,48 @@ export class SessionManager {
     return session;
   }
 
+  /** Recover a boot-interrupted session only when its original cluster survives. */
+  async recoverInterrupted(id: string): Promise<Session | null> {
+    const current = this.sessions.get(id);
+    if (current) {
+      if (current.status === 'interrupted') this.persist(current, 'running');
+      return current.status === 'running' ? current : null;
+    }
+    const row = this.deps.store?.getSession(id);
+    if (!row || row.status !== 'interrupted' || !row.clusterName) return null;
+    const alive = await this.deps.clusters.exists(row.clusterName).catch(() => false);
+    if (!alive) return null;
+    const handle: ClusterHandle = {
+      name: row.clusterName,
+      context: this.deps.clusters.contextFor(row.clusterName),
+      kubeconfig: this.deps.clusters.kubeconfigFor(row.clusterName),
+    };
+    const workspaceSubpath = row.exerciseNumber !== null
+      ? this.subpathForExercise(row.exerciseNumber)
+      : row.kind === 'exam' && row.examId
+        ? this.subpathForMock(row.examId, new Date(row.createdAt))
+        : this.subpathForBlank(row.id);
+    const session: Session = {
+      id: row.id,
+      accountId: row.accountId ?? null,
+      cluster: handle,
+      client: this.deps.makeClient(handle),
+      createdAt: row.createdAt,
+      title: this.deps.store?.getLearnerState<string>(`session:title:${row.id}`) ?? undefined,
+      status: 'interrupted',
+      workspaceSubpath,
+      workspaceDir: row.exerciseNumber !== null
+        ? this.workspaceForExercise(row.exerciseNumber)
+        : row.kind === 'exam' && row.examId
+          ? this.workspaceForMock(row.examId, new Date(row.createdAt))
+          : this.workspaceForBlank(row.id),
+      ...(row.exerciseNumber !== null ? { exerciseNumber: row.exerciseNumber } : {}),
+    };
+    this.sessions.set(row.id, session);
+    this.persist(session, 'running');
+    return session;
+  }
+
   /**
    * Tear down a session and its cluster. Marks the durable row `interrupted`
    * (never `completed`, which is reserved for graded submissions). Idempotent —
