@@ -256,6 +256,41 @@ test('reattaches a surviving managed sandbox after backend state loss before Dri
   }
 });
 
+test('reattaches when an existing sandbox record lost its workspace root', async () => {
+  const sessionId = 'sess-missing-workspace-root';
+  const fileContent = Buffer.from('recovered root\n');
+  const file = {
+    labNumber: 1,
+    path: 'root-recovery.txt',
+    contentBase64: fileContent.toString('base64'),
+    sha256: createHash('sha256').update(fileContent).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  let inspectCalls = 0;
+  let restoreInput = '';
+  const runner: CommandRunner = {
+    async run(_command, args, options): Promise<CommandResult> {
+      if (args[0] === 'inspect' && args[1] === '--format') {
+        inspectCalls += 1;
+        return { code: 0, stdout: `terminal\t${sessionId}\ttrue\n`, stderr: '' };
+      }
+      if (args[0] === 'exec' && args.includes('-i')) restoreInput = options?.stdin ?? '';
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({ runner, env: { CKA_TERMINAL_SANDBOX_MODE: 'container' } });
+  try {
+    const sessions = (manager as unknown as { sessions: Map<string, { workspaceRoot?: string }> }).sessions;
+    sessions.set(sessionId, { workspaceRoot: undefined });
+    await manager.restoreWorkspace(sessionId, 1, [file]);
+    assert.equal(inspectCalls, 1);
+    assert.match(restoreInput, /cm9vdC1yZWNvdmVyeS50eHQ=/);
+  } finally {
+    await manager.close();
+  }
+});
+
 function parseRejectionSample(promText: string, reason: WsRejectionReason): number {
   const re = new RegExp(`^cka_ws_terminal_rejections_total\\{reason="${reason}"\\}\\s+([0-9.eE+-]+)$`, 'm');
   const m = re.exec(promText);

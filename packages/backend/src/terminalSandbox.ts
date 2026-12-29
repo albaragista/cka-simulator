@@ -2752,7 +2752,7 @@ export class TerminalSandboxManager {
     // session and its managed Docker sandbox may still be alive. Reattach only
     // after verifying the deterministic container's ownership labels; never
     // trust a same-name container without both sandbox and session labels.
-    if (!state) {
+    if (!state || !state.workspaceRoot) {
       state = await this.recoverExistingContainerState(sessionId);
     }
     while ((!state || !state.workspaceRoot) && Date.now() < deadline) {
