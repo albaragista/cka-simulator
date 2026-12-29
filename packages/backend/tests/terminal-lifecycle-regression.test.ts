@@ -27,6 +27,7 @@ import {
 } from '../src/terminalSandbox.ts';
 import { labWorkspaceSubpath, resolveWorkspaceRoot } from '../src/workspace.ts';
 import { workspaceRevision } from '../src/sync/workspace.ts';
+import { createPreviewMockPty, type PreviewWorkspaceAdapter } from '../src/previewMockRunner.ts';
 import { createTestSandboxRuntimeDir } from './helpers/sandboxRuntimeDir.ts';
 import { makeFakePty } from './topology/acceptance-fixtures.ts';
 
@@ -152,6 +153,61 @@ test('preview virtual terminals retain Drive workspace snapshots without a manag
     assert.equal(captured.revision, workspaceRevision([file]));
     manager.clearRetainedWorkspaceSnapshot(sessionId);
     assert.deepEqual((await manager.captureWorkspace(sessionId, 1)).files, []);
+  } finally {
+    await manager.close();
+  }
+});
+
+test('preview PTY writes session-scoped virtual files that capture and restore across terminal reopen', async () => {
+  const manager = new TerminalSandboxManager({
+    env: { CKA_TERMINAL_SANDBOX_MODE: 'host' },
+    previewMockRunner: true,
+  });
+  const sessionId = 'preview-pty-round-trip';
+  const outputs: string[] = [];
+  const connect = async (): Promise<ReturnType<typeof createPreviewMockPty> extends Promise<infer T> ? T : never> => {
+    const pty = await createPreviewMockPty(
+      { shell: 'preview-mock', args: [], env: { CKA_CLUSTER: 'cka-preview' }, cwd: '/preview-workspace/lab-01-pod-basics' },
+      manager.previewWorkspace(sessionId, 1) as PreviewWorkspaceAdapter,
+    );
+    pty.onData((chunk) => outputs.push(chunk));
+    return pty;
+  };
+
+  try {
+    const first = await connect();
+    first.write('touch nested/empty.txt\r');
+    first.write("echo hello > nested/file.txt\r");
+    first.write("echo -n world >> nested/file.txt\r");
+    first.write("printf '!' >> nested/file.txt\r");
+    first.write('touch /absolute.txt\r');
+    first.write('cat ../escape.txt\r');
+    first.write('echo bad > one > two\r');
+    first.write('cat nested/file.txt\r');
+    first.write('ls\r');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.match(outputs.join(''), /hello\r\nworld!/);
+    assert.match(outputs.join(''), /touch: invalid path/);
+    assert.match(outputs.join(''), /cat: unsupported path/);
+    assert.match(outputs.join(''), /echo: unsupported syntax/);
+    assert.match(outputs.join(''), /nested\/empty\.txt/);
+    assert.match(outputs.join(''), /nested\/file\.txt/);
+    first.kill();
+
+    const captured = await manager.captureWorkspace(sessionId, 1);
+    const file = captured.files.find((entry) => entry.path === 'nested/file.txt');
+    assert.ok(file);
+    assert.equal(Buffer.from(file.contentBase64, 'base64').toString(), 'hello\nworld!');
+    assert.equal(captured.files.find((entry) => entry.path === 'nested/empty.txt')?.contentBase64, '');
+    manager.clearRetainedWorkspaceSnapshot(sessionId);
+    await manager.restoreWorkspace(sessionId, 1, captured.files);
+
+    outputs.length = 0;
+    const reopened = await connect();
+    reopened.write('cat nested/file.txt\r');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.match(outputs.join(''), /hello\r\nworld!\r\n/);
+    reopened.kill();
   } finally {
     await manager.close();
   }

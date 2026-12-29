@@ -65,8 +65,10 @@ import {
   type WorkspaceFileRecord,
   type WorkspaceSnapshot,
   validateWorkspaceFileRecord,
+  normalizeWorkspacePath,
   workspaceRevision,
 } from './sync/workspace.ts';
+import type { PreviewWorkspaceAdapter } from './previewMockRunner.ts';
 
 export const SANDBOX_LABEL_KEY = 'cka.sandbox';
 export const SANDBOX_LABEL_VALUE = 'terminal';
@@ -2610,7 +2612,10 @@ export class TerminalSandboxManager {
     // cleanup instead of treating the virtual path as a host directory.
     if (this.previewMockRunner) {
       const retained = this.retainedWorkspaceSnapshots.get(sessionId);
-      if (retained) return retained;
+      if (retained) {
+        const files = retained.files.filter((file) => file.labNumber === labNumber);
+        return { files, revision: workspaceRevision(files), updatedAt: retained.updatedAt };
+      }
       const snapshot: WorkspaceSnapshot = {
         revision: workspaceRevision([]),
         updatedAt: new Date().toISOString(),
@@ -2672,10 +2677,12 @@ export class TerminalSandboxManager {
   async restoreWorkspace(sessionId: string, labNumber: number, files: readonly WorkspaceFileRecord[]): Promise<void> {
     if (this.previewMockRunner) {
       const valid = files.map((file) => validateWorkspaceFileRecord(file, labNumber));
+      const other = (this.retainedWorkspaceSnapshots.get(sessionId)?.files ?? []).filter((file) => file.labNumber !== labNumber);
+      const merged = [...other, ...valid].sort((a, b) => a.path.localeCompare(b.path));
       this.retainedWorkspaceSnapshots.set(sessionId, {
-        revision: workspaceRevision(valid),
+        revision: workspaceRevision(merged),
         updatedAt: new Date().toISOString(),
-        files: valid,
+        files: merged,
       });
       return;
     }
@@ -2708,6 +2715,27 @@ export class TerminalSandboxManager {
     }
     if (!result) throw new SandboxUnavailableError('Could not restore terminal workspace');
     if (result.code !== 0) throw new SandboxUnavailableError('Could not restore terminal workspace');
+  }
+
+  previewWorkspace(sessionId: string, labNumber: number): PreviewWorkspaceAdapter | undefined {
+    if (!this.previewMockRunner) return undefined;
+    const current = new Map((this.retainedWorkspaceSnapshots.get(sessionId)?.files ?? []).filter((f) => f.labNumber === labNumber).map((f) => [f.path, f]));
+    const commit = (): void => {
+      const other = (this.retainedWorkspaceSnapshots.get(sessionId)?.files ?? []).filter((f) => f.labNumber !== labNumber);
+      const files = [...other, ...current.values()].sort((a, b) => a.path.localeCompare(b.path));
+      this.retainedWorkspaceSnapshots.set(sessionId, { files, revision: workspaceRevision(files), updatedAt: new Date().toISOString() });
+    };
+    const validPath = (path: string): string => normalizeWorkspacePath(path);
+    return {
+      list: () => [...current.keys()].sort(),
+      read: (path) => current.get(validPath(path)) ? Buffer.from(current.get(validPath(path))!.contentBase64, 'base64').toString() : null,
+      write: (path, content, append = false) => {
+        const safe = validPath(path); const prior = current.get(safe); const old = prior ? Buffer.from(prior.contentBase64, 'base64').toString() : '';
+        const body = append ? old + content : content; const b64 = Buffer.from(body).toString('base64');
+        current.set(safe, { labNumber, path: safe, contentBase64: b64, sha256: createHash('sha256').update(body).digest('hex'), mode: 0o600, modifiedAt: new Date().toISOString() }); commit();
+      },
+      touch: (path) => { const safe = validPath(path); if (!current.has(safe)) { const b64 = ''; current.set(safe, { labNumber, path: safe, contentBase64: b64, sha256: createHash('sha256').update('').digest('hex'), mode: 0o600, modifiedAt: new Date().toISOString() }); commit(); } },
+    };
   }
 
   /**

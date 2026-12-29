@@ -11,6 +11,13 @@ import type { ClusterClient, CommandResult } from './grader/types.ts';
 import type { PtyProcessLike, TerminalShell } from './terminal.ts';
 import { assertValidWorkspaceSubpath } from './workspace.ts';
 
+export interface PreviewWorkspaceAdapter {
+  list(): string[];
+  read(path: string): string | null;
+  write(path: string, content: string, append?: boolean): void;
+  touch(path: string): void;
+}
+
 export const PREVIEW_MOCK_NODE_VERSION = 'v1.35.1';
 
 interface MockClusterRecord {
@@ -230,7 +237,7 @@ const PREVIEW_HELP_TEXT = [
  * Deterministic in-process simulated PTY for Preview mode.
  * Zero `node-pty` and zero OS process spawning.
  */
-export async function createPreviewMockPty(shell: TerminalShell): Promise<PtyProcessLike> {
+export async function createPreviewMockPty(shell: TerminalShell, workspace?: PreviewWorkspaceAdapter): Promise<PtyProcessLike> {
   const clusterName = shell.env.CKA_CLUSTER || 'cka-preview';
   const context = `kind-${clusterName}`;
   let cwd = shell.cwd || '/preview-workspace';
@@ -284,6 +291,41 @@ export async function createPreviewMockPty(shell: TerminalShell): Promise<PtyPro
     if (cmd === 'pwd') {
       emit(`${cwd}\r\n${PREVIEW_PROMPT}`);
       return;
+    }
+
+    if (workspace && (cmd === 'touch' || cmd === 'ls' || cmd === 'cat' || cmd === 'echo' || cmd === 'printf')) {
+      const args = trimmed.slice(cmd.length).trim();
+      const redirection = /^(.*?)\s*(>>|>)\s*([^\s]+)$/.exec(args);
+      if (cmd === 'touch') {
+        if (!args || /\s/.test(args) || args.startsWith('-')) { emit(`touch: unsupported path\r\n${PREVIEW_PROMPT}`); return; }
+        try { workspace.touch(args); } catch { emit(`touch: invalid path\r\n${PREVIEW_PROMPT}`); return; }
+        emit(PREVIEW_PROMPT); return;
+      }
+      if (cmd === 'ls') {
+        if (args) { emit(`ls: unsupported syntax\r\n${PREVIEW_PROMPT}`); return; }
+        emit(`${workspace.list().join('\r\n')}${workspace.list().length ? '\r\n' : ''}${PREVIEW_PROMPT}`); return;
+      }
+      if (cmd === 'cat') {
+        if (!args || /\s/.test(args) || args.startsWith('-')) { emit(`cat: unsupported path\r\n${PREVIEW_PROMPT}`); return; }
+        let content: string | null;
+        try { content = workspace.read(args); } catch { emit(`cat: unsupported path\r\n${PREVIEW_PROMPT}`); return; }
+        if (content === null) { emit(`cat: ${args}: No such file\r\n${PREVIEW_PROMPT}`); return; }
+        emit(`${content.replace(/\n/g, '\r\n')}${content.endsWith('\n') ? '' : '\r\n'}${PREVIEW_PROMPT}`); return;
+      }
+      const redirectionCount = args.match(/>>|>/g)?.length ?? 0;
+      if (!redirection || redirectionCount !== 1 || /[<;&|`$()]/.test(args)) {
+        emit(`${cmd}: unsupported syntax\r\n${PREVIEW_PROMPT}`); return;
+      }
+      let value = redirection[1]!.trim();
+      let newline = cmd === 'echo';
+      if (cmd === 'echo' && value.startsWith('-n') && (value.length === 2 || /\s/.test(value[2]!))) {
+        value = value.slice(2).trimStart();
+        newline = false;
+      }
+      value = value.replace(/^(['"])(.*)\1$/, '$2');
+      const path = redirection[3]!;
+      try { workspace.write(path, `${value}${newline ? '\n' : ''}`, redirection[2] === '>>'); } catch { emit(`${cmd}: invalid path\r\n${PREVIEW_PROMPT}`); return; }
+      emit(PREVIEW_PROMPT); return;
     }
 
     if (cmd === '__cka_switch_lab') {

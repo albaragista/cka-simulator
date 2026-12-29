@@ -197,7 +197,7 @@ export interface ServerDeps {
   /** Optional Neon lazy hydration + transactional write-through controller. */
   neonStoreSync?: NeonStoreSync;
   /** Overridable so tests need no native PTY. */
-  createPty?: (shell: TerminalShell) => Promise<PtyProcessLike>;
+  createPty?: (shell: TerminalShell, workspace?: import('./previewMockRunner.ts').PreviewWorkspaceAdapter) => Promise<PtyProcessLike>;
   /** kubectl bound into the terminal; from the client wiring. */
   kubectlBinary?: string;
   /** Optional Google OAuth/sync env override (defaults to `process.env`). */
@@ -4696,7 +4696,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           },
           cwd: session.workspaceDir,
         };
-        workstationPty = await createPty(shell);
+        workstationPty = await createPty(shell, terminalSandboxManager.previewWorkspace(session.id, session.exerciseNumber ?? 1));
         if (socketClosedBeforeAttach || socket.readyState !== socket.OPEN) {
           try { workstationPty.kill(); } catch { /* early close */ }
           return;
