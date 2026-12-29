@@ -516,11 +516,14 @@ export function TerminalPane({
       workspaceRevisionRef.current = result.revision ?? undefined;
       onWorkspaceRevisionChange?.(result.revision ?? null);
       setWorkspaceGate('ready');
+      setWorkspaceState('restoring');
       setWorkspaceMessage(result.fileCount > 0 ? `${result.fileCount} file${result.fileCount === 1 ? '' : 's'} ready to restore` : 'Drive workspace ready');
     }).catch((error: unknown) => {
       if (cancelled) return;
       const code = (error as { code?: string })?.code;
       const required = code === 'WORKSPACE_SYNC_REQUIRED' || code === 'DRIVE_SCOPE_REQUIRED' || code === 'UNAUTHORIZED' || code === 'OAUTH_NOT_CONFIGURED';
+      setWorkspaceState(required ? 'blocked' : 'error');
+      setWorkspaceConflicts([]);
       setWorkspaceGate(required ? 'blocked' : 'error');
       setWorkspaceMessage(required ? 'Connect Google Drive with app-data access before opening the terminal.' : (error instanceof Error ? error.message : 'Google Drive workspace unavailable'));
     });

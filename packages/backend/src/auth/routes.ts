@@ -118,6 +118,7 @@ export interface AuthSyncRouteDeps {
   workspaceSandbox?: {
     captureWorkspace: (sessionId: string, labNumber: number) => Promise<WorkspaceSnapshot>;
     restoreWorkspace: (sessionId: string, labNumber: number, files: readonly WorkspaceFileRecord[]) => Promise<void>;
+    clearRetainedWorkspaceSnapshot?: (sessionId: string) => void;
   };
 }
 
@@ -698,6 +699,16 @@ function sendSyncError(
     return reply.code(502).send({
       error: 'DRIVE_UPSTREAM_ERROR',
       message: safeMsg,
+    });
+  }
+
+  if ((err as { code?: unknown })?.code === 'SANDBOX_UNAVAILABLE') {
+    const safeMsg = 'Terminal workspace is unavailable. Reopen the terminal and retry Drive sync; no Drive data was changed.';
+    recordSyncError(safeMsg);
+    return reply.code(503).send({
+      error: 'WORKSPACE_UNAVAILABLE',
+      message: safeMsg,
+      retryable: true,
     });
   }
 
@@ -2220,6 +2231,7 @@ export function registerAuthAndSyncRoutes(
       });
       if (outcome.conflict) return reply.code(409).send({ error: 'WORKSPACE_CONFLICT', conflicts: outcome.conflicts, remoteRevision: outcome.remoteRevision });
       ctx.store.upsertSyncState(ctx.account.id, { driveEnabled: 1, driveFileId: outcome.uploaded.id, lastSyncedAt: nowIso, lastSnapshotSha256: outcome.snapshot.checksumSha256, lastStatus: 'synced', lastError: null, updatedAt: nowIso });
+      deps.workspaceSandbox.clearRetainedWorkspaceSnapshot?.(request.params.id);
       return { ok: true, revision: workspaceRevision(outcome.files), syncedAt: nowIso, fileCount: outcome.files.length, byteCount: outcome.files.reduce((sum, file) => sum + Buffer.byteLength(file.contentBase64, 'base64'), 0), status: 'synced' };
     } catch (err) {
       return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, 'merge', deps.observability);

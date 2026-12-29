@@ -4528,6 +4528,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           set?.delete(activeHandle);
           if (set?.size === 0) activePtys.delete(session.id);
           const pending = (async () => {
+            // Capture before reaping the sandbox. The app's final Drive sync
+            // follows the terminal close over HTTP, so without this handoff a
+            // normal WebSocket close loses the only in-memory workspace view.
+            if (session.exerciseNumber !== undefined) {
+              const labNumber = session.exerciseNumber;
+              await terminalSandboxManager.captureWorkspace(session.id, labNumber).catch(() => {});
+            }
             if (terminalMode === 'container' && !deps.createPty) {
               await Promise.race([
                 ptyExited,

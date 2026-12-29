@@ -1764,6 +1764,14 @@ export class TerminalSandboxManager {
   private readonly sessionLaunchChains = new Map<string, Promise<unknown>>();
   /** Number of queued `prepareLaunch` calls awaiting the per-session mutex so reaps preserve their slot. */
   private readonly pendingLaunchCounts = new Map<string, number>();
+  /**
+   * Last safely captured workspace for a session whose terminal transport has
+   * already closed.  The browser performs its final Drive sync immediately
+   * after the WebSocket closes, so the sandbox may be reaped before the HTTP
+   * sync request arrives.  Keep this bounded, account/session-scoped snapshot
+   * until the sync succeeds or the session is explicitly torn down.
+   */
+  private readonly retainedWorkspaceSnapshots = new Map<string, WorkspaceSnapshot>();
 
   constructor(options: TerminalSandboxManagerOptions = {}) {
     this.runner = options.runner ?? createProcessRunner();
@@ -1805,6 +1813,10 @@ export class TerminalSandboxManager {
 
   hasActiveContainer(sessionId: string): boolean {
     return this.sessions.get(sessionId)?.active === true;
+  }
+
+  clearRetainedWorkspaceSnapshot(sessionId: string): void {
+    this.retainedWorkspaceSnapshots.delete(sessionId);
   }
 
   /**
@@ -2593,8 +2605,16 @@ export class TerminalSandboxManager {
   /** Capture only regular files below the sandbox's learner workspace. */
   async captureWorkspace(sessionId: string, labNumber: number): Promise<WorkspaceSnapshot> {
     const state = this.sessions.get(sessionId);
-    if (!state || !state.workspaceRoot) throw new SandboxUnavailableError('Terminal workspace is not ready');
-    if (!state.usedContainer) return captureWorkspaceDirectory(state.workspaceRoot, labNumber);
+    if (!state || !state.workspaceRoot || (!state.active && state.artifactDir === null)) {
+      const retained = this.retainedWorkspaceSnapshots.get(sessionId);
+      if (retained) return retained;
+      throw new SandboxUnavailableError('Terminal workspace is not ready');
+    }
+    if (!state.usedContainer) {
+      const snapshot = captureWorkspaceDirectory(state.workspaceRoot, labNumber);
+      this.retainedWorkspaceSnapshots.set(sessionId, snapshot);
+      return snapshot;
+    }
     const script = [
       'set -e',
       'find /workspace -xdev -type f -print0 | while IFS= read -r -d "" file; do',
@@ -2618,7 +2638,9 @@ export class TerminalSandboxManager {
       const row = validateWorkspaceFileRecord({ labNumber, path, contentBase64: parts[3], sha256: createHash('sha256').update(Buffer.from(parts[3]!, 'base64')).digest('hex'), mode: Number.parseInt(parts[1]!, 10), modifiedAt: new Date(epoch * 1000).toISOString() }, labNumber);
       files.push(row);
     }
-    return { files, revision: workspaceRevision(files), updatedAt: new Date().toISOString() };
+    const snapshot = { files, revision: workspaceRevision(files), updatedAt: new Date().toISOString() };
+    this.retainedWorkspaceSnapshots.set(sessionId, snapshot);
+    return snapshot;
   }
 
   /** Restore validated workspace files atomically into an active sandbox. */
@@ -2764,6 +2786,7 @@ export class TerminalSandboxManager {
       if ((this.pendingLaunchCounts.get(sessionId) ?? 0) === 0) {
         this.reservedContainerSlots.delete(sessionId);
       }
+      this.retainedWorkspaceSnapshots.delete(sessionId);
 
       if (netName) {
         const cpContainer = `${state.clusterName}-control-plane`;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -24,7 +24,7 @@ import {
   sandboxContainerNameFor,
   sandboxNetworkNameFor,
 } from '../src/terminalSandbox.ts';
-import { labWorkspaceSubpath } from '../src/workspace.ts';
+import { labWorkspaceSubpath, resolveWorkspaceRoot } from '../src/workspace.ts';
 import { createTestSandboxRuntimeDir } from './helpers/sandboxRuntimeDir.ts';
 import { makeFakePty } from './topology/acceptance-fixtures.ts';
 
@@ -75,6 +75,47 @@ function sumWsRejections(promText: string): number {
   }
   return total;
 }
+
+test('retains the last workspace snapshot across terminal transport cleanup for final Drive sync', async () => {
+  const rt = createTestSandboxRuntimeDir('workspace-retain-');
+  const kubeconfig = join(rt.dir, 'kc.yaml');
+  writeFileSync(kubeconfig, MINIMAL_KUBECONFIG, 'utf8');
+  const sessionId = 'sess-workspace-retain';
+  const workspaceDir = join(resolveWorkspaceRoot(), `retain-${Date.now()}`);
+  mkdirSync(workspaceDir, { recursive: true });
+  const manager = new TerminalSandboxManager({
+    env: { CKA_TERMINAL_SANDBOX_MODE: 'host' },
+    tempBaseDir: rt.dir,
+  });
+
+  try {
+    await manager.prepareLaunch({
+      sessionId,
+      clusterName: 'cka-retain01',
+      kubeconfig,
+      hostWorkspaceDir: workspaceDir,
+      isAdminOverrideActive: () => false,
+      onPolicyEvent: () => {},
+    });
+    writeFileSync(join(workspaceDir, 'lab-12.txt'), 'persist me\n', 'utf8');
+
+    const captured = await manager.captureWorkspace(sessionId, 12);
+    await manager.reapSessionContainer(sessionId);
+    const afterTransportClose = await manager.captureWorkspace(sessionId, 12);
+
+    assert.deepEqual(afterTransportClose, captured);
+    assert.equal(afterTransportClose.files[0]?.path, 'lab-12.txt');
+    manager.clearRetainedWorkspaceSnapshot(sessionId);
+    await assert.rejects(
+      () => manager.captureWorkspace(sessionId, 12),
+      (error: unknown) => error instanceof SandboxUnavailableError,
+    );
+  } finally {
+    await manager.close();
+    rmSync(workspaceDir, { recursive: true, force: true });
+    rt.cleanup();
+  }
+});
 
 function parseRejectionSample(promText: string, reason: WsRejectionReason): number {
   const re = new RegExp(`^cka_ws_terminal_rejections_total\\{reason="${reason}"\\}\\s+([0-9.eE+-]+)$`, 'm');
