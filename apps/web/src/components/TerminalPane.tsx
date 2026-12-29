@@ -78,6 +78,11 @@ const STATUS_CLASS: Record<TerminalStatus, string> = {
 
 const WORKSPACE_RESTORE_TIMEOUT_MS = 15_000;
 
+/** Keep a live terminal attached while retrying its Drive workspace restore. */
+export function shouldReconnectForWorkspaceRetry(status: TerminalStatus): boolean {
+  return status !== 'open';
+}
+
 export interface TerminalRestrictionInfoBannerProps {
   onDismiss: () => void;
   mobileMode?: boolean;
@@ -834,8 +839,10 @@ export function TerminalPane({
     setWorkspaceMessage('Retrying Google Drive workspace restore…');
     setWorkspaceConflicts([]);
     setWorkspaceAttempt((attempt) => attempt + 1);
-    setReconnectKey((key) => key + 1);
-  }, []);
+    if (shouldReconnectForWorkspaceRetry(status)) {
+      setReconnectKey((key) => key + 1);
+    }
+  }, [status]);
 
   const handleOpenAdminModal = useCallback(() => {
     adminControllerRef.current?.open();
