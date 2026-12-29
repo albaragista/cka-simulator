@@ -52,6 +52,8 @@ export interface TerminalPaneProps {
   initialInfoBannerExpanded?: boolean;
   /** Suppress non-1008 transient disconnect callouts during intentional pause/leave/switch. */
   suppressDisconnectBanner?: boolean;
+  /** Keep App-level pause/end sync conflict-aware with the latest restored revision. */
+  onWorkspaceRevisionChange?: (revision: string | null) => void;
   /** Optional initial status override for deterministic SSR/unit tests. */
   initialStatus?: TerminalStatus;
   /** Optional initial WS close code override for deterministic SSR/unit tests. */
@@ -438,6 +440,7 @@ export function TerminalPane({
   initialKeyboardOpen,
   initialInfoBannerExpanded = false,
   suppressDisconnectBanner = false,
+  onWorkspaceRevisionChange,
   initialStatus,
   initialDisconnectCloseCode = null,
 }: TerminalPaneProps) {
@@ -509,6 +512,7 @@ export function TerminalPane({
     void preflightTerminalWorkspace(sessionId, exerciseNumber).then((result) => {
       if (cancelled) return;
       workspaceRevisionRef.current = result.revision ?? undefined;
+      onWorkspaceRevisionChange?.(result.revision ?? null);
       setWorkspaceGate('ready');
       setWorkspaceMessage(result.fileCount > 0 ? `${result.fileCount} file${result.fileCount === 1 ? '' : 's'} ready to restore` : 'Drive workspace ready');
     }).catch((error: unknown) => {
@@ -519,7 +523,7 @@ export function TerminalPane({
       setWorkspaceMessage(required ? 'Connect Google Drive with app-data access before opening the terminal.' : (error instanceof Error ? error.message : 'Google Drive workspace unavailable'));
     });
     return () => { cancelled = true; };
-  }, [sessionId, exerciseNumber, workspaceAttempt]);
+  }, [sessionId, exerciseNumber, workspaceAttempt, onWorkspaceRevisionChange]);
 
   const terminalSessionId = exerciseNumber ? (workspaceGate === 'ready' ? sessionId : null) : sessionId;
 
@@ -581,6 +585,7 @@ export function TerminalPane({
     void restoreTerminalWorkspace(terminalSessionId, exerciseNumber).then((result) => {
       if (cancelled) return;
       workspaceRevisionRef.current = result.revision ?? undefined;
+      onWorkspaceRevisionChange?.(result.revision ?? null);
       setWorkspaceState('synced');
       setWorkspaceConflicts([]);
       setWorkspaceMessage(`${result.restoredFileCount} file${result.restoredFileCount === 1 ? '' : 's'} restored`);
@@ -591,7 +596,7 @@ export function TerminalPane({
       setWorkspaceMessage(code === 'DRIVE_SCOPE_REQUIRED' || code === 'UNAUTHORIZED' ? 'Connect Google Drive to persist terminal files.' : (error instanceof Error ? error.message : 'Workspace restore failed'));
     });
     return () => { cancelled = true; };
-  }, [terminalSessionId, exerciseNumber, status]);
+  }, [terminalSessionId, exerciseNumber, status, onWorkspaceRevisionChange]);
 
   useEffect(() => {
     if (!terminalSessionId || !exerciseNumber || status !== 'open' || workspaceState !== 'synced') return;
@@ -604,6 +609,7 @@ export function TerminalPane({
       }).then((result) => {
         if (cancelled) return;
         workspaceRevisionRef.current = result.revision;
+        onWorkspaceRevisionChange?.(result.revision);
         setWorkspaceState('synced');
         setWorkspaceMessage(`${result.fileCount} file${result.fileCount === 1 ? '' : 's'} checkpointed`);
       }).catch((error: unknown) => {
@@ -624,7 +630,7 @@ export function TerminalPane({
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [terminalSessionId, exerciseNumber, status, workspaceState]);
+  }, [terminalSessionId, exerciseNumber, status, workspaceState, onWorkspaceRevisionChange]);
 
   const resolveWorkspaceConflict = useCallback((path: string, action: 'keep_local' | 'keep_drive' | 'skip') => {
     if (!terminalSessionId || !exerciseNumber) return;
@@ -637,6 +643,7 @@ export function TerminalPane({
       resolutions: Object.entries(next).map(([conflictPath, conflictAction]) => ({ path: conflictPath, action: conflictAction })),
     }).then((result) => {
       workspaceRevisionRef.current = result.revision;
+      onWorkspaceRevisionChange?.(result.revision);
       setWorkspaceConflicts([]);
       setWorkspaceResolutions({});
       setWorkspaceState('synced');
@@ -652,7 +659,7 @@ export function TerminalPane({
         setWorkspaceMessage(error instanceof Error ? error.message : 'Conflict resolution failed; retry available.');
       }
     });
-  }, [exerciseNumber, terminalSessionId, workspaceResolutions]);
+  }, [exerciseNumber, terminalSessionId, workspaceResolutions, onWorkspaceRevisionChange]);
 
   const handleDisconnect = useCallback((detail: TerminalDisconnectDetail) => {
     setConnectionState((prev) => ({

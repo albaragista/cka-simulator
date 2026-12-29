@@ -586,6 +586,11 @@ test('terminal workspace preflight and sync helpers use owned routes and preserv
     );
     assert.equal(conflictStub.calls[0]![0], '/api/sessions/session-one/workspace/sync');
     assert.equal(conflictStub.calls[0]![1]!.method, 'POST');
+    assert.equal(conflictStub.calls[0]![1]!.body, JSON.stringify({
+      exerciseNumber: 12,
+      baseRevision: 'rev-1',
+      resolutions: [{ path: 'manifests/pod.yaml', action: 'keep_local' }],
+    }));
   } finally {
     conflictStub.restore();
   }

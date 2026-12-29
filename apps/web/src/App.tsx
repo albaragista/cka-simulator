@@ -131,6 +131,7 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
 
   const [session, setSession] = useState<SessionView | null>(null);
+  const workspaceRevisionRef = useRef<string | null>(null);
   const [exam, setExam] = useState<MockExamDetail | null>(null);
   const [exercises, setExercises] = useState<ExerciseSummary[]>([]);
 
@@ -884,8 +885,11 @@ export function App() {
     setPausingSession(true);
     setError(null);
     try {
-      if (session.exerciseNumber && authSession?.authenticated && authSession.drive.scopeGranted) {
-        await syncTerminalWorkspace(session.id, { exerciseNumber: session.exerciseNumber });
+      if (session.exerciseNumber) {
+        await syncTerminalWorkspace(session.id, {
+          exerciseNumber: session.exerciseNumber,
+          baseRevision: workspaceRevisionRef.current ?? undefined,
+        });
       }
       await pauseSession(session.id);
       setSession(null);
@@ -901,7 +905,7 @@ export function App() {
     } finally {
       setPausingSession(false);
     }
-  }, [session, authSession?.authenticated, authSession?.drive.scopeGranted, refreshHistory, refreshAttendance]);
+  }, [session, refreshHistory, refreshAttendance]);
 
   const exit = useCallback(async () => {
     sessionSwitchGuardRef.current?.invalidate();
@@ -911,8 +915,11 @@ export function App() {
     const id = activeSession?.id;
     try {
       if (!id) return;
-      if (activeSession?.exerciseNumber && authSession?.authenticated && authSession.drive.scopeGranted) {
-        await syncTerminalWorkspace(id, { exerciseNumber: activeSession.exerciseNumber });
+      if (activeSession?.exerciseNumber) {
+        await syncTerminalWorkspace(id, {
+          exerciseNumber: activeSession.exerciseNumber,
+          baseRevision: workspaceRevisionRef.current ?? undefined,
+        });
       }
       await destroySession(id);
       setSession(null);
@@ -926,7 +933,15 @@ export function App() {
     } finally {
       setExitingSession(false);
     }
-  }, [session, authSession?.authenticated, authSession?.drive.scopeGranted, refreshHistory, refreshAttendance]);
+  }, [session, refreshHistory, refreshAttendance]);
+
+  const handleWorkspaceRevisionChange = useCallback((revision: string | null) => {
+    workspaceRevisionRef.current = revision;
+  }, []);
+
+  useEffect(() => {
+    workspaceRevisionRef.current = null;
+  }, [session?.id]);
 
   const handleSessionUpdated = useCallback((updated: SessionView) => {
     setSession((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev));
@@ -1199,6 +1214,7 @@ export function App() {
         switchingSession={switchingSession}
         exitingSession={exitingSession}
         onSessionUpdated={handleSessionUpdated}
+        onWorkspaceRevisionChange={handleWorkspaceRevisionChange}
         onLock={onLockAction}
         locking={lockscreen.locking}
       />
@@ -1221,6 +1237,7 @@ export function App() {
         switchingSession={switchingSession}
         exitingSession={exitingSession}
         onSessionUpdated={handleSessionUpdated}
+        onWorkspaceRevisionChange={handleWorkspaceRevisionChange}
         onLock={onLockAction}
         locking={lockscreen.locking}
       />

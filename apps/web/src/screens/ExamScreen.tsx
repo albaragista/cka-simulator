@@ -72,6 +72,8 @@ interface ExamScreenProps {
   exitingSession?: boolean;
   /** Called when the server confirms an updated SessionView (e.g. lab switch PATCH). */
   onSessionUpdated?: (session: SessionView) => void;
+  /** Latest Drive workspace revision for conflict-aware pause/end sync. */
+  onWorkspaceRevisionChange?: (revision: string | null) => void;
   /** Present when the server admin passphrase lock screen is enabled and unlocked. */
   onLock?: () => void;
   locking?: boolean;
@@ -107,6 +109,7 @@ export function ExamScreen({
   switchingSession = false,
   exitingSession = false,
   onSessionUpdated,
+  onWorkspaceRevisionChange,
   onLock,
   locking = false,
   mobileMode,
@@ -969,6 +972,7 @@ export function ExamScreen({
             mobileMode={isMobileMode}
             visible={true}
             suppressDisconnectBanner={suppressTerminalDisconnect}
+            onWorkspaceRevisionChange={onWorkspaceRevisionChange}
           />
         ) : (
           <>
@@ -1113,6 +1117,7 @@ export function ExamScreen({
                 mobileMode={isMobileMode}
                 visible={!isMobileMode || mobileTab === 'terminal'}
                 suppressDisconnectBanner={suppressTerminalDisconnect}
+                onWorkspaceRevisionChange={onWorkspaceRevisionChange}
               />
             </div>
 
