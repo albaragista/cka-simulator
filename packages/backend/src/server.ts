@@ -2392,6 +2392,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (Array.isArray(content.references)) effective.frontMatter = { ...effective.frontMatter, links: content.references.filter((item): item is { label: string; url: string } => !!item && typeof item === 'object' && typeof (item as Record<string, unknown>).label === 'string' && typeof (item as Record<string, unknown>).url === 'string').map((item) => ({ label: item.label, href: item.url })) };
     return effective;
   };
+  const effectiveExercise = (number: number): Exercise | undefined => {
+    const source = deps.content.byNumber.get(number);
+    return source ? applyCanonicalOverride(source, canonicalOverride(number)) : undefined;
+  };
   const canonicalPayload = (source: Exercise, row: import('./store.ts').AdminLabRow | undefined) => {
     const effective = applyCanonicalOverride(source, row);
     const projection = projectCanonicalLabs([effective])[0]!;
@@ -3151,28 +3155,34 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.get('/api/exercises', async () =>
-    deps.content.exercises.map((exercise) => ({
-      ...exerciseSummary(exercise),
-      summary: exercise.summary,
-      hints: exercise.hints,
-      setupBlocks: exercise.setupBlocks,
-      solution: exercise.solution,
-      tasks: exercise.tasks,
-      taskText: exercise.taskText,
-      gotchas: exercise.gotchas,
-      keyLearning: exercise.keyLearning,
-      conventions: exercise.conventions,
-      context: exercise.context,
-      setupProse: exercise.setupProse,
-      verifyBlocks: exercise.verifyBlocks,
-      cleanupBlocks: exercise.cleanupBlocks,
-      resources: exercise.resources,
-      runnableReason: exercise.runnableReason,
-      taskChecks: labTaskChecks(exercise).map((task) => task.title),
-      taskCheckDetails: labTaskChecks(exercise).map((task) => ({ id: task.check.id, title: task.title, command: commandOf(task.check), expected: describeExpectation(task.check.expect) })),
-      links: resolveExerciseLinks(exercise),
-      cheatsheetHref: '/api/docs/cheatsheet/cka-cheatsheet.md',
-    })),
+    deps.content.exercises.map((source) => {
+      const exercise = applyCanonicalOverride(source, canonicalOverride(source.number));
+      const effectiveFields = exercise as unknown as Record<string, unknown>;
+      return {
+        ...exerciseSummary(exercise),
+        summary: exercise.summary,
+        hints: exercise.hints,
+        setupBlocks: exercise.setupBlocks,
+        solution: exercise.solution,
+        tasks: exercise.tasks,
+        taskText: exercise.taskText,
+        gotchas: exercise.gotchas,
+        keyLearning: exercise.keyLearning,
+        conventions: exercise.conventions,
+        context: exercise.context,
+        setupProse: exercise.setupProse,
+        verifyBlocks: exercise.verifyBlocks,
+        commandValidations: effectiveFields.commandValidations,
+        actionableChecks: effectiveFields.actionableChecks,
+        cleanupBlocks: exercise.cleanupBlocks,
+        resources: exercise.resources,
+        runnableReason: exercise.runnableReason,
+        taskChecks: labTaskChecks(exercise).map((task) => task.title),
+        taskCheckDetails: labTaskChecks(exercise).map((task) => ({ id: task.check.id, title: task.title, command: commandOf(task.check), expected: describeExpectation(task.check.expect) })),
+        links: resolveExerciseLinks(exercise),
+        cheatsheetHref: '/api/docs/cheatsheet/cka-cheatsheet.md',
+      };
+    }),
   );
 
   app.get('/api/mock-exams', async () => deps.content.mockExams.map((exam) => examSummary(exam)));
@@ -3721,7 +3731,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (!session) return reply.code(404).send({ error: 'session not found' });
 
       const number = Number(request.body?.exerciseNumber);
-      const exercise = deps.content.byNumber.get(number);
+      const exercise = effectiveExercise(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
 
       return setupExercise(exercise, session.client);
@@ -3751,7 +3761,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
 
       const number = Number(request.body?.exerciseNumber);
-      const exercise = deps.content.byNumber.get(number);
+      const exercise = effectiveExercise(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
 
       let report: import('./grader/types.ts').GradeReport;
@@ -3804,7 +3814,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (!tasks) return reply.code(404).send({ error: `exam question ${questionNumber} not found` });
     } else {
       const number = Number(request.body?.exerciseNumber);
-      const exercise = deps.content.byNumber.get(number);
+      const exercise = effectiveExercise(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
       tasks = labTaskChecks(exercise);
     }
@@ -3831,7 +3841,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
     const ex =
       session.exerciseNumber !== undefined
-        ? deps.content.exercises.find((e) => e.number === session.exerciseNumber)
+        ? effectiveExercise(session.exerciseNumber)
         : undefined;
     return deriveWorkspaceSubpath({
       workspaceSubpath: session.workspaceSubpath,

@@ -83,7 +83,13 @@ test('canonical override persists actionable checks and exposes them in effectiv
     assert.ok(Array.isArray(effective.actionableChecks));
     assert.ok(effective.actionableChecks.some((check: { command?: string }) => check.command === 'kubectl get namespace exercise-01'));
     assert.ok(Array.isArray(effective.commandValidations));
-    assert.ok(effective.commandValidations.some((check: { command?: string }) => check.command === 'k get pod web -n exercise-01'));
+    assert.ok(effective.commandValidations.some((check: { command?: string }) => check.command === 'kubectl get pods'));
+
+    const session = await sessions.create({ exerciseNumber: 1, accountId: 'admin-canonical' });
+    const graded = await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/grade`, headers: { cookie: `cka_session=${token}` }, payload: { exerciseNumber: 1 } });
+    assert.equal(graded.statusCode, 200);
+    const report = graded.json() as { results: Array<{ command: string }> };
+    assert.ok(report.results.some((check) => check.command === 'kubectl get namespace exercise-01'));
   } finally { await app.close(); store.close(); }
 });
 
