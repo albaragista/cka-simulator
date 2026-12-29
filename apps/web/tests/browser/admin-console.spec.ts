@@ -20,10 +20,29 @@ test('authenticated admin can navigate to the Admin Console and load durable pan
   await expect(page.getByTestId('canonical-lab-7')).toContainText('Effective RBAC');
   await page.getByTestId('canonical-lab-7').getByRole('button', { name: 'Edit' }).click();
   await expect(page.getByRole('dialog', { name: 'Edit effective content' })).toBeVisible();
-  await expect(page.getByText('Verification evidence')).toBeVisible();
-  await expect(page.getByText('Actionable checks')).toBeVisible();
+  await page.getByRole('tab', { name: /Verification & grading/ }).click();
+  await expect(page.getByRole('textbox', { name: 'Verification JSON' })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Actionable checks JSON' })).toBeVisible();
   await page.getByRole('button', { name: 'Close' }).click();
   await expect(page.getByRole('dialog', { name: 'Edit effective content' })).toHaveCount(0);
+});
+
+test('JSON grading editor exposes tabs, add/remove controls, and blocks save for invalid JSON', async ({ page }) => {
+  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false } }) }));
+  await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false }) }));
+  for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
+  await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
+  await page.route('**/api/admin/canonical-labs', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ labs: [{ sourceLabId: 'exercise:1', number: 1, source: { title: 'Pods', domain: 'storage' }, effective: { title: 'Pods', domain: 'storage', taskText: ['Create the pod'], verificationRows: [{ id: 'v1', title: 'Pods run', command: 'kubectl get pods', evidenceOnly: false }] }, override: { id: 'c1', title: 'Pods', published: true, metadata: { content: {} } } }] }) }));
+  await page.goto('/#admin');
+  await page.getByTestId('canonical-lab-1').getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByRole('tab', { name: 'Overview' })).toHaveAttribute('aria-selected', 'true');
+  await page.getByRole('tab', { name: /Verification & grading/ }).click();
+  await page.getByRole('button', { name: 'Add verification item' }).click();
+  await expect(page.getByRole('textbox', { name: 'Verification JSON' })).toHaveValue(/Verification check/);
+  await page.getByRole('button', { name: 'Remove last verification item' }).click();
+  await page.getByRole('textbox', { name: 'Verification JSON' }).fill('{bad');
+  await expect(page.getByRole('alert')).toContainText('Expected');
+  await expect(page.getByRole('button', { name: 'Save changes' })).toBeDisabled();
 });
 
 test('existing canonical overrides populate verification evidence and actionable rows for Lab 1 and Lab 10', async ({ page }) => {
@@ -38,13 +57,11 @@ test('existing canonical overrides populate verification evidence and actionable
   await page.goto('/#admin');
   for (const lab of [{ number: 1, command: 'kubectl get pods', title: 'Pods run' }, { number: 10, command: 'kubectl get pvc', title: 'PVC is bound' }]) {
     await page.getByTestId(`canonical-lab-${lab.number}`).getByRole('button', { name: 'Edit' }).click();
-    await expect(page.getByLabel('Verification command 1', { exact: true })).toHaveValue(lab.command);
-    await expect(page.getByLabel('Verification command 1 exit code')).toHaveValue('0');
-    await expect(page.getByLabel(`Actionable check 1 title`)).toHaveValue(lab.title);
-    await expect(page.getByLabel('Actionable check 1 command')).toHaveValue(lab.command);
-    await expect(page.getByLabel('Actionable check 1 expected output')).toHaveValue(lab.number === 1 ? 'Running' : '');
-    await expect(page.getByLabel('Actionable check 1 pattern')).toHaveValue(lab.number === 1 ? '' : 'Bound');
-    await expect(page.getByLabel('Actionable check 1 exit code')).toHaveValue('0');
+    await page.getByRole('tab', { name: /Verification & grading/ }).click();
+    await expect(page.getByRole('textbox', { name: 'Verification JSON' })).toHaveValue(new RegExp(lab.command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    await expect(page.getByRole('textbox', { name: 'Verification JSON' })).toHaveValue(/expectedExitCode/);
+    await expect(page.getByRole('textbox', { name: 'Actionable checks JSON' })).toHaveValue(new RegExp(lab.title));
+    await expect(page.getByRole('textbox', { name: 'Actionable checks JSON' })).toHaveValue(new RegExp(lab.command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     await page.getByRole('button', { name: 'Close' }).click();
   }
 });
@@ -61,12 +78,10 @@ test('verify-block rows open complete without import/copy and blank actionable r
   }] }) }));
   await page.goto('/#admin');
   await page.getByTestId('canonical-lab-1').getByRole('button', { name: 'Edit' }).click();
-  await expect(page.getByLabel('Actionable check 1 title')).toHaveCount(0);
-  await page.getByText('Verification evidence / Verification commands').click();
+  await page.getByRole('tab', { name: /Verification & grading/ }).click();
   await expect(page.getByRole('button', { name: 'Import as verification' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Copy to actionable' })).toHaveCount(0);
-  await expect(page.getByLabel('Verification command 1', { exact: true })).toHaveValue('kubectl get pods');
-  await expect(page.getByLabel('Verification command 1 exit code')).toHaveValue('0');
+  await expect(page.getByRole('textbox', { name: 'Verification JSON' })).toHaveValue(/kubectl get pods/);
 });
 
 test('canonical editor saves arbitrary reference text unchanged', async ({ page }) => {
@@ -112,7 +127,8 @@ test.describe('canonical editor mobile regression', () => {
     await page.goto('/#admin');
     for (const number of [1, 10]) {
       await page.getByTestId(`canonical-lab-${number}`).getByRole('button', { name: 'Edit' }).click();
-      await expect(page.getByLabel('Actionable check 1 command')).toHaveValue('kubectl get pods');
+      await page.getByRole('tab', { name: /Verification & grading/ }).click();
+      await expect(page.getByRole('textbox', { name: 'Verification JSON' })).toHaveValue(/kubectl get pods/);
       await expect(page.getByRole('button', { name: 'Import as verification' })).toHaveCount(0);
       await expect(page.getByRole('button', { name: 'Copy to actionable' })).toHaveCount(0);
       await page.getByRole('button', { name: 'Close' }).click();

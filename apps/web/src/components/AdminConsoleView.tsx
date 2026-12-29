@@ -81,7 +81,7 @@ type CanonicalEditorProps = {
 const asRecord = (value: unknown): Record<string, unknown> => value && typeof value === 'object' ? value as Record<string, unknown> : {};
 const textValue = (value: unknown): string => typeof value === 'string' ? value : '';
 
-function CanonicalEditor({ form, setField, onSubmit, onCancel, saving }: CanonicalEditorProps) {
+export function LegacyCanonicalEditor({ form, setField, onSubmit, onCancel, saving }: CanonicalEditorProps) {
   const setSolution = (patch: Record<string, unknown>) => setField('solution', { ...asRecord(form.solution), ...patch });
   const solution = asRecord(form.solution);
   const solutionProse = Array.isArray(solution.prose) ? solution.prose.map(textValue) : [];
@@ -101,6 +101,68 @@ function CanonicalEditor({ form, setField, onSubmit, onCancel, saving }: Canonic
       </form>
     </div>
   );
+}
+
+function CanonicalEditor({ form, setField, onSubmit, onCancel, saving }: CanonicalEditorProps) {
+  type Tab = 'overview' | 'tasks' | 'grading' | 'references' | 'setup';
+  const [tab, setTab] = useState<Tab>('overview');
+  const [verificationJson, setVerificationJson] = useState(() => JSON.stringify(form.verificationCommands.map((row) => ({ ...row, expectedExitCode: row.exitStatus ?? 0 })), null, 2));
+  const [actionableJson, setActionableJson] = useState(() => JSON.stringify(form.actionableChecks, null, 2));
+  const [jsonErrors, setJsonErrors] = useState<Record<string, string>>({});
+  const tabs: Array<[Tab, string]> = [['overview', 'Overview'], ['tasks', `Tasks ${form.taskSteps.length}`], ['grading', `Verification & grading (${form.verificationCommands.length}/${form.actionableChecks.length})`], ['references', `References ${form.references.length}`], ['setup', 'Setup & cleanup']];
+  const parseRows = (text: string, field: 'verification' | 'actionable') => {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (!Array.isArray(parsed)) throw new Error(`${field} must be a JSON array.`);
+      if (field === 'verification') {
+        setField('verificationCommands', parsed.map((item) => {
+          const row = asRecord(item);
+          const expectedExitCode = typeof row.expectedExitCode === 'number' ? row.expectedExitCode : typeof row.exitStatus === 'number' ? row.exitStatus : 0;
+          return { ...row, command: textValue(row.command), exitStatus: expectedExitCode } as CanonicalLabForm['verificationCommands'][number];
+        }));
+      } else {
+        setField('actionableChecks', parsed);
+      }
+      setJsonErrors((old) => { const next = { ...old }; delete next[field]; return next; });
+    } catch (error) {
+      setJsonErrors((old) => ({ ...old, [field]: error instanceof Error ? error.message : 'Invalid JSON.' }));
+    }
+  };
+  const updateJson = (field: 'verification' | 'actionable', value: string) => { field === 'verification' ? setVerificationJson(value) : setActionableJson(value); parseRows(value, field); };
+  const formatJson = (field: 'verification' | 'actionable') => {
+    const value = field === 'verification' ? verificationJson : actionableJson;
+    try { const formatted = JSON.stringify(JSON.parse(value), null, 2); updateJson(field, formatted); } catch { /* parseRows already reports the readable error */ }
+  };
+  const resetJson = () => { const v = JSON.stringify(form.verificationCommands.map((row) => ({ ...row, expectedExitCode: row.exitStatus ?? 0 })), null, 2); const a = JSON.stringify(form.actionableChecks, null, 2); setVerificationJson(v); setActionableJson(a); setJsonErrors({}); };
+  const append = (field: 'verification' | 'actionable') => {
+    const current = field === 'verification' ? form.verificationCommands : form.actionableChecks;
+    const next = [...current, field === 'verification' ? { id: `client-verification-${Date.now()}`, title: 'Verification check', command: '', expectedOutput: '', pattern: '', flags: '', expectedExitCode: 0, exitStatus: 0, gradeable: true, provenance: 'admin' } : { checkId: `client-actionable-${Date.now()}`, title: 'Actionable check', command: '', expectedOutput: '', pattern: '', flags: '', expectedExitCode: 0, gradeable: true, provenance: 'admin' }];
+    const text = JSON.stringify(next, null, 2); field === 'verification' ? setVerificationJson(text) : setActionableJson(text); parseRows(text, field);
+  };
+  const removeLast = (field: 'verification' | 'actionable') => {
+    const current = field === 'verification' ? form.verificationCommands : form.actionableChecks;
+    const text = JSON.stringify(current.slice(0, -1).map((row) => field === 'verification' ? { ...asRecord(row), expectedExitCode: typeof asRecord(row).exitStatus === 'number' ? asRecord(row).exitStatus : 0 } : row), null, 2); field === 'verification' ? setVerificationJson(text) : setActionableJson(text); parseRows(text, field);
+  };
+  const jsonEditor = (field: 'verification' | 'actionable', label: string, value: string) => <div className="space-y-2">
+    <div className="flex flex-wrap items-center justify-between gap-2"><label className="text-sm font-medium" htmlFor={`${field}-json`}>{label}</label><div className="flex gap-2"><button type="button" className="admin-action" aria-label={`Add ${field} item`} onClick={() => append(field)}>+</button><button type="button" className="admin-action" aria-label={`Remove last ${field} item`} disabled={(field === 'verification' ? form.verificationCommands.length : form.actionableChecks.length) === 0} onClick={() => removeLast(field)}>−</button><button type="button" className="admin-action" aria-label={`Format ${field} JSON`} onClick={() => formatJson(field)}>Format JSON</button></div></div>
+    <textarea id={`${field}-json`} aria-label={label} className="admin-input min-h-72 w-full font-mono text-xs" spellCheck={false} value={value} onChange={(event) => updateJson(field, event.target.value)} />
+    <p className="text-xs text-fg-muted">JSON array; add/remove controls use schema defaults and preserve stable IDs, provenance, grading fields, and evidence-only state.</p>
+    {jsonErrors[field] ? <p role="alert" className="text-sm text-critical">{jsonErrors[field]}</p> : null}
+  </div>;
+  return <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-2 sm:p-8" role="presentation">
+    <form onSubmit={(event) => { event.preventDefault(); if (!Object.keys(jsonErrors).length) onSubmit(event); }} role="dialog" aria-modal="true" aria-labelledby="canonical-editor-title" className="w-full max-w-5xl space-y-4 rounded-card border border-ink-line bg-ink-2 p-3 shadow-2xl sm:p-6">
+      <header className="flex items-start justify-between gap-4 border-b border-ink-line pb-4"><div><p className="text-xs text-fg-muted">Canonical learner lab</p><h3 id="canonical-editor-title" className="text-lg font-semibold">Edit effective content</h3></div><button type="button" className="admin-action" onClick={onCancel}>Close</button></header>
+      <div role="tablist" aria-label="Canonical lab editor sections" className="flex gap-1 overflow-x-auto border-b border-ink-line pb-2">{tabs.map(([id, label]) => <button key={id} type="button" role="tab" aria-selected={tab === id} aria-controls={`canonical-panel-${id}`} className={`admin-action whitespace-nowrap ${tab === id ? 'primary' : ''}`} onClick={() => setTab(id)}>{label}</button>)}</div>
+      <section id={`canonical-panel-${tab}`} role="tabpanel" tabIndex={0} aria-label={tabs.find(([id]) => id === tab)?.[1]} className="min-h-72">
+        {tab === 'overview' ? <div className="grid gap-3 md:grid-cols-2"><label className="text-sm">Title<input aria-label="Canonical lab title" className="admin-input" value={form.title} onChange={(e) => setField('title', e.target.value)} /></label><label className="text-sm">Domain<select aria-label="Canonical lab domain" className="admin-input" value={form.domain} onChange={(e) => setField('domain', e.target.value as CanonicalLabForm['domain'])}><option value="">Choose a CKA domain</option>{ADMIN_LAB_DOMAINS.map((d) => <option key={d} value={d}>{DOMAIN_NAME[d]}</option>)}</select></label><label className="text-sm md:col-span-2">Description<textarea aria-label="Canonical lab description" className="admin-input min-h-20" value={form.description} onChange={(e) => setField('description', e.target.value)} /></label><label className="text-sm md:col-span-2">Materials<textarea aria-label="Canonical lab materials" className="admin-input min-h-20" value={form.materials.join('\n')} onChange={(e) => setField('materials', e.target.value.split('\n'))} /></label></div> : null}
+        {tab === 'tasks' ? <div><ol className="space-y-2">{form.taskSteps.map((step, i) => <li key={i} className="flex items-center gap-2"><span className="w-6 text-center text-xs text-accent">{i + 1}</span><input aria-label={`Canonical task ${i + 1}`} className="admin-input !mt-0 flex-1" value={step} onChange={(e) => setField('taskSteps', form.taskSteps.map((x, n) => n === i ? e.target.value : x))} /><button type="button" className="admin-action" aria-label={`Move task ${i + 1} up`} disabled={!i} onClick={() => { const next = [...form.taskSteps]; [next[i - 1], next[i]] = [next[i]!, next[i - 1]!]; setField('taskSteps', next); }}>↑</button><button type="button" className="admin-action" aria-label={`Move task ${i + 1} down`} disabled={i === form.taskSteps.length - 1} onClick={() => { const next = [...form.taskSteps]; [next[i], next[i + 1]] = [next[i + 1]!, next[i]!]; setField('taskSteps', next); }}>↓</button><button type="button" className="admin-action danger" aria-label={`Remove task ${i + 1}`} onClick={() => setField('taskSteps', form.taskSteps.filter((_, n) => n !== i))}>Remove</button></li>)}</ol><button type="button" className="admin-action mt-3" onClick={() => setField('taskSteps', [...form.taskSteps, ''])}>Add task</button></div> : null}
+        {tab === 'grading' ? <div className="space-y-8">{jsonEditor('verification', 'Verification JSON', verificationJson)}{jsonEditor('actionable', 'Actionable checks JSON', actionableJson)}<button type="button" className="admin-action" onClick={resetJson}>Reset JSON to server content</button></div> : null}
+        {tab === 'references' ? <div className="space-y-2">{form.references.map((row, i) => <div key={i} className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]"><input aria-label={`Reference label ${i + 1}`} className="admin-input !mt-0" placeholder="Label" value={row.label} onChange={(e) => setField('references', form.references.map((x, n) => n === i ? { ...x, label: e.target.value } : x))} /><input aria-label={`Reference text ${i + 1}`} className="admin-input !mt-0" placeholder="Reference text" value={row.url} onChange={(e) => setField('references', form.references.map((x, n) => n === i ? { ...x, url: e.target.value } : x))} /><button type="button" className="admin-action danger" onClick={() => setField('references', form.references.filter((_, n) => n !== i))}>Remove</button></div>)}<button type="button" className="admin-action" onClick={() => setField('references', [...form.references, { label: '', url: '' }])}>Add reference</button></div> : null}
+        {tab === 'setup' ? <div className="grid gap-3 md:grid-cols-2"><label className="text-sm">Setup prose<textarea aria-label="Setup prose" className="admin-input min-h-32" value={form.setupProse.join('\n')} onChange={(e) => setField('setupProse', e.target.value.split('\n'))} /></label><label className="text-sm">Cleanup blocks JSON<textarea aria-label="Cleanup blocks JSON" className="admin-input min-h-32 font-mono text-xs" value={JSON.stringify(form.cleanupBlocks, null, 2)} onChange={(e) => { try { const parsed = JSON.parse(e.target.value); if (Array.isArray(parsed)) setField('cleanupBlocks', parsed); } catch { /* preserve text only through valid JSON */ } }} /></label></div> : null}
+      </section>
+      <footer className="flex flex-wrap justify-end gap-2 border-t border-ink-line pt-4"><button type="button" className="admin-action" onClick={onCancel}>Cancel</button><button className="admin-action primary" disabled={saving || Object.keys(jsonErrors).length > 0}>{saving ? 'Saving…' : 'Save changes'}</button></footer>
+    </form>
+  </div>;
 }
 
 function CodeBlockEditor({ label, blocks, setBlocks }: { label: string; blocks: unknown[]; setBlocks: (blocks: unknown[]) => void }) {
