@@ -202,9 +202,11 @@ test('explicit actionable checks normalize into grader checks without promoting 
 test('actionable checks deduplicate existing authored commands and reject unsafe commands', () => {
   const duplicate = { command: 'kubectl get namespace exercise-01', title: 'Duplicate namespace' };
   const unsafe = { command: 'kubectl get namespace exercise-01; echo leaked', title: 'Unsafe' };
+  const arbitrary = { command: 'echo leaked', title: 'Arbitrary shell command' };
   const set = checkSetFor({ number: 1, verifyBlocks: [], actionableChecks: [duplicate, unsafe] });
   assert.equal(set.checks.filter((check) => check.title === 'Duplicate namespace').length, 0);
   assert.equal(normalizeActionableChecks(1, [unsafe]).length, 0);
+  assert.equal(normalizeActionableChecks(1, [arbitrary]).length, 0);
 });
 
 test('verification command rows are grading source by default and support explicit evidence-only rows', async () => {

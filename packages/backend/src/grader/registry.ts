@@ -100,11 +100,14 @@ function normalizeRows(exerciseNumber: number, rows: unknown[], kind: 'verificat
     const command = typeof row.command === 'string' ? row.command.trim() : '';
     if (!command || ACTIONABLE_UNSAFE.test(command)) return;
     const args = tokenizeKubectl(command);
+    // Explicit authoring rows are always dispatched through the kubectl
+    // client. Never turn an unrecognized command into a shell script: that
+    // would make a declarative row an arbitrary execution primitive.
+    if (!args) return;
     const idRaw = typeof row.id === 'string' ? row.id.trim() : '';
     const id = idRaw || `${String(exerciseNumber).padStart(2, '0')}-${kind}-${index + 1}`;
     const title = typeof row.title === 'string' && row.title.trim() ? row.title.trim() : `${kind === 'verification' ? 'Verification' : 'Actionable check'} ${index + 1}`;
-    const check: Check = { id, title, args: args ?? [], expect: actionableExpectation(row), expectedExitCode: typeof row.expectedExitCode === 'number' ? row.expectedExitCode : 0 };
-    if (!args) check.script = command;
+    const check: Check = { id, title, args, expect: actionableExpectation(row), expectedExitCode: typeof row.expectedExitCode === 'number' ? row.expectedExitCode : 0 };
     if (typeof row.hint === 'string' && row.hint.trim()) check.hint = row.hint.trim();
     if (typeof row.weight === 'number' && Number.isFinite(row.weight) && row.weight > 0) check.weight = row.weight;
     normalized.push(check);
