@@ -15,6 +15,33 @@ test('canonical lab mapping round-trips all editable field groups', () => {
   assert.deepEqual((payload.content as Record<string, unknown>).actionableChecks, [{ title: 'Check', command: 'kubectl get pods' }]);
 });
 
+test('canonical mapping reads normalized verification and actionable rows from effective API payloads', () => {
+  const form = canonicalFormFromLab({
+    effective: {
+      title: 'Lab 10', summary: 'effective', domain: 'storage',
+      commandValidations: [{ command: 'kubectl get pods', expect: { kind: 'matches', pattern: 'Running' }, gradeable: false }, { command: 'kubectl get nodes', exitStatus: 0 }],
+      actionableChecks: [{ title: 'Pods are running', command: 'kubectl get pods' }],
+    },
+    override: { title: 'Lab 10 override', metadata: { content: { taskText: ['custom task'] } } },
+  });
+  assert.deepEqual(form.verificationCommands, [
+    { command: 'kubectl get pods', pattern: 'Running', gradeable: false, expect: { kind: 'matches', pattern: 'Running' } },
+    { command: 'kubectl get nodes', exitStatus: 0 },
+  ]);
+  assert.deepEqual(form.actionableChecks, [{ title: 'Pods are running', command: 'kubectl get pods' }]);
+});
+
+test('canonical mapping reads backend provenance projection rows when effective grading fields are absent', () => {
+  const form = canonicalFormFromLab({
+    title: 'Lab 10', domain: 'storage',
+    verificationRows: [{ command: 'kubectl get pods', condition: 'pods are Running', evidenceOnly: false }],
+    actionableChecks: [{ id: '10-derived-1', title: 'Verify pods', command: 'kubectl get pods', expected: 'exit status 0' }],
+    override: { title: 'Lab 10 override', metadata: { content: {} } },
+  });
+  assert.deepEqual(form.verificationCommands, [{ command: 'kubectl get pods', expectedOutput: 'pods are Running' }]);
+  assert.deepEqual(form.actionableChecks, [{ id: '10-derived-1', title: 'Verify pods', command: 'kubectl get pods', expected: 'exit status 0', expectedOutput: 'exit status 0' }]);
+});
+
 test('canonical validation requires safe verification expectations and references', () => {
   const errors = validateCanonicalLab({ ...canonicalFormFromLab({}), title: '', domain: '', taskSteps: [''], verificationCommands: [{ command: 'kubectl get pods' }], references: [{ label: 'Docs', url: 'ftp://bad' }] });
   assert.ok(errors.some((error) => error.includes('title'))); assert.ok(errors.some((error) => error.includes('verification'))); assert.ok(errors.some((error) => error.includes('http')));

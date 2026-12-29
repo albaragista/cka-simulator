@@ -26,6 +26,26 @@ test('authenticated admin can navigate to the Admin Console and load durable pan
   await expect(page.getByRole('dialog', { name: 'Edit effective content' })).toHaveCount(0);
 });
 
+test('existing canonical overrides populate verification evidence and actionable rows for Lab 1 and Lab 10', async ({ page }) => {
+  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false }, neonAuthConfigured: true }) }));
+  await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false, expiresAt: null }) }));
+  for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
+  await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
+  await page.route('**/api/admin/canonical-labs', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ labs: [
+    { sourceLabId: 'exercise:1', number: 1, source: { title: 'Pods', domain: 'storage' }, effective: { title: 'Pods', summary: 'source', domain: 'storage', commandValidations: [{ command: 'kubectl get pods', expectedOutput: 'Running', exitStatus: 0 }], actionableChecks: [{ title: 'Pods run', command: 'kubectl get pods' }] }, override: { id: 'canonical:1', title: 'Pods override', published: true, metadata: { content: {} } } },
+    { sourceLabId: 'exercise:10', number: 10, source: { title: 'Storage', domain: 'storage' }, effective: { title: 'Storage', summary: 'source', domain: 'storage', commandValidations: [{ command: 'kubectl get pvc', pattern: 'Bound', exitStatus: 0 }], actionableChecks: [{ title: 'PVC is bound', command: 'kubectl get pvc' }] }, override: { id: 'canonical:10', title: 'Storage override', published: true, metadata: { content: {} } } },
+  ] }) }));
+  await page.goto('/#admin');
+  for (const lab of [{ number: 1, command: 'kubectl get pods', title: 'Pods run' }, { number: 10, command: 'kubectl get pvc', title: 'PVC is bound' }]) {
+    await page.getByTestId(`canonical-lab-${lab.number}`).getByRole('button', { name: 'Edit' }).click();
+    await expect(page.getByLabel('Verification command 1', { exact: true })).toHaveValue(lab.command);
+    await expect(page.getByLabel('Verification command 1 exit code')).toHaveValue('0');
+    await expect(page.getByLabel(`Actionable check 1 title`)).toHaveValue(lab.title);
+    await expect(page.getByLabel('Actionable check 1 command')).toHaveValue(lab.command);
+    await page.getByRole('button', { name: 'Close' }).click();
+  }
+});
+
 test('cancelled destructive actions do not call the admin API', async ({ page }) => {
   await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'agista.albar1@gmail.com', role: 'admin', banned: false }, neonAuthConfigured: true }) }));
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false, expiresAt: null }) }));

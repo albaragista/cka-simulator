@@ -2465,13 +2465,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get('/api/admin/resources', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const rows = deps.store?.labKeyRows?.() ?? []; return { resources: rows.map((row) => ({ key: row.key.replace(/^(account:[^:]+:)?/, ''), updatedAt: row.updatedAt })) }; });
   app.get('/api/admin/canonical-labs', async (request, reply) => {
     const a = await requireAdmin(request, reply); if (!a) return reply;
-    return { labs: projectCanonicalLabs(deps.content.exercises) };
+    return { labs: deps.content.exercises.map((source) => {
+      const effective = effectiveExercise(source.number) ?? source;
+      const projection = projectCanonicalLabs([effective])[0]!;
+      return { ...projection, sourceLabId: `exercise:${source.number}`, source: { ...projection.source, ...exerciseSummary(source) }, effective, override: canonicalOverride(source.number) ?? null };
+    }) };
   });
   app.get('/api/admin/labs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { labs: deps.store?.listAdminLabs?.() ?? [] }; });
-  app.get('/api/admin/canonical-labs', async (request, reply) => {
-    const a = await requireAdmin(request, reply); if (!a) return reply;
-    return { labs: deps.content.exercises.map((source) => ({ sourceLabId: `exercise:${source.number}`, number: source.number, source: exerciseSummary(source), effective: effectiveExercise(source.number), override: canonicalOverride(source.number) ?? null })) };
-  });
   app.post<{ Params: { number: string }; Body?: Record<string, unknown> }>('/api/admin/canonical-labs/:number/override', async (request, reply) => {
     const a = await requireAdmin(request, reply); if (!a) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
