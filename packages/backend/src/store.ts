@@ -26,7 +26,7 @@ export interface LabRow {
   accountId: string;
   title: string;
   taskSteps: string[];
-  commandValidations: Array<{ command: string; expectedOutput?: string; pattern?: string }>;
+  commandValidations: Array<{ command: string; expectedOutput?: string; pattern?: string; expectedExitCode?: number }>;
   references: Array<{ label: string; url: string }>;
   domainId: string;
   notes: string;

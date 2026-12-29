@@ -31,6 +31,7 @@ import { examStatus, revealQuestion, submitExam, type SubmitReason } from './exa
 import { gradeCheckSet, runSingleCheck } from './grader/engine.ts';
 import { labTaskChecks, checkSetFor } from './grader/registry.ts';
 import { projectCanonicalLabs } from './canonicalLabs.ts';
+import { normalizeVerificationCommand } from './verification.ts';
 import { authoredExamCheckSet } from './grader/exam-checks.ts';
 import { examTaskChecks } from './grader/exam-task-checks.ts';
 import type { Session, SessionManager } from './sessions.ts';
@@ -953,11 +954,10 @@ function parseLabPayload(raw: unknown, partial: boolean): import('./store.ts').U
     out.commandValidations = body.commandValidations.map((item) => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid command validation');
       const value = safeMetadata(item) as Record<string, unknown>;
-      if (typeof value.command !== 'string' || !value.command.trim() || LAB_COMMAND_FORBIDDEN.test(value.command)) throw new Error('invalid command validation command');
-      const hasOutput = typeof value.expectedOutput === 'string' && value.expectedOutput.length > 0;
-      const hasPattern = typeof value.pattern === 'string' && value.pattern.length > 0;
-      if (!hasOutput && !hasPattern || (value.expectedOutput !== undefined && typeof value.expectedOutput !== 'string') || (value.pattern !== undefined && typeof value.pattern !== 'string')) throw new Error('command validation requires expectedOutput or pattern');
-      return { command: value.command.trim(), ...(hasOutput ? { expectedOutput: value.expectedOutput as string } : {}), ...(hasPattern ? { pattern: value.pattern as string } : {}) };
+      if (typeof value.command !== 'string' || LAB_COMMAND_FORBIDDEN.test(value.command)) throw new Error('invalid command validation command');
+      const normalized = normalizeVerificationCommand(value);
+      if (!normalized) throw new Error('invalid command validation command');
+      return normalized;
     });
   }
   if (!partial || body.references !== undefined) {
@@ -966,10 +966,9 @@ function parseLabPayload(raw: unknown, partial: boolean): import('./store.ts').U
       if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid reference');
       const value = item as Record<string, unknown>;
       if (typeof value.label !== 'string' || !value.label.trim() || typeof value.url !== 'string' || !value.url.trim()) throw new Error('reference requires label and URL');
-      let parsed: URL;
-      try { parsed = new URL(value.url); } catch { throw new Error('reference URL is malformed'); }
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('reference URL must use http or https');
-      return { label: value.label.trim(), url: parsed.toString() };
+      // References are author-controlled labels/values, not navigational URLs;
+      // preserve arbitrary values without imposing a protocol allowlist.
+      return { label: value.label.trim(), url: value.url };
     });
   }
   if (!partial || body.domainId !== undefined) {

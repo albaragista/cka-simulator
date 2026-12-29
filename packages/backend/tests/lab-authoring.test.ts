@@ -48,17 +48,18 @@ test('admin lab API validates domain, URL, entries, and keeps command data decla
   try {
     const bad = await app.inject({ method: 'POST', url: '/api/admin/labs', headers, payload: { title: 'x', taskSteps: ['ok'], commandValidations: [{ command: 'echo x; rm -rf /', expectedOutput: 'x' }], references: [{ label: 'bad', url: 'javascript:alert(1)' }], domainId: 'invalid', notes: '' } });
     assert.equal(bad.statusCode, 400);
-    const created = await app.inject({ method: 'POST', url: '/api/admin/labs', headers, payload: { title: 'x', taskSteps: ['one', 'two'], commandValidations: [{ command: 'kubectl get pods', expectedOutput: 'Running', authorization: 'Bearer should-not-return', nested: { token: 'sensitive', script: 'echo bad' } }], references: [{ label: 'Docs', url: 'https://kubernetes.io/docs/' }], domainId: 'storage', notes: '' } });
+    const created = await app.inject({ method: 'POST', url: '/api/admin/labs', headers, payload: { title: 'x', taskSteps: ['one', 'two'], commandValidations: [{ command: 'kubectl get pods', authorization: 'Bearer should-not-return', nested: { token: 'sensitive', script: 'echo bad' } }], references: [{ label: 'Arbitrary reference', url: 'not-a-http-url:opaque-value' }], domainId: 'storage', notes: '' } });
     assert.equal(created.statusCode, 201);
     assert.equal(created.json().published, false);
-    assert.deepEqual(created.json().commandValidations, [{ command: 'kubectl get pods', expectedOutput: 'Running' }]);
+    assert.deepEqual(created.json().commandValidations, [{ command: 'kubectl get pods', expectedExitCode: 0 }]);
+    assert.deepEqual(created.json().references, [{ label: 'Arbitrary reference', url: 'not-a-http-url:opaque-value' }]);
     assert.equal(JSON.stringify(created.json()).includes('should-not-return'), false);
     assert.equal(JSON.stringify(created.json()).includes('sensitive'), false);
     const id = created.json().id as string;
     const edited = await app.inject({ method: 'PATCH', url: `/api/admin/labs/${id}`, headers, payload: { taskSteps: ['two', 'one'], commandValidations: [{ command: 'kubectl describe pods', pattern: 'Ready' }], domainId: 'services-networking' } });
     assert.equal(edited.statusCode, 200);
     assert.deepEqual(edited.json().taskSteps, ['two', 'one']);
-    assert.deepEqual(edited.json().commandValidations, [{ command: 'kubectl describe pods', pattern: 'Ready' }]);
+    assert.deepEqual(edited.json().commandValidations, [{ command: 'kubectl describe pods', pattern: 'Ready', expectedExitCode: 0 }]);
   } finally { await app.close(); store.close(); }
 });
 
