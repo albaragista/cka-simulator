@@ -21,7 +21,7 @@
  *   pause, delete, idle TTL (`.unref()`'d), and startup/shutdown orphan sweep.
  */
 
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   accessSync,
   chmodSync,
@@ -59,6 +59,14 @@ import {
   type TerminalPolicyDecision,
 } from './terminalPolicy.ts';
 import { assertValidWorkspaceSubpath, resolveWorkspaceRoot } from './workspace.ts';
+import {
+  captureWorkspaceDirectory,
+  restoreWorkspaceDirectory,
+  type WorkspaceFileRecord,
+  type WorkspaceSnapshot,
+  validateWorkspaceFileRecord,
+  workspaceRevision,
+} from './sync/workspace.ts';
 
 export const SANDBOX_LABEL_KEY = 'cka.sandbox';
 export const SANDBOX_LABEL_VALUE = 'terminal';
@@ -1731,6 +1739,7 @@ interface SessionSandboxState {
   broker: TerminalSessionBroker | null;
   artifactDir: string | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  workspaceRoot?: string;
   onForceClose?: () => void;
 }
 
@@ -2293,6 +2302,7 @@ export class TerminalSandboxManager {
           broker: null,
           artifactDir: null,
           idleTimer: null,
+          workspaceRoot: undefined,
         };
         if (state.clusterName !== clusterName) {
           state.clusterName = clusterName;
@@ -2446,6 +2456,7 @@ export class TerminalSandboxManager {
             state.active = true;
             state.broker = broker;
             state.artifactDir = artifactDir;
+            state.workspaceRoot = '/workspace';
             this.touchActivity(params.sessionId);
 
             const hostMinimalEnv: Record<string, string> = {
@@ -2529,6 +2540,7 @@ export class TerminalSandboxManager {
           state.active = false;
           state.broker = broker;
           state.artifactDir = artifactDir;
+          state.workspaceRoot = confinedWorkspace ?? isolatedHome;
 
           return {
             mode: 'host',
@@ -2576,6 +2588,64 @@ export class TerminalSandboxManager {
     } finally {
       decrementPending();
     }
+  }
+
+  /** Capture only regular files below the sandbox's learner workspace. */
+  async captureWorkspace(sessionId: string, labNumber: number): Promise<WorkspaceSnapshot> {
+    const state = this.sessions.get(sessionId);
+    if (!state || !state.workspaceRoot) throw new SandboxUnavailableError('Terminal workspace is not ready');
+    if (!state.usedContainer) return captureWorkspaceDirectory(state.workspaceRoot, labNumber);
+    const script = [
+      'set -e',
+      'find /workspace -xdev -type f -print0 | while IFS= read -r -d "" file; do',
+      '  rel=${file#/workspace/}',
+      '  path=$(printf %s "$rel" | base64 | tr -d "\\n")',
+      '  meta=$(stat -c "%a\\t%Y" "$file")',
+      '  mode=${meta%%$"\\t"*}',
+      '  epoch=${meta#*$"\\t"}',
+      '  content=$(base64 "$file" | tr -d "\\n")',
+      '  printf "%s\\t%s\\t%s\\t%s\\n" "$path" "$mode" "$epoch" "$content"',
+      'done',
+    ].join('\\n');
+    const result = await this.runner.run('docker', ['exec', state.containerName, '/bin/bash', '-lc', script], { timeoutMs: 15_000 });
+    if (result.code !== 0) throw new SandboxUnavailableError('Could not capture terminal workspace');
+    const files: WorkspaceFileRecord[] = [];
+    for (const line of result.stdout.split(/\\r?\\n/).filter(Boolean)) {
+      const parts = line.split('\\t');
+      if (parts.length !== 4) throw new SandboxUnavailableError('Terminal workspace capture was malformed');
+      const path = Buffer.from(parts[0]!, 'base64').toString('utf8');
+      const epoch = Number(parts[2]);
+      const row = validateWorkspaceFileRecord({ labNumber, path, contentBase64: parts[3], sha256: createHash('sha256').update(Buffer.from(parts[3]!, 'base64')).digest('hex'), mode: Number.parseInt(parts[1]!, 10), modifiedAt: new Date(epoch * 1000).toISOString() }, labNumber);
+      files.push(row);
+    }
+    return { files, revision: workspaceRevision(files), updatedAt: new Date().toISOString() };
+  }
+
+  /** Restore validated workspace files atomically into an active sandbox. */
+  async restoreWorkspace(sessionId: string, labNumber: number, files: readonly WorkspaceFileRecord[]): Promise<void> {
+    const state = this.sessions.get(sessionId);
+    if (!state || !state.workspaceRoot) throw new SandboxUnavailableError('Terminal workspace is not ready');
+    const valid = files.map((file) => validateWorkspaceFileRecord(file, labNumber));
+    if (!state.usedContainer) {
+      restoreWorkspaceDirectory(state.workspaceRoot, valid);
+      return;
+    }
+    const input = valid.map((file) => [Buffer.from(file.path).toString('base64'), file.mode.toString(8), file.contentBase64].join('\\t')).join('\\n') + (valid.length ? '\\n' : '');
+    const script = [
+      'set -e',
+      'find /workspace -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +',
+      'while IFS=$"\\t" read -r path mode content; do',
+      '  [ -n "$path" ] || continue',
+      '  rel=$(printf %s "$path" | base64 -d)',
+      '  case "$rel" in /*|*../*|../*) exit 78 ;; esac',
+      '  target=/workspace/$rel',
+      '  mkdir -p "$(dirname "$target")"',
+      '  printf %s "$content" | base64 -d > "$target"',
+      '  chmod "$mode" "$target"',
+      'done',
+    ].join('\\n');
+    const result = await this.runner.run('docker', ['exec', '-i', state.containerName, '/bin/bash', '-lc', script], { stdin: input, timeoutMs: 15_000 });
+    if (result.code !== 0) throw new SandboxUnavailableError('Could not restore terminal workspace');
   }
 
   private async reapSessionContainerInternal(

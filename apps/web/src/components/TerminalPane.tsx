@@ -8,7 +8,7 @@ import {
   type TerminalPolicyNotice,
   type TerminalStatus,
 } from '../hooks/useTerminal.ts';
-import { lockTerminalAdminOverride, unlockTerminalAdminOverride } from '../lib/api.ts';
+import { lockTerminalAdminOverride, restoreTerminalWorkspace, unlockTerminalAdminOverride } from '../lib/api.ts';
 import { MOBILE_TERMINAL_SHORTCUT_KEYS, useMobileMode } from '../lib/mobileMode.ts';
 import {
   applyPolicyNoticeToStrikeCount,
@@ -30,6 +30,7 @@ import {
 
 export interface TerminalPaneProps {
   sessionId: string | null;
+  exerciseNumber?: number | null;
   cluster: string | null;
   onBackHome?: () => void;
   /** Optional initial state overrides for deterministic SSR/unit rendering tests. */
@@ -421,6 +422,7 @@ export function TerminalAdminOverrideModal({
 /** The right-hand pane: a title strip over a live xterm bound to the session. */
 export function TerminalPane({
   sessionId,
+  exerciseNumber,
   cluster,
   onBackHome,
   initialPolicyNotice = null,
@@ -477,6 +479,8 @@ export function TerminalPane({
     () => initialAdminModalState ?? createInitialTerminalAdminModalState(),
   );
   const [nowMs, setNowMs] = useState<number>(() => initialNowMs ?? Date.now());
+  const [workspaceState, setWorkspaceState] = useState<'restoring' | 'synced' | 'error' | 'blocked'>('restoring');
+  const [workspaceMessage, setWorkspaceMessage] = useState<string | null>(null);
 
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
@@ -532,6 +536,24 @@ export function TerminalPane({
     },
     [],
   );
+
+  useEffect(() => {
+    if (!sessionId || !exerciseNumber || status !== 'open') return;
+    let cancelled = false;
+    setWorkspaceState('restoring');
+    setWorkspaceMessage(null);
+    void restoreTerminalWorkspace(sessionId, exerciseNumber).then((result) => {
+      if (cancelled) return;
+      setWorkspaceState('synced');
+      setWorkspaceMessage(`${result.restoredFileCount} file${result.restoredFileCount === 1 ? '' : 's'} restored`);
+    }).catch((error: unknown) => {
+      if (cancelled) return;
+      const code = (error as { code?: string })?.code;
+      setWorkspaceState(code === 'DRIVE_SCOPE_REQUIRED' || code === 'UNAUTHORIZED' || code === 'OAUTH_NOT_CONFIGURED' ? 'blocked' : 'error');
+      setWorkspaceMessage(code === 'DRIVE_SCOPE_REQUIRED' || code === 'UNAUTHORIZED' ? 'Connect Google Drive to persist terminal files.' : (error instanceof Error ? error.message : 'Workspace restore failed'));
+    });
+    return () => { cancelled = true; };
+  }, [sessionId, exerciseNumber, status]);
 
   const handleDisconnect = useCallback((detail: TerminalDisconnectDetail) => {
     setConnectionState((prev) => ({
@@ -737,6 +759,16 @@ export function TerminalPane({
         </span>
 
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          {sessionId && exerciseNumber ? (
+            <span
+              data-testid="terminal-workspace-status"
+              role={workspaceState === 'error' || workspaceState === 'blocked' ? 'alert' : 'status'}
+              className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] uppercase tracking-[0.08em] ${workspaceState === 'synced' ? 'bg-green/15 text-green' : workspaceState === 'blocked' ? 'bg-critical/20 text-critical' : workspaceState === 'error' ? 'bg-critical/20 text-critical' : 'bg-caution/15 text-caution'}`}
+              title={workspaceMessage ?? undefined}
+            >
+              {workspaceState === 'synced' ? `DRIVE · ${workspaceMessage ?? 'SYNCED'}` : workspaceState === 'blocked' ? 'DRIVE · REQUIRED' : workspaceState === 'error' ? 'DRIVE · RETRY' : 'DRIVE · RESTORING'}
+            </span>
+          ) : null}
           {effectiveAdminOverride.active ? (
             <>
               <span

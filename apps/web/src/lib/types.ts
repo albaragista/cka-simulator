@@ -608,6 +608,23 @@ export interface DriveSyncSettingsPatch {
   autoSync?: boolean;
 }
 
+export type WorkspaceSyncStatus = 'restoring' | 'synced' | 'syncing' | 'error' | 'blocked';
+export interface WorkspaceRestoreResponse {
+  ok: true;
+  restoredFileCount: number;
+  byteCount: number;
+  revision: string | null;
+  status: 'synced';
+}
+export interface WorkspaceSyncResponse {
+  ok: true;
+  revision: string;
+  syncedAt: string;
+  fileCount: number;
+  byteCount: number;
+  status: 'synced';
+}
+
 // ---- Calendar Planner Exam & Score Prediction ------------------------------
 
 export type CoverageMode = 'selected_path' | 'all_exercises';

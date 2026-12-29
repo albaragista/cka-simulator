@@ -1107,6 +1107,7 @@ export function ExamScreen({
               ) : null}
               <TerminalPane
                 sessionId={session.id}
+                exerciseNumber={lab ?? session.exerciseNumber ?? null}
                 cluster={session.cluster}
                 onBackHome={onExit}
                 mobileMode={isMobileMode}

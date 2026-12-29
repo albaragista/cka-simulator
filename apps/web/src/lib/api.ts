@@ -43,6 +43,8 @@ import type {
   SessionStatus,
   SessionView,
   SetupReportWire,
+  WorkspaceRestoreResponse,
+  WorkspaceSyncResponse,
   SolutionBlock,
   StudyPathSummary,
   StudyPathView,
@@ -1259,6 +1261,23 @@ export function updateDriveSyncSettings(
 export function deleteDriveRemoteBackup(): Promise<{ ok: true; deleted: true }> {
   return request<{ ok: true; deleted: true }>('/api/sync/drive/remote', {
     method: 'DELETE',
+  });
+}
+
+export function restoreTerminalWorkspace(sessionId: string, exerciseNumber: number): Promise<WorkspaceRestoreResponse> {
+  return request<WorkspaceRestoreResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/restore`, {
+    method: 'POST',
+    body: JSON.stringify({ exerciseNumber, resolution: 'restore_drive' }),
+  });
+}
+
+export function syncTerminalWorkspace(
+  sessionId: string,
+  body: { exerciseNumber: number; baseRevision?: string; resolutions?: Array<{ path: string; action: 'keep_local' | 'keep_drive' | 'skip' }> },
+): Promise<WorkspaceSyncResponse> {
+  return request<WorkspaceSyncResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/sync`, {
+    method: 'POST',
+    body: JSON.stringify(body),
   });
 }
 

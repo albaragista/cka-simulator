@@ -2137,6 +2137,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       emitAuditLog: (record) => emitLokiAudit(record),
     },
     neonAuthUserLookup: deps.neonAuthUserLookup,
+    workspaceSandbox: terminalSandboxManager,
   });
 
   // ---- History (store-backed; survives restart) ---------------------------

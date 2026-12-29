@@ -69,6 +69,7 @@ import {
   logoutAuth,
   pauseSession,
   runDriveSync,
+  syncTerminalWorkspace,
   saveStudyProfile,
   saveStudyProgress,
 } from './lib/api.ts';
@@ -883,6 +884,9 @@ export function App() {
     setPausingSession(true);
     setError(null);
     try {
+      if (session.exerciseNumber && authSession?.authenticated && authSession.drive.scopeGranted) {
+        await syncTerminalWorkspace(session.id, { exerciseNumber: session.exerciseNumber });
+      }
       await pauseSession(session.id);
       setSession(null);
       setExam(null);
@@ -897,28 +901,32 @@ export function App() {
     } finally {
       setPausingSession(false);
     }
-  }, [session, refreshHistory, refreshAttendance]);
+  }, [session, authSession?.authenticated, authSession?.drive.scopeGranted, refreshHistory, refreshAttendance]);
 
   const exit = useCallback(async () => {
     sessionSwitchGuardRef.current?.invalidate();
     setSwitchingSession(false);
     setExitingSession(true);
-    const id = session?.id;
-    setSession(null);
-    setExam(null);
-    forgetAttempt();
-    refreshHistory(); // a graded attempt may have landed; refresh the badges
-    refreshAttendance();
+    const activeSession = session;
+    const id = activeSession?.id;
     try {
       if (!id) return;
+      if (activeSession?.exerciseNumber && authSession?.authenticated && authSession.drive.scopeGranted) {
+        await syncTerminalWorkspace(id, { exerciseNumber: activeSession.exerciseNumber });
+      }
       await destroySession(id);
+      setSession(null);
+      setExam(null);
+      forgetAttempt();
+      refreshHistory(); // a graded attempt may have landed; refresh the badges
+      refreshAttendance();
       setSessionsRefreshToken((n) => n + 1);
     } catch (cause) {
       setError(`Cluster teardown failed: ${(cause as Error).message}`);
     } finally {
       setExitingSession(false);
     }
-  }, [session?.id, refreshHistory, refreshAttendance]);
+  }, [session, authSession?.authenticated, authSession?.drive.scopeGranted, refreshHistory, refreshAttendance]);
 
   const handleSessionUpdated = useCallback((updated: SessionView) => {
     setSession((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev));

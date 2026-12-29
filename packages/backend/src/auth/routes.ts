@@ -74,6 +74,7 @@ import {
   type SnapshotCorruptReason,
   type SyncSnapshotData,
 } from '../sync/snapshot.ts';
+import { workspaceRevision, type WorkspaceFileRecord, type WorkspaceSnapshot } from '../sync/workspace.ts';
 
 import type {
   AuthLoginResult,
@@ -113,6 +114,11 @@ export interface AuthSyncRouteDeps {
   /** Optional observability hooks for Prometheus metrics & redacted Loki audit logs. */
   observability?: AuthSyncObservabilityHooks;
   neonAuthUserLookup?: (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean } | null>;
+  /** Optional active terminal workspace bridge. Kept injectable so sync routes remain hermetic in tests. */
+  workspaceSandbox?: {
+    captureWorkspace: (sessionId: string, labNumber: number) => Promise<WorkspaceSnapshot>;
+    restoreWorkspace: (sessionId: string, labNumber: number, files: readonly WorkspaceFileRecord[]) => Promise<void>;
+  };
 }
 
 function decodeJwtPart(value: string): Record<string, unknown> | null {
@@ -2043,6 +2049,134 @@ export function registerAuthAndSyncRoutes(
       return { ok: true, deleted };
     } catch (err) {
       return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, 'delete_remote', deps.observability);
+    }
+  });
+
+  // ---- Persistent terminal workspace -------------------------------------
+  // Workspace data rides in the existing private appData snapshot. It is
+  // deliberately kept separate from learner progress and filtered by lab on
+  // every read/write, so a snapshot from one lab cannot become another lab's
+  // terminal files.
+  const resolveWorkspaceSession = (ctx: { store: Store; account: AuthAccountRow }, sessionId: string, labNumber: number, reply: FastifyReply) => {
+    const session = ctx.store.getSession(sessionId);
+    if (!session || session.accountId !== ctx.account.id || (session.exerciseNumber !== null && session.exerciseNumber !== labNumber)) {
+      reply.code(404).send({ error: 'SESSION_NOT_FOUND' });
+      return null;
+    }
+    return session;
+  };
+
+  app.post<{
+    Params: { id: string };
+    Body?: { exerciseNumber?: number; resolution?: 'restore_drive' };
+  }>('/api/sessions/:id/workspace/restore', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const config = getConfig();
+    if (!enforceCsrf(request, reply, config)) return reply;
+    const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
+    if (!ctx) return reply;
+    if (!deps.workspaceSandbox) return reply.code(503).send({ error: 'WORKSPACE_UNAVAILABLE' });
+    const labNumber = Number(request.body?.exerciseNumber);
+    if (!Number.isInteger(labNumber) || labNumber <= 0) return reply.code(400).send({ error: 'INVALID_EXERCISE_NUMBER' });
+    if (!resolveWorkspaceSession(ctx, request.params.id, labNumber, reply)) return reply;
+    const nowMs = getNow().getTime();
+    const nowIso = new Date(nowMs).toISOString();
+    const syncState = ctx.store.ensureSyncState(ctx.account.id, nowIso);
+    try {
+      const result = await withValidAccessToken({
+        store: ctx.store,
+        account: ctx.account,
+        config: ctx.config,
+        fetchFn,
+        nowMs,
+        fn: async (accessToken) => loadAndCoalesceRemoteSnapshots({
+          accessToken,
+          preferredFileId: syncState.driveFileId,
+          accountId: ctx.account.id,
+          ownerKey: portableOwnerId(ctx.account),
+          fetchFn,
+          timeoutMs: driveTimeoutMs,
+        }),
+      });
+      const files = result?.data.workspaceFiles?.filter((file) => file.labNumber === labNumber) ?? [];
+      await deps.workspaceSandbox!.restoreWorkspace(request.params.id, labNumber, files);
+      return {
+        ok: true,
+        restoredFileCount: files.length,
+        byteCount: files.reduce((sum, file) => sum + Buffer.byteLength(file.contentBase64, 'base64'), 0),
+        revision: result?.data.workspaceFiles ? workspaceRevision(files) : null,
+        status: 'synced',
+      };
+    } catch (err) {
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, 'restore_drive', deps.observability);
+    }
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body?: { exerciseNumber?: number; baseRevision?: string; resolutions?: Array<{ path?: string; action?: 'keep_local' | 'keep_drive' | 'skip' }> };
+  }>('/api/sessions/:id/workspace/sync', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const config = getConfig();
+    if (!enforceCsrf(request, reply, config)) return reply;
+    const ctx = requireDriveAuth(request, reply, config, { requireDriveScope: true });
+    if (!ctx) return reply;
+    if (!deps.workspaceSandbox) return reply.code(503).send({ error: 'WORKSPACE_UNAVAILABLE' });
+    const labNumber = Number(request.body?.exerciseNumber);
+    if (!Number.isInteger(labNumber) || labNumber <= 0) return reply.code(400).send({ error: 'INVALID_EXERCISE_NUMBER' });
+    if (!resolveWorkspaceSession(ctx, request.params.id, labNumber, reply)) return reply;
+    const nowMs = getNow().getTime();
+    const nowIso = new Date(nowMs).toISOString();
+    const syncState = ctx.store.ensureSyncState(ctx.account.id, nowIso);
+    try {
+      const local = await deps.workspaceSandbox.captureWorkspace(request.params.id, labNumber);
+      const outcome = await withValidAccessToken({
+        store: ctx.store,
+        account: ctx.account,
+        config: ctx.config,
+        fetchFn,
+        nowMs,
+        fn: async (accessToken) => {
+          const remote = await loadAndCoalesceRemoteSnapshots({
+            accessToken,
+            preferredFileId: syncState.driveFileId,
+            accountId: ctx.account.id,
+            ownerKey: portableOwnerId(ctx.account),
+            fetchFn,
+            timeoutMs: driveTimeoutMs,
+          });
+          const remoteFiles = remote?.data.workspaceFiles ?? [];
+          const remoteLabFiles = remoteFiles.filter((file) => file.labNumber === labNumber);
+          const remoteRevision = workspaceRevision(remoteLabFiles);
+          const baseRevision = typeof request.body?.baseRevision === 'string' ? request.body.baseRevision : '';
+          const localByPath = new Map(local.files.map((file) => [file.path, file]));
+          const remoteByPath = new Map(remoteLabFiles.map((file) => [file.path, file]));
+          const resolutions = new Map((request.body?.resolutions ?? []).filter((item) => typeof item.path === 'string').map((item) => [item.path!, item.action ?? 'skip']));
+          const conflicts = baseRevision && baseRevision !== remoteRevision
+            ? [...new Set([...localByPath.keys(), ...remoteByPath.keys()])].filter((path) => localByPath.get(path)?.sha256 !== remoteByPath.get(path)?.sha256).filter((path) => !resolutions.has(path))
+            : [];
+          if (conflicts.length > 0) return { conflict: true as const, conflicts, remoteRevision };
+          const mergedLab = new Map(remoteByPath);
+          for (const [path, file] of localByPath) {
+            const action = resolutions.get(path);
+            if (action === 'keep_drive' || action === 'skip') continue;
+            mergedLab.set(path, file);
+          }
+          for (const [path, action] of resolutions) if (action === 'keep_local' && localByPath.has(path)) mergedLab.set(path, localByPath.get(path)!);
+          const mergedFiles = [...remoteFiles.filter((file) => file.labNumber !== labNumber), ...mergedLab.values()];
+          const ownerKey = portableOwnerId(ctx.account);
+          const localData = extractLocalSnapshotData(ctx.store, undefined, ctx.account.id, { snapshotAccountId: ownerKey });
+          const data: SyncSnapshotData = { ...(remote?.data ?? localData), workspaceFiles: mergedFiles };
+          const snapshot = buildSnapshot(data, nowIso);
+          const uploaded = await uploadDriveSnapshot({ accessToken, fileId: remote ? canonicalUploadFileId(remote.primaryFile) : syncState.driveFileId, snapshot, fetchFn, timeoutMs: driveTimeoutMs });
+          return { conflict: false as const, uploaded, snapshot, files: [...mergedLab.values()] };
+        },
+      });
+      if (outcome.conflict) return reply.code(409).send({ error: 'WORKSPACE_CONFLICT', conflicts: outcome.conflicts.map((path) => ({ path })), remoteRevision: outcome.remoteRevision });
+      ctx.store.upsertSyncState(ctx.account.id, { driveEnabled: 1, driveFileId: outcome.uploaded.id, lastSyncedAt: nowIso, lastSnapshotSha256: outcome.snapshot.checksumSha256, lastStatus: 'synced', lastError: null, updatedAt: nowIso });
+      return { ok: true, revision: workspaceRevision(outcome.files), syncedAt: nowIso, fileCount: outcome.files.length, byteCount: outcome.files.reduce((sum, file) => sum + Buffer.byteLength(file.contentBase64, 'base64'), 0), status: 'synced' };
+    } catch (err) {
+      return sendSyncError(reply, ctx.store, ctx.account.id, nowIso, err, 'merge', deps.observability);
     }
   });
 }
