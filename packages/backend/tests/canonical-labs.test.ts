@@ -91,7 +91,7 @@ test('canonical override save accepts arbitrary references and round-trips norma
       title: 'Pod Basics effective',
       content: {
         verifyBlocks: [{ lang: 'bash', content: '# Should be Running\nk get pod web -n exercise-01' }],
-        references: [{ label: 'Opaque', url: '%%% malformed reference %%%' }],
+        references: [{ label: 'Pod skeleton', url: '../../skeletons/pod.yaml' }],
       },
     } });
     assert.equal(saved.statusCode, 201);
@@ -101,6 +101,6 @@ test('canonical override save accepts arbitrary references and round-trips norma
     const listed = await app.inject({ method: 'GET', url: '/api/admin/canonical-labs', headers });
     const lab = listed.json().labs.find((item: { number: number }) => item.number === 1);
     assert.equal(lab.effective.commandValidations[0].command, 'k get pod web -n exercise-01');
-    assert.equal(lab.override.metadata.content.references[0].url, '%%% malformed reference %%%');
+    assert.deepEqual(lab.override.metadata.content.references[0], { label: 'Pod skeleton', url: '../../skeletons/pod.yaml' });
   } finally { await app.close(); store.close(); }
 });

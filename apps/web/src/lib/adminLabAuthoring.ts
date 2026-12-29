@@ -116,12 +116,16 @@ function actionableRows(value: unknown): unknown[] {
     const check = item as Record<string, unknown>;
     const expect = check.expectation && typeof check.expectation === 'object' && !Array.isArray(check.expectation) ? check.expectation as Record<string, unknown> : {};
     const kind = expect.kind;
+    const expected = typeof check.expected === 'string' ? check.expected : '';
+    const parsedMatch = expected.match(/^output matches \/(.+)\/([a-z]*)$/i);
+    const parsedValue = expected.match(/^output (?:equals|contains) "(.*)"$/i)?.[1];
     return {
       ...check,
       title: typeof check.title === 'string' ? check.title : '',
       command: typeof check.command === 'string' ? check.command : '',
-      expectedOutput: typeof check.expectedOutput === 'string' ? check.expectedOutput : typeof check.expected === 'string' ? check.expected : typeof expect.value === 'string' ? expect.value : '',
-      pattern: typeof check.pattern === 'string' ? check.pattern : typeof expect.pattern === 'string' ? expect.pattern : '',
+      expectedOutput: typeof check.expectedOutput === 'string' ? check.expectedOutput : typeof expect.value === 'string' && (kind === 'equals' || kind === 'contains') ? expect.value : parsedValue ?? '',
+      pattern: typeof check.pattern === 'string' ? check.pattern : typeof expect.pattern === 'string' ? expect.pattern : parsedMatch?.[1] ?? '',
+      ...(parsedMatch?.[2] ? { flags: parsedMatch[2] } : {}),
       exitStatus: typeof check.exitStatus === 'number' ? check.exitStatus : typeof check.expectedExitCode === 'number' ? check.expectedExitCode : kind === 'exit-nonzero' ? 1 : 0,
     };
   });

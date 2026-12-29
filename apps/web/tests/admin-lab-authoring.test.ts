@@ -39,7 +39,7 @@ test('canonical mapping reads backend provenance projection rows when effective 
     override: { title: 'Lab 10 override', metadata: { content: {} } },
   });
   assert.deepEqual(form.verificationCommands, [{ command: 'kubectl get pods', expectedOutput: 'pods are Running', exitStatus: 0 }]);
-  assert.deepEqual(form.actionableChecks, [{ id: '10-derived-1', title: 'Verify pods', command: 'kubectl get pods', expected: 'exit status 0', expectedOutput: 'exit status 0', pattern: '', exitStatus: 0 }]);
+  assert.deepEqual(form.actionableChecks, [{ id: '10-derived-1', title: 'Verify pods', command: 'kubectl get pods', expected: 'exit status 0', expectedOutput: '', pattern: '', exitStatus: 0 }]);
 });
 
 test('canonical mapping derives actionable rows from Verify provenance and excludes evidence-only rows', () => {
@@ -54,6 +54,17 @@ test('canonical mapping derives actionable rows from Verify provenance and exclu
     override: { title: 'Lab 1 override', metadata: { content: {} } },
   });
   assert.deepEqual(form.actionableChecks, [{ id: 'verify-1', title: 'Pods are running', command: 'kubectl get pods', expectedOutput: 'Running', exitStatus: 0 }]);
+});
+
+test('canonical mapping preserves structured actionable regex patterns and keeps equals as output', () => {
+  const form = canonicalFormFromLab({ effective: { title: 'Lab 10', domain: 'storage', actionableChecks: [
+    { id: 'match', title: 'Pod has an IP', command: 'kubectl get pod web -o jsonpath={.status.podIP}', expected: 'output matches /^\\d+\\.\\d+\\.\\d+\\.\\d+/', expectation: { kind: 'matches', pattern: '^\\d+\\.\\d+\\.\\d+\\.\\d+' } },
+    { id: 'equals', title: 'Pod is Running', command: 'kubectl get pod web -o jsonpath={.status.phase}', expected: 'output equals "Running"', expectation: { kind: 'equals', value: 'Running' } },
+  ] } });
+  assert.equal((form.actionableChecks[0] as Record<string, unknown>).pattern, '^\\d+\\.\\d+\\.\\d+\\.\\d+');
+  assert.equal((form.actionableChecks[0] as Record<string, unknown>).expectedOutput, '');
+  assert.equal((form.actionableChecks[1] as Record<string, unknown>).pattern, '');
+  assert.equal((form.actionableChecks[1] as Record<string, unknown>).expectedOutput, 'Running');
 });
 
 test('canonical validation accepts arbitrary reference text while retaining verification gating', () => {

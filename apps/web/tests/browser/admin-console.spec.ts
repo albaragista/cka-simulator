@@ -32,8 +32,8 @@ test('existing canonical overrides populate verification evidence and actionable
   for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
   await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
   await page.route('**/api/admin/canonical-labs', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ labs: [
-    { sourceLabId: 'exercise:1', number: 1, source: { title: 'Pods', domain: 'storage' }, effective: { title: 'Pods', summary: 'source', verificationRows: [{ id: 'verify-1', title: 'Pods run', command: 'kubectl get pods', condition: 'Running', actionable: true, evidenceOnly: false }] }, override: { id: 'canonical:1', title: 'Pods override', published: true, metadata: { content: {} } } },
-    { sourceLabId: 'exercise:10', number: 10, source: { title: 'Storage', domain: 'storage' }, effective: { title: 'Storage', summary: 'source', verificationRows: [{ id: 'verify-10', title: 'PVC is bound', command: 'kubectl get pvc', condition: 'Bound', actionable: true, evidenceOnly: false }] }, override: { id: 'canonical:10', title: 'Storage override', published: true, metadata: { content: {} } } },
+    { sourceLabId: 'exercise:1', number: 1, source: { title: 'Pods', domain: 'storage' }, effective: { title: 'Pods', summary: 'source', verificationRows: [{ id: 'verify-1', title: 'Pods run', command: 'kubectl get pods', condition: 'Running', actionable: true, evidenceOnly: false }], actionableChecks: [{ id: 'equals-1', title: 'Pods run', command: 'kubectl get pods', expected: 'output equals "Running"', expectation: { kind: 'equals', value: 'Running' } }] }, override: { id: 'canonical:1', title: 'Pods override', published: true, metadata: { content: {} } } },
+    { sourceLabId: 'exercise:10', number: 10, source: { title: 'Storage', domain: 'storage' }, effective: { title: 'Storage', summary: 'source', verificationRows: [{ id: 'verify-10', title: 'PVC is bound', command: 'kubectl get pvc', condition: 'Bound', actionable: true, evidenceOnly: false }], actionableChecks: [{ id: 'match-10', title: 'PVC is bound', command: 'kubectl get pvc', expected: 'output matches /Bound/', expectation: { kind: 'matches', pattern: 'Bound' } }] }, override: { id: 'canonical:10', title: 'Storage override', published: true, metadata: { content: {} } } },
   ] }) }));
   await page.goto('/#admin');
   for (const lab of [{ number: 1, command: 'kubectl get pods', title: 'Pods run' }, { number: 10, command: 'kubectl get pvc', title: 'PVC is bound' }]) {
@@ -42,8 +42,8 @@ test('existing canonical overrides populate verification evidence and actionable
     await expect(page.getByLabel('Verification command 1 exit code')).toHaveValue('0');
     await expect(page.getByLabel(`Actionable check 1 title`)).toHaveValue(lab.title);
     await expect(page.getByLabel('Actionable check 1 command')).toHaveValue(lab.command);
-    await expect(page.getByLabel('Actionable check 1 expected output')).toHaveValue(lab.number === 1 ? 'Running' : 'Bound');
-    await expect(page.getByLabel('Actionable check 1 pattern')).toHaveValue('');
+    await expect(page.getByLabel('Actionable check 1 expected output')).toHaveValue(lab.number === 1 ? 'Running' : '');
+    await expect(page.getByLabel('Actionable check 1 pattern')).toHaveValue(lab.number === 1 ? '' : 'Bound');
     await expect(page.getByLabel('Actionable check 1 exit code')).toHaveValue('0');
     await page.getByRole('button', { name: 'Close' }).click();
   }
@@ -77,7 +77,7 @@ test('canonical editor saves arbitrary reference text unchanged', async ({ page 
   await page.route('**/api/admin/canonical-labs', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ labs: [{
     sourceLabId: 'exercise:1', number: 1, source: { title: 'Pods', domain: 'storage' },
     effective: { title: 'Pods', summary: 'source', domain: 'storage', taskText: ['Create the pod'], verifyBlocks: [{ lang: 'bash', content: 'kubectl get pods' }], actionableChecks: [{ title: 'Pods run', command: 'kubectl get pods' }] },
-    override: { id: 'canonical:1', title: 'Pods override', published: true, metadata: { content: { references: [{ label: 'Owner note', url: 'opaque reference value' }] } } },
+    override: { id: 'canonical:1', title: 'Pods override', published: true, metadata: { content: { references: [{ label: 'Pod skeleton', url: '../../skeletons/pod.yaml' }] } } },
   }] }) }));
   let saved: Record<string, unknown> | undefined;
   await page.route('**/api/admin/canonical-labs/1/override', async (route) => {
@@ -87,9 +87,10 @@ test('canonical editor saves arbitrary reference text unchanged', async ({ page 
   await page.goto('/#admin');
   await page.getByTestId('canonical-lab-1').getByRole('button', { name: 'Edit' }).click();
   await page.getByText('References').first().click();
-  await page.getByLabel('Reference URL 1').fill('opaque reference value');
+  await expect(page.getByLabel('Reference text 1')).toHaveValue('../../skeletons/pod.yaml');
+  await page.getByLabel('Reference text 1').fill('../../skeletons/pod.yaml');
   await page.getByRole('button', { name: 'Save changes' }).click();
-  await expect.poll(() => (saved?.content as Record<string, unknown> | undefined)?.references).toEqual([{ label: 'Owner note', url: 'opaque reference value' }]);
+  await expect.poll(() => (saved?.content as Record<string, unknown> | undefined)?.references).toEqual([{ label: 'Pod skeleton', url: '../../skeletons/pod.yaml' }]);
 });
 
 test.describe('canonical editor mobile regression', () => {

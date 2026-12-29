@@ -2396,7 +2396,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const effective = applyCanonicalOverride(source, row);
     const projection = projectCanonicalLabs([effective])[0]!;
     const commandValidations = projection.verificationRows.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, gradeable: !item.evidenceOnly, ...(item.condition ? { expectedOutput: item.condition } : {}) }));
-    const actionableChecks = projection.actionableChecks.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, expected: item.expected }));
+    const actionableChecks = projection.actionableChecks.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, expected: item.expected, expectation: item.expectation }));
     return { effective: { ...effective, commandValidations, actionableChecks }, projection, override: row ?? null };
   };
 
