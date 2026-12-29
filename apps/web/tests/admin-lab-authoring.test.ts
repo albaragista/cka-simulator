@@ -42,6 +42,20 @@ test('canonical mapping reads backend provenance projection rows when effective 
   assert.deepEqual(form.actionableChecks, [{ id: '10-derived-1', title: 'Verify pods', command: 'kubectl get pods', expected: 'exit status 0', expectedOutput: 'exit status 0', pattern: '', exitStatus: 0 }]);
 });
 
+test('canonical mapping derives actionable rows from Verify provenance and excludes evidence-only rows', () => {
+  const form = canonicalFormFromLab({
+    effective: {
+      title: 'Lab 1', domain: 'storage',
+      verificationRows: [
+        { id: 'verify-1', title: 'Pods are running', command: 'kubectl get pods', condition: 'Running', actionable: true, evidenceOnly: false },
+        { id: 'verify-2', title: 'Diagnostic output', command: 'kubectl get events', actionable: false, evidenceOnly: true },
+      ],
+    },
+    override: { title: 'Lab 1 override', metadata: { content: {} } },
+  });
+  assert.deepEqual(form.actionableChecks, [{ id: 'verify-1', title: 'Pods are running', command: 'kubectl get pods', expectedOutput: 'Running', exitStatus: 0 }]);
+});
+
 test('canonical validation accepts arbitrary reference text while retaining verification gating', () => {
   const errors = validateCanonicalLab({ ...canonicalFormFromLab({}), title: '', domain: '', taskSteps: [''], verificationCommands: [{ command: 'kubectl get pods' }], references: [{ label: 'Docs', url: 'not-a-url' }] });
   assert.ok(errors.some((error) => error.includes('title'))); assert.ok(errors.some((error) => error.includes('verification'))); assert.equal(errors.some((error) => error.includes('http')), false);

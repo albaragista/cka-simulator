@@ -88,6 +88,19 @@ function projectedVerificationRows(value: unknown): CanonicalVerificationCommand
   }));
 }
 
+function projectedActionableRows(value: unknown): unknown[] {
+  return asArray<unknown>(value)
+    .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object' && !Array.isArray(item))
+    .filter((item) => item.evidenceOnly !== true && item.actionable !== false && typeof item.command === 'string' && item.command.trim())
+    .map((item) => ({
+      ...(typeof item.id === 'string' ? { id: item.id } : {}),
+      title: typeof item.title === 'string' && item.title.trim() ? item.title : 'Verify command',
+      command: item.command,
+      ...(typeof item.condition === 'string' && item.condition.trim() ? { expectedOutput: item.condition } : {}),
+      exitStatus: typeof item.expectedExitCode === 'number' && Number.isInteger(item.expectedExitCode) ? item.expectedExitCode : 0,
+    }));
+}
+
 function verifyBlockRows(value: unknown): CanonicalVerificationCommand[] {
   return asArray<unknown>(value).flatMap((block, blockIndex) => {
     if (!block || typeof block !== 'object' || Array.isArray(block)) return [];
@@ -134,7 +147,11 @@ export function canonicalFormFromLab(input: unknown): CanonicalLabForm {
       ? verificationRows(content.commandValidations ?? source.commandValidations)
       : (asArray(source.verificationRows).length ? projectedVerificationRows(source.verificationRows) : verifyBlockRows(content.verifyBlocks ?? source.verifyBlocks)),
     verifyBlocks: asArray(content.verifyBlocks ?? source.verifyBlocks),
-    actionableChecks: actionableRows(content.actionableChecks ?? source.actionableChecks),
+    actionableChecks: content.actionableChecks !== undefined
+      ? actionableRows(content.actionableChecks)
+      : source.actionableChecks !== undefined
+        ? actionableRows(source.actionableChecks)
+        : projectedActionableRows(source.verificationRows),
     references: refs.map((item) => ({ label: typeof item.label === 'string' ? item.label : '', url: typeof item.url === 'string' ? item.url : typeof item.href === 'string' ? item.href : '' })),
     setupProse: asTextArray(content.setupProse ?? source.setupProse),
     setupBlocks: asArray(content.setupBlocks ?? source.setupBlocks),
