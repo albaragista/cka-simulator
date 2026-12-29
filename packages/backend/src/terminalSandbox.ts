@@ -2604,9 +2604,9 @@ export class TerminalSandboxManager {
 
   /** Capture only regular files below the sandbox's learner workspace. */
   async captureWorkspace(sessionId: string, labNumber: number): Promise<WorkspaceSnapshot> {
-    const state = this.sessions.get(sessionId);
+    const retained = this.retainedWorkspaceSnapshots.get(sessionId);
+    const state = await this.waitForWorkspaceState(sessionId);
     if (!state || !state.workspaceRoot || (!state.active && state.artifactDir === null)) {
-      const retained = this.retainedWorkspaceSnapshots.get(sessionId);
       if (retained) return retained;
       throw new SandboxUnavailableError('Terminal workspace is not ready');
     }
@@ -2627,7 +2627,17 @@ export class TerminalSandboxManager {
       '  printf "%s\\t%s\\t%s\\t%s\\n" "$path" "$mode" "$epoch" "$content"',
       'done',
     ].join('\\n');
-    const result = await this.runner.run('docker', ['exec', state.containerName, '/bin/bash', '-lc', script], { timeoutMs: 15_000 });
+    // The terminal WebSocket handshake can win the race with Docker's final
+    // transition to `running` (notably on Docker Desktop).  Keep the workspace
+    // handoff bounded and retry the harmless read rather than turning a
+    // transient container-state race into an empty Drive snapshot.
+    let result: Awaited<ReturnType<CommandRunner['run']>> | undefined;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      result = await this.runner.run('docker', ['exec', state.containerName, '/bin/bash', '-lc', script], { timeoutMs: 15_000 });
+      if (result.code === 0) break;
+      if (attempt < 2) await new Promise<void>((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+    }
+    if (!result) throw new SandboxUnavailableError('Could not capture terminal workspace');
     if (result.code !== 0) throw new SandboxUnavailableError('Could not capture terminal workspace');
     const files: WorkspaceFileRecord[] = [];
     for (const line of result.stdout.split(/\\r?\\n/).filter(Boolean)) {
@@ -2645,7 +2655,7 @@ export class TerminalSandboxManager {
 
   /** Restore validated workspace files atomically into an active sandbox. */
   async restoreWorkspace(sessionId: string, labNumber: number, files: readonly WorkspaceFileRecord[]): Promise<void> {
-    const state = this.sessions.get(sessionId);
+    const state = await this.waitForWorkspaceState(sessionId);
     if (!state || !state.workspaceRoot) throw new SandboxUnavailableError('Terminal workspace is not ready');
     const valid = files.map((file) => validateWorkspaceFileRecord(file, labNumber));
     if (!state.usedContainer) {
@@ -2666,8 +2676,31 @@ export class TerminalSandboxManager {
       '  chmod "$mode" "$target"',
       'done',
     ].join('\\n');
-    const result = await this.runner.run('docker', ['exec', '-i', state.containerName, '/bin/bash', '-lc', script], { stdin: input, timeoutMs: 15_000 });
+    let result: Awaited<ReturnType<CommandRunner['run']>> | undefined;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      result = await this.runner.run('docker', ['exec', '-i', state.containerName, '/bin/bash', '-lc', script], { stdin: input, timeoutMs: 15_000 });
+      if (result.code === 0) break;
+      if (attempt < 2) await new Promise<void>((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+    }
+    if (!result) throw new SandboxUnavailableError('Could not restore terminal workspace');
     if (result.code !== 0) throw new SandboxUnavailableError('Could not restore terminal workspace');
+  }
+
+  /**
+   * The HTTP restore follows the terminal WS handshake, while launch cleanup
+   * and reconnects are serialized on a separate queue. Give that handoff a
+   * short bounded window to publish the sandbox state before declaring the
+   * workspace unavailable. This avoids a false 503 on a healthy new session
+   * without leaving retry/leave requests hanging.
+   */
+  private async waitForWorkspaceState(sessionId: string): Promise<SessionSandboxState | undefined> {
+    const deadline = Date.now() + 2_000;
+    let state = this.sessions.get(sessionId);
+    while ((!state || !state.workspaceRoot) && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      state = this.sessions.get(sessionId);
+    }
+    return state;
   }
 
   private async reapSessionContainerInternal(

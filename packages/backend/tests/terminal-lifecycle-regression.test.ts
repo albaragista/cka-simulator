@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -97,6 +98,16 @@ test('retains the last workspace snapshot across terminal transport cleanup for 
       isAdminOverrideActive: () => false,
       onPolicyEvent: () => {},
     });
+    const restoredContent = Buffer.from('restored before terminal use\n').toString('base64');
+    await manager.restoreWorkspace(sessionId, 12, [{
+      labNumber: 12,
+      path: 'round-trip.txt',
+      contentBase64: restoredContent,
+      sha256: createHash('sha256').update(Buffer.from(restoredContent, 'base64')).digest('hex'),
+      mode: 0o600,
+      modifiedAt: new Date().toISOString(),
+    }]);
+    assert.equal(readFileSync(join(workspaceDir, 'round-trip.txt'), 'utf8'), 'restored before terminal use\n');
     writeFileSync(join(workspaceDir, 'lab-12.txt'), 'persist me\n', 'utf8');
 
     const captured = await manager.captureWorkspace(sessionId, 12);
