@@ -1297,10 +1297,11 @@ export function deleteDriveRemoteBackup(): Promise<{ ok: true; deleted: true }> 
   });
 }
 
-export function restoreTerminalWorkspace(sessionId: string, exerciseNumber: number): Promise<WorkspaceRestoreResponse> {
+export function restoreTerminalWorkspace(sessionId: string, exerciseNumber: number, signal?: AbortSignal): Promise<WorkspaceRestoreResponse> {
   return request<WorkspaceRestoreResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/restore`, {
     method: 'POST',
     body: JSON.stringify({ exerciseNumber, resolution: 'restore_drive' }),
+    signal,
   });
 }
 

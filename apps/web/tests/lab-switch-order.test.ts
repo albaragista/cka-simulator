@@ -885,6 +885,7 @@ test('Fix 4: connectTerminalSession detaches listeners on dispose, suppresses tr
 
     const ws = sockets[0]!;
     ws.triggerOpen();
+    ws.triggerMessage(JSON.stringify({ type: 'admin_override', active: false, available: false, expiresAt: null }));
     assert.deepEqual(statuses, ['connecting', 'open']);
 
     handle.dispose();
@@ -924,6 +925,7 @@ test('Fix 4: connectTerminalSession detaches listeners on dispose, suppresses tr
 
     const ws = sockets[0]!;
     ws.triggerOpen();
+    ws.triggerMessage(JSON.stringify({ type: 'admin_override', active: false, available: false, expiresAt: null }));
     ws.triggerError();
     assert.deepEqual(statuses, ['connecting', 'open']);
 
@@ -971,6 +973,7 @@ test('Fix 4: connectTerminalSession detaches listeners on dispose, suppresses tr
 
     const ws = sockets[0]!;
     ws.triggerOpen();
+    ws.triggerMessage(JSON.stringify({ type: 'admin_override', active: false, available: false, expiresAt: null }));
     ws.triggerClose(1008, scenario.reason);
     assert.equal(locks, scenario.lock);
     assert.deepEqual(statuses, ['connecting', 'open', scenario.expectedStatus]);

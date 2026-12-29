@@ -76,6 +76,8 @@ const STATUS_CLASS: Record<TerminalStatus, string> = {
   policy_locked: 'border border-red-500/50 bg-red-800 text-red-50',
 };
 
+const WORKSPACE_RESTORE_TIMEOUT_MS = 15_000;
+
 export interface TerminalRestrictionInfoBannerProps {
   onDismiss: () => void;
   mobileMode?: boolean;
@@ -580,9 +582,11 @@ export function TerminalPane({
   useEffect(() => {
     if (!terminalSessionId || !exerciseNumber || status !== 'open') return;
     let cancelled = false;
+    const controller = new AbortController();
+    const timeout = globalThis.setTimeout(() => controller.abort(), WORKSPACE_RESTORE_TIMEOUT_MS);
     setWorkspaceState('restoring');
     setWorkspaceMessage(null);
-    void restoreTerminalWorkspace(terminalSessionId, exerciseNumber).then((result) => {
+    void restoreTerminalWorkspace(terminalSessionId, exerciseNumber, controller.signal).then((result) => {
       if (cancelled) return;
       workspaceRevisionRef.current = result.revision ?? undefined;
       onWorkspaceRevisionChange?.(result.revision ?? null);
@@ -593,10 +597,21 @@ export function TerminalPane({
       if (cancelled) return;
       const code = (error as { code?: string })?.code;
       setWorkspaceState(code === 'DRIVE_SCOPE_REQUIRED' || code === 'UNAUTHORIZED' || code === 'OAUTH_NOT_CONFIGURED' || code === 'WORKSPACE_SYNC_REQUIRED' ? 'blocked' : 'error');
-      setWorkspaceMessage(code === 'DRIVE_SCOPE_REQUIRED' || code === 'UNAUTHORIZED' ? 'Connect Google Drive to persist terminal files.' : (error instanceof Error ? error.message : 'Workspace restore failed'));
+      const aborted = error instanceof DOMException && error.name === 'AbortError';
+      setWorkspaceMessage(
+        aborted
+          ? 'Terminal sandbox did not become ready. Retry restore or leave the session.'
+          : code === 'DRIVE_SCOPE_REQUIRED' || code === 'UNAUTHORIZED'
+            ? 'Connect Google Drive to persist terminal files.'
+            : (error instanceof Error ? error.message : 'Workspace restore failed'),
+      );
     });
-    return () => { cancelled = true; };
-  }, [terminalSessionId, exerciseNumber, status, onWorkspaceRevisionChange]);
+    return () => {
+      cancelled = true;
+      controller.abort();
+      globalThis.clearTimeout(timeout);
+    };
+  }, [terminalSessionId, exerciseNumber, status, workspaceAttempt, onWorkspaceRevisionChange]);
 
   useEffect(() => {
     if (!terminalSessionId || !exerciseNumber || status !== 'open' || workspaceState !== 'synced') return;
@@ -805,6 +820,14 @@ export function TerminalPane({
     setReconnectKey((k) => k + 1);
   }, []);
 
+  const handleWorkspaceRetry = useCallback(() => {
+    setWorkspaceState('restoring');
+    setWorkspaceMessage('Retrying Google Drive workspace restore…');
+    setWorkspaceConflicts([]);
+    setWorkspaceAttempt((attempt) => attempt + 1);
+    setReconnectKey((key) => key + 1);
+  }, []);
+
   const handleOpenAdminModal = useCallback(() => {
     adminControllerRef.current?.open();
   }, []);
@@ -962,7 +985,12 @@ export function TerminalPane({
               <p className="font-mono text-xs uppercase tracking-[0.12em] text-caution">Google Drive workspace</p>
               <p className="mt-2 text-sm text-inv">{workspaceGate === 'checking' ? 'Checking Drive access before opening the terminal…' : workspaceState === 'restoring' ? 'Restoring your Drive workspace before terminal readiness…' : workspaceMessage ?? 'Drive persistence is required for this lab.'}</p>
               {workspaceGate !== 'checking' && workspaceState !== 'restoring' ? (
-                <button type="button" onClick={() => setWorkspaceAttempt((attempt) => attempt + 1)} className="mt-4 rounded-md bg-green px-3 py-2 text-xs font-semibold text-ink">Retry Drive access</button>
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  <button type="button" onClick={handleWorkspaceRetry} className="rounded-md bg-green px-3 py-2 text-xs font-semibold text-ink">Retry restore</button>
+                  {onBackHome ? (
+                    <button type="button" onClick={onBackHome} className="rounded-md border border-ink-line bg-ink px-3 py-2 text-xs font-medium text-inv-muted hover:text-inv">Leave session</button>
+                  ) : null}
+                </div>
               ) : null}
             </div>
           </div>

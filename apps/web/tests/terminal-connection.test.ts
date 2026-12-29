@@ -360,6 +360,9 @@ test('local mode connects directly without terminal-ticket API or ticket frame a
     assert.equal(ws.url, expectedWsUrl);
 
     ws.triggerOpen();
+    assert.deepEqual(statuses, ['connecting']);
+    assert.equal(ws.sent.length, 0);
+    ws.triggerMessage(JSON.stringify({ type: 'admin_override', active: false, available: false, expiresAt: null }));
     assert.deepEqual(statuses, ['connecting', 'open']);
     assert.equal(refitCalls, 1);
     assert.equal(ws.sent.length, 1);
@@ -591,6 +594,7 @@ test('WS 1008 close discriminates LOCKSCREEN_REQUIRED, POLICY_VIOLATION, and ADM
 
     const ws = sockets[0]!;
     ws.triggerOpen();
+    ws.triggerMessage('learner@cka-sandbox:~$ ');
     ws.triggerClose(1008, 'POLICY_VIOLATION');
 
     assert.equal(lockNotifications, 0);
@@ -636,6 +640,7 @@ test('WS 1008 close discriminates LOCKSCREEN_REQUIRED, POLICY_VIOLATION, and ADM
 
     const ws = sockets[0]!;
     ws.triggerOpen();
+    ws.triggerMessage('learner@cka-sandbox:~$ ');
     ws.triggerClose(1008, 'ADMIN_UNLOCK_LOCKOUT');
 
     assert.equal(lockNotifications, 0);
@@ -672,6 +677,7 @@ test('dispose() closes active and connecting sockets with WS code 1000 and reaso
 
     const ws = sockets[0]!;
     ws.triggerOpen();
+    ws.triggerMessage('learner@cka-sandbox:~$ ');
     handle.sendResize(130, 40);
     assert.equal(fakeTimers.activeCount(), 1);
 

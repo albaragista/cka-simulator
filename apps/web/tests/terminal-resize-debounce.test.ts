@@ -197,6 +197,7 @@ test('1. Initial connect sends resize once immediately in both local and tickete
     assert.equal(ws.sent.length, 0);
 
     ws.triggerOpen();
+    ws.triggerMessage('learner@cka-sandbox:~$ ');
     assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 96, rows: 28 }]);
     assert.equal(timers.activeCount(), 0);
     assert.equal(timers.scheduledCount(), 0);
@@ -287,6 +288,7 @@ test('2. Rapid identical (cols, rows) spam emits 0 extra WS frames and schedules
 
   const ws = sockets[0]!;
   ws.triggerOpen();
+    ws.triggerMessage('learner@cka-sandbox:~$ ');
   assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 80, rows: 24 }]);
 
   // 50 consecutive identical resize calls (simulating 60fps Mobile Safari rAF ticks) -> 0 extra frames, 0 timers
@@ -331,6 +333,7 @@ test('3. Rapid changing resize storm collapses via ~100ms trailing debounce to 1
 
   const ws = sockets[0]!;
   ws.triggerOpen();
+  ws.triggerMessage('learner@cka-sandbox:~$ ');
   assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 80, rows: 24 }]);
 
   // 3a. Rapid changing storm within < 100ms collapses to 1 final frame
@@ -407,6 +410,7 @@ test('4. Reconnect cleanly resets lastSentResize so the new connection immediate
   const conn1 = openConnection();
   const ws1 = sockets[0]!;
   ws1.triggerOpen();
+  ws1.triggerMessage('learner@cka-sandbox:~$ ');
   assert.deepEqual(resizeFrames(ws1), [{ type: 'resize', cols: 80, rows: 24 }]);
 
   // Simulate disconnect + reconnect with unchanged terminal dimensions (80x24)
@@ -416,6 +420,7 @@ test('4. Reconnect cleanly resets lastSentResize so the new connection immediate
   const conn2 = openConnection();
   const ws2 = sockets[1]!;
   ws2.triggerOpen();
+  ws2.triggerMessage('learner@cka-sandbox:~$ ');
   assert.deepEqual(resizeFrames(ws2), [{ type: 'resize', cols: 80, rows: 24 }]);
   assert.equal(timers.activeCount(), 0);
 
@@ -451,6 +456,7 @@ test('5. Dispose, socket onclose, and socket onerror cancel pending debounce tim
 
     const ws = sockets[0]!;
     ws.triggerOpen();
+    ws.triggerMessage('learner@cka-sandbox:~$ ');
     assert.equal(resizeFrames(ws).length, 1);
 
     // Queue a debounced resize change
@@ -528,6 +534,7 @@ test('6. Refit consolidation preserves zero-dimension host guard, coalesces over
 
   const ws = sockets[0]!;
   ws.triggerOpen();
+  ws.triggerMessage('learner@cka-sandbox:~$ ');
   // Hidden mobile tab (0x0): fit() MUST NOT run, initial default term dimensions sent once
   assert.equal(fitCalls, 0);
   assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 80, rows: 24 }]);

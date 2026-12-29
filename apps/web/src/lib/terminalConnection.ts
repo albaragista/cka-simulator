@@ -250,14 +250,16 @@ const NOOP_HANDLE: TerminalConnectionHandle = {
  *   proxying `./run.sh` with neither `VITE_PREVIEW_API_BASE_URL` nor
  *   `VITE_PREVIEW_WS_BASE_URL` configured): connects directly to
  *   `/ws/terminal?session=...` without requesting a ticket or sending a ticket
- *   frame, emitting `'open'` and the initial `resize` frame on `socket.onopen`.
+ *   frame, but waits for the first server frame before emitting `'open'` and
+ *   restoring the Drive workspace. This prevents workspace restore from racing
+ *   the backend sandbox/container attach.
  * - In `'production'` and all other `'preview'` modes (Vercel Preview,
  *   `VITE_ALLOWED_PREVIEW_ORIGINS`, or configured `VITE_PREVIEW_*_BASE_URL`):
  *   requests a one-use ticket first, sends ONLY `{ type: 'ticket', ticket }` on
  *   `socket.onopen`, and gates `'open'` plus all outbound `resize`/`input`
- *   frames until the first server PTY message arrives on `socket.onmessage`
- *   (proving async ticket redemption completed on the backend and avoiding the
- *   `1008 invalid terminal ticket` handshake race).
+ *   frames until the first server PTY/control message arrives on
+ *   `socket.onmessage` (proving the backend terminal is attached and avoiding
+ *   both the ticket redemption race and the local workspace-restore race).
  * - Deduplicates unchanged `(cols, rows)` resize frames per connection, sends
  *   the initial resize immediately upon open/handshake readiness, and applies a
  *   trailing debounce (`RESIZE_DEBOUNCE_MS = 100`) to subsequent dimension
@@ -454,17 +456,18 @@ export function connectTerminalSession(
       if (ticket !== null) {
         // One-use ticket is sent as the sole first frame; never in the URL.
         // Do not emit 'open' or send resize/input while async server ticket
-        // redemption is still in flight.
+        // redemption is still in flight. Unticketed localhost connections also
+        // wait for the server's first frame below so backend sandbox setup is
+        // complete before Drive restoration starts.
         ws.send(terminalTicketFrame(ticket));
         return;
       }
-      completeHandshake();
     };
 
     ws.onmessage = (event) => {
       if (cancelled || closed || socket !== ws) return;
       if (typeof event.data !== 'string') return;
-      if (!handshakeComplete && ticket !== null) {
+      if (!handshakeComplete) {
         completeHandshake();
       }
       const frame = parseServerTerminalFrame(event.data);
