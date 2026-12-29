@@ -15,7 +15,8 @@ test('authenticated admin can navigate to the Admin Console and load durable pan
   await expect(page.getByRole('heading', { name: 'Admin Console' })).toBeVisible();
   await expect(page.getByTestId('admin-console')).toBeVisible();
   await expect(page.getByText('learner@example.com', { exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Clusters' })).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'People & access' })).toHaveAttribute('aria-selected', 'true');
+  await page.getByRole('tab', { name: 'Canonical learner labs' }).click();
   await expect(page.getByRole('heading', { name: 'Canonical learner labs' })).toBeVisible();
   await expect(page.getByTestId('canonical-lab-7')).toContainText('Effective RBAC');
   await page.getByTestId('canonical-lab-7').getByRole('button', { name: 'Edit' }).click();
@@ -24,7 +25,29 @@ test('authenticated admin can navigate to the Admin Console and load durable pan
   await expect(page.getByRole('textbox', { name: 'Verification JSON' })).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Actionable checks JSON' })).toBeVisible();
   await page.getByRole('button', { name: 'Close' }).click();
+  await page.getByRole('tab', { name: 'Clusters' }).click();
+  await expect(page.getByRole('heading', { name: 'Clusters' })).toBeVisible();
+  await page.getByRole('tab', { name: 'Controlled terminal override' }).click();
+  await expect(page.getByRole('heading', { name: 'Controlled terminal override' })).toBeVisible();
   await expect(page.getByRole('dialog', { name: 'Edit effective content' })).toHaveCount(0);
+});
+
+test('top-level Admin Console navigation exposes exactly four accessible sections', async ({ page }) => {
+  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false } }) }));
+  await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false }) }));
+  for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
+  await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
+  await page.route('**/api/admin/canonical-labs', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ labs: [] }) }));
+  await page.goto('/#admin');
+  const tabs = page.getByTestId('admin-top-level-navigation').getByRole('tab');
+  await expect(tabs).toHaveCount(4);
+  await expect(tabs.nth(0)).toHaveText('People & access');
+  await expect(tabs.nth(1)).toHaveText('Canonical learner labs');
+  await expect(tabs.nth(2)).toHaveText('Clusters');
+  await expect(tabs.nth(3)).toHaveText('Controlled terminal override');
+  await tabs.nth(0).press('End');
+  await expect(tabs.nth(3)).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('heading', { name: 'Controlled terminal override' })).toBeVisible();
 });
 
 test('JSON grading editor exposes tabs, add/remove controls, and blocks save for invalid JSON', async ({ page }) => {
@@ -34,6 +57,7 @@ test('JSON grading editor exposes tabs, add/remove controls, and blocks save for
   await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
   await page.route('**/api/admin/canonical-labs', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ labs: [{ sourceLabId: 'exercise:1', number: 1, source: { title: 'Pods', domain: 'storage' }, effective: { title: 'Pods', domain: 'storage', taskText: ['Create the pod'], verificationRows: [{ id: 'v1', title: 'Pods run', command: 'kubectl get pods', evidenceOnly: false }] }, override: { id: 'c1', title: 'Pods', published: true, metadata: { content: {} } } }] }) }));
   await page.goto('/#admin');
+  await page.getByRole('tab', { name: 'Canonical learner labs' }).click();
   await page.getByTestId('canonical-lab-1').getByRole('button', { name: 'Edit' }).click();
   await expect(page.getByRole('tab', { name: 'Overview' })).toHaveAttribute('aria-selected', 'true');
   await page.getByRole('tab', { name: /Verification & grading/ }).click();
@@ -55,6 +79,7 @@ test('existing canonical overrides populate verification evidence and actionable
     { sourceLabId: 'exercise:10', number: 10, source: { title: 'Storage', domain: 'storage' }, effective: { title: 'Storage', summary: 'source', verificationRows: [{ id: 'verify-10', title: 'PVC is bound', command: 'kubectl get pvc', condition: 'Bound', actionable: true, evidenceOnly: false }], actionableChecks: [{ id: 'match-10', title: 'PVC is bound', command: 'kubectl get pvc', expected: 'output matches /Bound/', expectation: { kind: 'matches', pattern: 'Bound' } }] }, override: { id: 'canonical:10', title: 'Storage override', published: true, metadata: { content: {} } } },
   ] }) }));
   await page.goto('/#admin');
+  await page.getByRole('tab', { name: 'Canonical learner labs' }).click();
   for (const lab of [{ number: 1, command: 'kubectl get pods', title: 'Pods run' }, { number: 10, command: 'kubectl get pvc', title: 'PVC is bound' }]) {
     await page.getByTestId(`canonical-lab-${lab.number}`).getByRole('button', { name: 'Edit' }).click();
     await page.getByRole('tab', { name: /Verification & grading/ }).click();
@@ -77,6 +102,7 @@ test('verify-block rows open complete without import/copy and blank actionable r
     override: { id: 'canonical:1', title: 'Pods override', published: true, metadata: { content: {} } },
   }] }) }));
   await page.goto('/#admin');
+  await page.getByRole('tab', { name: 'Canonical learner labs' }).click();
   await page.getByTestId('canonical-lab-1').getByRole('button', { name: 'Edit' }).click();
   await page.getByRole('tab', { name: /Verification & grading/ }).click();
   await expect(page.getByRole('button', { name: 'Import as verification' })).toHaveCount(0);
@@ -100,8 +126,9 @@ test('canonical editor saves arbitrary reference text unchanged', async ({ page 
     await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ lab: {}, effective: {} }) });
   });
   await page.goto('/#admin');
+  await page.getByRole('tab', { name: 'Canonical learner labs' }).click();
   await page.getByTestId('canonical-lab-1').getByRole('button', { name: 'Edit' }).click();
-  await page.getByText('References').first().click();
+  await page.getByRole('tab', { name: /^References/ }).click();
   await expect(page.getByLabel('Reference text 1')).toHaveValue('../../skeletons/pod.yaml');
   await page.getByLabel('Reference text 1').fill('../../skeletons/pod.yaml');
   await page.getByRole('button', { name: 'Save changes' }).click();
@@ -125,6 +152,10 @@ test.describe('canonical editor mobile regression', () => {
       return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [key]: payload[key] ?? [] }) });
     });
     await page.goto('/#admin');
+    await expect(page.getByTestId('admin-top-level-navigation').getByRole('tab')).toHaveCount(4);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.getByRole('tab', { name: 'Canonical learner labs' }).click();
+    await expect(page.getByRole('heading', { name: 'Canonical learner labs' })).toBeVisible();
     for (const number of [1, 10]) {
       await page.getByTestId(`canonical-lab-${number}`).getByRole('button', { name: 'Edit' }).click();
       await page.getByRole('tab', { name: /Verification & grading/ }).click();
@@ -149,6 +180,7 @@ test('cancelled destructive actions do not call the admin API', async ({ page })
   let deleteCalls = 0;
   await page.route('**/api/admin/clusters/**', (route) => { if (route.request().method() === 'POST') deleteCalls += 1; return route.fulfill({ contentType: 'application/json', body: JSON.stringify(route.request().method() === 'POST' ? { ok: true } : { clusters: [{ name: 'cka-fixture', status: 'running' }] }) }); });
   await page.goto('/#admin');
+  await page.getByRole('tab', { name: 'Clusters' }).click();
   await page.evaluate(() => { window.confirm = () => false; });
   await page.getByRole('button', { name: 'Delete' }).click();
   await expect(page.getByRole('heading', { name: 'Clusters' })).toBeVisible();

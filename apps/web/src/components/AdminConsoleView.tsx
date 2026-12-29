@@ -18,6 +18,14 @@ import {
 type User = { id: string; email: string; name?: string | null; role: string | null; banned: boolean; createdAt?: string };
 type Lab = { id: string; title: string; description: string | null; domain: string | null; metadata?: unknown; published: boolean; updatedAt?: string };
 type CanonicalLab = { sourceLabId: string; number: number; source: { title: string; domain: string }; effective: Record<string, unknown> | null; override: { id: string; title: string; description?: string | null; domain?: string | null; published: boolean; archived?: boolean; metadata?: unknown } | null };
+
+const ADMIN_TABS = [
+  ['people', 'People & access'],
+  ['canonical', 'Canonical learner labs'],
+  ['clusters', 'Clusters'],
+  ['terminal', 'Controlled terminal override'],
+] as const;
+type AdminTab = (typeof ADMIN_TABS)[number][0];
 type Session = { id: string; accountId?: string | null; status: string; clusterName?: string | null; kind?: string; updatedAt?: string };
 type Cluster = { name: string; status?: string; sessionId?: string | null; context?: string };
 type Activity = { id?: string; action: string; targetType?: string; targetId?: string | null; createdAt?: string };
@@ -183,6 +191,7 @@ export function AdminConsoleView() {
   const [editingCanonical, setEditingCanonical] = useState<number | null>(null);
   const [overrideForm, setOverrideForm] = useState({ sessionId: '', command: '', blockReason: '', adminReason: '' });
   const [overrideResult, setOverrideResult] = useState<{ token?: string; expiresAt?: string } | null>(null);
+  const [activeAdminTab, setActiveAdminTab] = useState<AdminTab>('people');
 
   const load = useCallback(async (quiet = false) => {
     if (quiet) setRefreshing(true);
@@ -470,6 +479,37 @@ export function AdminConsoleView() {
         ))}
       </section>
 
+      <div className="rounded-card border border-ink-line bg-ink-2 p-2 sm:p-3" data-testid="admin-top-level-navigation">
+        <div role="tablist" aria-label="Admin Console sections" className="flex min-w-0 gap-1 overflow-x-auto border-b border-ink-line pb-2">
+          {ADMIN_TABS.map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              id={`admin-tab-${id}`}
+              aria-selected={activeAdminTab === id}
+              aria-controls={`admin-panel-${id}`}
+              tabIndex={activeAdminTab === id ? 0 : -1}
+              className={`admin-action shrink-0 whitespace-nowrap ${activeAdminTab === id ? 'primary' : ''}`}
+              onClick={() => setActiveAdminTab(id)}
+              onKeyDown={(event) => {
+                const index = ADMIN_TABS.findIndex(([tabId]) => tabId === id);
+                const nextIndex = event.key === 'ArrowRight' ? (index + 1) % ADMIN_TABS.length : event.key === 'ArrowLeft' ? (index - 1 + ADMIN_TABS.length) % ADMIN_TABS.length : event.key === 'Home' ? 0 : event.key === 'End' ? ADMIN_TABS.length - 1 : -1;
+                if (nextIndex < 0) return;
+                event.preventDefault();
+                const nextId = ADMIN_TABS[nextIndex]![0];
+                setActiveAdminTab(nextId);
+                requestAnimationFrame(() => document.getElementById(`admin-tab-${nextId}`)?.focus());
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div id={`admin-panel-${activeAdminTab}`} role="tabpanel" aria-labelledby={`admin-tab-${activeAdminTab}`} tabIndex={0} className="min-w-0 space-y-6">
+      {activeAdminTab === 'people' ? <>
       <section aria-labelledby="users-heading" className="rounded-card border border-ink-line bg-ink-2 p-4 sm:p-5">
         <div className="mb-4">
           <h3 id="users-heading" className="text-base font-semibold">
@@ -553,6 +593,23 @@ export function AdminConsoleView() {
         </div>
       </section>
 
+      <div className="grid gap-6 xl:grid-cols-2">
+        <section aria-labelledby="activity-heading" className="rounded-card border border-ink-line bg-ink-2 p-4 sm:p-5">
+          <h3 id="activity-heading" className="mb-3 text-base font-semibold">Recent activity</h3>
+          <ul className="divide-y divide-ink-line">
+            {data.activity.slice(0, 20).map((item) => (
+              <li key={item.id || `${item.action}-${item.createdAt}`} className="py-3 text-sm">
+                <div>{item.action.replaceAll('_', ' ')}</div>
+                <div className="text-xs text-fg-muted">{item.targetType || 'system'} {item.targetId || ''} · {formatDate(item.createdAt)}</div>
+              </li>
+            ))}
+          </ul>
+          {data.activity.length === 0 ? <p className="text-sm text-fg-muted">No activity yet.</p> : null}
+        </section>
+      </div>
+      </> : null}
+
+      {activeAdminTab === 'canonical' ? <>
       <section aria-labelledby="canonical-labs-heading" className="rounded-card border border-ink-line bg-ink-2 p-4 sm:p-5">
         <div className="mb-4">
           <h3 id="canonical-labs-heading" className="text-base font-semibold">Canonical learner labs</h3>
@@ -567,7 +624,6 @@ export function AdminConsoleView() {
             </article>;
           })}
         </div>
-        {editingCanonical !== null ? <CanonicalEditor form={canonicalForm} setField={setCanonicalField} onSubmit={(event) => void submitCanonical(event)} onCancel={() => { setEditingCanonical(null); setCanonicalForm(emptyCanonicalLabForm); }} saving={busy?.startsWith('canonical-') ?? false} /> : null}
       </section>
 
       <section aria-labelledby="labs-heading" className="rounded-card border border-ink-line bg-ink-2 p-4 sm:p-5">
@@ -852,7 +908,9 @@ export function AdminConsoleView() {
         </div>
         {data.labs.length === 0 ? <p className="text-sm text-fg-muted">No labs created yet.</p> : null}
       </section>
+      </> : null}
 
+      {activeAdminTab === 'clusters' ? <>
       <section aria-labelledby="clusters-heading" className="rounded-card border border-ink-line bg-ink-2 p-4 sm:p-5">
         <div className="mb-4">
           <h3 id="clusters-heading" className="text-base font-semibold">
@@ -898,7 +956,18 @@ export function AdminConsoleView() {
         </div>
       </section>
 
-      <section aria-labelledby="override-heading" className="rounded-card border border-ink-line bg-ink-2 p-4 sm:p-5">
+      <section aria-labelledby="infra-heading" className="rounded-card border border-ink-line bg-ink-2 p-4 sm:p-5">
+        <h3 id="infra-heading" className="mb-1 text-base font-semibold">Infrastructure · read only</h3>
+        <p className="mb-3 text-sm text-fg-muted">No write controls are available for cloud resources or learner state here.</p>
+        <div className="space-y-2 text-sm">
+          <div className="flex justify-between gap-3"><span>Tracked data keys</span><span>{data.resources.length}</span></div>
+          <div className="flex justify-between gap-3"><span>AWS integration</span><span>{data.awsResources.available ? 'Available (read only)' : 'Unavailable'}</span></div>
+          {data.awsResources.reason ? <p className="text-xs text-fg-muted">{data.awsResources.reason}</p> : null}
+        </div>
+      </section>
+      </> : null}
+
+      {activeAdminTab === 'terminal' ? <section aria-labelledby="override-heading" className="rounded-card border border-ink-line bg-ink-2 p-4 sm:p-5">
         <div className="mb-4">
           <h3 id="override-heading" className="text-base font-semibold">
             Controlled terminal override
@@ -964,46 +1033,10 @@ export function AdminConsoleView() {
             <code className="break-all">{overrideResult.token}</code>
           </div>
         ) : null}
-      </section>
-
-      <div className="grid gap-6 xl:grid-cols-2">
-        <section aria-labelledby="activity-heading" className="rounded-card border border-ink-line bg-ink-2 p-4 sm:p-5">
-          <h3 id="activity-heading" className="mb-3 text-base font-semibold">
-            Recent activity
-          </h3>
-          <ul className="divide-y divide-ink-line">
-            {data.activity.slice(0, 20).map((item) => (
-              <li key={item.id || `${item.action}-${item.createdAt}`} className="py-3 text-sm">
-                <div>{item.action.replaceAll('_', ' ')}</div>
-                <div className="text-xs text-fg-muted">
-                  {item.targetType || 'system'} {item.targetId || ''} · {formatDate(item.createdAt)}
-                </div>
-              </li>
-            ))}
-          </ul>
-          {data.activity.length === 0 ? <p className="text-sm text-fg-muted">No activity yet.</p> : null}
-        </section>
-
-        <section aria-labelledby="infra-heading" className="rounded-card border border-ink-line bg-ink-2 p-4 sm:p-5">
-          <h3 id="infra-heading" className="mb-1 text-base font-semibold">
-            Infrastructure · read only
-          </h3>
-          <p className="mb-3 text-sm text-fg-muted">
-            No write controls are available for cloud resources or learner state here.
-          </p>
-          <div className="space-y-2 text-sm">
-            <div className="flex justify-between gap-3">
-              <span>Tracked data keys</span>
-              <span>{data.resources.length}</span>
-            </div>
-            <div className="flex justify-between gap-3">
-              <span>AWS integration</span>
-              <span>{data.awsResources.available ? 'Available (read only)' : 'Unavailable'}</span>
-            </div>
-            {data.awsResources.reason ? <p className="text-xs text-fg-muted">{data.awsResources.reason}</p> : null}
-          </div>
-        </section>
+      </section> : null}
       </div>
+
+      {editingCanonical !== null ? <CanonicalEditor form={canonicalForm} setField={setCanonicalField} onSubmit={(event) => void submitCanonical(event)} onCancel={() => { setEditingCanonical(null); setCanonicalForm(emptyCanonicalLabForm); }} saving={busy?.startsWith('canonical-') ?? false} /> : null}
     </div>
   );
 }
