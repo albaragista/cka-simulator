@@ -42,11 +42,14 @@ test('existing canonical overrides populate verification evidence and actionable
     await expect(page.getByLabel('Verification command 1 exit code')).toHaveValue('0');
     await expect(page.getByLabel(`Actionable check 1 title`)).toHaveValue(lab.title);
     await expect(page.getByLabel('Actionable check 1 command')).toHaveValue(lab.command);
+    await expect(page.getByLabel('Actionable check 1 expected output')).toHaveValue('');
+    await expect(page.getByLabel('Actionable check 1 pattern')).toHaveValue('');
+    await expect(page.getByLabel('Actionable check 1 exit code')).toHaveValue('0');
     await page.getByRole('button', { name: 'Close' }).click();
   }
 });
 
-test('imported verification defaults exit code to zero and persisted blank actionable rows stay hidden', async ({ page }) => {
+test('verify-block rows open complete without import/copy and blank actionable rows stay hidden', async ({ page }) => {
   await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false } }) }));
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false, expiresAt: null }) }));
   for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
@@ -60,8 +63,33 @@ test('imported verification defaults exit code to zero and persisted blank actio
   await page.getByTestId('canonical-lab-1').getByRole('button', { name: 'Edit' }).click();
   await expect(page.getByLabel('Actionable check 1 title')).toHaveCount(0);
   await page.getByText('Verification evidence / Verification commands').click();
-  await page.getByRole('button', { name: 'Import as verification' }).click();
+  await expect(page.getByRole('button', { name: 'Import as verification' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Copy to actionable' })).toHaveCount(0);
+  await expect(page.getByLabel('Verification command 1', { exact: true })).toHaveValue('kubectl get pods');
   await expect(page.getByLabel('Verification command 1 exit code')).toHaveValue('0');
+});
+
+test('canonical editor saves arbitrary reference text unchanged', async ({ page }) => {
+  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false } }) }));
+  await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false, expiresAt: null }) }));
+  for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
+  await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
+  await page.route('**/api/admin/canonical-labs', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ labs: [{
+    sourceLabId: 'exercise:1', number: 1, source: { title: 'Pods', domain: 'storage' },
+    effective: { title: 'Pods', summary: 'source', domain: 'storage', taskText: ['Create the pod'], verifyBlocks: [{ lang: 'bash', content: 'kubectl get pods' }], actionableChecks: [{ title: 'Pods run', command: 'kubectl get pods' }] },
+    override: { id: 'canonical:1', title: 'Pods override', published: true, metadata: { content: { references: [{ label: 'Owner note', url: 'opaque reference value' }] } } },
+  }] }) }));
+  let saved: Record<string, unknown> | undefined;
+  await page.route('**/api/admin/canonical-labs/1/override', async (route) => {
+    saved = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+    await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ lab: {}, effective: {} }) });
+  });
+  await page.goto('/#admin');
+  await page.getByTestId('canonical-lab-1').getByRole('button', { name: 'Edit' }).click();
+  await page.getByText('References').first().click();
+  await page.getByLabel('Reference URL 1').fill('opaque reference value');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => (saved?.content as Record<string, unknown> | undefined)?.references).toEqual([{ label: 'Owner note', url: 'opaque reference value' }]);
 });
 
 test('cancelled destructive actions do not call the admin API', async ({ page }) => {

@@ -29,17 +29,15 @@ test('canonical task rows expose numbered reorder and remove controls', () => {
   assert.match(source, /Remove task \$\{i \+ 1\}/);
 });
 
-test('verify blocks require explicit promotion and remain independent from actionable rows', () => {
-  assert.match(source, /promoteVerifyBlock/);
-  assert.match(source, /Copy to actionable/);
-  assert.match(source, /form\.verifyBlocks\.map/);
+test('verify-block rows materialize automatically and remain independent from actionable rows', () => {
+  assert.doesNotMatch(source, /promoteVerifyBlock|Copy to actionable|importVerifyBlock|Import as verification/);
+  assert.doesNotMatch(source, /form\.verifyBlocks\.map/);
   assert.match(source, /form\.actionableChecks\.map/);
-  assert.match(source, /structured Markdown-oriented rows; gradeable by default, or evidence-only explicitly/);
+  assert.match(source, /Verification command .* exit code/);
+  assert.match(source, /Actionable check .* exit code/);
 });
 
-test('verification authoring imports Markdown blocks into structured gradeable rows without URL fields', () => {
-  assert.match(source, /importVerifyBlock/);
-  assert.match(source, /Import as verification/);
+test('verification rows expose structured gradeable fields without URL fields', () => {
   assert.match(source, /Verification command .* gradeable/);
   assert.match(source, /gradeable: true/);
   assert.doesNotMatch(source, /Verification reference URL/);

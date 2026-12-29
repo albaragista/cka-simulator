@@ -58,7 +58,7 @@ function expectationFields(item: Record<string, unknown>): Pick<CanonicalVerific
   return {
     ...(typeof item.expectedOutput === 'string' ? { expectedOutput: item.expectedOutput } : typeof expect?.value === 'string' && (kind === 'equals' || kind === 'contains') ? { expectedOutput: expect.value } : {}),
     ...(typeof item.pattern === 'string' ? { pattern: item.pattern } : typeof expect?.pattern === 'string' && kind === 'matches' ? { pattern: expect.pattern } : {}),
-    ...(typeof item.exitStatus === 'number' && Number.isInteger(item.exitStatus) ? { exitStatus: item.exitStatus } : kind === 'exit-zero' ? { exitStatus: 0 } : kind === 'exit-nonzero' ? { exitStatus: 1 } : {}),
+    exitStatus: typeof item.exitStatus === 'number' && Number.isInteger(item.exitStatus) ? item.exitStatus : kind === 'exit-nonzero' ? 1 : 0,
   };
 }
 
@@ -77,8 +77,35 @@ function projectedVerificationRows(value: unknown): CanonicalVerificationCommand
   return asArray<unknown>(value).filter((item): item is Record<string, unknown> => !!item && typeof item === 'object' && !Array.isArray(item)).map((item) => ({
     command: typeof item.command === 'string' ? item.command : '',
     ...(typeof item.condition === 'string' && item.condition ? { expectedOutput: item.condition } : {}),
+    exitStatus: 0,
     ...(item.evidenceOnly === true ? { gradeable: false } : {}),
   }));
+}
+
+function verifyBlockRows(value: unknown): CanonicalVerificationCommand[] {
+  return asArray<unknown>(value).flatMap((block) => {
+    if (!block || typeof block !== 'object' || Array.isArray(block)) return [];
+    const content = (block as Record<string, unknown>).content;
+    if (typeof content !== 'string') return [];
+    return content.split('\n').map((line) => line.trim()).filter((line) => /^(?:kubectl|k)\s/.test(line) && !/[;|&<>`$]/.test(line)).map((command) => ({ command, exitStatus: 0 }));
+  });
+}
+
+function actionableRows(value: unknown): unknown[] {
+  return asArray<unknown>(value).filter((item) => !isBlankActionableCheck(item)).map((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const check = item as Record<string, unknown>;
+    const expect = check.expectation && typeof check.expectation === 'object' && !Array.isArray(check.expectation) ? check.expectation as Record<string, unknown> : {};
+    const kind = expect.kind;
+    return {
+      ...check,
+      title: typeof check.title === 'string' ? check.title : '',
+      command: typeof check.command === 'string' ? check.command : '',
+      expectedOutput: typeof check.expectedOutput === 'string' ? check.expectedOutput : typeof check.expected === 'string' ? check.expected : typeof expect.value === 'string' ? expect.value : '',
+      pattern: typeof check.pattern === 'string' ? check.pattern : typeof expect.pattern === 'string' ? expect.pattern : '',
+      exitStatus: typeof check.exitStatus === 'number' ? check.exitStatus : kind === 'exit-nonzero' ? 1 : 0,
+    };
+  });
 }
 
 export function canonicalFormFromLab(input: unknown): CanonicalLabForm {
@@ -99,13 +126,9 @@ export function canonicalFormFromLab(input: unknown): CanonicalLabForm {
     solution: content.solution ?? source.solution ?? { summary: '', prose: [], blocks: [] },
     verificationCommands: content.commandValidations !== undefined || source.commandValidations !== undefined
       ? verificationRows(content.commandValidations ?? source.commandValidations)
-      : projectedVerificationRows(source.verificationRows),
+      : (asArray(source.verificationRows).length ? projectedVerificationRows(source.verificationRows) : verifyBlockRows(content.verifyBlocks ?? source.verifyBlocks)),
     verifyBlocks: asArray(content.verifyBlocks ?? source.verifyBlocks),
-    actionableChecks: asArray(content.actionableChecks ?? source.actionableChecks).filter((item) => !isBlankActionableCheck(item)).map((item) => {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
-      const check = item as Record<string, unknown>;
-      return { ...check, ...(typeof check.expected === 'string' && check.expectedOutput === undefined ? { expectedOutput: check.expected } : {}) };
-    }),
+    actionableChecks: actionableRows(content.actionableChecks ?? source.actionableChecks),
     references: refs.map((item) => ({ label: typeof item.label === 'string' ? item.label : '', url: typeof item.url === 'string' ? item.url : typeof item.href === 'string' ? item.href : '' })),
     setupProse: asTextArray(content.setupProse ?? source.setupProse),
     setupBlocks: asArray(content.setupBlocks ?? source.setupBlocks),
@@ -189,11 +212,5 @@ export function validateAdminLab(form: LabAuthoringForm): string[] {
   if (form.taskSteps.some((step) => !step.text.trim())) errors.push('Every task step needs text.');
   if (form.commandChecks.some((row) => !row.command.trim() || !row.expected.trim())) errors.push('Each command validation needs a command and expected output or pattern.');
   if (form.references.some((row) => !row.label.trim() || !row.url.trim())) errors.push('Each reference needs a label and URL.');
-  for (const row of form.references) {
-    try {
-      const url = new URL(row.url.trim());
-      if (!['http:', 'https:'].includes(url.protocol)) errors.push('Reference URLs must use http or https.');
-    } catch { if (row.url.trim()) errors.push('Reference URLs must be valid http or https URLs.'); }
-  }
   return [...new Set(errors)];
 }
