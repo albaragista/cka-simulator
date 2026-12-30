@@ -617,7 +617,14 @@ async function persistExerciseAttempt(
     const progressKey = `lab:${session.id}:${exercise.number}`;
     const progress = deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(
       ownerId ? `account:${ownerId}:${progressKey}` : progressKey,
-    );
+    ) ?? (ownerId
+      ? deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(progressKey)
+      : undefined);
+    const noteState = deps.store.getLearnerState<{ note?: string }>(
+      ownerId ? `account:${ownerId}:lab-note:${exercise.number}` : `lab-note:${exercise.number}`,
+    ) ?? (ownerId
+      ? deps.store.getLearnerState<{ note?: string }>(`lab-note:${exercise.number}`)
+      : undefined);
     deps.store.insertAttempt({
       sessionId: session.id,
       kind: 'exercise',
@@ -635,7 +642,9 @@ async function persistExerciseAttempt(
         ...(ownerId ? { accountId: ownerId } : {}),
         total: report.total,
         passedChecks: report.results.filter((r) => r.passed).length,
-        note: typeof progress?.note === 'string' ? progress.note : '',
+        note: typeof noteState?.note === 'string'
+          ? noteState.note
+          : (typeof progress?.note === 'string' ? progress.note : ''),
         elapsedMs: typeof progress?.elapsedMs === 'number' ? progress.elapsedMs : 0,
         results: report.results.map((r) => ({
           title: r.title,

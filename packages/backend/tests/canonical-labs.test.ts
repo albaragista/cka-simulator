@@ -58,7 +58,7 @@ test('GET /api/admin/canonical-labs exposes effective Lab 1 and Lab 10 projectio
   const now = new Date().toISOString();
   const token = 'canonical-labs-admin-token';
   store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
-    .run('canonical-admin', 'google', 'canonical-admin-sub', 'canonical-admin@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
+    .run('canonical-admin', 'google', 'canonical-admin-sub', 'canonical-admin@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'CKA_ADMIN', 0);
   store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)')
     .run(createHash('sha256').update(token).digest('hex'), 'canonical-admin', '2099-01-01T00:00:00.000Z', now, now);
   const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
@@ -80,7 +80,7 @@ test('canonical override save accepts arbitrary references and round-trips norma
   const now = new Date().toISOString();
   const token = 'canonical-override-admin-token';
   store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
-    .run('canonical-override-admin', 'google', 'canonical-override-sub', 'canonical-override@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
+    .run('canonical-override-admin', 'google', 'canonical-override-sub', 'canonical-override@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'CKA_ADMIN', 0);
   store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)')
     .run(createHash('sha256').update(token).digest('hex'), 'canonical-override-admin', '2099-01-01T00:00:00.000Z', now, now);
   const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
@@ -110,7 +110,7 @@ test('canonical API preserves actionable expectation fields by kind', async () =
   const now = new Date().toISOString();
   const token = 'canonical-expectations-admin-token';
   store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
-    .run('canonical-expectations-admin', 'google', 'canonical-expectations-sub', 'canonical-expectations@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
+    .run('canonical-expectations-admin', 'google', 'canonical-expectations-sub', 'canonical-expectations@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'CKA_ADMIN', 0);
   store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)')
     .run(createHash('sha256').update(token).digest('hex'), 'canonical-expectations-admin', '2099-01-01T00:00:00.000Z', now, now);
   const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });

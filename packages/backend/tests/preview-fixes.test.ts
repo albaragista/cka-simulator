@@ -946,7 +946,7 @@ test('Blocker 3: POST /api/admin/blank-cluster and /api/admin/clusters/:name/att
       name: 'Blank Owner',
       rawToken: 'blank-owner-token',
     });
-    srv.store.updateAuthAccountModeration(owner.accountId, 'admin', false);
+    srv.store.updateAuthAccountModeration(owner.accountId, 'CKA_ADMIN', false);
     const peer = seedAccountSession(srv.store, {
       providerSub: 'sub-blank-peer',
       email: 'peer@example.com',

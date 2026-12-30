@@ -306,7 +306,7 @@ async function testServer(clock?: { now: () => Date }, store?: Store, opts: { ne
     now: clock?.now,
     store,
   });
-  const app = buildServer({ content, sessions, store, createPty: async () => ({}) as PtyProcessLike });
+  const app = buildServer({ content, sessions, store, authEnv: { CKA_AUTH_ALLOWED_EMAILS: 'confirmed@example.test' }, createPty: async () => ({}) as PtyProcessLike });
   return { app, content, sessions, store };
 }
 
@@ -353,7 +353,7 @@ test('session lifecycle: create, setup, grade and delete', async () => {
     const report = grade.json() as { exerciseNumber: number; source: string; total: number; score: number };
     assert.equal(report.exerciseNumber, 1);
     assert.equal(report.source, 'authored');
-    assert.equal(report.total, 9);
+    assert.equal(report.total, 12);
     assert.ok(report.score >= 0 && report.score <= 100);
 
     const removed = await app.inject({ method: 'DELETE', url: `/api/sessions/${id}` });

@@ -39,7 +39,7 @@ test('admin lab API validates domain, URL, entries, and keeps command data decla
   const store = openStore(':memory:');
   const token = 'admin-lab-test-token';
   const now = new Date().toISOString();
-  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run('admin-1', 'google', 'admin-sub', 'admin@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin');
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run('admin-1', 'google', 'admin-sub', 'admin@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'CKA_ADMIN');
   store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'admin-1', '2099-01-01T00:00:00.000Z', now, now);
   const content = loadContent();
   const sessions = new SessionManager({ clusters: new ClusterManager({ workDir: '/tmp/cka-lab-authoring-test', runner: { async run() { return { code: 0, stdout: '', stderr: '' }; } } }), content, makeClient: () => ({ async kubectl() { return { code: 0, stdout: '', stderr: '' }; }, async shell() { return { code: 0, stdout: '', stderr: '' }; } }), store });
@@ -67,7 +67,7 @@ test('canonical override persists actionable checks and exposes them in effectiv
   const store = openStore(':memory:');
   const token = 'canonical-actionable-test-token';
   const now = new Date().toISOString();
-  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run('admin-canonical', 'google', 'canonical-sub', 'admin@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin');
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run('admin-canonical', 'google', 'canonical-sub', 'admin@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'CKA_ADMIN');
   store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'admin-canonical', '2099-01-01T00:00:00.000Z', now, now);
   const content = loadContent();
   const sessions = new SessionManager({ clusters: new ClusterManager({ workDir: '/tmp/cka-canonical-actionable-test', runner: { async run() { return { code: 0, stdout: '', stderr: '' }; } } }), content, makeClient: () => ({ async kubectl() { return { code: 0, stdout: '', stderr: '' }; }, async shell() { return { code: 0, stdout: '', stderr: '' }; } }), store });
@@ -97,7 +97,7 @@ test('canonical override preserves arbitrary reference text', async () => {
   const store = openStore(':memory:');
   const token = 'canonical-reference-test-token';
   const now = new Date().toISOString();
-  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run('admin-reference', 'google', 'reference-sub', 'admin@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin');
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run('admin-reference', 'google', 'reference-sub', 'admin@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'CKA_ADMIN');
   store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'admin-reference', '2099-01-01T00:00:00.000Z', now, now);
   const content = loadContent();
   const sessions = new SessionManager({ clusters: new ClusterManager({ workDir: '/tmp/cka-reference-test', runner: { async run() { return { code: 0, stdout: '', stderr: '' }; } } }), content, makeClient: () => ({ async kubectl() { return { code: 0, stdout: '', stderr: '' }; }, async shell() { return { code: 0, stdout: '', stderr: '' }; } }), store });

@@ -114,7 +114,7 @@ function makeServer(opts: {
   });
   const token = `mock-user-reset-token-${sha256Hex(dbPath)}`;
   const account = store.upsertAuthAccount({ providerSub: 'mock-user', email: 'mock@example.com', name: 'Mock', pictureUrl: null, scopes: 'openid', accessTokenEnc: 'x', refreshTokenEnc: null, tokenExpiresAt: '2030-01-01T00:00:00.000Z' });
-  if (opts.admin) store.updateAuthAccountModeration(account.id, 'admin', false);
+  if (opts.admin) store.updateAuthAccountModeration(account.id, 'CKA_ADMIN', false);
   try { store.createAuthSession({ id: sha256Hex(token), accountId: account.id, expiresAt: '2030-01-01T00:00:00.000Z', createdAt: '2026-01-01T00:00:00.000Z', lastSeenAt: '2026-01-01T00:00:00.000Z' }); } catch { /* same DB restart */ }
   return {
     app,
