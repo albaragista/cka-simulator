@@ -70,6 +70,11 @@ export interface SessionView {
    */
   status?: SessionStatus;
   resourceRetention?: ResourceRetentionWire;
+  resourceCapacity?: ResourceCapacityWire;
+}
+
+export interface ResourceCapacityWire {
+  limit: 7;
 }
 
 export interface ResourceRetentionWire {
@@ -337,6 +342,7 @@ export interface SessionSummaryWire {
   finishedAt: string | null;
   updatedAt: string;
   resourceRetention: ResourceRetentionWire;
+  resourceCapacity: ResourceCapacityWire;
 }
 
 /** `GET /api/sessions` payload. */

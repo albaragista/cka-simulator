@@ -1,6 +1,13 @@
 export type ResourceSessionKind = 'path' | 'standalone';
 export type ResourceRetentionStatus = 'active' | 'scheduled' | 'recycled' | 'unknown';
 
+/** Server-authoritative maximum of concurrently retained learner resources. */
+export const MAX_CONCURRENT_LEARNER_RESOURCES = 7 as const;
+
+export interface ResourceCapacity {
+  limit: typeof MAX_CONCURRENT_LEARNER_RESOURCES;
+}
+
 export interface ResourceRetention {
   sessionKind: ResourceSessionKind;
   retentionHours: 24 | 48;
@@ -9,6 +16,10 @@ export interface ResourceRetention {
   deletesAt: string | null;
   displayTimeZone: 'Asia/Jakarta';
 }
+
+export const resourceCapacity: ResourceCapacity = {
+  limit: MAX_CONCURRENT_LEARNER_RESOURCES,
+};
 
 const DISPLAY_TIME_ZONE = 'Asia/Jakarta' as const;
 

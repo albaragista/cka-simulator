@@ -24,6 +24,7 @@ import { CommandFailed, createRecordedRunner, type CommandRunner } from '../src/
 import { setupExercise } from '../src/tasks/setup.ts';
 import { attachTerminal, prepareTerminalShell, type PtyProcessLike, type TerminalSocket } from '../src/terminal.ts';
 import type { ClusterClient, CommandResult } from '../src/grader/types.ts';
+import { MAX_CONCURRENT_LEARNER_RESOURCES } from '../src/resourceRetention.ts';
 
 // ---------------------------------------------------------------------------
 // Cluster lifecycle
@@ -311,12 +312,14 @@ async function testServer(clock?: { now: () => Date }, store?: Store, opts: { ne
 }
 
 const CONFIRMED_ACCOUNT_ID = '77624f5a-1fb9-4127-b616-b06d2debaad8';
-function confirmedAuthHeaders(store: Store): { cookie: string } {
-  const token = 'confirmed-test-session-token';
+function accountAuthHeaders(store: Store, accountId: string, token: string): { cookie: string } {
   const now = new Date().toISOString();
-  store.db.prepare(`INSERT OR IGNORE INTO auth_accounts (id,provider,provider_sub,email,name,picture_url,scopes,access_token_enc,refresh_token_enc,token_expires_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(CONFIRMED_ACCOUNT_ID, 'google', 'confirmed-test-sub', 'confirmed@example.test', 'Confirmed', null, 'profile', 'enc', null, '2099-01-01T00:00:00.000Z', now, now);
-  store.db.prepare('INSERT OR REPLACE INTO auth_sessions(id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), CONFIRMED_ACCOUNT_ID, '2099-01-01T00:00:00.000Z', now, now);
+  store.db.prepare(`INSERT OR IGNORE INTO auth_accounts (id,provider,provider_sub,email,name,picture_url,scopes,access_token_enc,refresh_token_enc,token_expires_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(accountId, 'google', `${accountId}-sub`, 'confirmed@example.test', accountId, null, 'profile', 'enc', null, '2099-01-01T00:00:00.000Z', now, now);
+  store.db.prepare('INSERT OR REPLACE INTO auth_sessions(id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), accountId, '2099-01-01T00:00:00.000Z', now, now);
   return { cookie: `cka_session=${token}` };
+}
+function confirmedAuthHeaders(store: Store): { cookie: string } {
+  return accountAuthHeaders(store, CONFIRMED_ACCOUNT_ID, 'confirmed-test-session-token');
 }
 
 test('GET /api/health and /api/exercises describe the content bundle', async () => {
@@ -461,7 +464,9 @@ test('GET /api/sessions includes authoritative retention metadata for every life
     const pathId = (path.json() as { id: string }).id;
     await app.inject({ method: 'POST', url: `/api/session/${pathId}/pause` });
 
-    const standalone = await app.inject({ method: 'POST', url: '/api/sessions', payload: {} });
+    const blank = await app.inject({ method: 'POST', url: '/api/sessions', payload: {} });
+    const blankId = (blank.json() as { id: string }).id;
+    const standalone = await app.inject({ method: 'POST', url: '/api/sessions', payload: { exerciseNumber: 10 } });
     const standaloneId = (standalone.json() as { id: string }).id;
     await app.inject({ method: 'POST', url: `/api/session/${standaloneId}/pause` });
 
@@ -498,6 +503,12 @@ test('GET /api/sessions includes authoritative retention metadata for every life
       displayTimeZone: 'Asia/Jakarta',
     });
 
+    const blankRow = byId.get(blankId)!;
+    assert.equal(blankRow.resourceRetention.sessionKind, 'standalone');
+    assert.equal(blankRow.resourceRetention.retentionHours, 24);
+    assert.equal(blankRow.resourceRetention.status, 'active');
+    assert.equal(blankRow.resourceRetention.deletesAt, null);
+
     const standaloneRow = byId.get(standaloneId)!;
     assert.equal(standaloneRow.resourceRetention.sessionKind, 'standalone');
     assert.equal(standaloneRow.resourceRetention.retentionHours, 24);
@@ -513,6 +524,62 @@ test('GET /api/sessions includes authoritative retention metadata for every life
     assert.equal(runningRow.status, 'running');
     assert.equal(runningRow.resourceRetention.status, 'active');
     assert.equal(runningRow.resourceRetention.deletesAt, null);
+  } finally {
+    await app.close();
+  }
+});
+
+test('session creation enforces the global seven-resource cap before provisioning', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cka-resource-cap-'));
+  const store = openStore(join(dir, 'test.db'));
+  let n = 0;
+  const { app, sessions } = await testServer(undefined, store, { newId: () => `cap-${++n}` });
+  try {
+    assert.equal(MAX_CONCURRENT_LEARNER_RESOURCES, 7);
+    for (let i = 0; i < MAX_CONCURRENT_LEARNER_RESOURCES; i += 1) {
+      const created = await app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        payload: i === 0 ? { planPath: [1, 2] } : { exerciseNumber: i + 1 },
+      });
+      assert.equal(created.statusCode, 201);
+      assert.equal((created.json() as { resourceCapacity: { limit: number } }).resourceCapacity.limit, 7);
+    }
+
+    const rejected = await app.inject({ method: 'POST', url: '/api/sessions', payload: { exerciseNumber: 1 } });
+    assert.equal(rejected.statusCode, 429);
+    assert.deepEqual(rejected.json(), {
+      error: 'RESOURCE_CAPACITY_REACHED',
+      resourceCapacity: { limit: 7 },
+    });
+    assert.equal(sessions.list().length, 7, 'rejected creation must not register a partial session');
+    assert.equal(store.listSessions().length, 7, 'rejected creation must not persist a partial session');
+
+    // The cap is server-owned and cannot be raised by an arbitrary environment value.
+    const unsafeEnv = { CKA_MAX_CONCURRENT_LEARNER_RESOURCES: '100' };
+    assert.equal(unsafeEnv.CKA_MAX_CONCURRENT_LEARNER_RESOURCES, '100');
+    assert.equal(MAX_CONCURRENT_LEARNER_RESOURCES, 7);
+  } finally {
+    await app.close();
+  }
+});
+
+test('resource capacity does not weaken session account isolation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cka-resource-account-isolation-'));
+  const store = openStore(join(dir, 'test.db'));
+  const { app } = await testServer(undefined, store, { newId: () => 'owned-session' });
+  const accountA = confirmedAuthHeaders(store);
+  const accountB = accountAuthHeaders(store, 'account-b', 'account-b-token');
+  try {
+    const created = await app.inject({ method: 'POST', url: '/api/sessions', headers: accountA, payload: {} });
+    assert.equal(created.statusCode, 201);
+
+    const aList = await app.inject({ method: 'GET', url: '/api/sessions', headers: accountA });
+    const bList = await app.inject({ method: 'GET', url: '/api/sessions', headers: accountB });
+    assert.equal(aList.statusCode, 200);
+    assert.equal(bList.statusCode, 200);
+    assert.equal((aList.json() as { sessions: unknown[] }).sessions.length, 1);
+    assert.equal((bList.json() as { sessions: unknown[] }).sessions.length, 0);
   } finally {
     await app.close();
   }

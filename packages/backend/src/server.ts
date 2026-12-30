@@ -34,11 +34,11 @@ import { projectCanonicalLabs } from './canonicalLabs.ts';
 import { normalizeVerificationCommand } from './verification.ts';
 import { authoredExamCheckSet } from './grader/exam-checks.ts';
 import { examTaskChecks } from './grader/exam-task-checks.ts';
-import type { Session, SessionManager } from './sessions.ts';
+import { SessionCapacityError, type Session, type SessionManager } from './sessions.ts';
 import type { TaskCheck, TaskVerifyResult } from './grader/types.ts';
 import type { SessionFilter, SessionStatus, Store } from './store.ts';
 import { summariseInsight, summariseMapping, summariseUsage } from './summary.ts';
-import { resourceRetentionFor } from './resourceRetention.ts';
+import { resourceCapacity, resourceRetentionFor } from './resourceRetention.ts';
 import { setupExercise } from './tasks/setup.ts';
 import {
   attachTerminal,
@@ -384,6 +384,7 @@ function sessionView(session: Session, now: number) {
       lastActivityAt: session.lastActivityAt ?? session.createdAt,
       nowMs: now,
     }),
+    resourceCapacity,
   };
 }
 
@@ -413,6 +414,7 @@ function sessionSummaryWire(
       lastActivityAt: row.updatedAt,
       nowMs,
     }),
+    resourceCapacity,
   };
 }
 
@@ -2786,7 +2788,15 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (!enforceLocalCsrf(request, reply)) return reply;
     const owner = account.id;
     const title = typeof request.body?.title === 'string' ? request.body.title : undefined;
-    const cluster = await provisionWithMetrics(() => deps.sessions.createBlankCluster(title, owner));
+    let cluster: Awaited<ReturnType<SessionManager['createBlankCluster']>>;
+    try {
+      cluster = await provisionWithMetrics(() => deps.sessions.createBlankCluster(title, owner));
+    } catch (error) {
+      if (error instanceof SessionCapacityError) {
+        return reply.code(429).send({ error: error.code, resourceCapacity });
+      }
+      throw error;
+    }
     await auditAdmin(account, 'blank_cluster_created', 'cluster', cluster.id ?? null, { title: title ?? null });
     return reply.code(201).send(cluster);
   });
@@ -3350,9 +3360,17 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           body.exerciseNumber !== undefined && deps.content.byNumber.has(Number(body.exerciseNumber))
             ? Number(body.exerciseNumber)
             : planPath[0];
-        const session = await provisionWithMetrics(() =>
-          deps.sessions.create({ exerciseNumber: initialLab, planPath, accountId: callerAccount?.id }),
-        );
+        let session: Session;
+        try {
+          session = await provisionWithMetrics(() =>
+            deps.sessions.create({ exerciseNumber: initialLab, planPath, accountId: callerAccount?.id }),
+          );
+        } catch (error) {
+          if (error instanceof SessionCapacityError) {
+            return reply.code(429).send({ error: error.code, resourceCapacity });
+          }
+          throw error;
+        }
         return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
       }
 
@@ -3398,9 +3416,17 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
       }
 
-      const session = await provisionWithMetrics(() =>
-        deps.sessions.create({ exam, exerciseNumber, accountId: callerAccount?.id }),
-      );
+      let session: Session;
+      try {
+        session = await provisionWithMetrics(() =>
+          deps.sessions.create({ exam, exerciseNumber, accountId: callerAccount?.id }),
+        );
+      } catch (error) {
+        if (error instanceof SessionCapacityError) {
+          return reply.code(429).send({ error: error.code, resourceCapacity });
+        }
+        throw error;
+      }
       return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
     },
   );
