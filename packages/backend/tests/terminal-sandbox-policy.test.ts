@@ -739,6 +739,22 @@ test('SRE EC2 t3.small: dynamic UID/GID, hardened docker run flags, 1-container 
     const sweepDiscIdx = sweepOps.findIndex((a) => a[0] === 'network' && a[1] === 'disconnect' && a[2] === '-f');
     const sweepRmIdx = sweepOps.findIndex((a) => a[0] === 'network' && a[1] === 'rm' && a[2] === 'net-orphan-1');
     assert.ok(sweepDiscIdx >= 0 && sweepRmIdx > sweepDiscIdx);
+
+    const preservedOps: string[][] = [];
+    const preservedRunner: CommandRunner = {
+      async run(_cmd, args): Promise<CommandResult> {
+        preservedOps.push([...args]);
+        if (args[0] === 'ps') return { code: 0, stdout: 'keep\nremove\n', stderr: '' };
+        if (args[0] === 'inspect' && args[1] === '--format' && args[2]?.includes('.Config.Labels')) {
+          return { code: 0, stdout: args.at(-1) === 'keep' ? 'keep-session\n' : 'other-session\n', stderr: '' };
+        }
+        if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: '', stderr: '' };
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    };
+    const preserved = await sweepOrphanedTerminalSandboxes(preservedRunner, new Set(['keep-session']));
+    assert.deepEqual(preserved.containersRemoved, ['remove']);
+    assert.ok(!preservedOps.some((args) => args[0] === 'rm' && args.includes('keep')));
   } finally {
     rmSync(workDir, { recursive: true, force: true });
     runtimeFixture.cleanup();

@@ -327,11 +327,17 @@ export function createMainServer(options: MainServerOptions = {}) {
   const workDir = options.workDir ?? runtimeEnv.CKA_WORK_DIR ?? join(REPO_ROOT, '.cka', 'sessions');
 
   let store: Store;
+  let preserveSandboxSessions: ReadonlySet<string> = new Set();
   if (neonAdapter) {
     // Under Neon mode, never open a local disk SQLite file and never query Postgres at boot.
     store = neonAdapter.store;
   } else {
     store = openStore(options.dbPath ?? runtimeEnv.CKA_DB_PATH);
+    preserveSandboxSessions = new Set(
+      store
+        .listSessions({ status: ['running', 'preparing'] })
+        .map((session) => session.id),
+    );
     const interrupted = store.sweepInterrupted(new Date().toISOString());
     if (interrupted.length > 0) {
       console.log(`Marked ${interrupted.length} interrupted session(s) from a previous run.`);
@@ -416,7 +422,7 @@ export function createMainServer(options: MainServerOptions = {}) {
       runtimeEnv,
       mandatoryContainerSandbox,
     );
-    void sweepOrphanedTerminalSandboxes(options.terminalSandboxRunner ?? runner)
+    void sweepOrphanedTerminalSandboxes(options.terminalSandboxRunner ?? runner, preserveSandboxSessions)
       .then(() => {
         if (shouldSweepArtifacts) {
           sweepOrphanedSandboxArtifacts(sandboxRuntimeDir);

@@ -256,6 +256,39 @@ test('reattaches a surviving managed sandbox after backend state loss before Dri
   }
 });
 
+test('restores a file recovered from surviving /workspace when Drive has no files', async () => {
+  const sessionId = 'sess-recovered-workspace-file';
+  const root = mkdtempSync(join(tmpdir(), 'cka-recovered-workspace-'));
+  const content = Buffer.from('created under /workspace\n');
+  const file = {
+    labNumber: 1,
+    path: 'created.txt',
+    contentBase64: content.toString('base64'),
+    sha256: createHash('sha256').update(content).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  const manager = new TerminalSandboxManager({ env: { CKA_TERMINAL_SANDBOX_MODE: 'host' } });
+  try {
+    const internals = manager as unknown as {
+      sessions: Map<string, { workspaceRoot: string; usedContainer: boolean; active: boolean; artifactDir: string | null }>;
+      recoveredWorkspaceSnapshots: Map<string, { files: typeof file[]; revision: string; updatedAt: string }>;
+    };
+    internals.sessions.set(sessionId, { workspaceRoot: root, usedContainer: false, active: true, artifactDir: null });
+    internals.recoveredWorkspaceSnapshots.set(sessionId, {
+      files: [file],
+      revision: workspaceRevision([file]),
+      updatedAt: new Date().toISOString(),
+    });
+
+    await manager.restoreWorkspace(sessionId, 1, []);
+    assert.equal(readFileSync(join(root, 'created.txt'), 'utf8'), 'created under /workspace\n');
+  } finally {
+    await manager.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('reattaches when an existing sandbox record lost its workspace root', async () => {
   const sessionId = 'sess-missing-workspace-root';
   const fileContent = Buffer.from('recovered root\n');

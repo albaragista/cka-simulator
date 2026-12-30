@@ -4768,6 +4768,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             kubectlBinary: deps.kubectlBinary,
             hostWorkspaceDir: session.workspaceDir,
             workspaceSubpath: resolvedWorkspaceSubpath,
+            workspaceLabNumber: session.exerciseNumber,
             isAdminOverrideActive: () => terminalAdminController.isOverrideActive(session.id),
             onPolicyEvent: (ev) => handlePolicyEvent(ev.command, ev.decision, ev.source),
             onInteractiveSsh: async (containerName) => {

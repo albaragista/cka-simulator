@@ -1606,6 +1606,7 @@ export function resolveSandboxMode(
  */
 export async function sweepOrphanedTerminalSandboxes(
   runner: CommandRunner = createProcessRunner(),
+  preserveSessionIds: ReadonlySet<string> = new Set(),
 ): Promise<{ containersRemoved: string[]; networksRemoved: string[] }> {
   const containersRemoved: string[] = [];
   const networksRemoved: string[] = [];
@@ -1622,8 +1623,25 @@ export async function sweepOrphanedTerminalSandboxes(
         .map((line) => line.trim())
         .filter(Boolean);
       if (ids.length > 0) {
-        await runner.run('docker', ['rm', '-f', ...ids], { timeoutMs: 10_000 });
-        containersRemoved.push(...ids);
+        const removable: string[] = [];
+        for (const id of ids) {
+          if (preserveSessionIds.size === 0) {
+            removable.push(id);
+            continue;
+          }
+          const inspect = await runner.run(
+            'docker',
+            ['inspect', '--format', '{{index .Config.Labels "cka.session"}}', id],
+            { timeoutMs: 4_000 },
+          ).catch(() => null);
+          if (!inspect || inspect.code !== 0 || !preserveSessionIds.has(inspect.stdout.trim())) {
+            removable.push(id);
+          }
+        }
+        if (removable.length > 0) {
+          await runner.run('docker', ['rm', '-f', ...removable], { timeoutMs: 10_000 });
+          containersRemoved.push(...removable);
+        }
       }
     }
   } catch {
@@ -1643,6 +1661,16 @@ export async function sweepOrphanedTerminalSandboxes(
         .map((line) => line.trim())
         .filter(Boolean);
       for (const netId of netIds) {
+        if (preserveSessionIds.size > 0) {
+          const netOwner = await runner.run(
+            'docker',
+            ['network', 'inspect', '--format', '{{index .Labels "cka.session"}}', netId],
+            { timeoutMs: 4_000 },
+          ).catch(() => null);
+          if (netOwner && netOwner.code === 0 && preserveSessionIds.has(netOwner.stdout.trim())) {
+            continue;
+          }
+        }
         const inspect = await runner.run(
           'docker',
           ['network', 'inspect', '--format', '{{range $id, $c := .Containers}}{{$id}}\n{{end}}', netId],
@@ -1776,6 +1804,8 @@ export class TerminalSandboxManager {
    * until the sync succeeds or the session is explicitly torn down.
    */
   private readonly retainedWorkspaceSnapshots = new Map<string, WorkspaceSnapshot>();
+  /** Snapshots extracted from a surviving container after backend state loss. */
+  private readonly recoveredWorkspaceSnapshots = new Map<string, WorkspaceSnapshot>();
 
   constructor(options: TerminalSandboxManagerOptions = {}) {
     this.runner = options.runner ?? createProcessRunner();
@@ -2243,6 +2273,7 @@ export class TerminalSandboxManager {
     kubectlBinary?: string;
     hostWorkspaceDir?: string;
     workspaceSubpath?: string;
+    workspaceLabNumber?: number;
     isAdminOverrideActive: () => boolean;
     onPolicyEvent: (event: BrokerPolicyEvent) => void;
     onInteractiveSsh?: (containerName: string, nodeSuffix: string) => Promise<void> | void;
@@ -2295,7 +2326,17 @@ export class TerminalSandboxManager {
           reservedHere = false;
         }
 
-        const existing = this.sessions.get(params.sessionId);
+        let existing = this.sessions.get(params.sessionId);
+        if (!existing && params.workspaceLabNumber !== undefined) {
+          const recovered = await this.recoverExistingContainerState(params.sessionId);
+          if (recovered) {
+            // Extract the bounded /workspace snapshot before replacing the old
+            // broker/container with a fresh launch owned by this backend.
+            const snapshot = await this.captureWorkspace(params.sessionId, params.workspaceLabNumber);
+            this.recoveredWorkspaceSnapshots.set(params.sessionId, snapshot);
+            existing = recovered;
+          }
+        }
         // 1-container-per-session replacement: reap prior container & broker cleanly
         // while preserving this session's reserved capacity slot!
         if (existing) {
@@ -2689,11 +2730,16 @@ export class TerminalSandboxManager {
       });
       return;
     }
+    const recovered = this.recoveredWorkspaceSnapshots.get(sessionId);
+    const restoreFiles = files.length === 0 && recovered
+      ? recovered.files.filter((file) => file.labNumber === labNumber)
+      : files;
     const state = await this.waitForWorkspaceState(sessionId);
     if (!state || !state.workspaceRoot) throw new SandboxUnavailableError('Terminal workspace is not ready');
-    const valid = files.map((file) => validateWorkspaceFileRecord(file, labNumber));
+    const valid = restoreFiles.map((file) => validateWorkspaceFileRecord(file, labNumber));
     if (!state.usedContainer) {
       restoreWorkspaceDirectory(state.workspaceRoot, valid);
+      if (recovered) this.recoveredWorkspaceSnapshots.delete(sessionId);
       return;
     }
     const input = valid.map((file) => [Buffer.from(file.path).toString('base64'), file.mode.toString(8), file.contentBase64].join('\t')).join('\n') + (valid.length ? '\n' : '');
@@ -2735,6 +2781,7 @@ export class TerminalSandboxManager {
     }
     if (!result) throw new SandboxUnavailableError('Could not restore terminal workspace');
     if (result.code !== 0) throw new SandboxUnavailableError('Could not restore terminal workspace');
+    if (recovered) this.recoveredWorkspaceSnapshots.delete(sessionId);
   }
 
   previewWorkspace(sessionId: string, labNumber: number): PreviewWorkspaceAdapter | undefined {
@@ -2950,6 +2997,7 @@ export class TerminalSandboxManager {
         this.reservedContainerSlots.delete(sessionId);
       }
       this.retainedWorkspaceSnapshots.delete(sessionId);
+      this.recoveredWorkspaceSnapshots.delete(sessionId);
 
       if (netName) {
         const cpContainer = `${state.clusterName}-control-plane`;
