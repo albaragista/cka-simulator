@@ -674,13 +674,13 @@ export interface NeonStoreSync {
 }
 
 /** Read the live Neon Auth user record from the same verified Postgres pool. */
-export function createNeonAuthUserLookup(pool: PgPoolLike): (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean } | null> {
+export function createNeonAuthUserLookup(pool: PgPoolLike): (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean; emailVerified?: boolean } | null> {
   return async (subject, email) => {
-    const result = await pool.query<{ email?: unknown; role?: unknown; banned?: unknown }>(
+    const result = await pool.query<{ email?: unknown; role?: unknown; banned?: unknown; email_verified?: unknown }>(
       // The verified Neon subject is the stable identity binding. Never fall
       // back to an email match: a stale local email must not authorize a
       // different Neon user after an account change or session revocation.
-      'SELECT email, role, banned FROM neon_auth."user" WHERE id = $1 LIMIT 1',
+      'SELECT email, role, banned, email_verified FROM neon_auth."user" WHERE id = $1 LIMIT 1',
       [subject],
     );
     const row = result.rows[0];
@@ -689,7 +689,19 @@ export function createNeonAuthUserLookup(pool: PgPoolLike): (subject: string, em
       email: typeof row.email === 'string' ? row.email : null,
       role: typeof row.role === 'string' ? row.role : null,
       banned: row.banned === true,
+      emailVerified: row.email_verified === true,
     };
+  };
+}
+
+/** Update the authoritative Neon Auth role for a verified user. */
+export function createNeonAuthUserRoleUpdater(pool: PgPoolLike): (subject: string, role: string) => Promise<void> {
+  return async (subject, role) => {
+    const result = await pool.query(
+      'UPDATE neon_auth."user" SET role = $1 WHERE id = $2 RETURNING id',
+      [role, subject],
+    );
+    if (!result.rows[0]) throw new Error('NEON_AUTH_USER_NOT_FOUND');
   };
 }
 

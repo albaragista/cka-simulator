@@ -146,6 +146,7 @@ import {
   type TerminalTicketAdapter,
 } from './productionBoundary.ts';
 import type { NeonRequestContext, NeonStoreSync } from './neonBoundary.ts';
+import { approvalEmailIdempotencyKey, type ApprovalEmailSender } from './approvalEmail.ts';
 import {
   InMemoryLockscreenStore,
   LOCKSCREEN_COOKIE_NAME,
@@ -241,7 +242,11 @@ export interface ServerDeps {
   /** Optional runtime env override for `GET /api/release-identity` (`SSM-DEPLOY-05`). */
   releaseIdentityEnv?: NodeJS.ProcessEnv;
   /** Live Neon Auth user lookup for the Neon session exchange. */
-  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean } | null>;
+  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean; emailVerified?: boolean } | null>;
+  /** Authoritative Neon Auth role mutation used by Admin Console approval. */
+  neonAuthUserRoleUpdater?: (subject: string, role: string) => Promise<void>;
+  /** Server-side approval notification sender; never exposed to the browser. */
+  approvalEmailSender?: ApprovalEmailSender;
   /** Optional pre-resolved metrics configuration (typically supplied by `createMainServer`). */
   metricsConfig?: MetricsConfig;
   /** Optional shared Prometheus metrics registry override for tests. */
@@ -2514,9 +2519,64 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return { effective: { ...effective, commandValidations, actionableChecks }, projection, override: row ?? null };
   };
 
+  const adminUserView = (u: import('./store.ts').AuthAccountRow, emailVerified?: boolean) => ({
+    id: u.id,
+    email: u.email,
+    name: u.name,
+    // Neon Auth uses the built-in `user` role for an authenticated account;
+    // the application treats it as pending until lab_approved is assigned.
+    role: u.role === 'user' ? null : u.role,
+    emailVerified: u.provider === 'neon_auth' ? emailVerified === true : true,
+    accessStatus: u.banned ? 'banned' : (u.role === 'lab_approved' || u.role === 'admin' || u.role === 'CKA_ADMIN' ? 'approved' : 'pending'),
+    banned: u.banned,
+    createdAt: u.createdAt,
+    updatedAt: u.updatedAt,
+  });
+
+  const sendApprovalNotification = async (target: import('./store.ts').AuthAccountRow) => {
+    if (!deps.approvalEmailSender) return { notificationStatus: 'failed' as const, notificationError: 'APPROVAL_EMAIL_NOT_CONFIGURED' };
+    try {
+      const result = await deps.approvalEmailSender.sendApprovalEmail({
+        accountId: target.id,
+        email: target.email,
+        idempotencyKey: approvalEmailIdempotencyKey(target.id, target.updatedAt),
+      });
+      return { notificationStatus: 'sent' as const, notificationId: result.id };
+    } catch {
+      return { notificationStatus: 'failed' as const, notificationError: 'APPROVAL_EMAIL_DELIVERY_FAILED' };
+    }
+  };
+
+  const getNeonEmailVerified = async (target: import('./store.ts').AuthAccountRow): Promise<boolean | undefined> => {
+    if (target.provider !== 'neon_auth' || !deps.neonAuthUserLookup) return undefined;
+    const live = await deps.neonAuthUserLookup(target.providerSub, target.email);
+    return live?.emailVerified === true;
+  };
+
+  const setNeonModerationRole = async (target: import('./store.ts').AuthAccountRow, role: string | null): Promise<boolean | undefined> => {
+    if (target.provider !== 'neon_auth') return undefined;
+    if (!deps.neonAuthUserRoleUpdater) throw new Error('NEON_AUTH_ROLE_UPDATER_UNAVAILABLE');
+    const emailVerified = await getNeonEmailVerified(target);
+    if (role === 'lab_approved' && emailVerified !== true) throw new Error(deps.neonAuthUserLookup ? 'NEON_AUTH_EMAIL_NOT_VERIFIED' : 'NEON_AUTH_VERIFICATION_UNAVAILABLE');
+    // `user` is Neon Auth's ordinary authenticated role; the application maps
+    // it to pending until the custom lab_approved role is assigned.
+    await deps.neonAuthUserRoleUpdater(target.providerSub, role === 'lab_approved' ? 'lab_approved' : 'user');
+    return emailVerified;
+  };
+
   app.get('/api/admin/users', async (request, reply) => {
     const account = await requireAdminConsole(request, reply); if (!account) return reply;
-    return { users: deps.store?.listAuthAccounts?.().map((u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, banned: u.banned, createdAt: u.createdAt, updatedAt: u.updatedAt })) ?? [] };
+    const users = deps.store?.listAuthAccounts?.() ?? [];
+    const views = await Promise.all(users.map(async (user) => {
+      if (user.provider !== 'neon_auth' || !deps.neonAuthUserLookup) return adminUserView(user, user.provider !== 'neon_auth');
+      try {
+        const live = await deps.neonAuthUserLookup(user.providerSub, user.email);
+        return adminUserView(user, live?.emailVerified === true);
+      } catch {
+        return adminUserView(user, false);
+      }
+    }));
+    return { users: views };
   });
   app.patch<{ Params: { id: string }; Body?: { role?: string | null; banned?: boolean } }>('/api/admin/users/:id', async (request, reply) => {
     const actor = await requireAdminConsole(request, reply); if (!actor) return reply;
@@ -2524,8 +2584,32 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const target = deps.store?.getAuthAccount(request.params.id); if (!target) return reply.code(404).send({ error: 'NOT_FOUND' });
     const role = request.body?.role === undefined ? target.role : (typeof request.body.role === 'string' ? request.body.role.slice(0, 64) : null);
     const banned = request.body?.banned === undefined ? target.banned : Boolean(request.body.banned);
-    deps.store?.updateAuthAccountModeration(target.id, role, banned); await auditAdmin(actor, 'user_moderation_updated', 'user', target.id, { role, banned });
-    return { user: { id: target.id, email: target.email, role, banned } };
+    if (role !== null && !['user', 'lab_approved', 'admin', 'CKA_ADMIN'].includes(role)) return reply.code(400).send({ error: 'INVALID_ROLE' });
+    const isApproval = role === 'lab_approved' && target.role !== 'lab_approved' && !banned;
+    let emailVerified: boolean | undefined;
+    try {
+      emailVerified = await setNeonModerationRole(target, role);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'NEON_AUTH_EMAIL_NOT_VERIFIED') return reply.code(409).send({ error: 'EMAIL_NOT_VERIFIED' });
+      if (error instanceof Error && error.message === 'NEON_AUTH_USER_NOT_FOUND') return reply.code(404).send({ error: 'NEON_AUTH_USER_NOT_FOUND' });
+      if (error instanceof Error && error.message === 'NEON_AUTH_VERIFICATION_UNAVAILABLE') return reply.code(503).send({ error: 'NEON_AUTH_VERIFICATION_UNAVAILABLE' });
+      return reply.code(503).send({ error: 'NEON_AUTH_ROLE_UPDATE_UNAVAILABLE' });
+    }
+    deps.store?.updateAuthAccountModeration(target.id, role === 'user' ? null : role, banned);
+    await auditAdmin(actor, 'user_moderation_updated', 'user', target.id, { role, banned });
+    const updated = deps.store?.getAuthAccount(target.id) ?? { ...target, role, banned, updatedAt: new Date().toISOString() };
+    const notification = isApproval ? await sendApprovalNotification(updated) : { notificationStatus: 'not_requested' as const };
+    return { user: adminUserView(updated, emailVerified), ...notification };
+  });
+  app.post<{ Params: { id: string } }>('/api/admin/users/:id/approval-notification', async (request, reply) => {
+    const actor = await requireAdminConsole(request, reply); if (!actor) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
+    const target = deps.store?.getAuthAccount(request.params.id); if (!target) return reply.code(404).send({ error: 'NOT_FOUND' });
+    if (target.banned || target.role !== 'lab_approved') return reply.code(409).send({ error: 'ACCOUNT_NOT_APPROVED' });
+    const emailVerified = await getNeonEmailVerified(target).catch(() => undefined);
+    const notification = await sendApprovalNotification(target);
+    await auditAdmin(actor, 'approval_notification_requested', 'user', target.id, { status: notification.notificationStatus });
+    return { user: adminUserView(target, emailVerified), ...notification };
   });
   app.post<{ Params: { id: string } }>('/api/admin/users/:id/revoke-sessions', async (request, reply) => {
     const actor = await requireAdminConsole(request, reply); if (!actor) return reply;

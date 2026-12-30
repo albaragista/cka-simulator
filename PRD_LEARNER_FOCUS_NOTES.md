@@ -310,6 +310,113 @@ Existing session-scoped notes should be lazily promoted to the account-scoped ke
 
 Run the focused suites, typecheck, production build, and existing PR135 regression tests before handoff.
 
+## Neon Auth signup and Resend approval email
+
+This PR135 increment completes the Neon Auth Google signup and owner-approval flow.
+
+### Product behavior
+
+- Google signup uses Neon Auth when `VITE_NEON_AUTH_URL` is present; it must not silently fall back to legacy Google OAuth.
+- Google’s verified-email claim is sufficient verification for Google OAuth users.
+- Email/password signup may use Neon’s custom SMTP provider with `Verify at Sign-up` enabled and `Verification link` selected.
+- A newly verified learner remains `pending` and can browse the curriculum in read-only mode, but cannot create a lab session, cluster, terminal, Drive workspace, or resource reservation.
+- Only `agista.albar1@gmail.com` or an account carrying the exact `CKA_ADMIN` authority can access and manage Admin Console user approval.
+- “Not approved” means the account remains pending/read-only. Ban is a separate moderation action.
+- Approval sets the authoritative Neon Auth role to `lab_approved`; the local `auth_accounts` row is updated only after Neon succeeds.
+- After successful approval, the backend sends an approval email to the learner through Resend. Email delivery failure must be visible and retryable without revoking the already-completed approval.
+
+### Environment contract
+
+Local `.env` must contain these non-secret/build and server values:
+
+```env
+VITE_NEON_AUTH_URL=${NEON_AUTH_BASE_URL}
+RESEND_API_KEY=<sending-only Resend key>
+RESEND_FROM_EMAIL=CKA Simulator <auth@verified-domain.example>
+```
+
+Production SSM parameters under `/cka-simulator/production/*`:
+
+| Parameter | Type | Purpose |
+|---|---|---|
+| `RESEND_API_KEY` | `SecureString` | Server-side Resend API/SMTP credential; never exposed to the browser; required for Production startup |
+| `RESEND_FROM_EMAIL` | `String` | Verified sender address/name |
+
+`VITE_NEON_AUTH_URL` is a build-time frontend value and must be supplied through Jenkins’ `PROD_NEON_AUTH_URL`/`VITE_NEON_AUTH_URL` build environment, not treated as a runtime secret. The SSM renderer must preserve the two Resend parameters and classify only `RESEND_API_KEY` as sensitive.
+
+Neon Auth’s Custom SMTP provider uses the verified Resend domain with `smtp.resend.com`, port `465`, username `resend`, and the Resend API key as the password. Neon’s built-in verification/system email delivery remains separate from the application approval notification.
+
+### API contract
+
+`POST /api/auth/neon/session` returns a successful authenticated pending response:
+
+```json
+{
+  "authenticated": true,
+  "labAccessApproved": false,
+  "labAccessReason": "pending_approval",
+  "user": { "email": "learner@example.com", "emailVerified": true }
+}
+```
+
+`GET /api/admin/users` includes `emailVerified` and an explicit `accessStatus` of `pending`, `approved`, or `banned`.
+
+`PATCH /api/admin/users/:id` accepts the approval mutation:
+
+```json
+{ "role": "lab_approved", "banned": false }
+```
+
+The response includes `notificationStatus: "sent" | "failed"`, a safe user-facing error code when delivery fails, and no credential or token data.
+
+The approval mutation must be CSRF-protected, rate-limited, audited, idempotent, and ordered as follows:
+
+1. Revalidate the acting Admin Console account.
+2. Verify the target is a Neon Auth account with a verified email.
+3. Update the Neon Auth role.
+4. Update the local projection and audit log.
+5. Send the approval email with an idempotency key derived from target subject and approval version.
+
+### Acceptance criteria
+
+```gherkin
+Given VITE_NEON_AUTH_URL equals the configured Neon Auth base URL
+When an unauthenticated learner opens the auth gate
+Then Sign in with Google and Sign up with Google point to Neon Auth
+And legacy Google OAuth is not selected as the active Neon flow
+
+Given a verified Google learner signs up
+When the Neon callback is exchanged by the backend
+Then the learner is authenticated but remains pending
+And the learner can browse read-only curriculum only
+And no lab, cluster, terminal, Drive workspace, or resource reservation is created
+
+Given the owner opens Admin Console
+When the owner approves a pending verified learner
+Then Neon Auth role lab_approved is written first
+And the local account projection is updated
+And exactly one approval email is requested from Resend
+
+Given Resend returns a delivery error
+When the approval request completes
+Then the learner remains approved
+And the Admin Console shows notification failure
+And retrying the notification does not duplicate a successful email
+
+Given a non-admin account calls the approval endpoint
+When the request is processed
+Then it returns 403 without changing Neon, the local projection, or sending email
+```
+
+### Test and rollout requirements
+
+- Add backend tests for Neon role authority, pending access denial, owner-only Admin Console access, Resend success/failure, idempotency, retry, and CSRF.
+- Add frontend tests proving `VITE_NEON_AUTH_URL` selects Neon signup and pending users receive read-only messaging.
+- Add authenticated browser E2E coverage for signup callback, pending state, owner approval, and post-approval lab creation.
+- Add SSM renderer tests for required `RESEND_API_KEY`/`RESEND_FROM_EMAIL` handling and redaction.
+- Verify the Resend sender domain before production testing; never commit or log the API key.
+- Run native `./run.sh` with `/Users/abay/Documents/dotwarp/cka-simulator/simulator.db` and run Jenkins through existing approval gates.
+
 ## Security and operations handoff
 
 @backend — implement account-scoped lab-note persistence, migration, authorization, and Drive snapshot compatibility.

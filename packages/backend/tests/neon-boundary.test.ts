@@ -22,6 +22,7 @@ import {
   buildNeonPoolConfig,
   createNeonBackedStore,
   createNeonEnvironmentAdapter,
+  createNeonAuthUserRoleUpdater,
   type PgClientLike,
   type PgPoolLike,
   type PgQueryResult,
@@ -860,6 +861,27 @@ test('admin migration creates durable tables in both runtime Neon namespaces', (
     assert.match(sql, new RegExp(`%I\\.${table}`));
   }
   assert.equal(/CREATE TABLE IF NOT EXISTS admin_(?:audit_log|labs|lab_permissions|override_requests)/.test(sql), false, 'admin tables must never be created in public');
+});
+
+test('Neon Auth role updater writes the authoritative user row and fails closed when absent', async () => {
+  const calls: Array<{ sql: string; params: readonly unknown[] }> = [];
+  const pool = {
+    query: async (sql: string, params: readonly unknown[]) => {
+      calls.push({ sql, params });
+      return { rows: [{ id: 'neon-user-1' }], rowCount: 1 };
+    },
+  } as unknown as PgPoolLike;
+  const updateRole = createNeonAuthUserRoleUpdater(pool);
+  await updateRole('neon-user-1', 'lab_approved');
+  assert.deepEqual(calls, [{
+    sql: 'UPDATE neon_auth."user" SET role = $1 WHERE id = $2 RETURNING id',
+    params: ['lab_approved', 'neon-user-1'],
+  }]);
+
+  const missing = {
+    query: async () => ({ rows: [], rowCount: 0 }),
+  } as unknown as PgPoolLike;
+  await assert.rejects(() => createNeonAuthUserRoleUpdater(missing)('missing', 'user'), /NEON_AUTH_USER_NOT_FOUND/);
 });
 
 test('NeonSchemaBootstrapper runs DDL lazily once and resets on transient error', async () => {

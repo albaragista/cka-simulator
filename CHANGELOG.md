@@ -4,6 +4,7 @@
 
 - Added learner-focus notes with persistent notes, Jakarta-time resource-retention warnings, right-side exercise navigation, collapsible learner sections, and a resizable task panel.
 - Added Admin Console authorization safeguards with a clear unauthorized overlay while preserving the existing admin workflow.
+- Added Neon Auth owner-approval synchronization and idempotent Resend approval notifications, with required Production SSM configuration and retryable delivery failure reporting.
 
 All notable changes to this project will be documented in this file.
 

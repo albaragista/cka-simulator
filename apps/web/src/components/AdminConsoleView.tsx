@@ -15,7 +15,7 @@ import {
   type LabAuthoringForm,
 } from '../lib/adminLabAuthoring.ts';
 
-type User = { id: string; email: string; name?: string | null; role: string | null; banned: boolean; createdAt?: string };
+type User = { id: string; email: string; name?: string | null; role: string | null; emailVerified?: boolean; accessStatus?: 'pending' | 'approved' | 'banned'; banned: boolean; createdAt?: string };
 type Lab = { id: string; title: string; description: string | null; domain: string | null; metadata?: unknown; published: boolean; updatedAt?: string };
 type CanonicalLab = { sourceLabId: string; number: number; source: { title: string; domain: string }; effective: Record<string, unknown> | null; override: { id: string; title: string; description?: string | null; domain?: string | null; published: boolean; archived?: boolean; metadata?: unknown } | null };
 
@@ -581,6 +581,23 @@ export function AdminConsoleView() {
                       {!user.banned && !user.role ? (
                         <button type="button" className="admin-action primary" onClick={() => moderate(user, { role: 'lab_approved' }, 'Lab access approved.')}>
                           Approve lab
+                        </button>
+                      ) : null}
+                      {!user.banned && user.role === 'lab_approved' ? (
+                        <button
+                          type="button"
+                          className="admin-action"
+                          onClick={() => void mutate(
+                            `approval-email-${user.id}`,
+                            async () => {
+                              const result = await request<{ notificationStatus?: string; notificationError?: string }>(`/api/admin/users/${encodeURIComponent(user.id)}/approval-notification`, { method: 'POST', body: JSON.stringify({}) });
+                              if (result.notificationStatus !== 'sent') throw new Error(result.notificationError || 'Approval email could not be sent.');
+                              return result;
+                            },
+                            'Approval email sent.',
+                          )}
+                        >
+                          Resend approval email
                         </button>
                       ) : null}
                     </div>

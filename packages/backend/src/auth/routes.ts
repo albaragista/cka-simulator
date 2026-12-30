@@ -113,7 +113,7 @@ export interface AuthSyncRouteDeps {
   productionBoundary?: PreviewBypassBoundaryContext;
   /** Optional observability hooks for Prometheus metrics & redacted Loki audit logs. */
   observability?: AuthSyncObservabilityHooks;
-  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean } | null>;
+  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean; emailVerified?: boolean } | null>;
   /** Optional active terminal workspace bridge. Kept injectable so sync routes remain hermetic in tests. */
   workspaceSandbox?: {
     captureWorkspace: (sessionId: string, labNumber: number) => Promise<WorkspaceSnapshot>;

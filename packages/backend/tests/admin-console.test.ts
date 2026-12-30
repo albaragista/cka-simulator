@@ -92,6 +92,89 @@ test('Neon admin authorization uses the live email allowlist', async () => {
   } finally { await app.close(); store.close(); }
 });
 
+test('Admin Console approval updates Neon authority before sending the Resend notification', async () => {
+  const store = openStore(':memory:');
+  const now = new Date().toISOString();
+  const token = 'approval-admin-token';
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('approval-admin', 'google', 'approval-admin-sub', 'agista.albar1@gmail.com', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'CKA_ADMIN', 0);
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('approval-learner', 'neon_auth', 'approval-learner-sub', 'learner@example.com', 'Learner', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, null, 0);
+  store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'approval-admin', '2099-01-01T00:00:00.000Z', now, now);
+  const content = loadContent();
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const captured: { roleUpdate: { subject: string; role: string } | null; emailRequest: { accountId: string; email: string; idempotencyKey: string } | null } = { roleUpdate: null, emailRequest: null };
+  const app = buildServer({
+    content,
+    sessions,
+    store,
+    authEnv: { CKA_ALLOWED_ORIGINS: 'http://localhost:5173', CKA_TOKEN_ENCRYPTION_KEY: 'a'.repeat(64) },
+    terminalEnv: { CKA_ADMIN_EMAILS: 'agista.albar1@gmail.com' },
+    terminalSandboxManager: {} as never,
+    createPty: async () => ({}) as never,
+    neonAuthUserLookup: async (subject) => subject === 'approval-admin-sub' ? ({ email: 'agista.albar1@gmail.com', role: 'admin', banned: false, emailVerified: true }) : ({ email: 'learner@example.com', role: null, banned: false, emailVerified: true }),
+    neonAuthUserRoleUpdater: async (subject, role) => { captured.roleUpdate = { subject, role }; },
+    approvalEmailSender: { sendApprovalEmail: async (input) => { captured.emailRequest = input; return { id: 'email-approval-1' }; } },
+  });
+  try {
+    const response = await app.inject({
+      method: 'PATCH',
+      url: '/api/admin/users/approval-learner',
+      headers: { cookie: `cka_session=${token}`, origin: 'http://localhost:5173' },
+      payload: { role: 'lab_approved', banned: false },
+    });
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(captured.roleUpdate, { subject: 'approval-learner-sub', role: 'lab_approved' });
+    assert.equal(captured.emailRequest?.email, 'learner@example.com');
+    assert.equal(response.json().notificationStatus, 'sent');
+    assert.equal(store.getAuthAccount('approval-learner')?.role, 'lab_approved');
+    const firstIdempotencyKey = captured.emailRequest?.idempotencyKey;
+    const retry = await app.inject({
+      method: 'POST',
+      url: '/api/admin/users/approval-learner/approval-notification',
+      headers: { cookie: `cka_session=${token}`, origin: 'http://localhost:5173' },
+      payload: {},
+    });
+    assert.equal(retry.statusCode, 200);
+    assert.equal(retry.json().notificationStatus, 'sent');
+    assert.equal(captured.emailRequest?.idempotencyKey, firstIdempotencyKey);
+  } finally { await app.close(); store.close(); }
+});
+
+test('Admin Console refuses to approve a Neon Auth account before email verification', async () => {
+  const store = openStore(':memory:');
+  const now = new Date().toISOString();
+  const token = 'unverified-admin-token';
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('unverified-admin', 'google', 'unverified-admin-sub', 'agista.albar1@gmail.com', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'CKA_ADMIN', 0);
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('unverified-learner', 'neon_auth', 'unverified-learner-sub', 'learner@example.com', 'Learner', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, null, 0);
+  store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'unverified-admin', '2099-01-01T00:00:00.000Z', now, now);
+  const content = loadContent();
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  let roleUpdateCalled = false;
+  const app = buildServer({
+    content,
+    sessions,
+    store,
+    authEnv: { CKA_ALLOWED_ORIGINS: 'http://localhost:5173', CKA_TOKEN_ENCRYPTION_KEY: 'a'.repeat(64) },
+    terminalEnv: { CKA_ADMIN_EMAILS: 'agista.albar1@gmail.com' },
+    terminalSandboxManager: {} as never,
+    createPty: async () => ({}) as never,
+    neonAuthUserLookup: async (subject) => subject === 'unverified-admin-sub' ? ({ email: 'agista.albar1@gmail.com', role: 'admin', banned: false, emailVerified: true }) : ({ email: 'learner@example.com', role: null, banned: false, emailVerified: false }),
+    neonAuthUserRoleUpdater: async () => { roleUpdateCalled = true; },
+    approvalEmailSender: { sendApprovalEmail: async () => ({ id: 'must-not-send' }) },
+  });
+  try {
+    const response = await app.inject({
+      method: 'PATCH',
+      url: '/api/admin/users/unverified-learner',
+      headers: { cookie: `cka_session=${token}`, origin: 'http://localhost:5173' },
+      payload: { role: 'lab_approved', banned: false },
+    });
+    assert.equal(response.statusCode, 409);
+    assert.deepEqual(response.json(), { error: 'EMAIL_NOT_VERIFIED' });
+    assert.equal(roleUpdateCalled, false);
+    assert.equal(store.getAuthAccount('unverified-learner')?.role, null);
+  } finally { await app.close(); store.close(); }
+});
+
 test('pending non-owner accounts remain denied', async () => {
   const store = openStore(':memory:');
   const now = new Date().toISOString();

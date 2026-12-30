@@ -35,9 +35,11 @@ import {
 import {
   createNeonEnvironmentAdapter,
   createNeonAuthUserLookup,
+  createNeonAuthUserRoleUpdater,
   type NeonEnvironmentAdapter,
   type PgPoolLike,
 } from './neonBoundary.ts';
+import { createResendApprovalEmailSender } from './approvalEmail.ts';
 import {
   EnvelopeVerifier,
   InMemoryJobStore,
@@ -489,6 +491,8 @@ export function createMainServer(options: MainServerOptions = {}) {
     terminalPolicyAuditLog: options.terminalPolicyAuditLog,
     terminalAuditStdout: options.terminalAuditStdout,
     neonAuthUserLookup: neonAdapter ? createNeonAuthUserLookup(neonAdapter.pool) : undefined,
+    neonAuthUserRoleUpdater: neonAdapter ? createNeonAuthUserRoleUpdater(neonAdapter.pool) : undefined,
+    approvalEmailSender: createResendApprovalEmailSender(runtimeEnv),
   });
 
   // Keep recycle enforcement bounded and independent of health requests. The
