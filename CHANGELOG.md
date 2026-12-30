@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 - Added the approval-gated `cka-neon-migration` Jenkins pipeline and sample-pipeline handoff for validated Neon schema changes, with explicit preview/production targets and secret-safe idempotent migration execution.
+- Moved migration detection and the approval-gated downstream trigger into a post-artifact Jenkins stage that is independent of `ENABLE_SSM_DEPLOY` and PR base; `HEAD_SHA` is passed unchanged as `REVISION`, and a non-success migration blocks later deploy/restart stages.
+- Neon target mapping is explicit: choose `preview` for development/staging work, which selects the `neon-database-url-preview` credential (`NEON_DATABASE_URL_PREVIEW`); production requires choosing `production` and is never inferred from a development PR.
 
 ## [2026-12-22] — Production Domain Migration (`cka-simulator.just-abay.com`) & Jenkins-Native SSM Deploy
 

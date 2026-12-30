@@ -2441,6 +2441,7 @@ async function runTests() {
       assert.match(jenkinsfile, /booleanParam\(\s*name:\s*'ENABLE_SSM_DEPLOY',\s*defaultValue:\s*false/s);
       assert.match(jenkinsfile, /booleanParam\(\s*name:\s*'POST_DEPLOY_SMOKE',\s*defaultValue:\s*false/s);
       assert.match(jenkinsfile, /choice\(\s*name:\s*'DEPLOY_ENV',\s*choices:\s*\['auto',\s*'staging',\s*'production'\]/s);
+      assert.match(jenkinsfile, /choice\(\s*name:\s*'NEON_MIGRATION_TARGET',\s*choices:\s*\['none',\s*'preview',\s*'production'\]/s);
 
       // Mode resolution wired right after pin-sha in Stage 1
       const pinShaIdx = jenkinsfile.indexOf('node ./ci/jenkins-github-flow.mjs pin-sha');
@@ -2464,6 +2465,25 @@ async function runTests() {
         /stage\('AWS SSM deploy from main \(explicit opt-in\)'\)\s*\{\s*when\s*\{\s*allOf\s*\{[\s\S]*?env\.EFFECTIVE_ENABLE_SSM_DEPLOY == 'true'[\s\S]*?env\.OWNER_DEPLOY_APPROVED == 'true'[\s\S]*?\(env\.FLOW_MODE == 'branch' && env\.HEAD_BRANCH == 'main'\)\s*\|\|\s*\(env\.FLOW_MODE == 'pr' && env\.MERGE_APPROVED == 'true' && env\.BASE_BRANCH == 'main'\)/
       );
       assert.match(jenkinsfile, /"DEPLOY_ENV=\$\{env\.EFFECTIVE_DEPLOY_ENV\}"[\s\S]*?\.\/ci\/deploy-ssm\.sh/);
+
+      // Explicit migration target is independent of SSM and PR/base-branch gates, runs after artifact build,
+      // preserves the pinned HEAD_SHA as downstream REVISION, and fails closed before any later deploy stage.
+      const artifactStageIdx = jenkinsfile.indexOf("stage('Build immutable release artifact (deploy or migration)')");
+      const migrationStageIdx = jenkinsfile.indexOf("stage('Validate and trigger Neon migration (explicit target)')");
+      const ssmStageIdx = jenkinsfile.indexOf("stage('AWS SSM deploy from main (explicit opt-in)')");
+      assert.ok(artifactStageIdx > 0 && migrationStageIdx > artifactStageIdx && ssmStageIdx > migrationStageIdx);
+      const migrationBlock = jenkinsfile.slice(migrationStageIdx, ssmStageIdx);
+      assert.match(migrationBlock, /\['preview', 'production'\]\.contains\(env\.NEON_MIGRATION_TARGET\)/);
+      assert.match(migrationBlock, /node \.\/ci\/validate-neon-migration\.mjs --detect/);
+      assert.match(migrationBlock, /string\(name: 'TARGET', value: env\.NEON_MIGRATION_TARGET\)/);
+      assert.match(migrationBlock, /string\(name: 'REVISION', value: env\.HEAD_SHA\)/);
+      assert.match(migrationBlock, /migrationResult != 'SUCCESS'[\s\S]*?restart\/deploy is blocked/);
+      assert.doesNotMatch(migrationBlock, /EFFECTIVE_ENABLE_SSM_DEPLOY|BASE_BRANCH|MERGE_APPROVED/);
+
+      const detector = fs.readFileSync(path.join(repoRoot, 'ci/validate-neon-migration.mjs'), 'utf8');
+      assert.match(detector, /const detecting = process\.argv\.includes\('--detect'\)/);
+      assert.match(detector, /if \(!detecting && !\['preview', 'production'\]\.includes\(target\)\)/);
+      assert.match(detector, /NEON_MIGRATION_REQUIRED=\$\{required \? 'true' : 'false'\}/);
 
       // Stage 8 gated on EFFECTIVE_POST_DEPLOY_SMOKE or prod SSM_DEPLOYED, and binds resolved DEPLOY_ENV & POST_DEPLOY_SMOKE
       assert.match(

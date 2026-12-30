@@ -454,9 +454,11 @@ test('5. Jenkinsfile SSM-DEPLOY-02..06 invariants: branch=main 2-tap gate, post-
 
   // Stage 5 gates BOTH PRs AND branch == main with ENABLE_SSM_DEPLOY=true
   const stage5Idx = jf.indexOf("stage('Owner Preview Approval Gate')");
+  const artifactIdx = jf.indexOf("stage('Build immutable release artifact (deploy or migration)')");
+  const migrationIdx = jf.indexOf("stage('Validate and trigger Neon migration (explicit target)')");
   const stage7Idx = jf.indexOf("stage('AWS SSM deploy from main (explicit opt-in)')");
   const stage8Idx = jf.indexOf("stage('Post-deploy smoke gates (prod SSM / opt-in)')");
-  assert.ok(stage5Idx > 0 && stage7Idx > stage5Idx && stage8Idx > stage7Idx);
+  assert.ok(stage5Idx > 0 && artifactIdx > stage5Idx && migrationIdx > artifactIdx && stage7Idx > migrationIdx && stage8Idx > stage7Idx);
 
   const stage5Block = jf.slice(stage5Idx, stage7Idx);
   assert.match(stage5Block, /env\.FLOW_MODE == 'branch'[\s\S]*?env\.HEAD_BRANCH == 'main'[\s\S]*?env\.EFFECTIVE_ENABLE_SSM_DEPLOY == 'true'/);
@@ -484,7 +486,8 @@ test('5. Jenkinsfile SSM-DEPLOY-02..06 invariants: branch=main 2-tap gate, post-
   // Zero hardcoded EC2 instance IDs or Groovy secret interpolations in Jenkinsfile
   assert.doesNotMatch(jf, /i-[0-9a-f]{8,17}/, 'Jenkinsfile must not hardcode a real EC2 instance ID');
   assert.doesNotMatch(jf, /\$\{env\.PROD_EC2_INSTANCE_ID\}|\$\{env\.PROD_AWS_ACCOUNT_ID\}/, 'Must not Groovy-interpolate secret credential vars into withEnv');
-  assert.match(stage7Block, /\.\/ci\/build-release-bundle\.sh/);
+  const artifactBlock = jf.slice(artifactIdx, migrationIdx);
+  assert.match(artifactBlock, /\.\/ci\/build-release-bundle\.sh/);
   assert.match(stage7Block, /\.\/ci\/stage-release-artifact\.sh/);
   assert.match(stage7Block, /\.\/ci\/deploy-ssm\.sh/);
 

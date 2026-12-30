@@ -56,6 +56,11 @@ pipeline {
       choices: ['auto', 'staging', 'production'],
       description: 'Target deployment environment ("auto" derives production when base=main or branch=main, else staging).'
     )
+    choice(
+      name: 'NEON_MIGRATION_TARGET',
+      choices: ['none', 'preview', 'production'],
+      description: 'Explicit Neon migration target. Set preview for development/staging; production is never inferred from the PR target.'
+    )
   }
   environment {
     GITHUB_REPO = 'albaragista/cka-simulator'
@@ -141,6 +146,7 @@ pipeline {
           env.FORCE_PREVIEW_SHA = modeEnv.get('FORCE_PREVIEW_SHA') ?: 'false'
           env.PREVIEW_SHA = modeEnv.get('PREVIEW_SHA') ?: ''
           env.PIPELINE_WORKFLOW = modeEnv.get('PIPELINE_WORKFLOW') ?: ''
+          env.NEON_MIGRATION_TARGET = params.NEON_MIGRATION_TARGET ?: 'none'
 
           env.MERGE_APPROVED = 'false'
           env.OWNER_DEPLOY_APPROVED = 'false'
@@ -553,6 +559,107 @@ pipeline {
       }
     }
 
+    stage('Build immutable release artifact (deploy or migration)') {
+      when {
+        anyOf {
+          expression { ['preview', 'production'].contains(env.NEON_MIGRATION_TARGET) }
+          allOf {
+            expression { env.EFFECTIVE_ENABLE_SSM_DEPLOY == 'true' }
+            expression { env.OWNER_DEPLOY_APPROVED == 'true' }
+            expression {
+              (env.FLOW_MODE == 'branch' && env.HEAD_BRANCH == 'main') ||
+                (env.FLOW_MODE == 'pr' && env.MERGE_APPROVED == 'true' && env.BASE_BRANCH == 'main')
+            }
+          }
+        }
+      }
+      steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+          def prodOrigin = env.PROD_APP_BASE_URL ?: 'https://cka-simulator.just-abay.com'
+          def prodWsOrigin = env.PROD_WS_BASE_URL ?: 'wss://cka-simulator.just-abay.com'
+          def neonAuthUrl = env.PROD_NEON_AUTH_URL ?: ''
+          withEnv([
+            "GIT_COMMIT=${env.GIT_COMMIT}",
+            "VITE_API_BASE_URL=${prodOrigin}",
+            "VITE_WS_BASE_URL=${prodWsOrigin}",
+            "VITE_NEON_AUTH_URL=${neonAuthUrl}",
+            'RELEASE_BUNDLE_FILE=.ci/release-bundle.tar.gz',
+            'ARTIFACT_PROVENANCE_FILE=.ci/release-provenance.json'
+          ]) {
+            sh '''#!/usr/bin/env bash
+              set +x
+              set -euo pipefail
+              git submodule update --init --recursive
+              node ./ci/check-lockfile-hygiene.mjs
+              npm ci
+              npm run build
+              ./ci/build-release-bundle.sh
+            '''
+          }
+          def provDigest = sh(
+            script: '''#!/usr/bin/env bash
+              set +x
+              set -euo pipefail
+              python3 -c 'import json; print(json.load(open(".ci/release-provenance.json"))["artifactDigest"])'
+            ''',
+            returnStdout: true
+          ).trim()
+          if (!(provDigest ==~ /^sha256:[0-9a-f]{64}$/)) {
+            error("Invalid artifactDigest in .ci/release-provenance.json: '${provDigest}'")
+          }
+          env.APPROVED_ARTIFACT_DIGEST = provDigest
+        }
+      }
+    }
+
+    stage('Validate and trigger Neon migration (explicit target)') {
+      when {
+        expression { ['preview', 'production'].contains(env.NEON_MIGRATION_TARGET) }
+      }
+      steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+          withEnv([
+            "HEAD_SHA=${env.HEAD_SHA}",
+            "TARGET=${env.NEON_MIGRATION_TARGET}"
+          ]) {
+            sh '''#!/usr/bin/env bash
+              set +x
+              set -euo pipefail
+              node ./ci/validate-neon-migration.mjs --detect
+            '''
+          }
+          def migrationRequired = false
+          if (fileExists('.ci/neon-migration.env')) {
+            migrationRequired = readFile('.ci/neon-migration.env').contains('NEON_MIGRATION_REQUIRED=true')
+          }
+          if (migrationRequired) {
+            def migrationJob = env.NEON_MIGRATION_JOB_NAME ?: 'cka-neon-migration'
+            echo "Migration schema changed; triggering ${migrationJob} for ${env.NEON_MIGRATION_TARGET} at ${env.HEAD_SHA}."
+            def migrationBuild = build(
+              job: migrationJob,
+              wait: true,
+              propagate: false,
+              parameters: [
+                string(name: 'TARGET', value: env.NEON_MIGRATION_TARGET),
+                string(name: 'REVISION', value: env.HEAD_SHA),
+                string(name: 'REASON', value: "sample ${env.PR_NUMBER ?: env.HEAD_BRANCH ?: 'branch'} schema change")
+              ]
+            )
+            def migrationResult = migrationBuild?.result ?: 'FAILURE'
+            if (migrationResult != 'SUCCESS') {
+              error("Neon migration job ${migrationJob} returned ${migrationResult}; restart/deploy is blocked.")
+            }
+            env.NEON_MIGRATION_STATUS = 'SUCCESS'
+          } else {
+            env.NEON_MIGRATION_STATUS = 'NOT_REQUIRED'
+            echo 'No Neon migration SQL changed; downstream migration job not triggered.'
+          }
+        }
+      }
+    }
+
     stage('AWS SSM deploy from main (explicit opt-in)') {
       when {
         allOf {
@@ -574,76 +681,7 @@ pipeline {
           def ssmTransport = env.PROD_SSM_TRANSPORT ?: 'ssh-session'
           def extraPath = '/var/jenkins_home/tools/aws-cli/bin:/var/jenkins_home/tools/aws-cli/v2/current/bin:/var/jenkins_home/tools/session-manager-plugin/bin:/usr/local/bin'
 
-          // 1. Build immutable platform-independent release bundle + provenance BEFORE binding AWS/SSH creds (SSM-DEPLOY-04)
-          withEnv([
-            "GIT_COMMIT=${env.GIT_COMMIT}",
-            "VITE_API_BASE_URL=${prodOrigin}",
-            "VITE_WS_BASE_URL=${prodWsOrigin}",
-            "VITE_NEON_AUTH_URL=${neonAuthUrl}",
-            'RELEASE_BUNDLE_FILE=.ci/release-bundle.tar.gz',
-            'ARTIFACT_PROVENANCE_FILE=.ci/release-provenance.json'
-          ]) {
-            sh '''#!/usr/bin/env bash
-              set +x
-              set -euo pipefail
-              git submodule update --init --recursive
-              node ./ci/check-lockfile-hygiene.mjs
-              npm ci
-              npm run build
-              ./ci/build-release-bundle.sh
-            '''
-          }
-
-          def provDigest = sh(
-            script: '''#!/usr/bin/env bash
-              set +x
-              set -euo pipefail
-              python3 -c 'import json; print(json.load(open(".ci/release-provenance.json"))["artifactDigest"])'
-            ''',
-            returnStdout: true
-          ).trim()
-          if (!(provDigest ==~ /^sha256:[0-9a-f]{64}$/)) {
-            error("Invalid artifactDigest in .ci/release-provenance.json: '${provDigest}'")
-          }
-          env.APPROVED_ARTIFACT_DIGEST = provDigest
-
-          // Schema changes are migrated by the separately managed, approval-gated job
-          // only after the immutable artifact has been validated. Test-only PRs do not
-          // trigger this downstream job.
-          sh '''#!/usr/bin/env bash
-            set +x
-            set -euo pipefail
-            node ./ci/validate-neon-migration.mjs --detect
-          '''
-          def migrationRequired = false
-          if (fileExists('.ci/neon-migration.env')) {
-            migrationRequired = readFile('.ci/neon-migration.env').contains('NEON_MIGRATION_REQUIRED=true')
-          }
-          if (migrationRequired) {
-            def migrationTarget = env.EFFECTIVE_DEPLOY_ENV == 'production' ? 'production' : 'preview'
-            def migrationJob = env.NEON_MIGRATION_JOB_NAME ?: 'cka-neon-migration'
-            echo "Migration schema changed; triggering ${migrationJob} for ${migrationTarget} at ${env.HEAD_SHA}."
-            def migrationBuild = build(
-              job: migrationJob,
-              wait: true,
-              propagate: false,
-              parameters: [
-                string(name: 'TARGET', value: migrationTarget),
-                string(name: 'REVISION', value: env.HEAD_SHA),
-                string(name: 'REASON', value: "sample ${env.PR_NUMBER ?: env.HEAD_BRANCH ?: 'branch'} schema change")
-              ]
-            )
-            def migrationResult = migrationBuild?.result ?: 'FAILURE'
-            if (migrationResult != 'SUCCESS') {
-              error("Neon migration job ${migrationJob} returned ${migrationResult}; restart/deploy is blocked.")
-            }
-            env.NEON_MIGRATION_STATUS = 'SUCCESS'
-          } else {
-            env.NEON_MIGRATION_STATUS = 'NOT_REQUIRED'
-            echo 'No Neon migration SQL changed; downstream migration job not triggered.'
-          }
-
-          // 2. Bind Production AWS & SSH credentials strictly post-2-tap-gate (SSM-DEPLOY-02 / SSMSSH-05)
+          // Bind Production AWS & SSH credentials strictly post-2-tap-gate (SSM-DEPLOY-02 / SSMSSH-05)
           def awsCredId = env.AWS_CREDENTIALS_ID ?: 'aws-prod-ssm-refresh'
           def ec2CredId = env.EC2_INSTANCE_CREDENTIAL_ID ?: 'prod-ec2-instance-id'
           def accountCredId = env.AWS_ACCOUNT_CREDENTIAL_ID ?: 'prod-aws-account-id'

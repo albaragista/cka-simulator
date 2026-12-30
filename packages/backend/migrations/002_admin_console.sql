@@ -1,6 +1,7 @@
 -- Admin Console durable state. Runtime SQLite migration creates the same tables.
 -- Neon runtime reads/writes cka_preview or cka_production; never create these
 -- tables in public, which would bypass the environment isolation boundary.
+-- Migration metadata: PR135 validation uses this idempotent migration for explicit preview/production targets.
 DO $$
 DECLARE
   schema_name TEXT;
