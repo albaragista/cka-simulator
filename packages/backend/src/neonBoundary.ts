@@ -1188,6 +1188,15 @@ export function createNeonBackedStore(
       );
     },
 
+    clearSessionCluster(id, when) {
+      const at = when ?? new Date().toISOString();
+      getInner().clearSessionCluster(id, at);
+      enqueue(
+        `UPDATE ${s}."sessions" SET cluster_name = NULL, updated_at = $1 WHERE id = $2`,
+        [at, id],
+      );
+    },
+
     getSession: (id) => getInner().getSession(id),
     listSessions: (filter) => getInner().listSessions(filter),
     sessionExistsPaused: (exerciseNumber) => getInner().sessionExistsPaused(exerciseNumber),

@@ -408,6 +408,8 @@ export interface Store {
   updateSessionExercise(id: string, exerciseNumber: number, when?: string): void;
   /** Mark a session finished (completed|failed|interrupted) and stamp `finished_at`. */
   markSessionFinished(id: string, status: 'completed' | 'failed' | 'interrupted', when?: string): void;
+  /** Remove a dead machine-local cluster binding while preserving the session row. */
+  clearSessionCluster(id: string, when?: string): void;
   getSession(id: string): SessionRow | null;
   /**
    * Every session row, newest activity first. With no filter this is `DESC
@@ -638,6 +640,7 @@ function makeStore(db: DatabaseSync, path: string): Store {
     markFinished: db.prepare(
       'UPDATE sessions SET status = ?, finished_at = ?, updated_at = ? WHERE id = ?',
     ),
+    clearSessionCluster: db.prepare('UPDATE sessions SET cluster_name = NULL, updated_at = ? WHERE id = ?'),
     getSession: db.prepare('SELECT * FROM sessions WHERE id = ?'),
     allSessions: db.prepare('SELECT * FROM sessions ORDER BY updated_at DESC'),
     listSessions: db.prepare(
@@ -956,6 +959,10 @@ function makeStore(db: DatabaseSync, path: string): Store {
     markSessionFinished(id, status, when) {
       const at = when ?? nowIso();
       q.markFinished.run(status, at, at, id);
+    },
+
+    clearSessionCluster(id, when) {
+      q.clearSessionCluster.run(when ?? nowIso(), id);
     },
 
     getSession(id) {

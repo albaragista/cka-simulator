@@ -193,7 +193,16 @@ export class SessionManager {
     for (const row of this.deps.store.listSessions()) {
       if (row.status === 'completed' || row.status === 'failed' || this.sessions.has(row.id)) continue;
       if (!row.clusterName || !(await this.deps.clusters.exists(row.clusterName).catch(() => false))) {
-        this.deps.store.markSessionFinished(row.id, 'failed', this.now().toISOString());
+        // A resource that disappeared while the backend was offline is an
+        // interrupted learner session, not a failed submission. Keeping this
+        // lifecycle state preserves retention visibility and makes the row
+        // eligible for the normal interrupted-session recovery/recycle flow.
+        const at = this.now().toISOString();
+        this.deps.store.markSessionFinished(row.id, 'interrupted', at);
+        // The cluster binding is machine-local and no longer points to a live
+        // resource. Preserve the interrupted learner row without consuming a
+        // capacity slot or attempting a dead reattach later.
+        this.deps.store.clearSessionCluster(row.id, at);
       }
     }
   }

@@ -639,9 +639,10 @@ test('capacity metadata is aggregate for an empty account list and stale rows ar
     const createdBody = created.json() as { resourceCapacity: { limit: number; used: number; available: number } };
     assert.deepEqual(createdBody.resourceCapacity, { limit: 7, used: 1, available: 6 });
     assert.equal(sessions.list().length, 1);
-    assert.equal(store.getSession('orphan-no-cluster')?.status, 'failed');
-    assert.equal(store.getSession('orphan-dead-0')?.status, 'failed');
-    assert.equal(store.getSession('expired-paused')?.status, 'failed');
+    assert.equal(store.getSession('orphan-no-cluster')?.status, 'interrupted');
+    assert.equal(store.getSession('orphan-dead-0')?.status, 'interrupted');
+    assert.equal(store.getSession('expired-paused')?.status, 'interrupted');
+    assert.equal(store.getSession('orphan-dead-0')?.clusterName, null);
   } finally {
     await app.close();
   }
