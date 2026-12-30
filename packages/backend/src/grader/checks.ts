@@ -9,6 +9,7 @@
  * Coverage is deliberately partial and reported as such (`checkSetFor` falls
  * back to `deriveChecks` for labs without an authored set). Labs with an
  * authored set here: 01, 03, 04, 05, 06, 10, 12, 17, 18, 32.
+ *
  */
 
 import type { Check, CheckSet, Expectation } from './types.ts';
