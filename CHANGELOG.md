@@ -5,6 +5,7 @@
 - Added learner-focus notes with persistent notes, Jakarta-time resource-retention warnings, right-side exercise navigation, collapsible learner sections, and a resizable task panel.
 - Added Admin Console authorization safeguards with a clear unauthorized overlay while preserving the existing admin workflow.
 - Added Neon Auth owner-approval synchronization and idempotent Resend approval notifications, with required Production SSM configuration and retryable delivery failure reporting.
+- Added the root test runner with isolated unit, topology, and browser subprocess environments that unset runtime `CKA_*`, Vite, Neon, provider, storage, database, port, and host variables while preserving health-smoke enforcement through `CKA_REQUIRE_HEALTH`.
 
 All notable changes to this project will be documented in this file.
 
