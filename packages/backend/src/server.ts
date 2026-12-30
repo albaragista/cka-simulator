@@ -3494,6 +3494,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const updated = deps.sessions.setExercise(request.params.id, exerciseNumber);
       if (!updated) return reply.code(404).send({ error: 'session not found' });
       const subpath = resolveSessionWorkspaceSubpath(updated);
+      if (subpath) terminalSandboxManager.setWorkspaceSubpath(updated.id, subpath);
       const handles = activePtys.get(updated.id);
       if (handles) {
         for (const handle of handles) {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -503,6 +503,78 @@ test('container workspace restore uses allowlisted atomic staging for empty and 
       const restoreScript = scripts[1]!.replaceAll('/workspace', restoreRoot);
       execFileSync('/bin/bash', ['-lc', restoreScript], { input: inputs[1], stdio: ['pipe', 'pipe', 'pipe'] });
       assert.equal(readFileSync(join(restoreRoot, 'nested/staged.txt'), 'utf8'), 'staged content\\n');
+    } finally {
+      rmSync(restoreRoot, { recursive: true, force: true });
+    }
+  } finally {
+    await manager.close();
+  }
+});
+
+test('managed container Drive workspace stays lab-scoped across capture and restore', async () => {
+  const sessionId = 'sess-lab-scoped-workspace';
+  const content = Buffer.from('lab file\n');
+  const file = {
+    labNumber: 1,
+    path: 'notes.txt',
+    contentBase64: content.toString('base64'),
+    sha256: createHash('sha256').update(content).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  const scripts: string[] = [];
+  let restoreInput = '';
+  const runner: CommandRunner = {
+    async run(_command, args, options): Promise<CommandResult> {
+      if (args[0] === 'exec') {
+        scripts.push(args.at(-1) ?? '');
+        restoreInput = options?.stdin ?? restoreInput;
+        if (!args.includes('-i')) {
+          const row = [
+            Buffer.from('notes.txt').toString('base64'),
+            '600',
+            String(Math.floor(Date.now() / 1000)),
+            file.contentBase64,
+          ].join('\t');
+          return { code: 0, stdout: `${row}\n`, stderr: '' };
+        }
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({ runner, env: { CKA_TERMINAL_SANDBOX_MODE: 'container' } });
+  try {
+    const sessions = (manager as unknown as { sessions: Map<string, { workspaceRoot: string; workspaceSubpath: string; usedContainer: boolean; active: boolean; artifactDir: string | null }> }).sessions;
+    sessions.set(sessionId, {
+      workspaceRoot: '/workspace',
+      workspaceSubpath: 'lab-01-pod-basics',
+      usedContainer: true,
+      active: true,
+      artifactDir: null,
+    });
+
+    const captured = await manager.captureWorkspace(sessionId, 1);
+    assert.deepEqual(captured.files.map((entry) => entry.path), ['notes.txt']);
+    assert.match(scripts[0]!, /root='\/workspace\/lab-01-pod-basics'/);
+    assert.match(scripts[0]!, /find \"\$root\" -xdev -type f/);
+
+    // A pre-fix/legacy snapshot may include the lab directory in its path;
+    // restore normalizes it back to the same lab-relative contract.
+    await manager.restoreWorkspace(sessionId, 1, [{ ...file, path: 'lab-01-pod-basics/notes.txt' }]);
+    assert.match(scripts[1]!, /root='\/workspace\/lab-01-pod-basics'/);
+    assert.match(restoreInput, /bm90ZXMudHh0/);
+    assert.doesNotMatch(restoreInput, /bGFiLTAxLXBvZC1iYXNpY3Mvbm90ZXMudHh0/);
+    assert.match(scripts[1]!, /mkdir -p -- \"\$root\"/);
+
+    const restoreRoot = mkdtempSync(join(tmpdir(), 'cka-lab-boundary-'));
+    try {
+      mkdirSync(join(restoreRoot, 'lab-02-other'), { recursive: true });
+      writeFileSync(join(restoreRoot, 'lab-02-other', 'keep.txt'), 'other lab\n');
+      const executable = scripts[1]!.replaceAll('/workspace', restoreRoot);
+      execFileSync('/bin/bash', ['-lc', executable], { input: restoreInput, stdio: ['pipe', 'pipe', 'pipe'] });
+      assert.equal(readFileSync(join(restoreRoot, 'lab-01-pod-basics', 'notes.txt'), 'utf8'), 'lab file\n');
+      assert.equal(readFileSync(join(restoreRoot, 'lab-02-other', 'keep.txt'), 'utf8'), 'other lab\n');
+      assert.deepEqual(readdirSync(restoreRoot).sort(), ['lab-01-pod-basics', 'lab-02-other']);
     } finally {
       rmSync(restoreRoot, { recursive: true, force: true });
     }

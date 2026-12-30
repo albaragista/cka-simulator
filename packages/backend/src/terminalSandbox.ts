@@ -50,6 +50,7 @@ import {
   buildNodeDenyShimScript,
   buildNodePolicyBashrc,
   examShellBootstrap,
+  shellQuote,
 } from './examEnv.ts';
 import { createProcessRunner, type CommandRunner } from './shell.ts';
 import {
@@ -1770,6 +1771,8 @@ interface SessionSandboxState {
   artifactDir: string | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
   workspaceRoot?: string;
+  /** Validated lab-relative directory inside a managed container workspace. */
+  workspaceSubpath?: string;
   /** Set when a recovered container was verified running by the combined inspect. */
   workspaceReady?: boolean;
   onForceClose?: () => void;
@@ -1851,6 +1854,12 @@ export class TerminalSandboxManager {
 
   clearRetainedWorkspaceSnapshot(sessionId: string): void {
     this.retainedWorkspaceSnapshots.delete(sessionId);
+  }
+
+  /** Keep Drive workspace operations aligned with an in-place lab switch. */
+  setWorkspaceSubpath(sessionId: string, workspaceSubpath: string): void {
+    const state = this.sessions.get(sessionId);
+    if (state) state.workspaceSubpath = assertValidWorkspaceSubpath(workspaceSubpath);
   }
 
   /**
@@ -2328,7 +2337,7 @@ export class TerminalSandboxManager {
 
         let existing = this.sessions.get(params.sessionId);
         if (!existing && params.workspaceLabNumber !== undefined) {
-          const recovered = await this.recoverExistingContainerState(params.sessionId);
+          const recovered = await this.recoverExistingContainerState(params.sessionId, params.workspaceSubpath);
           if (recovered) {
             // Extract the bounded /workspace snapshot before replacing the old
             // broker/container with a fresh launch owned by this backend.
@@ -2360,6 +2369,7 @@ export class TerminalSandboxManager {
           artifactDir: null,
           idleTimer: null,
           workspaceRoot: undefined,
+          workspaceSubpath: undefined,
         };
         if (state.clusterName !== clusterName) {
           state.clusterName = clusterName;
@@ -2368,6 +2378,9 @@ export class TerminalSandboxManager {
           state.networkConnectedControlPlane = false;
         }
         state.workspaceReady = false;
+        state.workspaceSubpath = params.workspaceSubpath !== undefined
+          ? assertValidWorkspaceSubpath(params.workspaceSubpath)
+          : undefined;
         state.launchGeneration += 1;
         const launchGeneration = state.launchGeneration;
         const launchToken = Symbol(`sandbox-launch-${params.sessionId}-${launchGeneration}`);
@@ -2679,10 +2692,14 @@ export class TerminalSandboxManager {
       this.retainedWorkspaceSnapshots.set(sessionId, snapshot);
       return snapshot;
     }
+    const workspaceSubpath = state.workspaceSubpath;
+    const workspaceDir = workspaceSubpath ? `/workspace/${workspaceSubpath}` : '/workspace';
     const script = [
       'set -e',
-      'find /workspace -xdev -type f -print0 | while IFS= read -r -d "" file; do',
-      '  rel=${file#/workspace/}',
+      `root=${shellQuote(workspaceDir)}`,
+      'mkdir -p -- "$root"',
+      'find "$root" -xdev -type f -print0 | while IFS= read -r -d "" file; do',
+      '  rel=${file#"$root"/}',
       '  path=$(printf %s "$rel" | base64 | tr -d "\\n")',
       '  meta=$(stat -c "%a\\t%Y" "$file")',
       '  mode=${meta%%$"\\t"*}',
@@ -2738,7 +2755,14 @@ export class TerminalSandboxManager {
       : files;
     const state = await this.waitForWorkspaceState(sessionId);
     if (!state || !state.workspaceRoot) throw new SandboxUnavailableError('Terminal workspace is not ready');
-    const valid = restoreFiles.map((file) => validateWorkspaceFileRecord(file, labNumber));
+    const workspaceSubpath = state.workspaceSubpath;
+    const legacyPrefix = workspaceSubpath ? `${workspaceSubpath}/` : '';
+    const valid = restoreFiles.map((file) => {
+      const normalized = workspaceSubpath && file.path.startsWith(legacyPrefix)
+        ? { ...file, path: file.path.slice(legacyPrefix.length) }
+        : file;
+      return validateWorkspaceFileRecord(normalized, labNumber);
+    });
     if (!state.usedContainer) {
       restoreWorkspaceDirectory(state.workspaceRoot, valid);
       if (recovered) this.recoveredWorkspaceSnapshots.delete(sessionId);
@@ -2749,8 +2773,11 @@ export class TerminalSandboxManager {
     // regular files/empty directories with `find -delete`. This avoids raw
     // recursive rm (which the command safety layer rejects) and ensures an
     // invalid/incomplete input fails before the existing workspace is touched.
+    const workspaceDir = workspaceSubpath ? `/workspace/${workspaceSubpath}` : '/workspace';
     const script = [
       'set -euo pipefail',
+      `root=${shellQuote(workspaceDir)}`,
+      'mkdir -p -- "$root"',
       'stage=/workspace/.cka-restore-$$',
       'mkdir -m 700 -- "$stage"',
       'cleanup_stage() { if [ -d "$stage" ]; then find "$stage" -depth -type f -delete; find "$stage" -depth -type d -empty -delete; fi; }',
@@ -2764,15 +2791,16 @@ export class TerminalSandboxManager {
       '  printf %s "$content" | base64 -d > "$target"',
       '  chmod "$mode" "$target"',
       'done',
-      'if find /workspace -mindepth 1 -xdev ! -path "$stage" ! -path "$stage/*" ! -type f ! -type d | grep -q .; then exit 78; fi',
-      'find /workspace -mindepth 1 -xdev ! -path "$stage" ! -path "$stage/*" -depth -type f -delete',
-      'find /workspace -mindepth 1 -xdev ! -path "$stage" ! -path "$stage/*" -depth -type d -empty -delete',
+      'find "$root" -mindepth 1 -xdev ! -path "$stage" ! -path "$stage/*" ! -type f ! -type d | grep -q . && exit 78 || true',
+      'find "$root" -mindepth 1 -xdev ! -path "$stage" ! -path "$stage/*" -depth -type f -delete',
+      'find "$root" -mindepth 1 -xdev ! -path "$stage" ! -path "$stage/*" -depth -type d -empty -delete',
       'find "$stage" -mindepth 1 -type f -print0 | while IFS= read -r -d "" file; do',
       '  rel=${file#"$stage"/}',
-      '  target=/workspace/$rel',
+      '  target=$root/$rel',
       '  mkdir -p "$(dirname "$target")"',
       '  mv -- "$file" "$target"',
       'done',
+      'mkdir -p -- "$root"',
       'find "$stage" -depth -type d -empty -delete',
     ].join('\n');
     let result: Awaited<ReturnType<CommandRunner['run']>> | undefined;
@@ -2843,7 +2871,10 @@ export class TerminalSandboxManager {
     return result?.code === 0 && result.stdout.trim() === 'true';
   }
 
-  private async recoverExistingContainerState(sessionId: string): Promise<SessionSandboxState | undefined> {
+  private async recoverExistingContainerState(
+    sessionId: string,
+    workspaceSubpath?: string,
+  ): Promise<SessionSandboxState | undefined> {
     // Backend restarts can leave a valid labeled sandbox behind even when its
     // deterministic name is no longer the only usable lookup key (for example
     // after Docker recreated/renamed the container). Discover running labeled
@@ -2925,6 +2956,7 @@ export class TerminalSandboxManager {
       artifactDir: null,
       idleTimer: null,
       workspaceRoot: '/workspace',
+      workspaceSubpath: workspaceSubpath ? assertValidWorkspaceSubpath(workspaceSubpath) : undefined,
       workspaceReady: true,
     };
     this.sessions.set(sessionId, state);
