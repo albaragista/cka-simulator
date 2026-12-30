@@ -19,7 +19,7 @@ pipeline {
           if (!(params.REVISION ==~ /^[0-9a-fA-F]{40}$/)) error('REVISION must be an exact 40-character commit SHA.')
           sh "git cat-file -e '${params.REVISION}^{commit}' && git checkout --detach '${params.REVISION}'"
           def reason = String.valueOf(params.REASON ?: '').replaceAll('[\\r\\n]+', ' ').trim()
-          if (!(reason ==~ /^[A-Za-z0-9 ._:/@-]{0,120}$/)) error('REASON contains unsupported characters.')
+          if (!(reason ==~ /^[A-Za-z0-9 ._:\/@-]{0,120}$/)) error('REASON contains unsupported characters.')
           sh "TARGET='${params.TARGET}' node ./ci/validate-neon-migration.mjs"
           notifyTelegram('build_started', [FLOW_MODE: 'neon-migration', MIGRATION_TARGET: params.TARGET, MIGRATION_REVISION: params.REVISION])
         }
