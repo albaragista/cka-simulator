@@ -1742,6 +1742,8 @@ interface SessionSandboxState {
   artifactDir: string | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
   workspaceRoot?: string;
+  /** Set when a recovered container was verified running by the combined inspect. */
+  workspaceReady?: boolean;
   onForceClose?: () => void;
 }
 
@@ -2324,6 +2326,7 @@ export class TerminalSandboxManager {
           state.cachedControlPlaneIp = undefined;
           state.networkConnectedControlPlane = false;
         }
+        state.workspaceReady = false;
         state.launchGeneration += 1;
         const launchGeneration = state.launchGeneration;
         const launchToken = Symbol(`sandbox-launch-${params.sessionId}-${launchGeneration}`);
@@ -2763,20 +2766,32 @@ export class TerminalSandboxManager {
    * without leaving retry/leave requests hanging.
    */
   private async waitForWorkspaceState(sessionId: string): Promise<SessionSandboxState | undefined> {
-    const deadline = Date.now() + 2_000;
+    const deadline = Date.now() + 5_000;
     let state = this.sessions.get(sessionId);
     // A backend restart clears the in-memory manager state while the durable
     // session and its managed Docker sandbox may still be alive. Reattach only
     // after verifying the deterministic container's ownership labels; never
     // trust a same-name container without both sandbox and session labels.
-    while ((!state || !state.workspaceRoot) && Date.now() < deadline) {
+    while (Date.now() < deadline) {
+      if (state?.workspaceRoot && (!state.usedContainer || state.workspaceReady || await this.isWorkspaceContainerRunning(state))) {
+        return state;
+      }
       const recovered = await this.recoverExistingContainerState(sessionId);
-      if (recovered) state = recovered;
-      if (state?.workspaceRoot) break;
+      if (recovered && (!state || !state.workspaceRoot)) state = recovered;
       await new Promise<void>((resolve) => setTimeout(resolve, 50));
       state = this.sessions.get(sessionId);
     }
     return state;
+  }
+
+  /** A launch publishes its workspace root before Docker create/start completes. */
+  private async isWorkspaceContainerRunning(state: SessionSandboxState): Promise<boolean> {
+    const result = await this.runner.run(
+      'docker',
+      ['inspect', '--format', '{{.State.Running}}', state.containerName],
+      { timeoutMs: 4_000 },
+    ).catch(() => null);
+    return result?.code === 0 && result.stdout.trim() === 'true';
   }
 
   private async recoverExistingContainerState(sessionId: string): Promise<SessionSandboxState | undefined> {
@@ -2811,6 +2826,7 @@ export class TerminalSandboxManager {
       artifactDir: null,
       idleTimer: null,
       workspaceRoot: '/workspace',
+      workspaceReady: true,
     };
     this.sessions.set(sessionId, state);
     this.reservedContainerSlots.add(sessionId);

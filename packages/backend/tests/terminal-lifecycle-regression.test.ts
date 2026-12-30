@@ -325,6 +325,52 @@ test('retries label-verified reattachment while a surviving container is still a
   }
 });
 
+test('fresh managed launch waits for Docker running state before workspace restore', async () => {
+  const sessionId = 'sess-fresh-readiness';
+  const fileContent = Buffer.from('fresh session restore\n');
+  const file = {
+    labNumber: 1,
+    path: 'fresh.txt',
+    contentBase64: fileContent.toString('base64'),
+    sha256: createHash('sha256').update(fileContent).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  let runningChecks = 0;
+  let restoreInput = '';
+  const runner: CommandRunner = {
+    async run(_command, args, options): Promise<CommandResult> {
+      if (args[0] === 'inspect' && args[2] === '{{.State.Running}}') {
+        runningChecks += 1;
+        return { code: 0, stdout: runningChecks < 3 ? 'false\n' : 'true\n', stderr: '' };
+      }
+      if (args[0] === 'inspect' && args[1] === '--format') {
+        return { code: 1, stdout: '', stderr: 'No such container' };
+      }
+      if (args[0] === 'exec' && args.includes('-i')) {
+        restoreInput = options?.stdin ?? '';
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({ runner, env: { CKA_TERMINAL_SANDBOX_MODE: 'container' } });
+  try {
+    const sessions = (manager as unknown as { sessions: Map<string, { sessionId: string; containerName: string; usedContainer: boolean; active: boolean; workspaceRoot: string }> }).sessions;
+    sessions.set(sessionId, {
+      sessionId,
+      containerName: sandboxContainerNameFor(sessionId),
+      usedContainer: true,
+      active: true,
+      workspaceRoot: '/workspace',
+    });
+    await manager.restoreWorkspace(sessionId, 1, [file]);
+    assert.ok(runningChecks >= 3);
+    assert.match(restoreInput, /ZnJlc2gudHh0/);
+  } finally {
+    await manager.close();
+  }
+});
+
 test('container workspace restore uses allowlisted atomic staging for empty and populated snapshots', async () => {
   const scripts: string[] = [];
   const inputs: string[] = [];
