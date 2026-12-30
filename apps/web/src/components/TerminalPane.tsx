@@ -96,6 +96,15 @@ export function shouldMarkWorkspaceRestoreUnavailable(
   );
 }
 
+/** Checkpoint the current workspace when an established terminal drops before the next interval. */
+export function shouldCheckpointWorkspaceOnDisconnect(
+  sessionId: string | null,
+  exerciseNumber: number | null | undefined,
+  status: TerminalStatus,
+): boolean {
+  return Boolean(sessionId && exerciseNumber && status === 'open');
+}
+
 export interface TerminalRestrictionInfoBannerProps {
   onDismiss: () => void;
   mobileMode?: boolean;
@@ -514,6 +523,8 @@ export function TerminalPane({
 
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
+  const terminalStatusRef = useRef(status);
+  terminalStatusRef.current = status;
 
   const adminControllerRef = useRef<TerminalAdminController | null>(null);
 
@@ -712,12 +723,25 @@ export function TerminalPane({
   }, [exerciseNumber, terminalSessionId, workspaceResolutions, onWorkspaceRevisionChange]);
 
   const handleDisconnect = useCallback((detail: TerminalDisconnectDetail) => {
+    const activeSessionId = sessionIdRef.current;
+    const activeExerciseNumber = exerciseNumber;
+    if (shouldCheckpointWorkspaceOnDisconnect(activeSessionId, activeExerciseNumber, terminalStatusRef.current)) {
+      void syncTerminalWorkspace(activeSessionId!, {
+        exerciseNumber: activeExerciseNumber!,
+        baseRevision: workspaceRevisionRef.current ?? undefined,
+      }).then((result) => {
+        workspaceRevisionRef.current = result.revision;
+        onWorkspaceRevisionChange?.(result.revision);
+      }).catch(() => {
+        // A dropped connection can race backend teardown; the next restore/checkpoint remains retryable.
+      });
+    }
     setConnectionState((prev) => ({
-      sessionId: sessionIdRef.current,
-      status: prev.sessionId === sessionIdRef.current ? prev.status : 'closed',
+      sessionId: activeSessionId,
+      status: prev.sessionId === activeSessionId ? prev.status : 'closed',
       closeCode: detail.code,
     }));
-  }, []);
+  }, [exerciseNumber, onWorkspaceRevisionChange]);
 
   const handlePolicyNotice = useCallback((notice: TerminalPolicyNotice) => {
     setPolicyNotice(notice);
