@@ -83,6 +83,7 @@ const {
   TerminalPolicyBanner,
   TerminalPolicyDisconnectCallout,
   TerminalRestrictionInfoBanner,
+  shouldCheckpointWorkspaceOnDisconnect,
 } = await import('../src/components/TerminalPane.tsx');
 
 function jsonResponse(
@@ -236,6 +237,12 @@ test('parseServerTerminalFrame demultiplexes output, policy_notice, admin_overri
     kind: 'raw_output',
     data: podJson,
   });
+});
+
+test('terminal close checkpoints a non-empty workspace before reconnect restore', () => {
+  assert.equal(shouldCheckpointWorkspaceOnDisconnect('299b8c64-6834-411c-99e2-80f06298179e', 1, 'open'), true);
+  assert.equal(shouldCheckpointWorkspaceOnDisconnect(null, 1, 'open'), false);
+  assert.equal(shouldCheckpointWorkspaceOnDisconnect('299b8c64-6834-411c-99e2-80f06298179e', 1, 'closed'), false);
 });
 
 test('TSB-EDGE-04: strict plain-object checks reject arrays, null, primitives, invalid types, and prototype-pollution keys', () => {

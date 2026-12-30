@@ -28,14 +28,17 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { REPO_ROOT, type ContentBundle } from './content.ts';
 import { DOMAIN_IDS, layoutStudyPath, pickBestPath, type Exercise, type LearnerProfile, type StudyPath } from '@cka/content';
 import { examStatus, revealQuestion, submitExam, type SubmitReason } from './exam.ts';
-import { gradeCheckSet, runSingleCheck } from './grader/engine.ts';
+import { gradeCheckSet, runSingleCheck, commandOf, describeExpectation } from './grader/engine.ts';
 import { labTaskChecks, checkSetFor } from './grader/registry.ts';
+import { projectCanonicalLabs } from './canonicalLabs.ts';
+import { normalizeVerificationCommand } from './verification.ts';
 import { authoredExamCheckSet } from './grader/exam-checks.ts';
 import { examTaskChecks } from './grader/exam-task-checks.ts';
-import type { Session, SessionManager } from './sessions.ts';
+import { SessionCapacityError, type Session, type SessionManager } from './sessions.ts';
 import type { TaskCheck, TaskVerifyResult } from './grader/types.ts';
 import type { SessionFilter, SessionStatus, Store } from './store.ts';
 import { summariseInsight, summariseMapping, summariseUsage } from './summary.ts';
+import { resourceCapacityFor, resourceRetentionFor } from './resourceRetention.ts';
 import { setupExercise } from './tasks/setup.ts';
 import {
   attachTerminal,
@@ -143,6 +146,7 @@ import {
   type TerminalTicketAdapter,
 } from './productionBoundary.ts';
 import type { NeonRequestContext, NeonStoreSync } from './neonBoundary.ts';
+import { approvalEmailIdempotencyKey, type ApprovalEmailSender } from './approvalEmail.ts';
 import {
   InMemoryLockscreenStore,
   LOCKSCREEN_COOKIE_NAME,
@@ -195,7 +199,7 @@ export interface ServerDeps {
   /** Optional Neon lazy hydration + transactional write-through controller. */
   neonStoreSync?: NeonStoreSync;
   /** Overridable so tests need no native PTY. */
-  createPty?: (shell: TerminalShell) => Promise<PtyProcessLike>;
+  createPty?: (shell: TerminalShell, workspace?: import('./previewMockRunner.ts').PreviewWorkspaceAdapter) => Promise<PtyProcessLike>;
   /** kubectl bound into the terminal; from the client wiring. */
   kubectlBinary?: string;
   /** Optional Google OAuth/sync env override (defaults to `process.env`). */
@@ -238,7 +242,11 @@ export interface ServerDeps {
   /** Optional runtime env override for `GET /api/release-identity` (`SSM-DEPLOY-05`). */
   releaseIdentityEnv?: NodeJS.ProcessEnv;
   /** Live Neon Auth user lookup for the Neon session exchange. */
-  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean } | null>;
+  neonAuthUserLookup?: (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean; emailVerified?: boolean } | null>;
+  /** Authoritative Neon Auth role mutation used by Admin Console approval. */
+  neonAuthUserRoleUpdater?: (subject: string, role: string) => Promise<void>;
+  /** Server-side approval notification sender; never exposed to the browser. */
+  approvalEmailSender?: ApprovalEmailSender;
   /** Optional pre-resolved metrics configuration (typically supplied by `createMainServer`). */
   metricsConfig?: MetricsConfig;
   /** Optional shared Prometheus metrics registry override for tests. */
@@ -356,11 +364,12 @@ function questionFor(
     // The per-task checklist is finer-grained than the markdown steps, so the
     // client needs the server's ordered row titles to render it.
     taskChecks: examTaskChecks(question.number)?.map((task) => task.title) ?? [],
+      taskCheckDetails: examTaskChecks(question.number)?.map((task) => ({ id: task.check.id, title: task.title, command: commandOf(task.check), expected: describeExpectation(task.check.expect) })) ?? [],
   };
   return withSolution ? { ...base, solution: question.solution } : base;
 }
 
-function sessionView(session: Session, now: number) {
+function sessionView(session: Session, now: number, capacity = resourceCapacityFor(0)) {
   return {
     id: session.id,
     cluster: session.cluster.name,
@@ -374,6 +383,13 @@ function sessionView(session: Session, now: number) {
     planPath: session.planPath ?? null,
     title: session.title ?? null,
     status: session.status,
+    resourceRetention: resourceRetentionFor({
+      status: session.status,
+      planPath: session.planPath,
+      lastActivityAt: session.lastActivityAt ?? session.createdAt,
+      nowMs: now,
+    }),
+    resourceCapacity: capacity,
   };
 }
 
@@ -382,6 +398,8 @@ function sessionSummaryWire(
   row: import('./store.ts').SessionRow,
   planPath?: number[] | null,
   title?: string | null,
+  nowMs = Date.now(),
+  capacity = resourceCapacityFor(0),
 ) {
   return {
     id: row.id,
@@ -396,6 +414,13 @@ function sessionSummaryWire(
     startedAt: row.startedAt,
     finishedAt: row.finishedAt,
     updatedAt: row.updatedAt,
+    resourceRetention: resourceRetentionFor({
+      status: row.status,
+      planPath,
+      lastActivityAt: row.updatedAt,
+      nowMs,
+    }),
+    resourceCapacity: capacity,
   };
 }
 
@@ -607,7 +632,14 @@ async function persistExerciseAttempt(
     const progressKey = `lab:${session.id}:${exercise.number}`;
     const progress = deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(
       ownerId ? `account:${ownerId}:${progressKey}` : progressKey,
-    );
+    ) ?? (ownerId
+      ? deps.store.getLearnerState<{ note?: string; elapsedMs?: number }>(progressKey)
+      : undefined);
+    const noteState = deps.store.getLearnerState<{ note?: string }>(
+      ownerId ? `account:${ownerId}:lab-note:${exercise.number}` : `lab-note:${exercise.number}`,
+    ) ?? (ownerId
+      ? deps.store.getLearnerState<{ note?: string }>(`lab-note:${exercise.number}`)
+      : undefined);
     deps.store.insertAttempt({
       sessionId: session.id,
       kind: 'exercise',
@@ -625,7 +657,9 @@ async function persistExerciseAttempt(
         ...(ownerId ? { accountId: ownerId } : {}),
         total: report.total,
         passedChecks: report.results.filter((r) => r.passed).length,
-        note: typeof progress?.note === 'string' ? progress.note : '',
+        note: typeof noteState?.note === 'string'
+          ? noteState.note
+          : (typeof progress?.note === 'string' ? progress.note : ''),
         elapsedMs: typeof progress?.elapsedMs === 'number' ? progress.elapsedMs : 0,
         results: report.results.map((r) => ({
           title: r.title,
@@ -875,6 +909,7 @@ function requiresSessionCookieBeforeDb(pathname: string): boolean {
     pathname === '/api/admin/reset'
     || pathname === '/api/admin/labs'
     || pathname.startsWith('/api/admin/labs/')
+    || pathname === '/api/admin/canonical-labs'
   );
 }
 
@@ -932,11 +967,10 @@ function parseLabPayload(raw: unknown, partial: boolean): import('./store.ts').U
     out.commandValidations = body.commandValidations.map((item) => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid command validation');
       const value = safeMetadata(item) as Record<string, unknown>;
-      if (typeof value.command !== 'string' || !value.command.trim() || LAB_COMMAND_FORBIDDEN.test(value.command)) throw new Error('invalid command validation command');
-      const hasOutput = typeof value.expectedOutput === 'string' && value.expectedOutput.length > 0;
-      const hasPattern = typeof value.pattern === 'string' && value.pattern.length > 0;
-      if (!hasOutput && !hasPattern || (value.expectedOutput !== undefined && typeof value.expectedOutput !== 'string') || (value.pattern !== undefined && typeof value.pattern !== 'string')) throw new Error('command validation requires expectedOutput or pattern');
-      return { command: value.command.trim(), ...(hasOutput ? { expectedOutput: value.expectedOutput as string } : {}), ...(hasPattern ? { pattern: value.pattern as string } : {}) };
+      if (typeof value.command !== 'string' || LAB_COMMAND_FORBIDDEN.test(value.command)) throw new Error('invalid command validation command');
+      const normalized = normalizeVerificationCommand(value);
+      if (!normalized) throw new Error('invalid command validation command');
+      return normalized;
     });
   }
   if (!partial || body.references !== undefined) {
@@ -945,10 +979,9 @@ function parseLabPayload(raw: unknown, partial: boolean): import('./store.ts').U
       if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid reference');
       const value = item as Record<string, unknown>;
       if (typeof value.label !== 'string' || !value.label.trim() || typeof value.url !== 'string' || !value.url.trim()) throw new Error('reference requires label and URL');
-      let parsed: URL;
-      try { parsed = new URL(value.url); } catch { throw new Error('reference URL is malformed'); }
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('reference URL must use http or https');
-      return { label: value.label.trim(), url: parsed.toString() };
+      // References are author-controlled labels/values, not navigational URLs;
+      // preserve arbitrary values without imposing a protocol allowlist.
+      return { label: value.label.trim(), url: value.url };
     });
   }
   if (!partial || body.domainId !== undefined) {
@@ -1109,6 +1142,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       metrics.recordLabProvision('error', durationSeconds);
       throw err;
     }
+  };
+  const currentResourceCapacity = () => {
+    const manager = deps.sessions as SessionManager & { resourceCapacity?: () => ReturnType<typeof resourceCapacityFor> };
+    return typeof manager.resourceCapacity === 'function' ? manager.resourceCapacity() : resourceCapacityFor(0);
   };
 
   const emitLockscreenAudit = (
@@ -1744,6 +1781,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     '/api/sessions/:id/resume',
     '/api/session/:id/resume',
     '/api/session/resume/:id',
+    '/api/sessions/:id/recover',
     '/api/sessions/:id/prep',
     '/api/sessions/:id/submit',
     '/api/sessions/:id/reveal',
@@ -1751,6 +1789,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     '/api/sessions/:id/grade',
     '/api/sessions/:id/verify-task',
     '/api/sessions/:id/labs/:number/progress',
+    '/api/sessions/:id/lab-notes',
   ]);
 
   app.addHook('preHandler', async (request, reply) => {
@@ -2135,6 +2174,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       emitAuditLog: (record) => emitLokiAudit(record),
     },
     neonAuthUserLookup: deps.neonAuthUserLookup,
+    workspaceSandbox: terminalSandboxManager,
   });
 
   // ---- History (store-backed; survives restart) ---------------------------
@@ -2195,40 +2235,76 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   /**
-   * Per-lab progress: the lab's free-text note plus the elapsed timer, scoped to
-   * a single lab within a session. Stored via the durable `learner_state` table
-   * under a `lab:{sessionId}:{number}` key, so both survive restart and are
-   * restored when the candidate re-attaches to the lab.
+   * Per-lab progress: elapsed time remains session-scoped while the learner's
+   * note follows the authenticated account across sessions. Legacy session
+   * notes are read as a fallback and promoted on the next write.
    */
   app.get<{ Params: { id: string; number: string } }>('/api/sessions/:id/labs/:number/progress', async (request) => {
     const store = scopedOrLocalStore(request);
     if (!store) return { note: '', elapsedMs: 0 };
-    const key = `lab:${request.params.id}:${Number(request.params.number)}`;
-    const state = store.getLearnerState<{ note?: string; elapsedMs?: number }>(key);
+    const number = Number(request.params.number);
+    const timerKey = `lab:${request.params.id}:${number}`;
+    const noteKey = `lab-note:${number}`;
+    const legacy = store.getLearnerState<{ note?: string }>(timerKey);
+    const noteState = store.getLearnerState<{ note?: string; updatedAt?: string }>(noteKey);
+    const state = store.getLearnerState<{ elapsedMs?: number }>(timerKey);
     return {
-      note: typeof state?.note === 'string' ? state.note : '',
+      note: typeof noteState?.note === 'string' ? noteState.note : (typeof legacy?.note === 'string' ? legacy.note : ''),
       elapsedMs: typeof state?.elapsedMs === 'number' && state.elapsedMs > 0 ? state.elapsedMs : 0,
+      noteUpdatedAt: typeof noteState?.updatedAt === 'string' ? noteState.updatedAt : null,
     };
   });
 
   app.put<{ Params: { id: string; number: string }; Body: { note?: string; elapsedMs?: number } }>(
     '/api/sessions/:id/labs/:number/progress',
     async (request) => {
-      const key = `lab:${request.params.id}:${Number(request.params.number)}`;
+      const number = Number(request.params.number);
+      const timerKey = `lab:${request.params.id}:${number}`;
+      const noteKey = `lab-note:${number}`;
       const store = scopedOrLocalStore(request);
       if (!store) return { note: request.body?.note ?? '', elapsedMs: request.body?.elapsedMs ?? 0 };
       // Merge with what is stored so a note-only save does not clobber the timer
       // and a timer heartbeat does not clobber the note.
-      const existing = store.getLearnerState<{ note?: string; elapsedMs?: number }>(key);
-      const note = typeof request.body?.note === 'string' ? request.body.note : (existing?.note ?? '');
+      const existingTimer = store.getLearnerState<{ note?: string; elapsedMs?: number }>(timerKey);
+      const existingNote = store.getLearnerState<{ note?: string; updatedAt?: string }>(noteKey);
+      const note = typeof request.body?.note === 'string'
+        ? request.body.note
+        : (existingNote?.note ?? existingTimer?.note ?? '');
       const elapsedMs =
         typeof request.body?.elapsedMs === 'number' && request.body.elapsedMs >= 0
           ? Math.round(request.body.elapsedMs)
-          : (existing?.elapsedMs ?? 0);
-      store.setLearnerState(key, { note, elapsedMs });
-      return { note, elapsedMs };
+          : (existingTimer?.elapsedMs ?? 0);
+      if (typeof request.body?.note === 'string' || existingNote?.note === undefined) {
+        store.setLearnerState(noteKey, { note, updatedAt: new Date().toISOString() });
+      }
+      store.setLearnerState(timerKey, { elapsedMs });
+      return { note, elapsedMs, noteUpdatedAt: new Date().toISOString() };
     },
   );
+
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/lab-notes', async (request, reply) => {
+    const store = deps.store;
+    if (!store) return { notes: [] };
+    const account = resolveOptionalStudyAccount(request);
+    const prefix = account ? `account:${account.id}:lab-note:` : 'lab-note:';
+    const rows = store.labKeyRows(prefix);
+    const notes = rows.flatMap((row) => {
+      const match = row.key.slice(prefix.length).match(/^([0-9]+)$/);
+      if (!match) return [];
+      try {
+        const value = JSON.parse(row.value) as { note?: unknown; updatedAt?: unknown };
+        if (typeof value.note !== 'string' || value.note.length === 0) return [];
+        return [{
+          exerciseNumber: Number(match[1]),
+          note: value.note,
+          updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : row.updatedAt,
+        }];
+      } catch {
+        return [];
+      }
+    });
+    return reply.send({ notes: notes.sort((a, b) => a.exerciseNumber - b.exerciseNumber) });
+  });
 
   // ---- Attendance (store-backed; per Asia/Shanghai day) -------------------
   app.get('/api/attendance', async () => {
@@ -2330,6 +2406,37 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   // than treating every Neon adapter as production.
   const adminEnvironment = deps.productionBoundary?.environment ?? normalizeEnvironment(terminalRuntimeEnv.CKA_ENVIRONMENT ?? 'local');
   const adminAwsCache = new Map<string, { at: number; value: unknown }>();
+  const ADMIN_CONSOLE_OWNER_EMAIL = 'agista.albar1@gmail.com';
+  const isAdminConsoleAccount = (account: { email?: string | null; role?: string | null; banned?: boolean }): boolean => {
+    if (account.banned === true) return false;
+    return account.role === 'CKA_ADMIN' || account.email?.trim().toLowerCase() === ADMIN_CONSOLE_OWNER_EMAIL;
+  };
+
+  // Admin Console authorization is intentionally separate from the terminal
+  // break-glass guard below. The console owner/role rule must not weaken the
+  // CKA_ADMIN_EMAILS + passphrase gates that protect terminal overrides.
+  async function requireAdminConsole(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply) {
+    if (!deps.store) { reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); return null; }
+    const auth = resolveSessionAuth(request);
+    if (!auth) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+    const account = deps.store.getAuthAccount(auth.account.id);
+    if (!account) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+    if (account.banned === true) { reply.code(403).send({ error: 'FORBIDDEN' }); return null; }
+    if (account.provider === 'neon_auth' && !deps.neonAuthUserLookup) {
+      reply.code(401).send({ error: 'UNAUTHORIZED' }); return null;
+    }
+    if (account.provider === 'neon_auth' && deps.neonAuthUserLookup) {
+      try {
+        const live = await deps.neonAuthUserLookup(account.providerSub, account.email);
+        if (!live) { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+        if (!isAdminConsoleAccount(live)) { reply.code(403).send({ error: 'FORBIDDEN' }); return null; }
+      } catch { reply.code(401).send({ error: 'UNAUTHORIZED' }); return null; }
+    } else if (!isAdminConsoleAccount(account)) {
+      reply.code(403).send({ error: 'FORBIDDEN' }); return null;
+    }
+    return account;
+  }
+
   async function requireAdmin(request: import('fastify').FastifyRequest, reply: import('fastify').FastifyReply) {
     if (!deps.store) { reply.code(503).send({ error: 'STORE_UNAVAILABLE' }); return null; }
     const auth = resolveSessionAuth(request);
@@ -2375,29 +2482,169 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const result = redact(value);
     return result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : {};
   };
+  const canonicalOverride = (number: number) => deps.store?.listAdminLabs?.().find((row) => row.sourceLabId === `exercise:${number}`);
+  const applyCanonicalOverride = (source: Exercise, row: import('./store.ts').AdminLabRow | undefined): Exercise => {
+    if (!row || row.archived || !row.published) return source;
+    const metadata = row.metadata && typeof row.metadata === 'object' ? row.metadata as Record<string, unknown> : {};
+    const content = metadata.content && typeof metadata.content === 'object' ? metadata.content as Record<string, unknown> : metadata;
+    const effective = { ...source } as Exercise;
+    if (row.title) effective.title = row.title;
+    if (row.description) effective.summary = row.description;
+    if (row.domain && DOMAIN_IDS.includes(row.domain as typeof DOMAIN_IDS[number])) effective.domain = row.domain as Exercise['domain'];
+    for (const key of ['tasks', 'taskText', 'hints', 'solution', 'gotchas', 'keyLearning', 'conventions', 'context', 'setupProse', 'setupBlocks', 'verifyBlocks', 'cleanupBlocks', 'resources', 'requirements', 'actionableChecks', 'commandValidations'] as const) {
+      if (content[key] !== undefined) (effective as unknown as Record<string, unknown>)[key] = content[key];
+    }
+    if (Array.isArray(content.references)) effective.frontMatter = { ...effective.frontMatter, links: content.references.filter((item): item is { label: string; url: string } => !!item && typeof item === 'object' && typeof (item as Record<string, unknown>).label === 'string' && typeof (item as Record<string, unknown>).url === 'string').map((item) => ({ label: item.label, href: item.url })) };
+    return effective;
+  };
+  const effectiveExercise = (number: number): Exercise | undefined => {
+    const source = deps.content.byNumber.get(number);
+    return source ? applyCanonicalOverride(source, canonicalOverride(number)) : undefined;
+  };
+  const canonicalPayload = (source: Exercise, row: import('./store.ts').AdminLabRow | undefined) => {
+    const effective = applyCanonicalOverride(source, row);
+    const projection = projectCanonicalLabs([effective])[0]!;
+    const commandValidations = projection.verificationRows.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, gradeable: !item.evidenceOnly, ...(item.condition ? { expectedOutput: item.condition } : {}) }));
+    const actionableChecks = projection.actionableChecks.map((item) => {
+      const expectation = item.expectation && typeof item.expectation === 'object' ? item.expectation as Record<string, unknown> : {};
+      const normalized: Record<string, unknown> = { id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, expected: item.expected };
+      if (expectation.kind === 'matches' && typeof expectation.pattern === 'string') {
+        normalized.pattern = expectation.pattern;
+        if (typeof expectation.flags === 'string') normalized.flags = expectation.flags;
+      } else if ((expectation.kind === 'equals' || expectation.kind === 'contains') && typeof expectation.value === 'string') {
+        normalized.expectedOutput = expectation.value;
+      }
+      return normalized;
+    });
+    return { effective: { ...effective, commandValidations, actionableChecks }, projection, override: row ?? null };
+  };
+
+  const adminUserView = (u: import('./store.ts').AuthAccountRow, emailVerified?: boolean) => ({
+    id: u.id,
+    email: u.email,
+    name: u.name,
+    // Neon Auth uses the built-in `user` role for an authenticated account;
+    // the application treats it as pending until lab_approved is assigned.
+    role: u.role === 'user' ? null : u.role,
+    emailVerified: u.provider === 'neon_auth' ? emailVerified === true : true,
+    accessStatus: u.banned ? 'banned' : (u.role === 'lab_approved' || u.role === 'admin' || u.role === 'CKA_ADMIN' ? 'approved' : 'pending'),
+    banned: u.banned,
+    createdAt: u.createdAt,
+    updatedAt: u.updatedAt,
+  });
+
+  const sendApprovalNotification = async (target: import('./store.ts').AuthAccountRow) => {
+    if (!deps.approvalEmailSender) return { notificationStatus: 'failed' as const, notificationError: 'APPROVAL_EMAIL_NOT_CONFIGURED' };
+    try {
+      const result = await deps.approvalEmailSender.sendApprovalEmail({
+        accountId: target.id,
+        email: target.email,
+        idempotencyKey: approvalEmailIdempotencyKey(target.id, target.updatedAt),
+      });
+      return { notificationStatus: 'sent' as const, notificationId: result.id };
+    } catch {
+      return { notificationStatus: 'failed' as const, notificationError: 'APPROVAL_EMAIL_DELIVERY_FAILED' };
+    }
+  };
+
+  const getNeonEmailVerified = async (target: import('./store.ts').AuthAccountRow): Promise<boolean | undefined> => {
+    if (target.provider !== 'neon_auth' || !deps.neonAuthUserLookup) return undefined;
+    const live = await deps.neonAuthUserLookup(target.providerSub, target.email);
+    return live?.emailVerified === true;
+  };
+
+  const setNeonModerationRole = async (target: import('./store.ts').AuthAccountRow, role: string | null): Promise<boolean | undefined> => {
+    if (target.provider !== 'neon_auth') return undefined;
+    if (!deps.neonAuthUserRoleUpdater) throw new Error('NEON_AUTH_ROLE_UPDATER_UNAVAILABLE');
+    const emailVerified = await getNeonEmailVerified(target);
+    if (role === 'lab_approved' && emailVerified !== true) throw new Error(deps.neonAuthUserLookup ? 'NEON_AUTH_EMAIL_NOT_VERIFIED' : 'NEON_AUTH_VERIFICATION_UNAVAILABLE');
+    // `user` is Neon Auth's ordinary authenticated role; the application maps
+    // it to pending until the custom lab_approved role is assigned.
+    await deps.neonAuthUserRoleUpdater(target.providerSub, role === 'lab_approved' ? 'lab_approved' : 'user');
+    return emailVerified;
+  };
 
   app.get('/api/admin/users', async (request, reply) => {
-    const account = await requireAdmin(request, reply); if (!account) return reply;
-    return { users: deps.store?.listAuthAccounts?.().map((u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, banned: u.banned, createdAt: u.createdAt, updatedAt: u.updatedAt })) ?? [] };
+    const account = await requireAdminConsole(request, reply); if (!account) return reply;
+    const users = deps.store?.listAuthAccounts?.() ?? [];
+    const views = await Promise.all(users.map(async (user) => {
+      if (user.provider !== 'neon_auth' || !deps.neonAuthUserLookup) return adminUserView(user, user.provider !== 'neon_auth');
+      try {
+        const live = await deps.neonAuthUserLookup(user.providerSub, user.email);
+        return adminUserView(user, live?.emailVerified === true);
+      } catch {
+        return adminUserView(user, false);
+      }
+    }));
+    return { users: views };
   });
   app.patch<{ Params: { id: string }; Body?: { role?: string | null; banned?: boolean } }>('/api/admin/users/:id', async (request, reply) => {
-    const actor = await requireAdmin(request, reply); if (!actor) return reply;
+    const actor = await requireAdminConsole(request, reply); if (!actor) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
     const target = deps.store?.getAuthAccount(request.params.id); if (!target) return reply.code(404).send({ error: 'NOT_FOUND' });
     const role = request.body?.role === undefined ? target.role : (typeof request.body.role === 'string' ? request.body.role.slice(0, 64) : null);
     const banned = request.body?.banned === undefined ? target.banned : Boolean(request.body.banned);
-    deps.store?.updateAuthAccountModeration(target.id, role, banned); await auditAdmin(actor, 'user_moderation_updated', 'user', target.id, { role, banned });
-    return { user: { id: target.id, email: target.email, role, banned } };
+    if (role !== null && !['user', 'lab_approved', 'admin', 'CKA_ADMIN'].includes(role)) return reply.code(400).send({ error: 'INVALID_ROLE' });
+    const isApproval = role === 'lab_approved' && target.role !== 'lab_approved' && !banned;
+    let emailVerified: boolean | undefined;
+    try {
+      emailVerified = await setNeonModerationRole(target, role);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'NEON_AUTH_EMAIL_NOT_VERIFIED') return reply.code(409).send({ error: 'EMAIL_NOT_VERIFIED' });
+      if (error instanceof Error && error.message === 'NEON_AUTH_USER_NOT_FOUND') return reply.code(404).send({ error: 'NEON_AUTH_USER_NOT_FOUND' });
+      if (error instanceof Error && error.message === 'NEON_AUTH_VERIFICATION_UNAVAILABLE') return reply.code(503).send({ error: 'NEON_AUTH_VERIFICATION_UNAVAILABLE' });
+      return reply.code(503).send({ error: 'NEON_AUTH_ROLE_UPDATE_UNAVAILABLE' });
+    }
+    deps.store?.updateAuthAccountModeration(target.id, role === 'user' ? null : role, banned);
+    await auditAdmin(actor, 'user_moderation_updated', 'user', target.id, { role, banned });
+    const updated = deps.store?.getAuthAccount(target.id) ?? { ...target, role, banned, updatedAt: new Date().toISOString() };
+    const notification = isApproval ? await sendApprovalNotification(updated) : { notificationStatus: 'not_requested' as const };
+    return { user: adminUserView(updated, emailVerified), ...notification };
+  });
+  app.post<{ Params: { id: string } }>('/api/admin/users/:id/approval-notification', async (request, reply) => {
+    const actor = await requireAdminConsole(request, reply); if (!actor) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
+    const target = deps.store?.getAuthAccount(request.params.id); if (!target) return reply.code(404).send({ error: 'NOT_FOUND' });
+    if (target.banned || target.role !== 'lab_approved') return reply.code(409).send({ error: 'ACCOUNT_NOT_APPROVED' });
+    const emailVerified = await getNeonEmailVerified(target).catch(() => undefined);
+    const notification = await sendApprovalNotification(target);
+    await auditAdmin(actor, 'approval_notification_requested', 'user', target.id, { status: notification.notificationStatus });
+    return { user: adminUserView(target, emailVerified), ...notification };
   });
   app.post<{ Params: { id: string } }>('/api/admin/users/:id/revoke-sessions', async (request, reply) => {
-    const actor = await requireAdmin(request, reply); if (!actor) return reply;
+    const actor = await requireAdminConsole(request, reply); if (!actor) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
     const revoked = deps.store?.revokeAuthSessions?.(request.params.id) ?? 0; await auditAdmin(actor, 'sessions_revoked', 'user', request.params.id, { revoked }); return { revoked };
   });
-  app.get('/api/admin/activity', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { activity: deps.store?.listAdminAudit?.(200) ?? [] }; });
-  app.get('/api/admin/sessions', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { sessions: deps.store?.listSessions() ?? [] }; });
-  app.get('/api/admin/resources', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const rows = deps.store?.labKeyRows?.() ?? []; return { resources: rows.map((row) => ({ key: row.key.replace(/^(account:[^:]+:)?/, ''), updatedAt: row.updatedAt })) }; });
-  app.get('/api/admin/labs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; return { labs: deps.store?.listAdminLabs?.() ?? [] }; });
+  app.get('/api/admin/activity', async (request, reply) => { const a = await requireAdminConsole(request, reply); if (!a) return reply; return { activity: deps.store?.listAdminAudit?.(200) ?? [] }; });
+  app.get('/api/admin/sessions', async (request, reply) => { const a = await requireAdminConsole(request, reply); if (!a) return reply; return { sessions: deps.store?.listSessions() ?? [] }; });
+  app.get('/api/admin/resources', async (request, reply) => { const a = await requireAdminConsole(request, reply); if (!a) return reply; const rows = deps.store?.labKeyRows?.() ?? []; return { resources: rows.map((row) => ({ key: row.key.replace(/^(account:[^:]+:)?/, ''), updatedAt: row.updatedAt })) }; });
+  app.get('/api/admin/canonical-labs', async (request, reply) => {
+    const a = await requireAdminConsole(request, reply); if (!a) return reply;
+    return { labs: deps.content.exercises.map((source) => {
+      const override = canonicalOverride(source.number);
+      const payload = canonicalPayload(source, override);
+      return { ...payload.projection, sourceLabId: `exercise:${source.number}`, source: { ...payload.projection.source, ...exerciseSummary(source) }, effective: payload.effective, override };
+    }) };
+  });
+  app.post<{ Params: { number: string }; Body?: Record<string, unknown> }>('/api/admin/canonical-labs/:number/override', async (request, reply) => {
+    const a = await requireAdminConsole(request, reply); if (!a) return reply;
+    if (!enforceLocalCsrf(request, reply)) return reply;
+    const number = Number(request.params.number); const source = deps.content.byNumber.get(number);
+    if (!source || !deps.store?.createAdminLab) return reply.code(source ? 503 : 404).send({ error: source ? 'STORE_UNAVAILABLE' : 'LAB_NOT_FOUND' });
+    const body = request.body ?? {};
+    const content = body.content && typeof body.content === 'object' && !Array.isArray(body.content) ? body.content as Record<string, unknown> : body;
+    if (content.references !== undefined && (!Array.isArray(content.references) || content.references.some((item) => !item || typeof item !== 'object' || typeof (item as Record<string, unknown>).label !== 'string' || typeof (item as Record<string, unknown>).url !== 'string'))) return reply.code(400).send({ error: 'INVALID_LAB', message: 'invalid reference' });
+    const existing = canonicalOverride(number);
+    const metadata = existing?.metadata && typeof existing.metadata === 'object' ? existing.metadata as Record<string, unknown> : {};
+    const row = existing && deps.store.updateAdminLab
+      ? deps.store.updateAdminLab(existing.id, { title: typeof body.title === 'string' ? body.title.trim() : undefined, description: typeof body.description === 'string' ? body.description : undefined, domain: typeof body.domain === 'string' ? body.domain : undefined, metadata: { ...metadata, content }, published: true, archived: false })
+      : deps.store.createAdminLab({ id: `canonical:${number}`, sourceLabId: `exercise:${number}`, title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : source.title, description: typeof body.description === 'string' ? body.description : source.summary, domain: typeof body.domain === 'string' ? body.domain : source.domain, metadata: { content }, published: true, archived: false });
+    if (!row) return reply.code(503).send({ error: 'STORE_UNAVAILABLE' });
+    await auditAdmin(a, existing ? 'canonical_lab_updated' : 'canonical_lab_override_created', 'canonical_lab', `exercise:${number}`);
+    return reply.code(existing ? 200 : 201).send({ lab: row, ...canonicalPayload(source, row) });
+  });
+  app.get('/api/admin/labs', async (request, reply) => { const a = await requireAdminConsole(request, reply); if (!a) return reply; return { labs: deps.store?.listAdminLabs?.() ?? [] }; });
   app.post<{ Body?: Record<string, unknown> }>('/api/admin/labs', async (request, reply) => {
     const body = request.body ?? {};
     const isStructuredLab = 'taskSteps' in body || 'commandValidations' in body || 'references' in body || 'domainId' in body || 'notes' in body;
@@ -2412,9 +2659,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       emitLokiAudit({ event: 'admin_lab_created', accountId: account.id, labId: lab.id });
       return reply.code(201).send(lab);
     }
-    const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
+    const a = await requireAdminConsole(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
     const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : ''; if (!title) return reply.code(400).send({ error: 'INVALID_TITLE' });
-    const lab = deps.store?.createAdminLab?.({ title, description: typeof body.description === 'string' ? body.description.slice(0, 2000) : null, domain: typeof body.domain === 'string' ? body.domain.slice(0, 100) : null, metadata: safeMetadata(body.metadata), published: false });
+    const lab = deps.store?.createAdminLab?.({ title, description: typeof body.description === 'string' ? body.description.slice(0, 2000) : null, domain: typeof body.domain === 'string' ? body.domain.slice(0, 100) : null, metadata: safeMetadata(body.metadata), published: false, archived: false, sourceLabId: null });
     await auditAdmin(a, 'lab_created', 'lab', lab?.id ?? null, { title }); return reply.code(201).send({ lab });
   });
   app.patch<{ Params: { id: string }; Body?: Record<string, unknown> }>('/api/admin/labs/:id', async (request, reply) => {
@@ -2432,12 +2679,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       emitLokiAudit({ event: 'admin_lab_updated', accountId: account.id, labId: lab.id });
       return reply.send(lab);
     }
-    const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
+    const a = await requireAdminConsole(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
     const lab = deps.store?.updateAdminLab?.(request.params.id, { ...body, metadata: body.metadata === undefined ? undefined : safeMetadata(body.metadata) } as Parameters<NonNullable<NonNullable<typeof deps.store>['updateAdminLab']>>[1]); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); await auditAdmin(a, 'lab_updated', 'lab', lab.id); return { lab };
   });
-  app.post<{ Params: { id: string } }>('/api/admin/labs/:id/publish', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply; const lab = deps.store?.updateAdminLab?.(request.params.id, { published: true }); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); await auditAdmin(a, 'lab_published', 'lab', lab.id); return { lab }; });
-  app.get('/api/admin/costs', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const cached = adminAwsCache.get('costs'); if (cached && Date.now() - cached.at < 900000) return cached.value; const value = { available: false, reason: 'AWS read-only integration unavailable', cachedForSeconds: 900 }; adminAwsCache.set('costs', { at: Date.now(), value }); return value; });
-  app.get('/api/admin/aws-resources', async (request, reply) => { const a = await requireAdmin(request, reply); if (!a) return reply; const cached = adminAwsCache.get('resources'); if (cached && Date.now() - cached.at < 900000) return cached.value; const value = { available: false, resources: [], reason: 'AWS read-only integration unavailable', cachedForSeconds: 900 }; adminAwsCache.set('resources', { at: Date.now(), value }); return value; });
+  app.post<{ Params: { id: string } }>('/api/admin/labs/:id/publish', async (request, reply) => { const a = await requireAdminConsole(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply; const lab = deps.store?.updateAdminLab?.(request.params.id, { published: true }); if (!lab) return reply.code(404).send({ error: 'NOT_FOUND' }); await auditAdmin(a, 'lab_published', 'lab', lab.id); return { lab }; });
+  app.get('/api/admin/costs', async (request, reply) => { const a = await requireAdminConsole(request, reply); if (!a) return reply; const cached = adminAwsCache.get('costs'); if (cached && Date.now() - cached.at < 900000) return cached.value; const value = { available: false, reason: 'AWS read-only integration unavailable', cachedForSeconds: 900 }; adminAwsCache.set('costs', { at: Date.now(), value }); return value; });
+  app.get('/api/admin/aws-resources', async (request, reply) => { const a = await requireAdminConsole(request, reply); if (!a) return reply; const cached = adminAwsCache.get('resources'); if (cached && Date.now() - cached.at < 900000) return cached.value; const value = { available: false, resources: [], reason: 'AWS read-only integration unavailable', cachedForSeconds: 900 }; adminAwsCache.set('resources', { at: Date.now(), value }); return value; });
 
   app.post<{ Body?: { environment?: string; labId?: string; sessionId?: string; command?: string; commandHash?: string; blockReason?: string; adminReason?: string } }>('/api/admin/terminal-overrides', async (request, reply) => {
     const a = await requireAdmin(request, reply); if (!a) return reply; if (!enforceLocalCsrf(request, reply)) return reply;
@@ -2467,7 +2714,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     async (request, reply) => {
       if (!deps.store) return reply.code(503).send({ error: 'store not configured' });
       if (!enforceLocalCsrf(request, reply)) return reply;
-      const account = await requireAdmin(request, reply);
+      const account = await requireAdminConsole(request, reply);
       if (!account) return reply;
       const body = request.body ?? {};
       const requested: import('./store.ts').ResetScope[] = body.scopes ?? (body.scope ? [body.scope] : ['all']);
@@ -2510,8 +2757,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (!enforceLocalCsrf(request, reply)) return null;
     const account = requireStudyAccount(request, reply);
     if (!account) return null;
-    const configuredAdmin = terminalAdminController.isAdminEmail(account.email) || account.role === 'admin';
-    if (!configuredAdmin) {
+    if (!isAdminConsoleAccount(account)) {
       reply.code(403).send({ error: 'FORBIDDEN', message: 'Administrator access required.' });
       return null;
     }
@@ -2520,7 +2766,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** List kind clusters matching prefix (default `cka-`) with session status. */
   app.get<{ Querystring: { prefix?: string } }>('/api/admin/clusters', async (request, reply) => {
-    const account = await requireAdmin(request, reply); if (!account) return reply;
+    const account = await requireAdminConsole(request, reply); if (!account) return reply;
     const raw = typeof request.query?.prefix === 'string' ? request.query.prefix.trim() : '';
     const prefix = raw ? raw.replace(/\*+$/, '') : 'cka-';
     const clusters = await deps.sessions.listClustersWithStatus(prefix);
@@ -2528,16 +2774,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/attach', async (request, reply) => {
-    const account = await requireAdmin(request, reply); if (!account) return reply;
+    const account = await requireAdminConsole(request, reply); if (!account) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
     const owner = account.id;
     const session = await deps.sessions.attachCluster(request.params.name, owner);
     await auditAdmin(account, 'cluster_attached', 'cluster', request.params.name, { sessionId: session.id });
-    return sessionView(session, deps.sessions.now().getTime());
+    return sessionView(session, deps.sessions.now().getTime(), currentResourceCapacity());
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/stop', async (request, reply) => {
-    const account = await requireAdmin(request, reply); if (!account) return reply;
+    const account = await requireAdminConsole(request, reply); if (!account) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
@@ -2551,7 +2797,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/start', async (request, reply) => {
-    const account = await requireAdmin(request, reply); if (!account) return reply;
+    const account = await requireAdminConsole(request, reply); if (!account) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
     await deps.sessions.startClusterByName(request.params.name);
     await auditAdmin(account, 'cluster_started', 'cluster', request.params.name);
@@ -2559,7 +2805,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/delete', async (request, reply) => {
-    const account = await requireAdmin(request, reply); if (!account) return reply;
+    const account = await requireAdminConsole(request, reply); if (!account) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
     for (const s of deps.sessions.list()) {
       if (s.cluster?.name === request.params.name) {
@@ -2582,7 +2828,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Detect and remove kind clusters matching prefix or explicit names list. */
   app.post<{ Body?: { prefix?: string; names?: string[] } }>('/api/admin/cleanup-clusters', async (request, reply) => {
-    const account = await requireAdmin(request, reply); if (!account) return reply;
+    const account = await requireAdminConsole(request, reply); if (!account) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
     const raw = typeof request.body?.prefix === 'string' ? request.body.prefix.trim() : '';
     const prefix = raw ? raw.replace(/\*+$/, '') : 'cka-';
@@ -2612,7 +2858,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Pause all active/preparing sessions and stop their Docker containers. */
   app.post('/api/admin/pause-all', async (request, reply) => {
-    const account = await requireAdmin(request, reply); if (!account) return reply;
+    const account = await requireAdminConsole(request, reply); if (!account) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
     for (const s of deps.sessions.list()) {
       if (s.status === 'running' || s.status === 'preparing') {
@@ -2627,11 +2873,19 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   /** Provision a fresh blank kind cluster with optional custom title. */
   app.post<{ Body?: { title?: string } }>('/api/admin/blank-cluster', async (request, reply) => {
-    const account = await requireAdmin(request, reply); if (!account) return reply;
+    const account = await requireAdminConsole(request, reply); if (!account) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
     const owner = account.id;
     const title = typeof request.body?.title === 'string' ? request.body.title : undefined;
-    const cluster = await provisionWithMetrics(() => deps.sessions.createBlankCluster(title, owner));
+    let cluster: Awaited<ReturnType<SessionManager['createBlankCluster']>>;
+    try {
+      cluster = await provisionWithMetrics(() => deps.sessions.createBlankCluster(title, owner));
+    } catch (error) {
+      if (error instanceof SessionCapacityError) {
+        return reply.code(429).send({ error: error.code, resourceCapacity: currentResourceCapacity() });
+      }
+      throw error;
+    }
     await auditAdmin(account, 'blank_cluster_created', 'cluster', cluster.id ?? null, { title: title ?? null });
     return reply.code(201).send(cluster);
   });
@@ -3092,27 +3346,34 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   app.get('/api/exercises', async () =>
-    deps.content.exercises.map((exercise) => ({
-      ...exerciseSummary(exercise),
-      summary: exercise.summary,
-      hints: exercise.hints,
-      setupBlocks: exercise.setupBlocks,
-      solution: exercise.solution,
-      tasks: exercise.tasks,
-      taskText: exercise.taskText,
-      gotchas: exercise.gotchas,
-      keyLearning: exercise.keyLearning,
-      conventions: exercise.conventions,
-      context: exercise.context,
-      setupProse: exercise.setupProse,
-      verifyBlocks: exercise.verifyBlocks,
-      cleanupBlocks: exercise.cleanupBlocks,
-      resources: exercise.resources,
-      runnableReason: exercise.runnableReason,
-      taskChecks: labTaskChecks(exercise).map((task) => task.title),
-      links: resolveExerciseLinks(exercise),
-      cheatsheetHref: '/api/docs/cheatsheet/cka-cheatsheet.md',
-    })),
+    deps.content.exercises.map((source) => {
+      const exercise = applyCanonicalOverride(source, canonicalOverride(source.number));
+      const effectiveFields = exercise as unknown as Record<string, unknown>;
+      return {
+        ...exerciseSummary(exercise),
+        summary: exercise.summary,
+        hints: exercise.hints,
+        setupBlocks: exercise.setupBlocks,
+        solution: exercise.solution,
+        tasks: exercise.tasks,
+        taskText: exercise.taskText,
+        gotchas: exercise.gotchas,
+        keyLearning: exercise.keyLearning,
+        conventions: exercise.conventions,
+        context: exercise.context,
+        setupProse: exercise.setupProse,
+        verifyBlocks: exercise.verifyBlocks,
+        commandValidations: effectiveFields.commandValidations,
+        actionableChecks: effectiveFields.actionableChecks,
+        cleanupBlocks: exercise.cleanupBlocks,
+        resources: exercise.resources,
+        runnableReason: exercise.runnableReason,
+        taskChecks: labTaskChecks(exercise).map((task) => task.title),
+        taskCheckDetails: labTaskChecks(exercise).map((task) => ({ id: task.check.id, title: task.title, command: commandOf(task.check), expected: describeExpectation(task.check.expect) })),
+        links: resolveExerciseLinks(exercise),
+        cheatsheetHref: '/api/docs/cheatsheet/cka-cheatsheet.md',
+      };
+    }),
   );
 
   app.get('/api/mock-exams', async () => deps.content.mockExams.map((exam) => examSummary(exam)));
@@ -3178,20 +3439,28 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           if (existing.status === 'paused') {
             const resumed = await deps.sessions.resume(existing.id);
             if (resumed) {
-              return reply.code(200).send(sessionView(resumed, deps.sessions.now().getTime()));
+              return reply.code(200).send(sessionView(resumed, deps.sessions.now().getTime(), currentResourceCapacity()));
             }
           } else {
-            return reply.code(200).send(sessionView(existing, deps.sessions.now().getTime()));
+            return reply.code(200).send(sessionView(existing, deps.sessions.now().getTime(), currentResourceCapacity()));
           }
         }
         const initialLab =
           body.exerciseNumber !== undefined && deps.content.byNumber.has(Number(body.exerciseNumber))
             ? Number(body.exerciseNumber)
             : planPath[0];
-        const session = await provisionWithMetrics(() =>
-          deps.sessions.create({ exerciseNumber: initialLab, planPath, accountId: callerAccount?.id }),
-        );
-        return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
+        let session: Session;
+        try {
+          session = await provisionWithMetrics(() =>
+            deps.sessions.create({ exerciseNumber: initialLab, planPath, accountId: callerAccount?.id }),
+          );
+        } catch (error) {
+          if (error instanceof SessionCapacityError) {
+            return reply.code(429).send({ error: error.code, resourceCapacity: currentResourceCapacity() });
+          }
+          throw error;
+        }
+        return reply.code(201).send(sessionView(session, deps.sessions.now().getTime(), currentResourceCapacity()));
       }
 
       // A session can start as a single-lab practice attempt instead of a timed
@@ -3228,7 +3497,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         for (const candidateId of pausedIds) {
           const resumed = await deps.sessions.resume(candidateId);
           if (resumed) {
-            return reply.code(200).send(sessionView(resumed, deps.sessions.now().getTime()));
+            return reply.code(200).send(sessionView(resumed, deps.sessions.now().getTime(), currentResourceCapacity()));
           }
         }
         if (body.resumeOnly) {
@@ -3236,10 +3505,18 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
       }
 
-      const session = await provisionWithMetrics(() =>
-        deps.sessions.create({ exam, exerciseNumber, accountId: callerAccount?.id }),
-      );
-      return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
+      let session: Session;
+      try {
+        session = await provisionWithMetrics(() =>
+          deps.sessions.create({ exam, exerciseNumber, accountId: callerAccount?.id }),
+        );
+      } catch (error) {
+        if (error instanceof SessionCapacityError) {
+          return reply.code(429).send({ error: error.code, resourceCapacity: currentResourceCapacity() });
+        }
+        throw error;
+      }
+      return reply.code(201).send(sessionView(session, deps.sessions.now().getTime(), currentResourceCapacity()));
     },
   );
 
@@ -3275,7 +3552,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       const callerAccount = resolveOptionalStudyAccount(request);
       if (deps.store) {
-        const storeForSessions = callerAccount ? accountStore(callerAccount.id) : deps.store;
+        const durableStore = deps.store;
+        const storeForSessions = callerAccount ? accountStore(callerAccount.id) : durableStore;
+        const nowMs = deps.sessions.now().getTime();
+        const capacity = currentResourceCapacity();
         const rows = callerAccount
           ? storeForSessions.listSessions(filter)
           : deps.store
@@ -3285,10 +3565,15 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           sessions: rows.map((row) =>
             sessionSummaryWire(
               row,
-              deps.sessions.get(row.id)?.planPath ?? null,
+              deps.sessions.get(row.id)?.planPath ??
+              durableStore.getLearnerState<number[]>(`session:planPath:${row.id}`) ??
+              storeForSessions.getLearnerState<number[]>(`session:planPath:${row.id}`) ??
+              null,
               deps.sessions.get(row.id)?.title ??
               storeForSessions.getLearnerState<string>(`session:title:${row.id}`) ??
               null,
+              nowMs,
+              capacity,
             ),
           ),
         };
@@ -3322,6 +3607,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             row,
             deps.sessions.get(row.id)?.planPath ?? null,
             deps.sessions.get(row.id)?.title ?? null,
+            deps.sessions.now().getTime(),
+            currentResourceCapacity(),
           ),
         ),
       };
@@ -3339,6 +3626,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const updated = deps.sessions.setExercise(request.params.id, exerciseNumber);
       if (!updated) return reply.code(404).send({ error: 'session not found' });
       const subpath = resolveSessionWorkspaceSubpath(updated);
+      if (subpath) terminalSandboxManager.setWorkspaceSubpath(updated.id, subpath);
       const handles = activePtys.get(updated.id);
       if (handles) {
         for (const handle of handles) {
@@ -3348,7 +3636,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           });
         }
       }
-      return sessionView(updated, deps.sessions.now().getTime());
+      return sessionView(updated, deps.sessions.now().getTime(), currentResourceCapacity());
     },
   );
 
@@ -3358,14 +3646,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     await terminalSandboxManager.reapSessionContainer(request.params.id);
     const paused = await deps.sessions.pause(request.params.id);
     if (!paused) return reply.code(404).send({ error: 'session not found' });
-    return sessionView(paused, deps.sessions.now().getTime());
+    return sessionView(paused, deps.sessions.now().getTime(), currentResourceCapacity());
   };
 
   const handleResume = async (request: import('fastify').FastifyRequest<{ Params: { id: string } }>, reply: import('fastify').FastifyReply) => {
     if (!enforceLabAccess(request, reply)) return reply;
     const resumed = await deps.sessions.resume(request.params.id);
     if (!resumed) return reply.code(404).send({ error: 'session not found' });
-    return sessionView(resumed, deps.sessions.now().getTime());
+    return sessionView(resumed, deps.sessions.now().getTime(), currentResourceCapacity());
   };
 
   /** Pause a live session: detach, persist `paused`, keep the cluster running. */
@@ -3378,10 +3666,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string } }>('/api/session/:id/resume', handleResume);
   app.post<{ Params: { id: string } }>('/api/session/resume/:id', handleResume);
 
+  const handleRecoverInterrupted = async (request: import('fastify').FastifyRequest<{ Params: { id: string } }>, reply: import('fastify').FastifyReply) => {
+    if (!enforceLabAccess(request, reply)) return reply;
+    const active = deps.sessions.get(request.params.id);
+    if (!assertCallerOwnsSession(request, reply, request.params.id, active)) return reply;
+    const recovered = await deps.sessions.recoverInterrupted(request.params.id);
+    if (!recovered) return reply.code(410).send({ error: 'SESSION_UNAVAILABLE', message: 'This session no longer has a surviving cluster. Start a new lab to continue.' });
+    return sessionView(recovered, deps.sessions.now().getTime(), currentResourceCapacity());
+  };
+  app.post<{ Params: { id: string } }>('/api/sessions/:id/recover', handleRecoverInterrupted);
+
   app.get<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
     if (!enforceLabAccess(request, reply)) return reply;
     const session = await deps.sessions.getOrRehydrate(request.params.id);
-    if (session) return sessionView(session, deps.sessions.now().getTime());
+    if (session) return sessionView(session, deps.sessions.now().getTime(), currentResourceCapacity());
 
     // A live session that isn't in memory died in a previous process. Report
     // its durable `interrupted` status so the client can offer a restart rather
@@ -3661,7 +3959,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (!session) return reply.code(404).send({ error: 'session not found' });
 
       const number = Number(request.body?.exerciseNumber);
-      const exercise = deps.content.byNumber.get(number);
+      const exercise = effectiveExercise(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
 
       return setupExercise(exercise, session.client);
@@ -3691,7 +3989,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
 
       const number = Number(request.body?.exerciseNumber);
-      const exercise = deps.content.byNumber.get(number);
+      const exercise = effectiveExercise(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
 
       let report: import('./grader/types.ts').GradeReport;
@@ -3744,7 +4042,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       if (!tasks) return reply.code(404).send({ error: `exam question ${questionNumber} not found` });
     } else {
       const number = Number(request.body?.exerciseNumber);
-      const exercise = deps.content.byNumber.get(number);
+      const exercise = effectiveExercise(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
       tasks = labTaskChecks(exercise);
     }
@@ -3771,7 +4069,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
     const ex =
       session.exerciseNumber !== undefined
-        ? deps.content.exercises.find((e) => e.number === session.exerciseNumber)
+        ? effectiveExercise(session.exerciseNumber)
         : undefined;
     return deriveWorkspaceSubpath({
       workspaceSubpath: session.workspaceSubpath,
@@ -4457,6 +4755,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           set?.delete(activeHandle);
           if (set?.size === 0) activePtys.delete(session.id);
           const pending = (async () => {
+            // Capture before reaping the sandbox. The app's final Drive sync
+            // follows the terminal close over HTTP, so without this handoff a
+            // normal WebSocket close loses the only in-memory workspace view.
+            if (session.exerciseNumber !== undefined) {
+              const labNumber = session.exerciseNumber;
+              await terminalSandboxManager.captureWorkspace(session.id, labNumber).catch(() => {});
+            }
             if (terminalMode === 'container' && !deps.createPty) {
               await Promise.race([
                 ptyExited,
@@ -4618,7 +4923,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           },
           cwd: session.workspaceDir,
         };
-        workstationPty = await createPty(shell);
+        workstationPty = await createPty(shell, terminalSandboxManager.previewWorkspace(session.id, session.exerciseNumber ?? 1));
         if (socketClosedBeforeAttach || socket.readyState !== socket.OPEN) {
           try { workstationPty.kill(); } catch { /* early close */ }
           return;
@@ -4679,6 +4984,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             kubectlBinary: deps.kubectlBinary,
             hostWorkspaceDir: session.workspaceDir,
             workspaceSubpath: resolvedWorkspaceSubpath,
+            workspaceLabNumber: session.exerciseNumber,
             isAdminOverrideActive: () => terminalAdminController.isOverrideActive(session.id),
             onPolicyEvent: (ev) => handlePolicyEvent(ev.command, ev.decision, ev.source),
             onInteractiveSsh: async (containerName) => {

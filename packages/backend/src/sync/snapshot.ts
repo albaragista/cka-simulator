@@ -4,6 +4,7 @@
  */
 
 import { sha256Hex, timingSafeEqualStrings } from '../crypto.ts';
+import { validateWorkspaceFiles, type WorkspaceFileRecord } from './workspace.ts';
 import {
   KNOWLEDGE_READING_TIME_KEY,
   mergeKnowledgeReadingTime,
@@ -36,7 +37,7 @@ export const MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024; // 10 MB
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
-const ALLOWED_LEARNER_STATE_PREFIXES = ['study:', 'lab:', 'session:title:'] as const;
+const ALLOWED_LEARNER_STATE_PREFIXES = ['study:', 'lab:', 'lab-note:', 'session:title:'] as const;
 
 const VALID_SESSION_STATUSES = new Set<SessionStatus>([
   'preparing',
@@ -111,6 +112,8 @@ export interface SyncSnapshotData {
   questionResults: QuestionResultRow[];
   learnerState: LearnerStateRow[];
   clientPreferences?: SyncClientPreferences;
+  /** Optional account/lab-scoped terminal files; absent in legacy snapshots. */
+  workspaceFiles?: WorkspaceFileRecord[];
 }
 
 export type SyncOwnedAttempt = AttemptRow & { accountId?: string };
@@ -462,6 +465,7 @@ export function parseAndVerifySnapshot(raw: Buffer | Uint8Array | string): SyncS
   const questionResults = rawData.questionResults.map(validateQuestionResultRecord);
   const learnerState = rawData.learnerState.map((row) => validateLearnerStateRecord(row, schemaVersion));
   const clientPreferences = validateClientPreferences(rawData.clientPreferences);
+  const workspaceFiles = rawData.workspaceFiles === undefined ? undefined : validateWorkspaceFiles(rawData.workspaceFiles);
 
   const data: SyncSnapshotData = {
     sessions,
@@ -469,6 +473,7 @@ export function parseAndVerifySnapshot(raw: Buffer | Uint8Array | string): SyncS
     questionResults,
     learnerState,
     ...(clientPreferences ? { clientPreferences } : {}),
+    ...(workspaceFiles ? { workspaceFiles } : {}),
   };
 
   return {
@@ -667,6 +672,7 @@ export function buildSnapshot(data: SyncSnapshotData, exportedAt: string): SyncS
     ...(data.clientPreferences?.theme
       ? { clientPreferences: { theme: { ...data.clientPreferences.theme } } }
       : {}),
+    ...(data.workspaceFiles ? { workspaceFiles: [...data.workspaceFiles].sort((a, b) => a.path.localeCompare(b.path)) } : {}),
   };
 
   return {
@@ -929,12 +935,15 @@ export function mergeSnapshotData(
     remote.clientPreferences?.theme,
   );
 
+  const workspaceFiles = remote.workspaceFiles ?? local.workspaceFiles;
+
   return {
     sessions,
     attempts,
     questionResults,
     learnerState,
     ...(mergedTheme ? { clientPreferences: { theme: mergedTheme } } : {}),
+    ...(workspaceFiles ? { workspaceFiles: [...workspaceFiles].sort((a, b) => a.path.localeCompare(b.path)) } : {}),
   };
 }
 

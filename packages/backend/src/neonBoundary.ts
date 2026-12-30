@@ -674,13 +674,13 @@ export interface NeonStoreSync {
 }
 
 /** Read the live Neon Auth user record from the same verified Postgres pool. */
-export function createNeonAuthUserLookup(pool: PgPoolLike): (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean } | null> {
+export function createNeonAuthUserLookup(pool: PgPoolLike): (subject: string, email: string) => Promise<{ email?: string | null; role?: string | null; banned?: boolean; emailVerified?: boolean } | null> {
   return async (subject, email) => {
-    const result = await pool.query<{ email?: unknown; role?: unknown; banned?: unknown }>(
+    const result = await pool.query<{ email?: unknown; role?: unknown; banned?: unknown; email_verified?: unknown }>(
       // The verified Neon subject is the stable identity binding. Never fall
       // back to an email match: a stale local email must not authorize a
       // different Neon user after an account change or session revocation.
-      'SELECT email, role, banned FROM neon_auth."user" WHERE id = $1 LIMIT 1',
+      'SELECT email, role, banned, email_verified FROM neon_auth."user" WHERE id = $1 LIMIT 1',
       [subject],
     );
     const row = result.rows[0];
@@ -689,7 +689,19 @@ export function createNeonAuthUserLookup(pool: PgPoolLike): (subject: string, em
       email: typeof row.email === 'string' ? row.email : null,
       role: typeof row.role === 'string' ? row.role : null,
       banned: row.banned === true,
+      emailVerified: row.email_verified === true,
     };
+  };
+}
+
+/** Update the authoritative Neon Auth role for a verified user. */
+export function createNeonAuthUserRoleUpdater(pool: PgPoolLike): (subject: string, role: string) => Promise<void> {
+  return async (subject, role) => {
+    const result = await pool.query(
+      'UPDATE neon_auth."user" SET role = $1 WHERE id = $2 RETURNING id',
+      [role, subject],
+    );
+    if (!result.rows[0]) throw new Error('NEON_AUTH_USER_NOT_FOUND');
   };
 }
 
@@ -1176,6 +1188,15 @@ export function createNeonBackedStore(
       );
     },
 
+    clearSessionCluster(id, when) {
+      const at = when ?? new Date().toISOString();
+      getInner().clearSessionCluster(id, at);
+      enqueue(
+        `UPDATE ${s}."sessions" SET cluster_name = NULL, updated_at = $1 WHERE id = $2`,
+        [at, id],
+      );
+    },
+
     getSession: (id) => getInner().getSession(id),
     listSessions: (filter) => getInner().listSessions(filter),
     sessionExistsPaused: (exerciseNumber) => getInner().sessionExistsPaused(exerciseNumber),
@@ -1398,12 +1419,12 @@ export function createNeonBackedStore(
     listAdminLabs: () => getInner().listAdminLabs?.() ?? [],
     createAdminLab(input) {
       const row = getInner().createAdminLab!(input);
-      enqueue(`INSERT INTO ${s}."admin_labs" (id,title,description,domain,metadata_json,published,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [row.id, row.title, val(row.description), val(row.domain), JSON.stringify(row.metadata ?? {}), row.published, row.createdAt, row.updatedAt]);
+      enqueue(`INSERT INTO ${s}."admin_labs" (id,title,description,domain,metadata_json,published,archived,source_lab_id,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [row.id, row.title, val(row.description), val(row.domain), JSON.stringify(row.metadata ?? {}), row.published, row.archived, val(row.sourceLabId), row.createdAt, row.updatedAt]);
       return row;
     },
     updateAdminLab(id, patch) {
       const row = getInner().updateAdminLab!(id, patch); if (!row) return null;
-      enqueue(`UPDATE ${s}."admin_labs" SET title=COALESCE($1,title), description=COALESCE($2,description), domain=COALESCE($3,domain), metadata_json=COALESCE($4,metadata_json), published=COALESCE($5,published), updated_at=$6 WHERE id=$7`, [val(patch.title), val(patch.description), val(patch.domain), patch.metadata === undefined ? null : JSON.stringify(patch.metadata), patch.published === undefined ? null : patch.published, row.updatedAt, id]);
+      enqueue(`UPDATE ${s}."admin_labs" SET title=COALESCE($1,title), description=COALESCE($2,description), domain=COALESCE($3,domain), metadata_json=COALESCE($4,metadata_json), published=COALESCE($5,published), archived=COALESCE($6,archived), updated_at=$7 WHERE id=$8`, [val(patch.title), val(patch.description), val(patch.domain), patch.metadata === undefined ? null : JSON.stringify(patch.metadata), patch.published === undefined ? null : patch.published, patch.archived === undefined ? null : patch.archived, row.updatedAt, id]);
       return row;
     },
     createAdminOverride(input) {

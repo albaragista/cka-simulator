@@ -1,3 +1,7 @@
+import type { ExerciseSummary } from '../lib/types.ts';
+import { runnableExercises } from '../lib/exercises.ts';
+import { sequenceOrder } from '../lib/exercisePath.ts';
+
 interface NavigatorProps {
   total: number;
   current: number;
@@ -9,6 +13,11 @@ interface NavigatorProps {
   onSelect: (question: number) => void;
   /** Render as a fitted full-pane touch selector grid inside Mobile Mode's Nav tab. */
   mobileMode?: boolean;
+  mode?: 'exam' | 'exercise';
+  exercises?: ExerciseSummary[];
+  passedNumbers?: Set<number>;
+  noteNumbers?: Set<number>;
+  onOpenNotes?: () => void;
 }
 
 type ChipState = 'answered' | 'flagged' | 'visited' | 'unseen';
@@ -34,7 +43,26 @@ export function Navigator({
   allDone,
   onSelect,
   mobileMode = false,
+  mode = 'exam',
+  exercises = [],
+  passedNumbers = new Set<number>(),
+  noteNumbers = new Set<number>(),
+  onOpenNotes,
 }: NavigatorProps) {
+  if (mode === 'exercise') {
+    return (
+      <ExerciseNavigator
+        exercises={exercises}
+        current={current}
+        passedNumbers={passedNumbers}
+        noteNumbers={noteNumbers}
+        onSelect={onSelect}
+        onOpenNotes={onOpenNotes}
+        mobileMode={mobileMode}
+      />
+    );
+  }
+
   const questions = Array.from({ length: total }, (_, index) => index + 1);
 
   if (mobileMode) {
@@ -111,6 +139,137 @@ export function Navigator({
         />
       ))}
     </nav>
+  );
+}
+
+function ExerciseNavigator({
+  exercises,
+  current,
+  passedNumbers,
+  noteNumbers,
+  onSelect,
+  onOpenNotes,
+  mobileMode,
+}: {
+  exercises: ExerciseSummary[];
+  current: number;
+  passedNumbers: Set<number>;
+  noteNumbers: Set<number>;
+  onSelect: (number: number) => void;
+  onOpenNotes?: () => void;
+  mobileMode: boolean;
+}) {
+  const labs = sequenceOrder(runnableExercises(exercises));
+  const passed = labs.filter((lab) => passedNumbers.has(lab.number)).length;
+
+  if (mobileMode) {
+    return (
+      <nav
+        aria-label="Lab navigator"
+        data-testid="mobile-lab-navigator"
+        className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-ink p-4 text-inv"
+      >
+        <div className="flex items-center justify-between gap-2 border-b border-ink-line pb-3">
+          <div>
+            <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-inv-muted">Lab navigator</p>
+            <p className="mt-0.5 text-[12px] text-inv-muted">Tap a lab to jump to its task.</p>
+          </div>
+          <span className="font-mono text-[13px] font-semibold tabular-nums text-inv">{passed}/{labs.length} passed</span>
+        </div>
+        <div className="mt-4 grid grid-cols-5 gap-2.5 sm:grid-cols-6">
+          {labs.map((lab) => (
+            <LabChip
+              key={lab.number}
+              lab={lab}
+              active={lab.number === current}
+              passed={passedNumbers.has(lab.number)}
+              hasNote={noteNumbers.has(lab.number)}
+              onSelect={onSelect}
+              mobileMode
+            />
+          ))}
+        </div>
+        {onOpenNotes ? (
+          <button
+            type="button"
+            onClick={onOpenNotes}
+            data-testid="saved-notes-button"
+            className="mt-5 min-h-[44px] rounded-md border border-ink-line bg-ink-2 px-3 text-left text-[12.5px] font-medium text-inv transition-colors hover:bg-surface-hover"
+          >
+            Saved notes
+          </button>
+        ) : null}
+      </nav>
+    );
+  }
+
+  return (
+    <nav
+      aria-label="Lab navigator"
+      data-testid="desktop-lab-navigator"
+      className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-t border-ink-line bg-ink px-3 py-2 lg:w-[72px] lg:flex-col lg:overflow-x-hidden lg:overflow-y-auto lg:border-l lg:border-t-0 lg:px-2.5 lg:py-3"
+    >
+      <div className="mr-1 hidden shrink-0 text-center lg:block">
+        <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-inv-muted">Labs</p>
+        <p className="font-mono text-[11px] tabular-nums text-inv">{passed}/{labs.length}</p>
+      </div>
+      {labs.map((lab) => (
+        <LabChip
+          key={lab.number}
+          lab={lab}
+          active={lab.number === current}
+          passed={passedNumbers.has(lab.number)}
+          hasNote={noteNumbers.has(lab.number)}
+          onSelect={onSelect}
+        />
+      ))}
+      {onOpenNotes ? (
+        <button
+          type="button"
+          onClick={onOpenNotes}
+          data-testid="saved-notes-button"
+          title="Saved notes"
+          aria-label="Saved notes"
+          className="mt-2 grid h-9 w-9 place-items-center rounded-md border border-ink-line bg-transparent text-[11px] font-medium text-inv-muted transition-colors hover:bg-ink-3 hover:text-inv"
+        >
+          ✎
+        </button>
+      ) : null}
+    </nav>
+  );
+}
+
+function LabChip({
+  lab,
+  active,
+  passed,
+  hasNote,
+  onSelect,
+  mobileMode = false,
+}: {
+  lab: ExerciseSummary;
+  active: boolean;
+  passed: boolean;
+  hasNote: boolean;
+  onSelect: (number: number) => void;
+  mobileMode?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(lab.number)}
+      aria-current={active ? 'true' : undefined}
+      aria-label={`Lab ${lab.number}: ${lab.title}${passed ? ', passed' : ''}${hasNote ? ', has saved note' : ''}`}
+      title={`Lab ${lab.number} — ${lab.title}${hasNote ? ' · saved note' : ''}`}
+      className={`relative grid shrink-0 place-items-center rounded-md font-mono font-medium transition-transform hover:scale-105 ${
+        mobileMode ? 'min-h-[44px] w-full text-[13px]' : 'h-8 w-8 text-[12px] lg:h-9 lg:w-9'
+      } ${passed ? 'bg-green text-white' : 'border border-ink-line bg-transparent text-inv-muted'} ${
+        active ? 'ring-2 ring-white/80 ring-offset-1 ring-offset-ink' : ''
+      }`}
+    >
+      {lab.number}
+      {hasNote ? <span aria-hidden className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-time" /> : null}
+    </button>
   );
 }
 

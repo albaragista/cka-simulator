@@ -49,6 +49,7 @@ export function evaluateExpectation(expect: Expectation, result: { code: number;
 }
 
 export function commandOf(check: Check): string {
+  if (check.displayCommand) return check.displayCommand;
   if (check.script) {
     const first = check.script.split('\n').find((line) => line.trim() && !line.trim().startsWith('#'));
     return first?.trim() ?? check.script.trim();

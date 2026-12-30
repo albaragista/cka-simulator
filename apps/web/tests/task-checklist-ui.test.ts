@@ -114,8 +114,8 @@ test('mock exam QuestionPanel aligns prose instructions heading and helper subti
 
 test('exercise sections name prose instructions and verification evidence distinctly', () => {
   const source = readFileSync(new URL('../src/components/ExercisePanel.tsx', import.meta.url), 'utf8');
-  assert.match(source, />Task instructions</);
+  assert.match(source, /Task instructions/);
   assert.match(source, /prose steps are not individual checkboxes/);
-  assert.match(source, />Verification evidence</);
+  assert.match(source, /Verification evidence/);
   assert.match(source, /separate from the actionable checks above/);
 });
