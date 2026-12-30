@@ -31,7 +31,7 @@ import {
   examShellBootstrap,
 } from '../src/examEnv.ts';
 import { hashPassphrase } from '../src/lockscreen.ts';
-import { createMainServer } from '../src/main.ts';
+import { createMainServer, recoverableSandboxSessionIds } from '../src/main.ts';
 import { redactForLoki, resolveLokiShipperConfig } from '../src/observability.ts';
 import { createPty } from '../src/pty.ts';
 import { buildServer } from '../src/server.ts';
@@ -1916,6 +1916,17 @@ test('SRE P0-2: createCliServer enables startup and shutdown orphan sandbox swee
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('startup preserves only fresh interrupted sessions with a recoverable cluster', () => {
+  const now = Date.parse('2026-12-30T10:00:00.000Z');
+  const kept = recoverableSandboxSessionIds([
+    { id: 'running', status: 'running', clusterName: 'cka-running', updatedAt: '2020-01-01T00:00:00.000Z' },
+    { id: 'interrupted-fresh', status: 'interrupted', clusterName: 'cka-fresh', updatedAt: '2026-12-30T09:55:00.000Z' },
+    { id: 'interrupted-old', status: 'interrupted', clusterName: 'cka-old', updatedAt: '2026-12-29T10:00:00.000Z' },
+    { id: 'interrupted-no-cluster', status: 'interrupted', clusterName: null, updatedAt: '2026-12-30T09:55:00.000Z' },
+  ], now);
+  assert.deepEqual([...kept].sort(), ['interrupted-fresh', 'running']);
 });
 
 test('SRE P0-3: reconnect generation token prevents stale cleanup from reaping new container, and synchronous slot reservation prevents async maxSandboxes TOCTOU', async () => {
