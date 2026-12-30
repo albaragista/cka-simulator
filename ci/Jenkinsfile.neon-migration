@@ -1,0 +1,76 @@
+pipeline {
+  agent any
+  tools { nodejs 'NodeJS' }
+  options { buildDiscarder(logRotator(numToKeepStr: '30')); disableConcurrentBuilds(); timestamps(); timeout(time: 20, unit: 'MINUTES') }
+  parameters {
+    choice(name: 'TARGET', choices: ['preview', 'production'], description: 'Neon database target; credentials are selected only after owner approval.')
+    string(name: 'REVISION', defaultValue: '', description: 'Exact 40-character commit SHA to migrate; required for downstream sample runs.')
+    string(name: 'REASON', defaultValue: 'Schema migration from sample pipeline', description: 'Audit note; never include secrets.')
+  }
+  environment {
+    NEON_PREVIEW_CREDENTIAL_ID = 'neon-database-url-preview'
+    NEON_PRODUCTION_CREDENTIAL_ID = 'neon-database-url-production'
+  }
+  stages {
+    stage('Validate migration and revision') {
+      steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+          if (!(params.REVISION ==~ /^[0-9a-fA-F]{40}$/)) error('REVISION must be an exact 40-character commit SHA.')
+          sh "git cat-file -e '${params.REVISION}^{commit}' && git checkout --detach '${params.REVISION}'"
+          def reason = String.valueOf(params.REASON ?: '').replaceAll('[\\r\\n]+', ' ').trim()
+          if (!(reason ==~ /^[A-Za-z0-9 ._:/@-]{0,120}$/)) error('REASON contains unsupported characters.')
+          sh "TARGET='${params.TARGET}' node ./ci/validate-neon-migration.mjs"
+          notifyTelegram('build_started', [FLOW_MODE: 'neon-migration', MIGRATION_TARGET: params.TARGET, MIGRATION_REVISION: params.REVISION])
+        }
+      }
+    }
+    stage('Owner migration approval') {
+      steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+          notifyTelegram('approval_requested', [FLOW_MODE: 'neon-migration', MIGRATION_TARGET: params.TARGET, MIGRATION_REVISION: params.REVISION, TELEGRAM_APPROVAL_SLA_MINUTES: '20'])
+          def decision = 'Reject Migration'; def decidedBy = ''
+          try {
+            def response
+            try {
+              response = askInteractive(prompt: "Approve Neon ${params.TARGET} migration at ${params.REVISION}?", contextMarkdown: "### Neon migration approval\\nTarget: `${params.TARGET}`\\nRevision: `${params.REVISION}`\\nCredentials are withheld until approval.", slaMinutes: 20, submitterFilter: 'cka-simulator-owners', parameters: [choice(name: 'DECISION', choices: ['Approve Migration', 'Reject Migration'], description: 'Run the idempotent baseline and admin migration, or reject'), string(name: 'CANCEL_REASON', defaultValue: '', description: 'Optional rejection reason')])
+            } catch (NoSuchMethodError ignored) { response = input(id: 'neon-migration-approval', message: "Approve Neon ${params.TARGET} migration at ${params.REVISION}?", ok: 'Submit Decision', submitter: 'cka-simulator-owners', submitterParameter: 'APPROVED_BY', parameters: [choice(name: 'DECISION', choices: ['Approve Migration', 'Reject Migration']), string(name: 'CANCEL_REASON', defaultValue: '')]) }
+            if (response instanceof Map) { decision = response.DECISION ?: 'Reject Migration'; decidedBy = response.APPROVED_BY ?: '' }
+          } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException ignored) { decision = 'Reject Migration' }
+          if (decision != 'Approve Migration') { env.CANCEL_REASON_LAST = 'Owner rejected or approval timed out'; currentBuild.result = 'ABORTED'; error('Neon migration rejected; no database credentials were bound.') }
+          env.DECIDED_BY = decidedBy
+        }
+      }
+    }
+    stage('Apply approved migration') {
+      steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+          def credId = params.TARGET == 'preview' ? env.NEON_PREVIEW_CREDENTIAL_ID : env.NEON_PRODUCTION_CREDENTIAL_ID
+          withCredentials([string(credentialsId: credId, variable: 'DATABASE_URL')]) {
+            withEnv(["TARGET=${params.TARGET}"]) {
+              sh '''#!/usr/bin/env bash
+                set +x
+                set -euo pipefail
+                test -n "$DATABASE_URL"
+                test -f "packages/backend/migrations/001_neon_${TARGET}.sql"
+                # Apply 001 explicitly for fresh databases; both files are idempotent.
+                psql "$DATABASE_URL" --set=ON_ERROR_STOP=1 --file="packages/backend/migrations/001_neon_${TARGET}.sql"
+                psql "$DATABASE_URL" --set=ON_ERROR_STOP=1 --file="packages/backend/migrations/002_admin_console.sql"
+              '''
+            }
+          }
+        }
+      }
+    }
+  }
+  post { always { script { notifyTelegram('build_verdict', [FLOW_MODE: 'neon-migration', MIGRATION_TARGET: params.TARGET ?: '', BUILD_RESULT: currentBuild.currentResult ?: 'UNKNOWN', DECIDED_BY: env.DECIDED_BY ?: '', FAILED_STAGE: ((currentBuild.currentResult ?: '') in ['FAILURE', 'UNSTABLE']) ? (env.LAST_STAGE ?: '') : '']) }; deleteDir() } }
+}
+
+def notifyTelegram(String eventName, Map extraEnv = [:]) {
+  if ((env.ENABLE_TELEGRAM_NOTIFY ?: 'true') == 'false') return
+  def envList = ["TELEGRAM_EVENT=${eventName}"]; extraEnv.each { k, v -> envList.add("${k}=${String.valueOf(v ?: '').replaceAll('[\\r\\n]+', ' ')}") }
+  try { withEnv(envList) { withCredentials([string(credentialsId: env.TELEGRAM_BRIDGE_CREDENTIAL_ID ?: 'telegram-bridge-hook-token', variable: 'TELEGRAM_BRIDGE_HOOK_TOKEN')]) { sh('set +x; set -euo pipefail; node ./ci/jenkins-github-flow.mjs telegram-notify') } } }
+  catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException ignored) { echo "Skipping Telegram notification (${eventName}): bridge credential unavailable." }
+}

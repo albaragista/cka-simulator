@@ -2,6 +2,8 @@
 
 This guide connects your local Docker Jenkins (`/job/sample`) pipeline to a private 1:1 Telegram DM bot so you receive build notifications (`build_started`, `approval_requested`, `build_verdict`) and can **Approve & Merge** or **Cancel Merge** (including optional cancel reasons) directly from Telegram inline buttons — with **zero inbound internet ports**.
 
+The bridge allowlist also includes the separately managed `cka-neon-migration` job. Keep `TELEGRAM_JENKINS_JOBS=sample,prod-ssm-refresh,cka-neon-migration` when overriding the default allowlist; the migration pipeline uses the same owner-only approval and Telegram verdict flow.
+
 ## Architecture & Security Properties
 
 - **Outbound-Only Long Polling:** The host daemon (`ci/telegram-jenkins-bridge.mjs`) binds strictly to loopback (`127.0.0.1:15176`) and polls `https://api.telegram.org` outbound via `getUpdates`.

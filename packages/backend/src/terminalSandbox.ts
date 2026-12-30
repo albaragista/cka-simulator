@@ -21,7 +21,7 @@
  *   pause, delete, idle TTL (`.unref()`'d), and startup/shutdown orphan sweep.
  */
 
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   accessSync,
   chmodSync,
@@ -50,6 +50,7 @@ import {
   buildNodeDenyShimScript,
   buildNodePolicyBashrc,
   examShellBootstrap,
+  shellQuote,
 } from './examEnv.ts';
 import { createProcessRunner, type CommandRunner } from './shell.ts';
 import {
@@ -59,6 +60,16 @@ import {
   type TerminalPolicyDecision,
 } from './terminalPolicy.ts';
 import { assertValidWorkspaceSubpath, resolveWorkspaceRoot } from './workspace.ts';
+import {
+  captureWorkspaceDirectory,
+  restoreWorkspaceDirectory,
+  type WorkspaceFileRecord,
+  type WorkspaceSnapshot,
+  validateWorkspaceFileRecord,
+  normalizeWorkspacePath,
+  workspaceRevision,
+} from './sync/workspace.ts';
+import type { PreviewWorkspaceAdapter } from './previewMockRunner.ts';
 
 export const SANDBOX_LABEL_KEY = 'cka.sandbox';
 export const SANDBOX_LABEL_VALUE = 'terminal';
@@ -1596,6 +1607,7 @@ export function resolveSandboxMode(
  */
 export async function sweepOrphanedTerminalSandboxes(
   runner: CommandRunner = createProcessRunner(),
+  preserveSessionIds: ReadonlySet<string> = new Set(),
 ): Promise<{ containersRemoved: string[]; networksRemoved: string[] }> {
   const containersRemoved: string[] = [];
   const networksRemoved: string[] = [];
@@ -1612,8 +1624,25 @@ export async function sweepOrphanedTerminalSandboxes(
         .map((line) => line.trim())
         .filter(Boolean);
       if (ids.length > 0) {
-        await runner.run('docker', ['rm', '-f', ...ids], { timeoutMs: 10_000 });
-        containersRemoved.push(...ids);
+        const removable: string[] = [];
+        for (const id of ids) {
+          if (preserveSessionIds.size === 0) {
+            removable.push(id);
+            continue;
+          }
+          const inspect = await runner.run(
+            'docker',
+            ['inspect', '--format', '{{index .Config.Labels "cka.session"}}', id],
+            { timeoutMs: 4_000 },
+          ).catch(() => null);
+          if (!inspect || inspect.code !== 0 || !preserveSessionIds.has(inspect.stdout.trim())) {
+            removable.push(id);
+          }
+        }
+        if (removable.length > 0) {
+          await runner.run('docker', ['rm', '-f', ...removable], { timeoutMs: 10_000 });
+          containersRemoved.push(...removable);
+        }
       }
     }
   } catch {
@@ -1633,6 +1662,16 @@ export async function sweepOrphanedTerminalSandboxes(
         .map((line) => line.trim())
         .filter(Boolean);
       for (const netId of netIds) {
+        if (preserveSessionIds.size > 0) {
+          const netOwner = await runner.run(
+            'docker',
+            ['network', 'inspect', '--format', '{{index .Labels "cka.session"}}', netId],
+            { timeoutMs: 4_000 },
+          ).catch(() => null);
+          if (netOwner && netOwner.code === 0 && preserveSessionIds.has(netOwner.stdout.trim())) {
+            continue;
+          }
+        }
         const inspect = await runner.run(
           'docker',
           ['network', 'inspect', '--format', '{{range $id, $c := .Containers}}{{$id}}\n{{end}}', netId],
@@ -1731,6 +1770,11 @@ interface SessionSandboxState {
   broker: TerminalSessionBroker | null;
   artifactDir: string | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  workspaceRoot?: string;
+  /** Validated lab-relative directory inside a managed container workspace. */
+  workspaceSubpath?: string;
+  /** Set when a recovered container was verified running by the combined inspect. */
+  workspaceReady?: boolean;
   onForceClose?: () => void;
 }
 
@@ -1755,6 +1799,16 @@ export class TerminalSandboxManager {
   private readonly sessionLaunchChains = new Map<string, Promise<unknown>>();
   /** Number of queued `prepareLaunch` calls awaiting the per-session mutex so reaps preserve their slot. */
   private readonly pendingLaunchCounts = new Map<string, number>();
+  /**
+   * Last safely captured workspace for a session whose terminal transport has
+   * already closed.  The browser performs its final Drive sync immediately
+   * after the WebSocket closes, so the sandbox may be reaped before the HTTP
+   * sync request arrives.  Keep this bounded, account/session-scoped snapshot
+   * until the sync succeeds or the session is explicitly torn down.
+   */
+  private readonly retainedWorkspaceSnapshots = new Map<string, WorkspaceSnapshot>();
+  /** Snapshots extracted from a surviving container after backend state loss. */
+  private readonly recoveredWorkspaceSnapshots = new Map<string, WorkspaceSnapshot>();
 
   constructor(options: TerminalSandboxManagerOptions = {}) {
     this.runner = options.runner ?? createProcessRunner();
@@ -1796,6 +1850,16 @@ export class TerminalSandboxManager {
 
   hasActiveContainer(sessionId: string): boolean {
     return this.sessions.get(sessionId)?.active === true;
+  }
+
+  clearRetainedWorkspaceSnapshot(sessionId: string): void {
+    this.retainedWorkspaceSnapshots.delete(sessionId);
+  }
+
+  /** Keep Drive workspace operations aligned with an in-place lab switch. */
+  setWorkspaceSubpath(sessionId: string, workspaceSubpath: string): void {
+    const state = this.sessions.get(sessionId);
+    if (state) state.workspaceSubpath = assertValidWorkspaceSubpath(workspaceSubpath);
   }
 
   /**
@@ -2218,6 +2282,7 @@ export class TerminalSandboxManager {
     kubectlBinary?: string;
     hostWorkspaceDir?: string;
     workspaceSubpath?: string;
+    workspaceLabNumber?: number;
     isAdminOverrideActive: () => boolean;
     onPolicyEvent: (event: BrokerPolicyEvent) => void;
     onInteractiveSsh?: (containerName: string, nodeSuffix: string) => Promise<void> | void;
@@ -2270,7 +2335,17 @@ export class TerminalSandboxManager {
           reservedHere = false;
         }
 
-        const existing = this.sessions.get(params.sessionId);
+        let existing = this.sessions.get(params.sessionId);
+        if (!existing && params.workspaceLabNumber !== undefined) {
+          const recovered = await this.recoverExistingContainerState(params.sessionId, params.workspaceSubpath);
+          if (recovered) {
+            // Extract the bounded /workspace snapshot before replacing the old
+            // broker/container with a fresh launch owned by this backend.
+            const snapshot = await this.captureWorkspace(params.sessionId, params.workspaceLabNumber);
+            this.recoveredWorkspaceSnapshots.set(params.sessionId, snapshot);
+            existing = recovered;
+          }
+        }
         // 1-container-per-session replacement: reap prior container & broker cleanly
         // while preserving this session's reserved capacity slot!
         if (existing) {
@@ -2293,6 +2368,8 @@ export class TerminalSandboxManager {
           broker: null,
           artifactDir: null,
           idleTimer: null,
+          workspaceRoot: undefined,
+          workspaceSubpath: undefined,
         };
         if (state.clusterName !== clusterName) {
           state.clusterName = clusterName;
@@ -2300,6 +2377,10 @@ export class TerminalSandboxManager {
           state.cachedControlPlaneIp = undefined;
           state.networkConnectedControlPlane = false;
         }
+        state.workspaceReady = false;
+        state.workspaceSubpath = params.workspaceSubpath !== undefined
+          ? assertValidWorkspaceSubpath(params.workspaceSubpath)
+          : undefined;
         state.launchGeneration += 1;
         const launchGeneration = state.launchGeneration;
         const launchToken = Symbol(`sandbox-launch-${params.sessionId}-${launchGeneration}`);
@@ -2446,6 +2527,7 @@ export class TerminalSandboxManager {
             state.active = true;
             state.broker = broker;
             state.artifactDir = artifactDir;
+            state.workspaceRoot = '/workspace';
             this.touchActivity(params.sessionId);
 
             const hostMinimalEnv: Record<string, string> = {
@@ -2529,6 +2611,7 @@ export class TerminalSandboxManager {
           state.active = false;
           state.broker = broker;
           state.artifactDir = artifactDir;
+          state.workspaceRoot = confinedWorkspace ?? isolatedHome;
 
           return {
             mode: 'host',
@@ -2576,6 +2659,309 @@ export class TerminalSandboxManager {
     } finally {
       decrementPending();
     }
+  }
+
+  /** Capture only regular files below the sandbox's learner workspace. */
+  async captureWorkspace(sessionId: string, labNumber: number): Promise<WorkspaceSnapshot> {
+    // Preview terminals use a virtual `/preview-workspace/...` cwd and never
+    // launch a managed sandbox. Keep the Drive handoff in the same bounded,
+    // session-scoped snapshot store used after normal terminal transport
+    // cleanup instead of treating the virtual path as a host directory.
+    if (this.previewMockRunner) {
+      const retained = this.retainedWorkspaceSnapshots.get(sessionId);
+      if (retained) {
+        const files = retained.files.filter((file) => file.labNumber === labNumber);
+        return { files, revision: workspaceRevision(files), updatedAt: retained.updatedAt };
+      }
+      const snapshot: WorkspaceSnapshot = {
+        revision: workspaceRevision([]),
+        updatedAt: new Date().toISOString(),
+        files: [],
+      };
+      this.retainedWorkspaceSnapshots.set(sessionId, snapshot);
+      return snapshot;
+    }
+    const retained = this.retainedWorkspaceSnapshots.get(sessionId);
+    const state = await this.waitForWorkspaceState(sessionId);
+    if (!state || !state.workspaceRoot || (!state.active && state.artifactDir === null)) {
+      if (retained) return retained;
+      throw new SandboxUnavailableError('Terminal workspace is not ready');
+    }
+    if (!state.usedContainer) {
+      const snapshot = captureWorkspaceDirectory(state.workspaceRoot, labNumber);
+      this.retainedWorkspaceSnapshots.set(sessionId, snapshot);
+      return snapshot;
+    }
+    const workspaceSubpath = state.workspaceSubpath;
+    const workspaceDir = workspaceSubpath ? `/workspace/${workspaceSubpath}` : '/workspace';
+    const script = [
+      'set -e',
+      `root=${shellQuote(workspaceDir)}`,
+      'mkdir -p -- "$root"',
+      'find "$root" -xdev -type f -print0 | while IFS= read -r -d "" file; do',
+      '  rel=${file#"$root"/}',
+      '  path=$(printf %s "$rel" | base64 | tr -d "\\n")',
+      '  meta=$(stat -c "%a\\t%Y" "$file")',
+      '  mode=${meta%%$"\\t"*}',
+      '  epoch=${meta#*$"\\t"}',
+      '  content=$(base64 "$file" | tr -d "\\n")',
+      '  printf "%s\\t%s\\t%s\\t%s\\n" "$path" "$mode" "$epoch" "$content"',
+      'done',
+    ].join('\n');
+    // The terminal WebSocket handshake can win the race with Docker's final
+    // transition to `running` (notably on Docker Desktop).  Keep the workspace
+    // handoff bounded and retry the harmless read rather than turning a
+    // transient container-state race into an empty Drive snapshot.
+    let result: Awaited<ReturnType<CommandRunner['run']>> | undefined;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      result = await this.runner.run('docker', ['exec', state.containerName, '/bin/bash', '-lc', script], { timeoutMs: 15_000 });
+      if (result.code === 0) break;
+      if (attempt < 2) await new Promise<void>((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+    }
+    if (!result) throw new SandboxUnavailableError('Could not capture terminal workspace');
+    if (result.code !== 0) throw new SandboxUnavailableError('Could not capture terminal workspace');
+    const files: WorkspaceFileRecord[] = [];
+    for (const line of result.stdout.split(/\r?\n/).filter(Boolean)) {
+      const parts = line.split('\t');
+      if (parts.length !== 4) throw new SandboxUnavailableError('Terminal workspace capture was malformed');
+      const path = Buffer.from(parts[0]!, 'base64').toString('utf8');
+      const epoch = Number(parts[2]);
+      // `stat -c %a` emits permissions as octal text (e.g. `600`), while the
+      // workspace record stores the numeric mode used by chmod (0o600).
+      const row = validateWorkspaceFileRecord({ labNumber, path, contentBase64: parts[3], sha256: createHash('sha256').update(Buffer.from(parts[3]!, 'base64')).digest('hex'), mode: Number.parseInt(parts[1]!, 8), modifiedAt: new Date(epoch * 1000).toISOString() }, labNumber);
+      files.push(row);
+    }
+    const snapshot = { files, revision: workspaceRevision(files), updatedAt: new Date().toISOString() };
+    this.retainedWorkspaceSnapshots.set(sessionId, snapshot);
+    return snapshot;
+  }
+
+  /** Restore validated workspace files atomically into an active sandbox. */
+  async restoreWorkspace(sessionId: string, labNumber: number, files: readonly WorkspaceFileRecord[]): Promise<void> {
+    if (this.previewMockRunner) {
+      const valid = files.map((file) => validateWorkspaceFileRecord(file, labNumber));
+      const other = (this.retainedWorkspaceSnapshots.get(sessionId)?.files ?? []).filter((file) => file.labNumber !== labNumber);
+      const merged = [...other, ...valid].sort((a, b) => a.path.localeCompare(b.path));
+      this.retainedWorkspaceSnapshots.set(sessionId, {
+        revision: workspaceRevision(merged),
+        updatedAt: new Date().toISOString(),
+        files: merged,
+      });
+      return;
+    }
+    const recovered = this.recoveredWorkspaceSnapshots.get(sessionId);
+    const restoreFiles = files.length === 0 && recovered
+      ? recovered.files.filter((file) => file.labNumber === labNumber)
+      : files;
+    const state = await this.waitForWorkspaceState(sessionId);
+    if (!state || !state.workspaceRoot) throw new SandboxUnavailableError('Terminal workspace is not ready');
+    const workspaceSubpath = state.workspaceSubpath;
+    const legacyPrefix = workspaceSubpath ? `${workspaceSubpath}/` : '';
+    const valid = restoreFiles.map((file) => {
+      const normalized = workspaceSubpath && file.path.startsWith(legacyPrefix)
+        ? { ...file, path: file.path.slice(legacyPrefix.length) }
+        : file;
+      return validateWorkspaceFileRecord(normalized, labNumber);
+    });
+    if (!state.usedContainer) {
+      restoreWorkspaceDirectory(state.workspaceRoot, valid);
+      if (recovered) this.recoveredWorkspaceSnapshots.delete(sessionId);
+      return;
+    }
+    const input = valid.map((file) => [Buffer.from(file.path).toString('base64'), file.mode.toString(8), file.contentBase64].join('\t')).join('\n') + (valid.length ? '\n' : '');
+    // Stage validated files inside the allowlisted workspace, then clear only
+    // regular files/empty directories with `find -delete`. This avoids raw
+    // recursive rm (which the command safety layer rejects) and ensures an
+    // invalid/incomplete input fails before the existing workspace is touched.
+    const workspaceDir = workspaceSubpath ? `/workspace/${workspaceSubpath}` : '/workspace';
+    const script = [
+      'set -euo pipefail',
+      `root=${shellQuote(workspaceDir)}`,
+      'mkdir -p -- "$root"',
+      'stage=/workspace/.cka-restore-$$',
+      'mkdir -m 700 -- "$stage"',
+      'cleanup_stage() { if [ -d "$stage" ]; then find "$stage" -depth -type f -delete; find "$stage" -depth -type d -empty -delete; fi; }',
+      'trap cleanup_stage EXIT',
+      "while IFS=$'\\t' read -r path mode content; do",
+      '  [ -n "$path" ] || continue',
+      '  rel=$(printf %s "$path" | base64 -d)',
+      '  case "$rel" in /*|*../*|../*) exit 78 ;; esac',
+      '  target=$stage/$rel',
+      '  mkdir -p "$(dirname "$target")"',
+      '  printf %s "$content" | base64 -d > "$target"',
+      '  chmod "$mode" "$target"',
+      'done',
+      'find "$root" -mindepth 1 -xdev ! -path "$stage" ! -path "$stage/*" ! -type f ! -type d | grep -q . && exit 78 || true',
+      'find "$root" -mindepth 1 -xdev ! -path "$stage" ! -path "$stage/*" -depth -type f -delete',
+      'find "$root" -mindepth 1 -xdev ! -path "$stage" ! -path "$stage/*" -depth -type d -empty -delete',
+      'find "$stage" -mindepth 1 -type f -print0 | while IFS= read -r -d "" file; do',
+      '  rel=${file#"$stage"/}',
+      '  target=$root/$rel',
+      '  mkdir -p "$(dirname "$target")"',
+      '  mv -- "$file" "$target"',
+      'done',
+      'mkdir -p -- "$root"',
+      'find "$stage" -depth -type d -empty -delete',
+    ].join('\n');
+    let result: Awaited<ReturnType<CommandRunner['run']>> | undefined;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      result = await this.runner.run('docker', ['exec', '-i', state.containerName, '/bin/bash', '-lc', script], { stdin: input, timeoutMs: 15_000 });
+      if (result.code === 0) break;
+      if (attempt < 2) await new Promise<void>((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+    }
+    if (!result) throw new SandboxUnavailableError('Could not restore terminal workspace');
+    if (result.code !== 0) throw new SandboxUnavailableError('Could not restore terminal workspace');
+    if (recovered) this.recoveredWorkspaceSnapshots.delete(sessionId);
+  }
+
+  previewWorkspace(sessionId: string, labNumber: number): PreviewWorkspaceAdapter | undefined {
+    if (!this.previewMockRunner) return undefined;
+    const current = new Map((this.retainedWorkspaceSnapshots.get(sessionId)?.files ?? []).filter((f) => f.labNumber === labNumber).map((f) => [f.path, f]));
+    const commit = (): void => {
+      const other = (this.retainedWorkspaceSnapshots.get(sessionId)?.files ?? []).filter((f) => f.labNumber !== labNumber);
+      const files = [...other, ...current.values()].sort((a, b) => a.path.localeCompare(b.path));
+      this.retainedWorkspaceSnapshots.set(sessionId, { files, revision: workspaceRevision(files), updatedAt: new Date().toISOString() });
+    };
+    const validPath = (path: string): string => normalizeWorkspacePath(path);
+    return {
+      list: () => [...current.keys()].sort(),
+      read: (path) => current.get(validPath(path)) ? Buffer.from(current.get(validPath(path))!.contentBase64, 'base64').toString() : null,
+      write: (path, content, append = false) => {
+        const safe = validPath(path); const prior = current.get(safe); const old = prior ? Buffer.from(prior.contentBase64, 'base64').toString() : '';
+        const body = append ? old + content : content; const b64 = Buffer.from(body).toString('base64');
+        current.set(safe, { labNumber, path: safe, contentBase64: b64, sha256: createHash('sha256').update(body).digest('hex'), mode: 0o600, modifiedAt: new Date().toISOString() }); commit();
+      },
+      touch: (path) => { const safe = validPath(path); if (!current.has(safe)) { const b64 = ''; current.set(safe, { labNumber, path: safe, contentBase64: b64, sha256: createHash('sha256').update('').digest('hex'), mode: 0o600, modifiedAt: new Date().toISOString() }); commit(); } },
+    };
+  }
+
+  /**
+   * The HTTP restore follows the terminal WS handshake, while launch cleanup
+   * and reconnects are serialized on a separate queue. Give that handoff a
+   * short bounded window to publish the sandbox state before declaring the
+   * workspace unavailable. This avoids a false 503 on a healthy new session
+   * without leaving retry/leave requests hanging.
+   */
+  private async waitForWorkspaceState(sessionId: string): Promise<SessionSandboxState | undefined> {
+    const deadline = Date.now() + 5_000;
+    let state = this.sessions.get(sessionId);
+    // A backend restart clears the in-memory manager state while the durable
+    // session and its managed Docker sandbox may still be alive. Reattach only
+    // after verifying the deterministic container's ownership labels; never
+    // trust a same-name container without both sandbox and session labels.
+    while (Date.now() < deadline) {
+      if (state?.workspaceRoot && (!state.usedContainer || state.workspaceReady || await this.isWorkspaceContainerRunning(state))) {
+        return state;
+      }
+      const recovered = await this.recoverExistingContainerState(sessionId);
+      if (recovered && (!state || !state.workspaceRoot)) state = recovered;
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      state = this.sessions.get(sessionId);
+    }
+    return state;
+  }
+
+  /** A launch publishes its workspace root before Docker create/start completes. */
+  private async isWorkspaceContainerRunning(state: SessionSandboxState): Promise<boolean> {
+    const result = await this.runner.run(
+      'docker',
+      ['inspect', '--format', '{{.State.Running}}', state.containerName],
+      { timeoutMs: 4_000 },
+    ).catch(() => null);
+    return result?.code === 0 && result.stdout.trim() === 'true';
+  }
+
+  private async recoverExistingContainerState(
+    sessionId: string,
+    workspaceSubpath?: string,
+  ): Promise<SessionSandboxState | undefined> {
+    // Backend restarts can leave a valid labeled sandbox behind even when its
+    // deterministic name is no longer the only usable lookup key (for example
+    // after Docker recreated/renamed the container). Discover running labeled
+    // candidates first so recovery captures the real /workspace before launch
+    // is allowed to replace anything. Keep the name lookup as a compatibility
+    // fallback for older Docker/test implementations without `ps` output.
+    const listed = await this.runner.run(
+      'docker',
+      [
+        'ps',
+        '-q',
+        '--filter',
+        'status=running',
+        '--filter',
+        `label=${SANDBOX_LABEL_KEY}=${SANDBOX_LABEL_VALUE}`,
+        '--filter',
+        `label=${SANDBOX_SESSION_LABEL_KEY}=${sessionId}`,
+      ],
+      { timeoutMs: 4_000 },
+    ).catch(() => null);
+    const candidates = listed?.code === 0
+      ? listed.stdout.split(/\r?\n/).map((line) => line.trim()).filter(isSafeDockerToken)
+      : [];
+    const deterministicName = sandboxContainerNameFor(sessionId);
+    if (candidates.length === 0) candidates.push(deterministicName);
+
+    let containerName: string | undefined;
+    for (const candidate of candidates) {
+      const result = await this.runner.run(
+        'docker',
+        [
+          'inspect',
+          '--format',
+          '{{index .Config.Labels "cka.sandbox"}}\t{{index .Config.Labels "cka.session"}}\t{{.State.Running}}',
+          candidate,
+        ],
+        { timeoutMs: 4_000 },
+      ).catch(() => null);
+      if (!result || result.code !== 0) continue;
+      const [sandboxLabel, ownerLabel, running] = result.stdout.trim().split('\t');
+      if (sandboxLabel === SANDBOX_LABEL_VALUE && ownerLabel === sessionId && running === 'true') {
+        containerName = candidate;
+        break;
+      }
+    }
+    if (!containerName && !candidates.includes(deterministicName)) {
+      const result = await this.runner.run(
+        'docker',
+        [
+          'inspect',
+          '--format',
+          '{{index .Config.Labels "cka.sandbox"}}\t{{index .Config.Labels "cka.session"}}\t{{.State.Running}}',
+          deterministicName,
+        ],
+        { timeoutMs: 4_000 },
+      ).catch(() => null);
+      if (result?.code === 0) {
+        const [sandboxLabel, ownerLabel, running] = result.stdout.trim().split('\t');
+        if (sandboxLabel === SANDBOX_LABEL_VALUE && ownerLabel === sessionId && running === 'true') {
+          containerName = deterministicName;
+        }
+      }
+    }
+    if (!containerName) return undefined;
+    const state: SessionSandboxState = {
+      sessionId,
+      clusterName: '',
+      containerName,
+      networkName: null,
+      networkConnectedControlPlane: false,
+      cachedImage: null,
+      cachedControlPlaneIp: undefined,
+      launchGeneration: 0,
+      launchToken: Symbol(`sandbox-recovered-${sessionId}`),
+      usedContainer: true,
+      createdContainerIds: new Set<string>(),
+      active: true,
+      broker: null,
+      artifactDir: null,
+      idleTimer: null,
+      workspaceRoot: '/workspace',
+      workspaceSubpath: workspaceSubpath ? assertValidWorkspaceSubpath(workspaceSubpath) : undefined,
+      workspaceReady: true,
+    };
+    this.sessions.set(sessionId, state);
+    this.reservedContainerSlots.add(sessionId);
+    return state;
   }
 
   private async reapSessionContainerInternal(
@@ -2694,6 +3080,8 @@ export class TerminalSandboxManager {
       if ((this.pendingLaunchCounts.get(sessionId) ?? 0) === 0) {
         this.reservedContainerSlots.delete(sessionId);
       }
+      this.retainedWorkspaceSnapshots.delete(sessionId);
+      this.recoveredWorkspaceSnapshots.delete(sessionId);
 
       if (netName) {
         const cpContainer = `${state.clusterName}-control-plane`;

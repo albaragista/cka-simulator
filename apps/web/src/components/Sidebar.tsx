@@ -30,6 +30,7 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onOpenCommandPalette?: () => void;
+  showAdmin?: boolean;
 }
 
 const NAV_ITEMS: { id: MainView; label: string; icon: ReactNode }[] = [
@@ -208,7 +209,7 @@ const NAV_GROUPS: { label: string; items: MainView[] }[] = [
  * App-shell navigation. Persistent vertical rail on `lg+`, slide-in drawer with a
  * backdrop below that. Both render the same nav content.
  */
-export function Sidebar({ active, onSelect, mobileOpen, onCloseMobile, onOpenCommandPalette }: SidebarProps) {
+export function Sidebar({ active, onSelect, mobileOpen, onCloseMobile, onOpenCommandPalette, showAdmin = false }: SidebarProps) {
   const [collapsed, setCollapsed] = useState(false);
 
   const renderContent = (isDesktop: boolean) => (
@@ -252,7 +253,7 @@ export function Sidebar({ active, onSelect, mobileOpen, onCloseMobile, onOpenCom
           </button>
         </div>
       ) : null}
-      <NavList active={active} onSelect={onSelect} compact={isDesktop && collapsed} />
+      <NavList active={active} onSelect={onSelect} compact={isDesktop && collapsed} showAdmin={showAdmin} />
       <div className={`mt-auto space-y-2.5 border-t border-ink-line p-3 ${isDesktop && collapsed ? 'hidden' : ''}`}>
         <PrerequisiteChecklist />
         <ViewModeToggle />
@@ -296,12 +297,12 @@ export function Sidebar({ active, onSelect, mobileOpen, onCloseMobile, onOpenCom
   );
 }
 
-function NavList({ active, onSelect, compact }: { active: MainView; onSelect: (view: MainView) => void; compact: boolean }) {
+function NavList({ active, onSelect, compact, showAdmin }: { active: MainView; onSelect: (view: MainView) => void; compact: boolean; showAdmin: boolean }) {
   return (
     <nav aria-label="Main" className={`flex min-h-0 flex-1 flex-col overflow-y-auto ${compact ? 'gap-1 p-2' : 'gap-2 p-3'}`}>
       {NAV_GROUPS.map((group) => <div key={group.label} className="space-y-0.5">
         <h2 className={`px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-inv-muted ${compact ? 'sr-only' : ''}`}>{group.label}</h2>
-        {group.items.map((id) => {
+        {group.items.filter((id) => id !== 'admin' || showAdmin).map((id) => {
         const item = NAV_ITEMS.find((candidate) => candidate.id === id)!;
         const isActive = item.id === active;
         return (

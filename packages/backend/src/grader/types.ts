@@ -38,7 +38,11 @@ export interface Check {
   args: string[];
   /** Shell snippet to run instead of `args`. */
   script?: string;
+  /** Human-facing command when script includes setup lines. */
+  displayCommand?: string;
   expect: Expectation;
+  /** Exit status contract for command-backed checks (0 unless explicitly overridden). */
+  expectedExitCode?: number;
   /** Relative share of the lab score; defaults to 1. */
   weight?: number;
   /** Shown when the check fails, to help the learner. */

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -24,7 +25,9 @@ import {
   sandboxContainerNameFor,
   sandboxNetworkNameFor,
 } from '../src/terminalSandbox.ts';
-import { labWorkspaceSubpath } from '../src/workspace.ts';
+import { labWorkspaceSubpath, resolveWorkspaceRoot } from '../src/workspace.ts';
+import { workspaceRevision } from '../src/sync/workspace.ts';
+import { createPreviewMockPty, type PreviewWorkspaceAdapter } from '../src/previewMockRunner.ts';
 import { createTestSandboxRuntimeDir } from './helpers/sandboxRuntimeDir.ts';
 import { makeFakePty } from './topology/acceptance-fixtures.ts';
 
@@ -75,6 +78,510 @@ function sumWsRejections(promText: string): number {
   }
   return total;
 }
+
+test('retains the last workspace snapshot across terminal transport cleanup for final Drive sync', async () => {
+  const rt = createTestSandboxRuntimeDir('workspace-retain-');
+  const kubeconfig = join(rt.dir, 'kc.yaml');
+  writeFileSync(kubeconfig, MINIMAL_KUBECONFIG, 'utf8');
+  const sessionId = 'sess-workspace-retain';
+  const workspaceDir = join(resolveWorkspaceRoot(), `retain-${Date.now()}`);
+  mkdirSync(workspaceDir, { recursive: true });
+  const manager = new TerminalSandboxManager({
+    env: { CKA_TERMINAL_SANDBOX_MODE: 'host' },
+    tempBaseDir: rt.dir,
+  });
+
+  try {
+    await manager.prepareLaunch({
+      sessionId,
+      clusterName: 'cka-retain01',
+      kubeconfig,
+      hostWorkspaceDir: workspaceDir,
+      isAdminOverrideActive: () => false,
+      onPolicyEvent: () => {},
+    });
+    const restoredContent = Buffer.from('restored before terminal use\n').toString('base64');
+    await manager.restoreWorkspace(sessionId, 12, [{
+      labNumber: 12,
+      path: 'round-trip.txt',
+      contentBase64: restoredContent,
+      sha256: createHash('sha256').update(Buffer.from(restoredContent, 'base64')).digest('hex'),
+      mode: 0o600,
+      modifiedAt: new Date().toISOString(),
+    }]);
+    assert.equal(readFileSync(join(workspaceDir, 'round-trip.txt'), 'utf8'), 'restored before terminal use\n');
+    writeFileSync(join(workspaceDir, 'lab-12.txt'), 'persist me\n', 'utf8');
+
+    const captured = await manager.captureWorkspace(sessionId, 12);
+    await manager.reapSessionContainer(sessionId);
+    const afterTransportClose = await manager.captureWorkspace(sessionId, 12);
+
+    assert.deepEqual(afterTransportClose, captured);
+    assert.equal(afterTransportClose.files[0]?.path, 'lab-12.txt');
+    manager.clearRetainedWorkspaceSnapshot(sessionId);
+    await assert.rejects(
+      () => manager.captureWorkspace(sessionId, 12),
+      (error: unknown) => error instanceof SandboxUnavailableError,
+    );
+  } finally {
+    await manager.close();
+    rmSync(workspaceDir, { recursive: true, force: true });
+    rt.cleanup();
+  }
+});
+
+test('preview virtual terminals retain Drive workspace snapshots without a managed sandbox state', async () => {
+  const manager = new TerminalSandboxManager({
+    env: { CKA_TERMINAL_SANDBOX_MODE: 'host' },
+    previewMockRunner: true,
+  });
+  const sessionId = 'preview-workspace-session';
+  const contentBase64 = Buffer.from('persisted in Drive\n').toString('base64');
+  const file = {
+    labNumber: 1,
+    path: 'lab-1.txt',
+    contentBase64,
+    sha256: createHash('sha256').update(Buffer.from(contentBase64, 'base64')).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+
+  try {
+    await manager.restoreWorkspace(sessionId, 1, [file]);
+    const captured = await manager.captureWorkspace(sessionId, 1);
+    assert.deepEqual(captured.files, [file]);
+    assert.equal(captured.revision, workspaceRevision([file]));
+    manager.clearRetainedWorkspaceSnapshot(sessionId);
+    assert.deepEqual((await manager.captureWorkspace(sessionId, 1)).files, []);
+  } finally {
+    await manager.close();
+  }
+});
+
+test('preview PTY writes session-scoped virtual files that capture and restore across terminal reopen', async () => {
+  const manager = new TerminalSandboxManager({
+    env: { CKA_TERMINAL_SANDBOX_MODE: 'host' },
+    previewMockRunner: true,
+  });
+  const sessionId = 'preview-pty-round-trip';
+  const outputs: string[] = [];
+  const connect = async (): Promise<ReturnType<typeof createPreviewMockPty> extends Promise<infer T> ? T : never> => {
+    const pty = await createPreviewMockPty(
+      { shell: 'preview-mock', args: [], env: { CKA_CLUSTER: 'cka-preview' }, cwd: '/preview-workspace/lab-01-pod-basics' },
+      manager.previewWorkspace(sessionId, 1) as PreviewWorkspaceAdapter,
+    );
+    pty.onData((chunk) => outputs.push(chunk));
+    return pty;
+  };
+
+  try {
+    const first = await connect();
+    first.write('touch nested/empty.txt\r');
+    first.write("echo hello > nested/file.txt\r");
+    first.write("echo -n world >> nested/file.txt\r");
+    first.write("printf '!' >> nested/file.txt\r");
+    first.write('touch /absolute.txt\r');
+    first.write('cat ../escape.txt\r');
+    first.write('echo bad > one > two\r');
+    first.write('cat nested/file.txt\r');
+    first.write('ls\r');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.match(outputs.join(''), /hello\r\nworld!/);
+    assert.match(outputs.join(''), /touch: invalid path/);
+    assert.match(outputs.join(''), /cat: unsupported path/);
+    assert.match(outputs.join(''), /echo: unsupported syntax/);
+    assert.match(outputs.join(''), /nested\/empty\.txt/);
+    assert.match(outputs.join(''), /nested\/file\.txt/);
+    first.kill();
+
+    const captured = await manager.captureWorkspace(sessionId, 1);
+    const file = captured.files.find((entry) => entry.path === 'nested/file.txt');
+    assert.ok(file);
+    assert.equal(Buffer.from(file.contentBase64, 'base64').toString(), 'hello\nworld!');
+    assert.equal(captured.files.find((entry) => entry.path === 'nested/empty.txt')?.contentBase64, '');
+    manager.clearRetainedWorkspaceSnapshot(sessionId);
+    await manager.restoreWorkspace(sessionId, 1, captured.files);
+
+    outputs.length = 0;
+    const reopened = await connect();
+    reopened.write('cat nested/file.txt\r');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.match(outputs.join(''), /hello\r\nworld!\r\n/);
+    reopened.kill();
+  } finally {
+    await manager.close();
+  }
+});
+
+test('reattaches a surviving managed sandbox after backend state loss before Drive restore', async () => {
+  const sessionId = 'sess-restart-recovery';
+  const fileContent = Buffer.from('restored after restart\n');
+  const contentBase64 = fileContent.toString('base64');
+  const file = {
+    labNumber: 1,
+    path: 'restart.txt',
+    contentBase64,
+    sha256: createHash('sha256').update(fileContent).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  const calls: string[][] = [];
+  let restoreInput = '';
+  const runner: CommandRunner = {
+    async run(_command, args, options): Promise<CommandResult> {
+      calls.push([...args]);
+      if (args[0] === 'exec' && args.includes('-i')) restoreInput = options?.stdin ?? '';
+      if (args[0] === 'inspect' && args[1] === '--format') {
+        return { code: 0, stdout: `terminal\t${sessionId}\ttrue\n`, stderr: '' };
+      }
+      if (args[0] === 'exec' && args.includes('-i')) {
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'exec') {
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({
+    runner,
+    env: { CKA_TERMINAL_SANDBOX_MODE: 'container' },
+  });
+  try {
+    await manager.restoreWorkspace(sessionId, 1, [file]);
+    assert.ok(calls.some((args) => args[0] === 'inspect' && args.at(-1) === 'cka-sbx-sess-restart-recovery'));
+    assert.match(restoreInput, /cmVzdGFydC50eHQ=/);
+  } finally {
+    await manager.close();
+  }
+});
+
+test('captures an actual workspace file from a running labeled survivor before replacement cleanup', async () => {
+  const sessionId = 'sess-labeled-survivor';
+  const content = Buffer.from('survived backend restart\n');
+  const encodedPath = Buffer.from('from-survivor.txt').toString('base64');
+  const encodedContent = content.toString('base64');
+  const calls: string[] = [];
+  const runner: CommandRunner = {
+    async run(_command, args): Promise<CommandResult> {
+      if (args[0] === 'ps') {
+        calls.push('ps');
+        return { code: 0, stdout: 'survivor-id\n', stderr: '' };
+      }
+      if (args[0] === 'inspect' && args[1] === '--format') {
+        calls.push('inspect');
+        return { code: 0, stdout: `terminal\t${sessionId}\ttrue\n`, stderr: '' };
+      }
+      if (args[0] === 'exec') {
+        calls.push('exec');
+        return { code: 0, stdout: `${encodedPath}\t600\t1735550000\t${encodedContent}\n`, stderr: '' };
+      }
+      if (args[0] === 'rm' && args[1] === '-f') {
+        calls.push('rm');
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({ runner, env: { CKA_TERMINAL_SANDBOX_MODE: 'container' } });
+  try {
+    const recover = (manager as unknown as { recoverExistingContainerState: (id: string) => Promise<unknown> }).recoverExistingContainerState;
+    assert.ok(await recover.call(manager, sessionId));
+    const captured = await manager.captureWorkspace(sessionId, 1);
+    assert.equal(captured.files.length, 1);
+    assert.equal(captured.files[0]?.path, 'from-survivor.txt');
+    assert.equal(Buffer.from(captured.files[0]!.contentBase64, 'base64').toString(), 'survived backend restart\n');
+    await manager.reapSessionContainer(sessionId);
+    assert.ok(calls.indexOf('exec') >= 0 && calls.indexOf('exec') < calls.indexOf('rm'), `capture must precede replacement cleanup: ${calls.join(',')}`);
+  } finally {
+    await manager.close();
+  }
+});
+
+test('restores a file recovered from surviving /workspace when Drive has no files', async () => {
+  const sessionId = 'sess-recovered-workspace-file';
+  const root = mkdtempSync(join(tmpdir(), 'cka-recovered-workspace-'));
+  const content = Buffer.from('created under /workspace\n');
+  const file = {
+    labNumber: 1,
+    path: 'created.txt',
+    contentBase64: content.toString('base64'),
+    sha256: createHash('sha256').update(content).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  const manager = new TerminalSandboxManager({ env: { CKA_TERMINAL_SANDBOX_MODE: 'host' } });
+  try {
+    const internals = manager as unknown as {
+      sessions: Map<string, { workspaceRoot: string; usedContainer: boolean; active: boolean; artifactDir: string | null }>;
+      recoveredWorkspaceSnapshots: Map<string, { files: typeof file[]; revision: string; updatedAt: string }>;
+    };
+    internals.sessions.set(sessionId, { workspaceRoot: root, usedContainer: false, active: true, artifactDir: null });
+    internals.recoveredWorkspaceSnapshots.set(sessionId, {
+      files: [file],
+      revision: workspaceRevision([file]),
+      updatedAt: new Date().toISOString(),
+    });
+
+    await manager.restoreWorkspace(sessionId, 1, []);
+    assert.equal(readFileSync(join(root, 'created.txt'), 'utf8'), 'created under /workspace\n');
+  } finally {
+    await manager.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('reattaches when an existing sandbox record lost its workspace root', async () => {
+  const sessionId = 'sess-missing-workspace-root';
+  const fileContent = Buffer.from('recovered root\n');
+  const file = {
+    labNumber: 1,
+    path: 'root-recovery.txt',
+    contentBase64: fileContent.toString('base64'),
+    sha256: createHash('sha256').update(fileContent).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  let inspectCalls = 0;
+  let restoreInput = '';
+  const runner: CommandRunner = {
+    async run(_command, args, options): Promise<CommandResult> {
+      if (args[0] === 'inspect' && args[1] === '--format') {
+        inspectCalls += 1;
+        return { code: 0, stdout: `terminal\t${sessionId}\ttrue\n`, stderr: '' };
+      }
+      if (args[0] === 'exec' && args.includes('-i')) restoreInput = options?.stdin ?? '';
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({ runner, env: { CKA_TERMINAL_SANDBOX_MODE: 'container' } });
+  try {
+    const sessions = (manager as unknown as { sessions: Map<string, { workspaceRoot?: string }> }).sessions;
+    sessions.set(sessionId, { workspaceRoot: undefined });
+    await manager.restoreWorkspace(sessionId, 1, [file]);
+    assert.equal(inspectCalls, 1);
+    assert.match(restoreInput, /cm9vdC1yZWNvdmVyeS50eHQ=/);
+  } finally {
+    await manager.close();
+  }
+});
+
+test('retries label-verified reattachment while a surviving container is still appearing', async () => {
+  const sessionId = 'sess-delayed-recovery';
+  const fileContent = Buffer.from('delayed recovery\n');
+  const file = {
+    labNumber: 1,
+    path: 'delayed.txt',
+    contentBase64: fileContent.toString('base64'),
+    sha256: createHash('sha256').update(fileContent).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  let inspectCalls = 0;
+  let restoreInput = '';
+  const runner: CommandRunner = {
+    async run(_command, args, options): Promise<CommandResult> {
+      if (args[0] === 'inspect' && args[1] === '--format') {
+        inspectCalls += 1;
+        if (inspectCalls < 3) return { code: 1, stdout: '', stderr: 'No such container' };
+        return { code: 0, stdout: `terminal\t${sessionId}\ttrue\n`, stderr: '' };
+      }
+      if (args[0] === 'exec' && args.includes('-i')) restoreInput = options?.stdin ?? '';
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({ runner, env: { CKA_TERMINAL_SANDBOX_MODE: 'container' } });
+  try {
+    await manager.restoreWorkspace(sessionId, 1, [file]);
+    assert.ok(inspectCalls >= 3);
+    assert.match(restoreInput, /ZGVsYXllZC50eHQ=/);
+  } finally {
+    await manager.close();
+  }
+});
+
+test('fresh managed launch waits for Docker running state before workspace restore', async () => {
+  const sessionId = 'sess-fresh-readiness';
+  const fileContent = Buffer.from('fresh session restore\n');
+  const file = {
+    labNumber: 1,
+    path: 'fresh.txt',
+    contentBase64: fileContent.toString('base64'),
+    sha256: createHash('sha256').update(fileContent).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  let runningChecks = 0;
+  let restoreInput = '';
+  const runner: CommandRunner = {
+    async run(_command, args, options): Promise<CommandResult> {
+      if (args[0] === 'inspect' && args[2] === '{{.State.Running}}') {
+        runningChecks += 1;
+        return { code: 0, stdout: runningChecks < 3 ? 'false\n' : 'true\n', stderr: '' };
+      }
+      if (args[0] === 'inspect' && args[1] === '--format') {
+        return { code: 1, stdout: '', stderr: 'No such container' };
+      }
+      if (args[0] === 'exec' && args.includes('-i')) {
+        restoreInput = options?.stdin ?? '';
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({ runner, env: { CKA_TERMINAL_SANDBOX_MODE: 'container' } });
+  try {
+    const sessions = (manager as unknown as { sessions: Map<string, { sessionId: string; containerName: string; usedContainer: boolean; active: boolean; workspaceRoot: string }> }).sessions;
+    sessions.set(sessionId, {
+      sessionId,
+      containerName: sandboxContainerNameFor(sessionId),
+      usedContainer: true,
+      active: true,
+      workspaceRoot: '/workspace',
+    });
+    await manager.restoreWorkspace(sessionId, 1, [file]);
+    assert.ok(runningChecks >= 3);
+    assert.match(restoreInput, /ZnJlc2gudHh0/);
+  } finally {
+    await manager.close();
+  }
+});
+
+test('container workspace restore uses allowlisted atomic staging for empty and populated snapshots', async () => {
+  const scripts: string[] = [];
+  const inputs: string[] = [];
+  const runner: CommandRunner = {
+    async run(_command, args, options): Promise<CommandResult> {
+      if (args[0] === 'inspect') return { code: 0, stdout: ['terminal', 'sess-restore-script', 'true'].join('\t') + '\n', stderr: '' };
+      if (args[0] === 'exec') { scripts.push(args.at(-1) ?? ''); inputs.push(options?.stdin ?? ''); }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({ runner, env: { CKA_TERMINAL_SANDBOX_MODE: 'container' } });
+  const content = Buffer.from('staged content\\n');
+  const file = {
+    labNumber: 1,
+    path: 'nested/staged.txt',
+    contentBase64: content.toString('base64'),
+    sha256: createHash('sha256').update(content).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  try {
+    await manager.restoreWorkspace('sess-restore-script', 1, []);
+    await manager.restoreWorkspace('sess-restore-script', 1, [file]);
+    assert.equal(inputs[0], '');
+    assert.match(inputs[1]!, /bmVzdGVkL3N0YWdlZC50eHQ=/);
+    assert.equal(scripts.length, 2);
+    for (const script of scripts) {
+      assert.doesNotMatch(script, /rm\s+-rf/);
+      assert.match(script, /stage=\/workspace\/.cka-restore-\$\$/);
+      assert.match(script, /cleanup_stage\(\) \{ if \[ -d "\$stage" \]\;/);
+      assert.match(script, /while IFS=\$'\\t' read -r path mode content; do/);
+      assert.match(script, /-type f -delete/);
+      assert.match(script, /-type d -empty -delete/);
+      assert.match(script, /mv --/);
+    }
+    const cleanupScript = scripts[0]!;
+    const cleanupStage = cleanupScript.split('\n').find((line) => line.startsWith('cleanup_stage()'));
+    assert.ok(cleanupStage);
+    const cleanupRoot = mkdtempSync(join(tmpdir(), 'cka-restore-cleanup-'));
+    try {
+      execFileSync('/bin/bash', ['-lc', [
+        'set -euo pipefail',
+        `stage=${cleanupRoot}/stage`,
+        'mkdir -m 700 -- "$stage"',
+        cleanupStage,
+        'find "$stage" -depth -type d -empty -delete',
+        'cleanup_stage',
+      ].join('\n')], { stdio: 'pipe' });
+    } finally {
+      rmSync(cleanupRoot, { recursive: true, force: true });
+    }
+
+    const restoreRoot = mkdtempSync(join(tmpdir(), 'cka-restore-parser-'));
+    try {
+      const restoreScript = scripts[1]!.replaceAll('/workspace', restoreRoot);
+      execFileSync('/bin/bash', ['-lc', restoreScript], { input: inputs[1], stdio: ['pipe', 'pipe', 'pipe'] });
+      assert.equal(readFileSync(join(restoreRoot, 'nested/staged.txt'), 'utf8'), 'staged content\\n');
+    } finally {
+      rmSync(restoreRoot, { recursive: true, force: true });
+    }
+  } finally {
+    await manager.close();
+  }
+});
+
+test('managed container Drive workspace stays lab-scoped across capture and restore', async () => {
+  const sessionId = 'sess-lab-scoped-workspace';
+  const content = Buffer.from('lab file\n');
+  const file = {
+    labNumber: 1,
+    path: 'notes.txt',
+    contentBase64: content.toString('base64'),
+    sha256: createHash('sha256').update(content).digest('hex'),
+    mode: 0o600,
+    modifiedAt: new Date().toISOString(),
+  };
+  const scripts: string[] = [];
+  let restoreInput = '';
+  const runner: CommandRunner = {
+    async run(_command, args, options): Promise<CommandResult> {
+      if (args[0] === 'exec') {
+        scripts.push(args.at(-1) ?? '');
+        restoreInput = options?.stdin ?? restoreInput;
+        if (!args.includes('-i')) {
+          const row = [
+            Buffer.from('notes.txt').toString('base64'),
+            '600',
+            String(Math.floor(Date.now() / 1000)),
+            file.contentBase64,
+          ].join('\t');
+          return { code: 0, stdout: `${row}\n`, stderr: '' };
+        }
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({ runner, env: { CKA_TERMINAL_SANDBOX_MODE: 'container' } });
+  try {
+    const sessions = (manager as unknown as { sessions: Map<string, { workspaceRoot: string; workspaceSubpath: string; usedContainer: boolean; active: boolean; artifactDir: string | null }> }).sessions;
+    sessions.set(sessionId, {
+      workspaceRoot: '/workspace',
+      workspaceSubpath: 'lab-01-pod-basics',
+      usedContainer: true,
+      active: true,
+      artifactDir: null,
+    });
+
+    const captured = await manager.captureWorkspace(sessionId, 1);
+    assert.deepEqual(captured.files.map((entry) => entry.path), ['notes.txt']);
+    assert.match(scripts[0]!, /root='\/workspace\/lab-01-pod-basics'/);
+    assert.match(scripts[0]!, /find \"\$root\" -xdev -type f/);
+
+    // A pre-fix/legacy snapshot may include the lab directory in its path;
+    // restore normalizes it back to the same lab-relative contract.
+    await manager.restoreWorkspace(sessionId, 1, [{ ...file, path: 'lab-01-pod-basics/notes.txt' }]);
+    assert.match(scripts[1]!, /root='\/workspace\/lab-01-pod-basics'/);
+    assert.match(restoreInput, /bm90ZXMudHh0/);
+    assert.doesNotMatch(restoreInput, /bGFiLTAxLXBvZC1iYXNpY3Mvbm90ZXMudHh0/);
+    assert.match(scripts[1]!, /mkdir -p -- \"\$root\"/);
+
+    const restoreRoot = mkdtempSync(join(tmpdir(), 'cka-lab-boundary-'));
+    try {
+      mkdirSync(join(restoreRoot, 'lab-02-other'), { recursive: true });
+      writeFileSync(join(restoreRoot, 'lab-02-other', 'keep.txt'), 'other lab\n');
+      const executable = scripts[1]!.replaceAll('/workspace', restoreRoot);
+      execFileSync('/bin/bash', ['-lc', executable], { input: restoreInput, stdio: ['pipe', 'pipe', 'pipe'] });
+      assert.equal(readFileSync(join(restoreRoot, 'lab-01-pod-basics', 'notes.txt'), 'utf8'), 'lab file\n');
+      assert.equal(readFileSync(join(restoreRoot, 'lab-02-other', 'keep.txt'), 'utf8'), 'other lab\n');
+      assert.deepEqual(readdirSync(restoreRoot).sort(), ['lab-01-pod-basics', 'lab-02-other']);
+    } finally {
+      rmSync(restoreRoot, { recursive: true, force: true });
+    }
+  } finally {
+    await manager.close();
+  }
+});
 
 function parseRejectionSample(promText: string, reason: WsRejectionReason): number {
   const re = new RegExp(`^cka_ws_terminal_rejections_total\\{reason="${reason}"\\}\\s+([0-9.eE+-]+)$`, 'm');
