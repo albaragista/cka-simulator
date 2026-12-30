@@ -2649,7 +2649,7 @@ export class TerminalSandboxManager {
       '  content=$(base64 "$file" | tr -d "\\n")',
       '  printf "%s\\t%s\\t%s\\t%s\\n" "$path" "$mode" "$epoch" "$content"',
       'done',
-    ].join('\\n');
+    ].join('\n');
     // The terminal WebSocket handshake can win the race with Docker's final
     // transition to `running` (notably on Docker Desktop).  Keep the workspace
     // handoff bounded and retry the harmless read rather than turning a
@@ -2663,8 +2663,8 @@ export class TerminalSandboxManager {
     if (!result) throw new SandboxUnavailableError('Could not capture terminal workspace');
     if (result.code !== 0) throw new SandboxUnavailableError('Could not capture terminal workspace');
     const files: WorkspaceFileRecord[] = [];
-    for (const line of result.stdout.split(/\\r?\\n/).filter(Boolean)) {
-      const parts = line.split('\\t');
+    for (const line of result.stdout.split(/\r?\n/).filter(Boolean)) {
+      const parts = line.split('\t');
       if (parts.length !== 4) throw new SandboxUnavailableError('Terminal workspace capture was malformed');
       const path = Buffer.from(parts[0]!, 'base64').toString('utf8');
       const epoch = Number(parts[2]);
@@ -2696,7 +2696,7 @@ export class TerminalSandboxManager {
       restoreWorkspaceDirectory(state.workspaceRoot, valid);
       return;
     }
-    const input = valid.map((file) => [Buffer.from(file.path).toString('base64'), file.mode.toString(8), file.contentBase64].join('\\t')).join('\\n') + (valid.length ? '\\n' : '');
+    const input = valid.map((file) => [Buffer.from(file.path).toString('base64'), file.mode.toString(8), file.contentBase64].join('\t')).join('\n') + (valid.length ? '\n' : '');
     // Stage validated files inside the allowlisted workspace, then clear only
     // regular files/empty directories with `find -delete`. This avoids raw
     // recursive rm (which the command safety layer rejects) and ensures an
@@ -2726,7 +2726,7 @@ export class TerminalSandboxManager {
       '  mv -- "$file" "$target"',
       'done',
       'find "$stage" -depth -type d -empty -delete',
-    ].join('\\n');
+    ].join('\n');
     let result: Awaited<ReturnType<CommandRunner['run']>> | undefined;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       result = await this.runner.run('docker', ['exec', '-i', state.containerName, '/bin/bash', '-lc', script], { stdin: input, timeoutMs: 15_000 });

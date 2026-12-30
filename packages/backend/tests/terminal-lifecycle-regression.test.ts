@@ -406,7 +406,7 @@ test('container workspace restore uses allowlisted atomic staging for empty and 
       assert.match(script, /-type d -empty -delete/);
       assert.match(script, /mv --/);
     }
-    const cleanupScript = scripts[0]!.replaceAll('\\n', '\n');
+    const cleanupScript = scripts[0]!;
     const cleanupStage = cleanupScript.split('\n').find((line) => line.startsWith('cleanup_stage()'));
     assert.ok(cleanupStage);
     const cleanupRoot = mkdtempSync(join(tmpdir(), 'cka-restore-cleanup-'));
@@ -425,9 +425,8 @@ test('container workspace restore uses allowlisted atomic staging for empty and 
 
     const restoreRoot = mkdtempSync(join(tmpdir(), 'cka-restore-parser-'));
     try {
-      const restoreScript = scripts[1]!.replaceAll('\\n', '\n').replaceAll('/workspace', restoreRoot);
-      const tabDelimitedInput = inputs[1]!.replaceAll('\\t', '\t').replaceAll('\\n', '\n');
-      execFileSync('/bin/bash', ['-lc', restoreScript], { input: tabDelimitedInput, stdio: ['pipe', 'pipe', 'pipe'] });
+      const restoreScript = scripts[1]!.replaceAll('/workspace', restoreRoot);
+      execFileSync('/bin/bash', ['-lc', restoreScript], { input: inputs[1], stdio: ['pipe', 'pipe', 'pipe'] });
       assert.equal(readFileSync(join(restoreRoot, 'nested/staged.txt'), 'utf8'), 'staged content\\n');
     } finally {
       rmSync(restoreRoot, { recursive: true, force: true });
