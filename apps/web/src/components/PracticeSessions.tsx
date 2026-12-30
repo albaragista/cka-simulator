@@ -38,6 +38,9 @@ interface PracticeSessionsProps {
   exercises?: ExerciseSummary[];
   /** External refresh signal (bump the counter to reload the list). */
   refreshToken?: number;
+  /** Show the non-sensitive global capacity state only when this account has no visible rows. */
+  resourceCapacityError?: boolean;
+  onResourceCapacityRefresh?: () => void;
 }
 
 /**
@@ -50,7 +53,13 @@ interface PracticeSessionsProps {
  * with a case-insensitive A–Z text box that narrows without changing the
  * underlying newest-first order.
  */
-export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }: PracticeSessionsProps) {
+export function PracticeSessions({
+  onResumed,
+  exercises = [],
+  refreshToken = 0,
+  resourceCapacityError = false,
+  onResourceCapacityRefresh,
+}: PracticeSessionsProps) {
   const [rows, setRows] = useState<SessionSummaryWire[]>([]);
   const [retentionById, setRetentionById] = useState<Record<string, ResourceRetentionWire>>({});
   const [clusters, setClusters] = useState<AdminClusterItem[]>([]);
@@ -141,6 +150,29 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
   );
   const pagedSessions = useMemo(() => paginateSlice(visible, sessionPage, PAGE_SIZE), [visible, sessionPage]);
   const pagedClusters = useMemo(() => paginateSlice(clusters, dockerPage, PAGE_SIZE), [clusters, dockerPage]);
+
+  const capacityBanner = resourceCapacityError && active.length === 0 ? (
+    <div
+      role="alert"
+      data-testid="resource-capacity-banner"
+      className="rounded-lg border border-time/50 bg-time/10 px-4 py-3 text-[13px] text-caution"
+    >
+      <p className="font-semibold">Learner resource capacity is currently full.</p>
+      <p className="mt-1 leading-5">
+        The global limit is 7 active learner container resources. This account currently has no visible sessions. Refresh the Session page and retry later.
+      </p>
+      <button
+        type="button"
+        onClick={() => {
+          onResourceCapacityRefresh?.();
+          void reload();
+        }}
+        className="mt-2 rounded border border-time/50 px-2.5 py-1 text-[12px] font-semibold text-caution hover:bg-time/15"
+      >
+        Refresh sessions
+      </button>
+    </div>
+  ) : null;
 
   const act = async (id: string, action: 'resume' | 'destroy', status?: string) => {
     setBusy({ id, action });
@@ -525,6 +557,7 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
         {resourceBar}
         {clearModalEl}
         {blankModalEl}
+        {capacityBanner}
         <p className="rounded-lg border border-critical/40 bg-critical/12 px-4 py-3 text-[13px] text-critical">{error}</p>
         {dockerContainersEl}
       </div>
@@ -537,6 +570,7 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
         {resourceBar}
         {clearModalEl}
         {blankModalEl}
+        {capacityBanner}
         {notice ? <p className="rounded-lg border border-green/40 bg-green/10 px-4 py-2.5 text-[12.5px] text-green">{notice}</p> : null}
         <p className="rounded-lg border border-ink-line bg-ink-2 px-4 py-3 text-[13px] text-inv-muted">
           No active practice sessions. Start a lab to open one.

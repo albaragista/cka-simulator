@@ -18,7 +18,7 @@ const sessions = [
   },
 ];
 
-async function mockSessionPage(page: Page) {
+async function mockSessionPage(page: Page, options: { emptyAccount?: boolean; capacityError?: boolean } = {}) {
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/lockscreen/status') {
@@ -34,8 +34,11 @@ async function mockSessionPage(page: Page) {
     if (url.pathname === '/api/attendance') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ days: [] }) });
     if (url.pathname === '/api/study/profile') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ profile: {} }) });
     if (url.pathname === '/api/study/progress') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ progress: { pathId: null, done: [] } }) });
+    if (url.pathname === '/api/sessions' && route.request().method() === 'POST' && options.capacityError) {
+      return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'RESOURCE_CAPACITY_REACHED', code: 'RESOURCE_CAPACITY_REACHED' }) });
+    }
     if (url.pathname === '/api/sessions' && route.request().method() === 'GET') {
-      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ sessions }) });
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ sessions: options.emptyAccount ? [] : sessions }) });
     }
     if (url.pathname === '/api/admin/clusters') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ clusters: [] }) });
     const detail = sessions.find((session) => url.pathname === `/api/sessions/${session.id}`);
@@ -66,6 +69,7 @@ test('desktop Session page shows Path/standalone WIB deadlines and no running de
   await expect(page.getByTestId('session-retention-standalone-paused')).toContainText('Dec 31, 2026, 5:15 PM GMT+7 (WIB)');
   await expect(page.getByTestId('session-retention-running-session')).toContainText('If paused or stopped');
   await expect(page.getByTestId('session-retention-running-session')).not.toContainText('will be deleted');
+  await expect(page.getByTestId('resource-capacity-banner')).toHaveCount(0);
   await page.getByRole('button', { name: 'Practice' }).click();
   await page.getByRole('button', { name: 'Start lab' }).click();
   await expect(page.getByRole('alertdialog', { name: 'Resource retention before lab preparation' })).toContainText('Standalone resources are retained for 24 hours');
@@ -73,6 +77,20 @@ test('desktop Session page shows Path/standalone WIB deadlines and no running de
   await page.getByRole('button', { name: 'Session' }).click();
   await page.getByRole('button', { name: '+ Create Blank Cluster' }).click();
   await expect(page.getByRole('dialog', { name: 'Create blank cluster' })).toContainText('Blank resources are standalone and retained for 24 hours');
+});
+
+test('empty account receives a non-sensitive capacity banner after RESOURCE_CAPACITY_REACHED', async ({ page }) => {
+  await mockSessionPage(page, { emptyAccount: true, capacityError: true });
+  await page.goto('/#practice');
+  await page.getByRole('button', { name: 'Start lab' }).click();
+  await page.getByRole('button', { name: 'Continue to prepare' }).click();
+  await page.getByRole('button', { name: 'Session' }).click();
+  const banner = page.getByTestId('resource-capacity-banner');
+  await expect(banner).toContainText('Learner resource capacity is currently full');
+  await expect(banner).toContainText('global limit is 7');
+  await expect(banner).toContainText('This account currently has no visible sessions');
+  await expect(banner).toContainText('Refresh the Session page and retry later');
+  await expect(banner).not.toContainText('path-paused');
 });
 
 test('390x844 Session page keeps the retention panels usable', async ({ page }) => {

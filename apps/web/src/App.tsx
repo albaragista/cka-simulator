@@ -66,6 +66,7 @@ import {
   listHistory,
   listMockExams,
   listStudyPaths,
+  isResourceCapacityReachedError,
   logoutAuth,
   pauseSession,
   runDriveSync,
@@ -286,6 +287,7 @@ export function App() {
   const [exitingSession, setExitingSession] = useState(false);
   const [practiceBanner, setPracticeBanner] = useState<string | null>(null);
   const [sessionsRefreshToken, setSessionsRefreshToken] = useState(0);
+  const [resourceCapacityError, setResourceCapacityError] = useState(false);
   const [pendingPrepare, setPendingPrepare] = useState<{ kind: 'path' | 'standalone'; start: () => void } | null>(null);
 
   // A slow restore must never clobber an attempt the user started manually.
@@ -736,6 +738,11 @@ export function App() {
 
   const handleSessionStartError = useCallback(
     (cause: unknown) => {
+      if (isResourceCapacityReachedError(cause)) {
+        setResourceCapacityError(true);
+        setError(null);
+        return;
+      }
       if (isLabAccessPendingApprovalError(cause)) {
         setError(formatLabAccessBlockedMessage('pending_approval', (cause as Error).message));
         void refreshAuthSession();
@@ -791,6 +798,7 @@ export function App() {
     setLabPrepPhase('provisioning');
     setStartingLab(exerciseNumber);
     setError(null);
+    setResourceCapacityError(false);
     setPracticeBanner(null);
     try {
       const created = await createSession({ exerciseNumber });
@@ -826,6 +834,7 @@ export function App() {
     setLabPrepPhase('provisioning');
     setStartingPlanPath(true);
     setError(null);
+    setResourceCapacityError(false);
     setPracticeBanner(null);
     try {
       const created = await createSession({
@@ -1270,6 +1279,8 @@ export function App() {
         startingPlanPath={startingPlanPath}
         onStartPlanPath={(planPath, initialLab) => void startPlanPath(planPath, initialLab)}
         onOpenResumedSession={openResumedSession}
+        resourceCapacityError={resourceCapacityError}
+        onResourceCapacityRefresh={() => setResourceCapacityError(false)}
         practiceBanner={practiceBanner}
         onDismissPracticeBanner={() => setPracticeBanner(null)}
         sessionsRefreshToken={sessionsRefreshToken}

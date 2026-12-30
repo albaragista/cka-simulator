@@ -78,6 +78,9 @@ interface StartScreenProps {
   onStartPlanPath?: (planPath: number[], initialLab?: number) => void;
   /** Open a resumed SessionView directly without spawning/re-posting. */
   onOpenResumedSession?: (session: SessionView) => void;
+  /** Non-sensitive global capacity rejection from the latest lab start. */
+  resourceCapacityError?: boolean;
+  onResourceCapacityRefresh?: () => void;
   /** Banner displayed at the top of Practice after pausing a live lab. */
   practiceBanner?: string | null;
   onDismissPracticeBanner?: () => void;
@@ -142,6 +145,8 @@ export function StartScreen({
   startingPlanPath = false,
   onStartPlanPath,
   onOpenResumedSession,
+  resourceCapacityError = false,
+  onResourceCapacityRefresh,
   practiceBanner = null,
   onDismissPracticeBanner,
   sessionsRefreshToken = 0,
@@ -427,6 +432,8 @@ export function StartScreen({
                   onStartLab(resumed.exerciseNumber);
                 }
               }}
+              resourceCapacityError={resourceCapacityError}
+              onResourceCapacityRefresh={onResourceCapacityRefresh}
             />
           </Section>
         );

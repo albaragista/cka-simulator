@@ -131,6 +131,11 @@ export function isLabAccessPendingApprovalError(error: unknown): boolean {
   );
 }
 
+/** True only for the server's non-sensitive global learner capacity rejection. */
+export function isResourceCapacityReachedError(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.code === 'RESOURCE_CAPACITY_REACHED';
+}
+
 function parsePositiveRetryAfterSeconds(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     return Math.ceil(value);
