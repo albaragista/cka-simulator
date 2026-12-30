@@ -11,7 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-No unreleased changes yet.
+- Added the approval-gated `cka-neon-migration` Jenkins pipeline and sample-pipeline handoff for validated Neon schema changes, with explicit preview/production targets and secret-safe idempotent migration execution.
 
 ## [2026-12-22] — Production Domain Migration (`cka-simulator.just-abay.com`) & Jenkins-Native SSM Deploy
 
