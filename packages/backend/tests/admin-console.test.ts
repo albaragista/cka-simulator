@@ -32,11 +32,11 @@ test('admin audit activity is durable and excludes learner usage rows', () => {
   store.close();
 });
 
-test('admin API revalidates current role and denies role removal', async () => {
+test('Admin Console authorizes the exact owner email and revalidates bans', async () => {
   const store = openStore(':memory:');
   const now = new Date().toISOString();
   const token = 'admin-test-token';
-  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('admin-1', 'google', 'admin-sub', 'agista.albar1@gmail.com', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('admin-1', 'google', 'admin-sub', 'Agista.Albar1@Gmail.com', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
   store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'admin-1', '2099-01-01T00:00:00.000Z', now, now);
   const content = loadContent();
   const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
@@ -44,9 +44,25 @@ test('admin API revalidates current role and denies role removal', async () => {
   try {
     const ok = await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } });
     assert.equal(ok.statusCode, 200);
-    store.updateAuthAccountModeration('admin-1', null, false);
+    store.updateAuthAccountModeration('admin-1', null, true);
     const denied = await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } });
     assert.equal(denied.statusCode, 403);
+  } finally { await app.close(); store.close(); }
+});
+
+test('Admin Console authorizes exactly CKA_ADMIN and denies legacy admin role', async () => {
+  const store = openStore(':memory:');
+  const now = new Date().toISOString();
+  const token = 'cka-admin-test-token';
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('cka-admin-1', 'google', 'cka-admin-sub', 'other-admin@example.test', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'CKA_ADMIN', 0);
+  store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'cka-admin-1', '2099-01-01T00:00:00.000Z', now, now);
+  const content = loadContent();
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'legacy@example.test' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
+  try {
+    assert.equal((await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } })).statusCode, 200);
+    store.updateAuthAccountModeration('cka-admin-1', 'admin', false);
+    assert.equal((await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } })).statusCode, 403);
   } finally { await app.close(); store.close(); }
 });
 
@@ -76,11 +92,11 @@ test('Neon admin authorization uses the live email allowlist', async () => {
   } finally { await app.close(); store.close(); }
 });
 
-test('allowlisted pending accounts remain denied until live admin role is provisioned', async () => {
+test('pending non-owner accounts remain denied', async () => {
   const store = openStore(':memory:');
   const now = new Date().toISOString();
   const token = 'pending-owner-token';
-  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('pending-owner', 'google', 'pending-owner-sub', 'agista.albar1@gmail.com', 'Pending', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, null, 0);
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('pending-owner', 'google', 'pending-owner-sub', 'pending@example.test', 'Pending', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, null, 0);
   store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'pending-owner', '2099-01-01T00:00:00.000Z', now, now);
   const content = loadContent();
   const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
@@ -91,14 +107,14 @@ test('allowlisted pending accounts remain denied until live admin role is provis
   } finally { await app.close(); store.close(); }
 });
 
-test('hardcoded admin email is rejected when absent from CKA_ADMIN_EMAILS', async () => {
+test('owner email is authorized independently of CKA_ADMIN_EMAILS', async () => {
   const store = openStore(':memory:');
   const now = new Date().toISOString(); const token = 'not-allowlisted-token';
   store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('not-allowlisted', 'google', 'not-allowlisted-sub', 'agista.albar1@gmail.com', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
   store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'not-allowlisted', '2099-01-01T00:00:00.000Z', now, now);
   const content = loadContent(); const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
   const app = buildServer({ content, sessions, store, terminalEnv: { CKA_ADMIN_EMAILS: 'other@example.com' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
-  try { assert.equal((await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } })).statusCode, 403); } finally { await app.close(); store.close(); }
+  try { assert.equal((await app.inject({ method: 'GET', url: '/api/admin/users', headers: { cookie: `cka_session=${token}` } })).statusCode, 200); } finally { await app.close(); store.close(); }
 });
 
 test('cluster and reset admin routes deny authenticated non-admin accounts', async () => {
@@ -126,7 +142,7 @@ test('mutating admin cluster routes require local CSRF before side effects', asy
   const store = openStore(':memory:');
   const now = new Date().toISOString();
   const token = 'admin-csrf-token';
-  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('admin-csrf', 'google', 'admin-csrf-sub', 'admin@example.com', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'admin', 0);
+  store.db.prepare('INSERT INTO auth_accounts (id,provider,provider_sub,email,name,scopes,access_token_enc,token_expires_at,created_at,updated_at,role,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('admin-csrf', 'google', 'admin-csrf-sub', 'admin@example.com', 'Admin', 'profile', 'enc', '2099-01-01T00:00:00.000Z', now, now, 'CKA_ADMIN', 0);
   store.db.prepare('INSERT INTO auth_sessions (id,account_id,expires_at,created_at,last_seen_at) VALUES (?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'admin-csrf', '2099-01-01T00:00:00.000Z', now, now);
   const content = loadContent();
   const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });

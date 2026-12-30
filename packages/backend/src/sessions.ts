@@ -29,6 +29,7 @@ import {
   type PrepStep,
   type PrepStepResult,
 } from './tasks/exam-setup.ts';
+import { resourceRetentionFor } from './resourceRetention.ts';
 
 export type PrepStepStatus = 'pending' | 'running' | 'ok' | 'failed';
 
@@ -56,6 +57,8 @@ export interface Session {
   cluster: ClusterHandle;
   client: ClusterClient;
   createdAt: string;
+  /** Last lifecycle activity used to calculate paused-resource retention. */
+  lastActivityAt?: string;
   /** Present for timed exam attempts; absent for free-form practice. */
   exam?: ExamState;
   /** Seeding progress of the broken exam environment; absent for practice. */
@@ -179,7 +182,9 @@ export class SessionManager {
     status: 'preparing' | 'running' | 'paused' | 'grading' | 'completed' | 'failed' | 'interrupted',
   ): void {
     session.status = status;
-    this.deps.store?.updateSessionStatus(session.id, status, this.now().toISOString());
+    const when = this.now().toISOString();
+    session.lastActivityAt = when;
+    this.deps.store?.updateSessionStatus(session.id, status, when);
   }
 
   /**
@@ -192,8 +197,9 @@ export class SessionManager {
     status: 'preparing' | 'running' | 'paused' | 'grading' | 'completed' | 'failed' | 'interrupted',
   ): Promise<void> {
     session.status = status;
-    if (!this.deps.store) return;
     const when = this.now().toISOString();
+    session.lastActivityAt = when;
+    if (!this.deps.store) return;
     try {
       if (this.deps.runWithBackgroundStore) {
         await this.deps.runWithBackgroundStore(() => {
@@ -230,6 +236,7 @@ export class SessionManager {
       cluster: handle,
       client: this.deps.makeClient(handle),
       createdAt: startedAt.toISOString(),
+      lastActivityAt: startedAt.toISOString(),
       status: initialStatus,
     };
     if (options.exam) {
@@ -258,6 +265,7 @@ export class SessionManager {
     }
     if (options.planPath && options.planPath.length > 0) {
       session.planPath = [...options.planPath];
+      this.deps.store?.setLearnerState(`session:planPath:${id}`, session.planPath);
     }
     // Store before starting prep so reads work while seeding runs.
     this.sessions.set(id, session);
@@ -382,7 +390,9 @@ export class SessionManager {
       cluster: handle,
       client: this.deps.makeClient(handle),
       createdAt: row.createdAt,
+      lastActivityAt: row.updatedAt,
       title: this.deps.store?.getLearnerState<string>(`session:title:${row.id}`) ?? undefined,
+      planPath: this.deps.store?.getLearnerState<number[]>(`session:planPath:${row.id}`) ?? undefined,
       status: 'paused',
       workspaceSubpath: rehydratedSubpath,
       workspaceDir:
@@ -537,6 +547,34 @@ export class SessionManager {
     }
     this.persist(session, 'running');
     return session;
+  }
+
+  /** Recycle paused/interrupted resources whose server-owned retention deadline has passed. */
+  async recycleExpired(now = this.now()): Promise<string[]> {
+    if (!this.deps.store) return [];
+    const recycled: string[] = [];
+    const rows = this.deps.store.listSessions({ status: ['paused', 'interrupted'] });
+    for (const row of rows) {
+      const planPath = this.deps.store.getLearnerState<number[]>(`session:planPath:${row.id}`);
+      const retention = resourceRetentionFor({
+        status: row.status,
+        planPath,
+        lastActivityAt: row.updatedAt,
+        nowMs: now.getTime(),
+      });
+      if (retention.status !== 'recycled') continue;
+      const live = this.sessions.get(row.id);
+      if (live) {
+        this.detachSockets(row.id);
+        await this.deps.clusters.delete(live.cluster.name).catch(() => {});
+        this.sessions.delete(row.id);
+      } else if (row.clusterName) {
+        await this.deps.clusters.delete(row.clusterName).catch(() => {});
+      }
+      this.deps.store.markSessionFinished(row.id, 'interrupted', now.toISOString());
+      recycled.push(row.id);
+    }
+    return recycled;
   }
 
   /** Recover a boot-interrupted session only when its original cluster survives. */

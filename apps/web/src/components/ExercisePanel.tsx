@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { InlineText, StepList, TaskChecklist } from './QuestionPanel.tsx';
 import { CheckResultList } from './CheckResultList.tsx';
@@ -79,6 +79,8 @@ interface ExercisePanelProps {
   onVerify: (index: number) => void;
   /** Learner's own journey tick; never authoritative. */
   onSelfCheck: (index: number) => void;
+  /** Refresh the account-scoped Saved Notes index after a successful save. */
+  onNotesChanged?: () => void;
   /** When true (Mobile Mode), fill full available pane width instead of fixed desktop sidebar width. */
   fullWidth?: boolean;
 }
@@ -106,6 +108,7 @@ export function ExercisePanel({
   onPrecheck,
   onVerify,
   onSelfCheck,
+  onNotesChanged,
   fullWidth = false,
 }: ExercisePanelProps) {
   const path = useMemo(() => {
@@ -160,8 +163,6 @@ export function ExercisePanel({
         <p className="font-mono text-[11px] font-medium uppercase tracking-[0.16em] text-fg-soft">
           {planPath && planPath.length > 0 ? 'Plan path' : 'Exercise sequence'} · {progress.done}/{progress.total} passed
         </p>
-        <PathRail path={path} current={detail.exercise.number} done={passedNumbers} onSelect={onSelect} />
-
         <LabBody
           key={detail.exercise.number}
           detail={detail}
@@ -172,6 +173,7 @@ export function ExercisePanel({
           onPrecheck={onPrecheck}
           onVerify={onVerify}
           onSelfCheck={onSelfCheck}
+          onNotesChanged={onNotesChanged}
           referenceOpen={referenceOpen}
           onToggleReference={onToggleReference}
           onOpenDoc={onOpenDoc}
@@ -203,43 +205,67 @@ export function ExercisePanel({
   );
 }
 
-function PathRail({
-  path,
-  current,
-  done,
-  onSelect,
+type RunbookSectionKey = 'gotchas' | 'instructions' | 'actionable' | 'verification';
+type RunbookSections = Record<RunbookSectionKey, boolean>;
+
+const DEFAULT_RUNBOOK_SECTIONS: RunbookSections = {
+  gotchas: false,
+  instructions: true,
+  actionable: false,
+  verification: false,
+};
+
+function readRunbookSections(exerciseNumber: number): RunbookSections {
+  try {
+    const raw = window.localStorage.getItem(`cka:runbook-sections:${exerciseNumber}`);
+    if (!raw) return DEFAULT_RUNBOOK_SECTIONS;
+    const parsed = JSON.parse(raw) as Partial<RunbookSections>;
+    return {
+      gotchas: parsed.gotchas === true,
+      instructions: parsed.instructions !== false,
+      actionable: parsed.actionable === true,
+      verification: parsed.verification === true,
+    };
+  } catch {
+    return DEFAULT_RUNBOOK_SECTIONS;
+  }
+}
+
+function RunbookSection({
+  title,
+  open,
+  onToggle,
+  children,
+  className = 'mt-4',
 }: {
-  path: ExerciseSummary[];
-  current: number;
-  done: Set<number>;
-  onSelect: (number: number) => void;
+  title: string;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+  className?: string;
 }) {
+  const headingId = `runbook-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+  const contentId = `${headingId}-content`;
   return (
-    <ol className="mt-3 flex flex-wrap gap-1.5">
-      {path.map((exercise, index) => {
-        const isCurrent = exercise.number === current;
-        const isDone = done.has(exercise.number);
-        return (
-          <li key={exercise.number}>
-            <button
-              type="button"
-              onClick={() => onSelect(exercise.number)}
-              aria-current={isCurrent ? 'step' : undefined}
-              title={`${index + 1}. ${exercise.title}`}
-              className={`grid h-7 w-7 place-items-center rounded border font-mono text-[11.5px] transition-colors ${
-                isCurrent
-                  ? 'border-green bg-green/12 text-green'
-                  : isDone
-                    ? 'border-green/30 bg-green/8 text-green/80'
-                    : 'border-line-2 text-fg-muted hover:bg-fg/5 hover:text-fg'
-              }`}
-            >
-              {index + 1}
-            </button>
-          </li>
-        );
-      })}
-    </ol>
+    <section className={className} data-testid={`runbook-section-${headingId}`}>
+      <button
+        type="button"
+        id={headingId}
+        aria-expanded={open}
+        aria-controls={contentId}
+        onClick={onToggle}
+        className="flex w-full items-center gap-2 border-b border-line pb-2 text-left text-[12px] font-semibold uppercase tracking-[0.12em] text-fg-soft transition-colors hover:text-fg"
+      >
+        <span aria-hidden className={`text-base leading-none transition-transform duration-200 ${open ? 'rotate-90' : ''}`}>›</span>
+        <span className="flex-1">{title}</span>
+        <span className="text-[10px] font-medium normal-case tracking-normal text-fg-muted">{open ? 'Hide' : 'Show'}</span>
+      </button>
+      {open ? (
+        <div id={contentId} role="region" aria-labelledby={headingId} className="pt-3">
+          {children}
+        </div>
+      ) : null}
+    </section>
   );
 }
 
@@ -252,6 +278,7 @@ function LabBody({
   onPrecheck,
   onVerify,
   onSelfCheck,
+  onNotesChanged,
   referenceOpen = false,
   onToggleReference,
   onOpenDoc,
@@ -264,17 +291,31 @@ function LabBody({
   onPrecheck: (index: number) => void;
   onVerify: (index: number) => void;
   onSelfCheck: (index: number) => void;
+  onNotesChanged?: () => void;
   referenceOpen?: boolean;
   onToggleReference?: () => void;
   onOpenDoc?: (label: string, href: string) => void;
 }) {
   const { exercise, position, total, hints } = detail;
   const [revealed, setRevealed] = useState(0); // rungs unlocked
+  const [sections, setSections] = useState<RunbookSections>(() => readRunbookSections(exercise.number));
   const commands = setupCommands(exercise);
   const manifests = useMemo(() => manifestOverview(exercise), [exercise]);
   const [showManifest, setShowManifest] = useState(false);
 
   useEffect(() => setRevealed(0), [exercise.number]);
+  useEffect(() => setSections(readRunbookSections(exercise.number)), [exercise.number]);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(`cka:runbook-sections:${exercise.number}`, JSON.stringify(sections));
+    } catch {
+      // Browser storage is optional; the in-memory disclosure state remains usable.
+    }
+  }, [exercise.number, sections]);
+
+  const toggleSection = (section: RunbookSectionKey) => {
+    setSections((previous) => ({ ...previous, [section]: !previous[section] }));
+  };
 
   return (
     <>
@@ -315,23 +356,18 @@ function LabBody({
       ) : null}
 
       {exercise.gotchas.length > 0 ? (
-        <div className="mt-4">
-          <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">
-            What tripped me up
-          </p>
+        <RunbookSection title="What tripped me up" open={sections.gotchas} onToggle={() => toggleSection('gotchas')}>
           <ul className="space-y-1">
             {exercise.gotchas.map((gotcha, index) => (
-              <li key={index} className="rounded-md border border-time/30 bg-time/8 px-3 py-2 text-[13px] leading-6 text-fg-muted">
+              <li key={index} className="rounded-md border border-time/30 bg-time/8 px-3 py-2 text-[14px] leading-[1.65] text-fg-muted">
                 {gotcha.title ? <span className="font-semibold text-caution">{gotcha.title}: </span> : null}
                 {gotcha.body.map((line, lineIndex) => (
-                  <span key={lineIndex}>
-                    <InlineText text={line} />
-                  </span>
+                  <InlineText key={lineIndex} text={line} />
                 ))}
               </li>
             ))}
           </ul>
-        </div>
+        </RunbookSection>
       ) : null}
 
       <LabTools
@@ -339,6 +375,7 @@ function LabBody({
         exercise={exercise}
         onGraded={onGraded}
         onLabPassed={onLabPassed}
+        onNoteSaved={onNotesChanged}
       />
 
       <ManifestOverview
@@ -382,34 +419,35 @@ function LabBody({
       ) : null}
 
       {exercise.tasks.length > 0 ? (
-        <div className="mt-6">
-          <p className="mb-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">Task instructions</p>
-          <p className="mb-3 text-[12px] leading-5 text-fg-muted">Follow the authored lab instructions below. These prose steps are not individual checkboxes.</p>
+        <RunbookSection title="Task instructions" open={sections.instructions} onToggle={() => toggleSection('instructions')} className="mt-6">
+          <p className="mb-3 text-[14px] leading-[1.65] text-fg-muted">Follow the authored lab instructions below. These prose steps are not individual checkboxes.</p>
           <StepList steps={exercise.tasks} />
-        </div>
+        </RunbookSection>
       ) : null}
 
       {exercise.taskChecks.length > 0 ? (
-        <TaskChecklist
-          titles={exercise.taskChecks}
-          states={taskState.states}
-          system={taskState.system}
-          results={taskState.results}
-          selfChecked={taskState.selfChecked}
-          onPrecheck={onPrecheck}
-          onVerify={onVerify}
-          onSelfCheck={onSelfCheck}
-        />
+        <RunbookSection title="Actionable checks" open={sections.actionable} onToggle={() => toggleSection('actionable')} className="mt-6">
+          <TaskChecklist
+            titles={exercise.taskChecks}
+            states={taskState.states}
+            system={taskState.system}
+            results={taskState.results}
+            selfChecked={taskState.selfChecked}
+            onPrecheck={onPrecheck}
+            onVerify={onVerify}
+            onSelfCheck={onSelfCheck}
+            showHeading={false}
+          />
+        </RunbookSection>
       ) : null}
 
       {exercise.verifyBlocks.length > 0 ? (
-        <div className="mt-6">
-          <p className="mb-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">Verification evidence</p>
-          <p className="mb-2 text-[12px] leading-5 text-fg-muted">Use these commands to inspect your work. Their output is evidence for you, separate from the actionable checks above.</p>
+        <RunbookSection title="Verification evidence" open={sections.verification} onToggle={() => toggleSection('verification')} className="mt-6">
+          <p className="mb-2 text-[14px] leading-[1.65] text-fg-muted">Use these commands to inspect your work. Their output is evidence for you, separate from the actionable checks above.</p>
           <pre className="overflow-x-auto rounded-md border border-line bg-panel-2 px-3 py-2 font-mono text-[12px] leading-5 text-fg">
             {exercise.verifyBlocks.map((block) => block.content).join('\n')}
           </pre>
-        </div>
+        </RunbookSection>
       ) : null}
 
       {hints.length > 0 ? (
@@ -475,11 +513,13 @@ function LabTools({
   exercise,
   onGraded,
   onLabPassed,
+  onNoteSaved,
 }: {
   sessionId: string;
   exercise: ExerciseSummary;
   onGraded: () => void;
   onLabPassed?: (exerciseNumber: number) => void;
+  onNoteSaved?: () => void;
 }) {
   const targetMs = (exercise.estimatedMinutes ?? 0) * 60_000;
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -488,6 +528,9 @@ function LabTools({
   const [grading, setGrading] = useState(false);
   const [gradeError, setGradeError] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [noteStatus, setNoteStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const noteHydratedRef = useRef(false);
+  const noteSaveTimerRef = useRef<number | null>(null);
   const lastSavedRef = useRef(0);
 
   // Seed the timer + note from what is already persisted for this lab.
@@ -498,6 +541,8 @@ function LabTools({
         if (!active) return;
         setElapsedMs(seedElapsedMs(progress.elapsedMs));
         setNote(typeof progress.note === 'string' ? progress.note : '');
+        noteHydratedRef.current = true;
+        setNoteStatus(progress.note ? 'saved' : 'idle');
       })
       .catch(() => undefined);
     return () => {
@@ -518,6 +563,32 @@ function LabTools({
     void saveLabProgress(sessionId, exercise.number, { elapsedMs }).catch(() => undefined);
   }, [elapsedMs, sessionId, exercise.number]);
 
+  const persistNote = async () => {
+    const normalized = normalizeNote(note);
+    setNote(normalized);
+    setNoteStatus('saving');
+    try {
+      await saveLabProgress(sessionId, exercise.number, { note: normalized });
+      setNoteStatus('saved');
+      onNoteSaved?.();
+    } catch {
+      setNoteStatus('error');
+    }
+  };
+
+  useEffect(() => {
+    if (!noteHydratedRef.current) return;
+    if (noteSaveTimerRef.current !== null) window.clearTimeout(noteSaveTimerRef.current);
+    setNoteStatus('saving');
+    noteSaveTimerRef.current = window.setTimeout(() => {
+      noteSaveTimerRef.current = null;
+      void persistNote();
+    }, 650);
+    return () => {
+      if (noteSaveTimerRef.current !== null) window.clearTimeout(noteSaveTimerRef.current);
+    };
+  }, [note]);
+
   useEffect(() => {
     return () => {
       if (lastSavedRef.current > 0) {
@@ -527,9 +598,9 @@ function LabTools({
   }, [sessionId, exercise.number]);
 
   const saveNote = () => {
-    const normalized = normalizeNote(note);
-    setNote(normalized);
-    void saveLabProgress(sessionId, exercise.number, { note: normalized }).catch(() => undefined);
+    if (noteSaveTimerRef.current !== null) window.clearTimeout(noteSaveTimerRef.current);
+    noteSaveTimerRef.current = null;
+    void persistNote();
   };
 
   const runGrade = async () => {
@@ -621,9 +692,12 @@ function LabTools({
       ) : null}
 
       <div>
-        <label htmlFor={`lab-note-${exercise.number}`} className="text-[10.5px] font-semibold uppercase tracking-[0.12em] text-fg-soft">
-          Note
-        </label>
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor={`lab-note-${exercise.number}`} className="text-[10.5px] font-semibold uppercase tracking-[0.12em] text-fg-soft">Note</label>
+          <span data-testid="lab-note-status" className={`text-[11px] ${noteStatus === 'error' ? 'text-critical' : noteStatus === 'saving' ? 'text-caution' : 'text-fg-muted'}`}>
+            {noteStatus === 'saving' ? 'Saving…' : noteStatus === 'saved' ? 'Saved' : noteStatus === 'error' ? 'Save failed' : ''}
+          </span>
+        </div>
         <textarea
           id={`lab-note-${exercise.number}`}
           data-testid="lab-note"
@@ -632,7 +706,7 @@ function LabTools({
           onChange={(event) => setNote(event.target.value)}
           onBlur={saveNote}
           placeholder="Jot what clicked (or didn't) for this lab…"
-          className="mt-1 w-full resize-y rounded-md border border-line bg-panel px-2.5 py-2 text-base sm:text-[12.5px] leading-5 text-fg outline-none transition-colors focus:border-fg-soft/40"
+          className="mt-1 w-full resize-y rounded-md border border-line bg-panel px-2.5 py-2 text-base sm:text-[14px] leading-[1.55] text-fg outline-none transition-colors focus:border-fg-soft/40"
         />
       </div>
     </div>

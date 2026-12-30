@@ -69,6 +69,16 @@ export interface SessionView {
    * test fixtures) that predate paused sessions still type-check.
    */
   status?: SessionStatus;
+  resourceRetention?: ResourceRetentionWire;
+}
+
+export interface ResourceRetentionWire {
+  sessionKind: 'path' | 'standalone';
+  retentionHours: 24 | 48;
+  status: 'active' | 'scheduled' | 'recycled' | 'unknown';
+  lastActivityAt: string | null;
+  deletesAt: string | null;
+  displayTimeZone: 'Asia/Jakarta';
 }
 
 export interface MockExamSummary {

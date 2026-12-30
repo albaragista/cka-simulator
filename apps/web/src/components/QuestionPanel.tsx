@@ -125,6 +125,7 @@ export interface TaskChecklistProps {
   onPrecheck: (index: number) => void;
   onVerify: (index: number) => void;
   onSelfCheck: (index: number) => void;
+  showHeading?: boolean;
 }
 
 /**
@@ -143,6 +144,7 @@ export function TaskChecklist({
   onPrecheck,
   onVerify,
   onSelfCheck,
+  showHeading = true,
 }: TaskChecklistProps) {
   if (titles.length === 0) return null;
 
@@ -152,21 +154,31 @@ export function TaskChecklist({
 
   return (
     <div className="mt-4">
-      <div className="mb-2 flex flex-wrap items-center gap-2">
-        <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">Actionable checks</p>
-        <span data-testid="task-checklist-count" className="font-mono text-[11px] text-fg-muted">
-          {passedCount} / {titles.length} passed
-        </span>
-        {complete ? (
-          <span
-            data-testid="task-checklist-complete"
-            className="rounded border border-green/40 bg-green/12 px-1.5 py-px text-[10px] font-medium uppercase tracking-[0.1em] text-green"
-          >
-            All passed
+      {showHeading ? (
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-fg-soft">Actionable checks</p>
+          <span data-testid="task-checklist-count" className="font-mono text-[11px] text-fg-muted">
+            {passedCount} / {titles.length} passed
           </span>
-        ) : null}
-        <span className="text-[10.5px] text-fg-soft">Authored checks; not one checkbox per instruction</span>
-      </div>
+          {complete ? (
+            <span
+              data-testid="task-checklist-complete"
+              className="rounded border border-green/40 bg-green/12 px-1.5 py-px text-[10px] font-medium uppercase tracking-[0.1em] text-green"
+            >
+              All passed
+            </span>
+          ) : null}
+          <span className="text-[10.5px] text-fg-soft">Authored checks; not one checkbox per instruction</span>
+        </div>
+      ) : (
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <span data-testid="task-checklist-count" className="font-mono text-[11px] text-fg-muted">
+            {passedCount} / {titles.length} passed
+          </span>
+          {complete ? <span data-testid="task-checklist-complete" className="text-[10.5px] font-medium text-green">All passed</span> : null}
+          <span className="text-[10.5px] text-fg-soft">Authored checks; not one checkbox per instruction</span>
+        </div>
+      )}
       <ul className="space-y-2">
         {titles.map((title, index) => {
           const rowState = states[index] ?? 'locked';

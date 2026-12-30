@@ -286,6 +286,11 @@ export function StartScreen({
 
   const busy = creatingId !== null || startingLab !== null;
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const authUser = authSession?.user as (AuthSessionWire['user'] & { role?: string }) | null | undefined;
+  const canAccessAdmin = Boolean(
+    authUser &&
+      (authUser.role === 'CKA_ADMIN' || authUser.email.trim().toLowerCase() === 'agista.albar1@gmail.com'),
+  );
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -315,6 +320,7 @@ export function StartScreen({
         mobileOpen={mobileOpen}
         onCloseMobile={() => onMobileChange(false)}
         onOpenCommandPalette={() => setPaletteOpen(true)}
+        showAdmin={canAccessAdmin}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -523,6 +529,9 @@ export function StartScreen({
           </Section>
         );
       case 'admin':
+        if (!canAccessAdmin) {
+          return <UnauthorizedAdminView />;
+        }
         return (
           <Section title="Admin Console" subtitle="Users, activity, labs, permissions and read-only infrastructure views">
             <AdminConsoleView />
@@ -782,6 +791,29 @@ export function StartScreen({
       />
     );
   }
+}
+
+function UnauthorizedAdminView() {
+  return (
+    <section
+      aria-label="Unauthorized Admin Console"
+      data-testid="admin-unauthorized"
+      className="relative min-h-[min(70vh,42rem)] overflow-hidden rounded-2xl border border-ink-line bg-ink-2"
+    >
+      <div aria-hidden className="pointer-events-none select-none space-y-6 p-8 opacity-70 blur-md">
+        <div className="h-8 w-56 rounded bg-ink-3" />
+        <div className="grid gap-4 sm:grid-cols-3">
+          <div className="h-28 rounded-lg bg-ink-3" />
+          <div className="h-28 rounded-lg bg-ink-3" />
+          <div className="h-28 rounded-lg bg-ink-3" />
+        </div>
+        <div className="h-72 rounded-lg bg-ink-3" />
+      </div>
+      <div className="absolute inset-0 grid place-items-center bg-ink/70 px-6 text-center backdrop-blur-[2px]">
+        <p className="font-mono text-sm font-semibold uppercase tracking-[0.18em] text-inv sm:text-base">UNAUTHORIZED, sorry :p</p>
+      </div>
+    </section>
+  );
 }
 
 /** A focused-view heading (title + muted subtitle) above the section body. */

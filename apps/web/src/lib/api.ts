@@ -945,6 +945,13 @@ export function getAttendance(): Promise<{ days: DayActivity[] }> {
 export interface LabProgress {
   note: string;
   elapsedMs: number;
+  noteUpdatedAt?: string | null;
+}
+
+export interface LabNoteSummary {
+  exerciseNumber: number;
+  note: string;
+  updatedAt: string;
 }
 
 /** The lab's persisted progress (note + elapsed timer); zeroes when unset. */
@@ -962,6 +969,11 @@ export function saveLabProgress(
     method: 'PUT',
     body: JSON.stringify(patch),
   });
+}
+
+/** List durable account-scoped notes for the current learner session. */
+export function getLabNotes(sessionId: string): Promise<{ notes: LabNoteSummary[] }> {
+  return request<{ notes: LabNoteSummary[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/lab-notes`);
 }
 
 function labProgressPath(sessionId: string, exerciseNumber: number): string {

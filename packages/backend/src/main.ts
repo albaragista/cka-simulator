@@ -491,7 +491,16 @@ export function createMainServer(options: MainServerOptions = {}) {
     neonAuthUserLookup: neonAdapter ? createNeonAuthUserLookup(neonAdapter.pool) : undefined,
   });
 
+  // Keep recycle enforcement bounded and independent of health requests. The
+  // exact deadline is calculated from each paused row's last activity, while
+  // this hourly sweep only removes resources that are already expired.
+  const resourceRecycleTimer = setInterval(() => {
+    void sessions.recycleExpired().catch(() => {});
+  }, 60 * 60 * 1000);
+  resourceRecycleTimer.unref?.();
+
   app.addHook('onClose', async () => {
+    clearInterval(resourceRecycleTimer);
     if (!options.terminalSandboxManager) {
       await terminalSandboxManager.close();
     }

@@ -37,7 +37,7 @@ export const MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024; // 10 MB
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
-const ALLOWED_LEARNER_STATE_PREFIXES = ['study:', 'lab:', 'session:title:'] as const;
+const ALLOWED_LEARNER_STATE_PREFIXES = ['study:', 'lab:', 'lab-note:', 'session:title:'] as const;
 
 const VALID_SESSION_STATUSES = new Set<SessionStatus>([
   'preparing',
