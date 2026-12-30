@@ -336,6 +336,7 @@ export interface SessionSummaryWire {
   startedAt: string | null;
   finishedAt: string | null;
   updatedAt: string;
+  resourceRetention: ResourceRetentionWire;
 }
 
 /** `GET /api/sessions` payload. */

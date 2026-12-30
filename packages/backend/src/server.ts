@@ -392,6 +392,7 @@ function sessionSummaryWire(
   row: import('./store.ts').SessionRow,
   planPath?: number[] | null,
   title?: string | null,
+  nowMs = Date.now(),
 ) {
   return {
     id: row.id,
@@ -406,6 +407,12 @@ function sessionSummaryWire(
     startedAt: row.startedAt,
     finishedAt: row.finishedAt,
     updatedAt: row.updatedAt,
+    resourceRetention: resourceRetentionFor({
+      status: row.status,
+      planPath,
+      lastActivityAt: row.updatedAt,
+      nowMs,
+    }),
   };
 }
 
@@ -3430,7 +3437,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       const callerAccount = resolveOptionalStudyAccount(request);
       if (deps.store) {
-        const storeForSessions = callerAccount ? accountStore(callerAccount.id) : deps.store;
+        const durableStore = deps.store;
+        const storeForSessions = callerAccount ? accountStore(callerAccount.id) : durableStore;
+        const nowMs = deps.sessions.now().getTime();
         const rows = callerAccount
           ? storeForSessions.listSessions(filter)
           : deps.store
@@ -3440,10 +3449,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           sessions: rows.map((row) =>
             sessionSummaryWire(
               row,
-              deps.sessions.get(row.id)?.planPath ?? null,
+              deps.sessions.get(row.id)?.planPath ??
+              durableStore.getLearnerState<number[]>(`session:planPath:${row.id}`) ??
+              storeForSessions.getLearnerState<number[]>(`session:planPath:${row.id}`) ??
+              null,
               deps.sessions.get(row.id)?.title ??
               storeForSessions.getLearnerState<string>(`session:title:${row.id}`) ??
               null,
+              nowMs,
             ),
           ),
         };
@@ -3477,6 +3490,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             row,
             deps.sessions.get(row.id)?.planPath ?? null,
             deps.sessions.get(row.id)?.title ?? null,
+            deps.sessions.now().getTime(),
           ),
         ),
       };

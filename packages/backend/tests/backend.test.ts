@@ -446,6 +446,78 @@ test('GET /api/sessions lists durable rows newest-first and GET /api/usage aggre
   }
 });
 
+test('GET /api/sessions includes authoritative retention metadata for every lifecycle state', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cka-retention-list-'));
+  const store = openStore(join(dir, 'test.db'));
+  const clock = { now: () => new Date('2026-12-30T10:00:00.000Z') };
+  let n = 0;
+  const { app } = await testServer(clock, store, { newId: () => `retention-${++n}` });
+  try {
+    const path = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      payload: { planPath: [1, 2, 3] },
+    });
+    const pathId = (path.json() as { id: string }).id;
+    await app.inject({ method: 'POST', url: `/api/session/${pathId}/pause` });
+
+    const standalone = await app.inject({ method: 'POST', url: '/api/sessions', payload: {} });
+    const standaloneId = (standalone.json() as { id: string }).id;
+    await app.inject({ method: 'POST', url: `/api/session/${standaloneId}/pause` });
+
+    const interrupted = await app.inject({ method: 'POST', url: '/api/sessions', payload: {} });
+    const interruptedId = (interrupted.json() as { id: string }).id;
+    store.markSessionFinished(interruptedId, 'interrupted', clock.now().toISOString());
+
+    const running = await app.inject({ method: 'POST', url: '/api/sessions', payload: {} });
+
+    const listed = await app.inject({ method: 'GET', url: '/api/sessions' });
+    assert.equal(listed.statusCode, 200);
+    const rows = (listed.json() as { sessions: Array<{
+      id: string;
+      status: string;
+      planPath: number[] | null;
+      resourceRetention: {
+        sessionKind: string;
+        retentionHours: number;
+        status: string;
+        lastActivityAt: string | null;
+        deletesAt: string | null;
+      };
+    }> }).sessions;
+    const byId = new Map(rows.map((row) => [row.id, row]));
+
+    const pathRow = byId.get(pathId)!;
+    assert.deepEqual(pathRow.planPath, [1, 2, 3]);
+    assert.deepEqual(pathRow.resourceRetention, {
+      sessionKind: 'path',
+      retentionHours: 48,
+      status: 'scheduled',
+      lastActivityAt: '2026-12-30T10:00:00.000Z',
+      deletesAt: '2027-01-01T10:00:00.000Z',
+      displayTimeZone: 'Asia/Jakarta',
+    });
+
+    const standaloneRow = byId.get(standaloneId)!;
+    assert.equal(standaloneRow.resourceRetention.sessionKind, 'standalone');
+    assert.equal(standaloneRow.resourceRetention.retentionHours, 24);
+    assert.equal(standaloneRow.resourceRetention.status, 'scheduled');
+    assert.equal(standaloneRow.resourceRetention.deletesAt, '2026-12-31T10:00:00.000Z');
+
+    const interruptedRow = byId.get(interruptedId)!;
+    assert.equal(interruptedRow.status, 'interrupted');
+    assert.equal(interruptedRow.resourceRetention.status, 'scheduled');
+    assert.equal(interruptedRow.resourceRetention.deletesAt, '2026-12-31T10:00:00.000Z');
+
+    const runningRow = byId.get((running.json() as { id: string }).id)!;
+    assert.equal(runningRow.status, 'running');
+    assert.equal(runningRow.resourceRetention.status, 'active');
+    assert.equal(runningRow.resourceRetention.deletesAt, null);
+  } finally {
+    await app.close();
+  }
+});
+
 test('POST /api/sessions resumes an existing paused lab instead of spawning a second cluster', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cka-resume-'));
   const store = openStore(join(dir, 'test.db'));
