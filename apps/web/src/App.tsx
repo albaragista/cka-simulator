@@ -286,6 +286,7 @@ export function App() {
   const [exitingSession, setExitingSession] = useState(false);
   const [practiceBanner, setPracticeBanner] = useState<string | null>(null);
   const [sessionsRefreshToken, setSessionsRefreshToken] = useState(0);
+  const [pendingPrepare, setPendingPrepare] = useState<{ kind: 'path' | 'standalone'; start: () => void } | null>(null);
 
   // A slow restore must never clobber an attempt the user started manually.
   const startedRef = useRef(false);
@@ -778,7 +779,7 @@ export function App() {
   }, [accessMode, authSession?.labAccessReason, canStartLiveLab, handleSessionStartError, rememberAttempt]);
 
   /** Start (or resume) a single-lab practice session from the sequence. */
-  const startLab = useCallback(async (exerciseNumber: number) => {
+  const beginLab = useCallback(async (exerciseNumber: number) => {
     if (!canStartLiveLab) {
       setError(formatLabAccessBlockedMessage(accessMode, authSession?.labAccessReason));
       return;
@@ -807,8 +808,12 @@ export function App() {
     }
   }, [accessMode, authSession?.labAccessReason, canStartLiveLab, handleSessionStartError, rememberAttempt]);
 
+  const startLab = useCallback((exerciseNumber: number) => {
+    setPendingPrepare({ kind: 'standalone', start: () => void beginLab(exerciseNumber) });
+  }, [beginLab]);
+
   /** Start or resume the single guided Plan Path session. */
-  const startPlanPath = useCallback(async (planPath: number[], initialLab?: number) => {
+  const beginPlanPath = useCallback(async (planPath: number[], initialLab?: number) => {
     if (planPath.length === 0) return;
     if (!canStartLiveLab) {
       setError(formatLabAccessBlockedMessage(accessMode, authSession?.labAccessReason));
@@ -840,6 +845,10 @@ export function App() {
       setLabPrepPhase('provisioning');
     }
   }, [accessMode, authSession?.labAccessReason, canStartLiveLab, handleSessionStartError, rememberAttempt]);
+
+  const startPlanPath = useCallback((planPath: number[], initialLab?: number) => {
+    setPendingPrepare({ kind: 'path', start: () => void beginPlanPath(planPath, initialLab) });
+  }, [beginPlanPath]);
 
   /** Open an already-resumed SessionView directly without a redundant POST /api/sessions. */
   const openResumedSession = useCallback(async (resumed: SessionView) => {
@@ -1311,6 +1320,22 @@ export function App() {
           }
           phase={labPrepPhase}
         />
+      ) : null}
+      {pendingPrepare ? (
+        <aside
+          role="alertdialog"
+          aria-label="Resource retention before lab preparation"
+          className="fixed inset-x-3 bottom-3 z-50 mx-auto max-w-xl rounded-lg border border-time/50 bg-ink-2 p-4 shadow-2xl sm:inset-x-auto sm:right-5"
+        >
+          <h2 className="text-sm font-semibold text-inv">Before preparing this session</h2>
+          <p className="mt-1 text-[12.5px] leading-5 text-inv-muted">
+            {pendingPrepare.kind === 'path' ? 'Path resources are retained for 48 hours' : 'Standalone resources are retained for 24 hours'} after a pause or stop. The exact deletion deadline appears in Asia/Jakarta (GMT+7 / WIB) after pause/stop. Maximum active learner container resources: 7.
+          </p>
+          <div className="mt-3 flex justify-end gap-2">
+            <button type="button" onClick={() => setPendingPrepare(null)} className="rounded border border-ink-line px-3 py-1.5 text-xs text-inv-muted">Cancel</button>
+            <button type="button" onClick={() => { const next = pendingPrepare.start; setPendingPrepare(null); next(); }} className="rounded border border-green/50 bg-green/15 px-3 py-1.5 text-xs font-semibold text-green">Continue to prepare</button>
+          </div>
+        </aside>
       ) : null}
     </>
   );
