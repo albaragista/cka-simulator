@@ -31,6 +31,7 @@ import {
 } from './tasks/exam-setup.ts';
 import {
   MAX_CONCURRENT_LEARNER_RESOURCES,
+  resourceCapacityFor,
   resourceRetentionFor,
 } from './resourceRetention.ts';
 
@@ -140,18 +141,31 @@ export class SessionManager {
     this.deps = deps;
   }
 
-  /** Capacity metadata intentionally exposes only the server-owned limit. */
-  resourceCapacity(): { limit: typeof MAX_CONCURRENT_LEARNER_RESOURCES } {
-    return { limit: MAX_CONCURRENT_LEARNER_RESOURCES };
+  /** Capacity metadata intentionally exposes only aggregate server-owned counts. */
+  resourceCapacity(): ReturnType<typeof resourceCapacityFor> {
+    return resourceCapacityFor(this.retainedResourceCount() + this.pendingResourceReservations);
   }
 
   private retainedResourceCount(): number {
     const ids = new Set<string>();
     for (const session of this.sessions.values()) {
-      if (session.status !== 'completed' && session.status !== 'failed') ids.add(session.id);
+      if (session.status === 'completed' || session.status === 'failed') continue;
+      if ((session.status === 'paused' || session.status === 'interrupted') && resourceRetentionFor({
+        status: session.status,
+        planPath: session.planPath,
+        lastActivityAt: session.lastActivityAt ?? session.createdAt,
+      }).status === 'recycled') continue;
+      ids.add(session.id);
     }
     for (const row of this.deps.store?.listSessions() ?? []) {
-      if (row.status !== 'completed' && row.status !== 'failed') ids.add(row.id);
+      if (row.status === 'completed' || row.status === 'failed') continue;
+      if ((row.status === 'paused' || row.status === 'interrupted') && resourceRetentionFor({
+        status: row.status,
+        planPath: this.deps.store?.getLearnerState<number[]>(`session:planPath:${row.id}`),
+        lastActivityAt: row.updatedAt,
+      }).status === 'recycled') continue;
+      if (!row.clusterName) continue;
+      ids.add(row.id);
     }
     return ids.size;
   }
@@ -167,6 +181,21 @@ export class SessionManager {
       released = true;
       this.pendingResourceReservations -= 1;
     };
+  }
+
+  /**
+   * Remove expired retention rows and durable rows whose cluster disappeared
+   * while this process was offline before admitting another resource.
+   */
+  private async reconcileCapacityResources(): Promise<void> {
+    if (!this.deps.store) return;
+    await this.recycleExpired(this.now());
+    for (const row of this.deps.store.listSessions()) {
+      if (row.status === 'completed' || row.status === 'failed' || this.sessions.has(row.id)) continue;
+      if (!row.clusterName || !(await this.deps.clusters.exists(row.clusterName).catch(() => false))) {
+        this.deps.store.markSessionFinished(row.id, 'failed', this.now().toISOString());
+      }
+    }
   }
 
   /** Track a live terminal socket for `sessionId`; returns an untrack cleanup callback. */
@@ -270,6 +299,7 @@ export class SessionManager {
    * after seeding finishes. Writes the session through to the store.
    */
   async create(options: CreateSessionOptions = {}): Promise<Session> {
+    await this.reconcileCapacityResources();
     const releaseReservation = this.reserveResourceSlot();
     const id = (this.deps.newId ?? randomUUID)();
     let handle: ClusterHandle;
@@ -862,6 +892,7 @@ export class SessionManager {
     customTitle?: string,
     accountId?: string,
   ): Promise<{ id: string; name: string; context: string; kubeconfig: string; title: string }> {
+    await this.reconcileCapacityResources();
     const releaseReservation = this.reserveResourceSlot();
     const id = randomUUID();
     const name = `cka-blank-${id.slice(0, 8)}`;

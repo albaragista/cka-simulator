@@ -75,6 +75,8 @@ export interface SessionView {
 
 export interface ResourceCapacityWire {
   limit: 7;
+  used: number;
+  available: number;
 }
 
 export interface ResourceRetentionWire {

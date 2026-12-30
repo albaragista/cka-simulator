@@ -550,7 +550,7 @@ test('session creation enforces the global seven-resource cap before provisionin
     assert.equal(rejected.statusCode, 429);
     assert.deepEqual(rejected.json(), {
       error: 'RESOURCE_CAPACITY_REACHED',
-      resourceCapacity: { limit: 7 },
+      resourceCapacity: { limit: 7, used: 7, available: 0 },
     });
     assert.equal(sessions.list().length, 7, 'rejected creation must not register a partial session');
     assert.equal(store.listSessions().length, 7, 'rejected creation must not persist a partial session');
@@ -567,7 +567,8 @@ test('session creation enforces the global seven-resource cap before provisionin
 test('resource capacity does not weaken session account isolation', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cka-resource-account-isolation-'));
   const store = openStore(join(dir, 'test.db'));
-  const { app } = await testServer(undefined, store, { newId: () => 'owned-session' });
+  let nextId = 0;
+  const { app, sessions } = await testServer(undefined, store, { newId: () => `owned-session-${++nextId}` });
   const accountA = confirmedAuthHeaders(store);
   const accountB = accountAuthHeaders(store, 'account-b', 'account-b-token');
   try {
@@ -580,6 +581,67 @@ test('resource capacity does not weaken session account isolation', async () => 
     assert.equal(bList.statusCode, 200);
     assert.equal((aList.json() as { sessions: unknown[] }).sessions.length, 1);
     assert.equal((bList.json() as { sessions: unknown[] }).sessions.length, 0);
+
+    for (let i = 0; i < 6; i += 1) {
+      await sessions.create({ accountId: CONFIRMED_ACCOUNT_ID });
+    }
+    const emptyAtCapacity = await app.inject({ method: 'GET', url: '/api/sessions', headers: accountB });
+    assert.equal((emptyAtCapacity.json() as { sessions: unknown[] }).sessions.length, 0);
+    const rejected = await app.inject({ method: 'POST', url: '/api/sessions', headers: accountB, payload: {} });
+    assert.equal(rejected.statusCode, 429);
+    assert.deepEqual(rejected.json(), {
+      error: 'RESOURCE_CAPACITY_REACHED',
+      resourceCapacity: { limit: 7, used: 7, available: 0 },
+    });
+  } finally {
+    await app.close();
+  }
+});
+
+test('capacity metadata is aggregate for an empty account list and stale rows are reconciled', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cka-resource-reconcile-'));
+  const store = openStore(join(dir, 'test.db'));
+  const clock = { now: () => new Date('2026-12-30T10:00:00.000Z') };
+  const { app, sessions } = await testServer(clock, store, { newId: () => 'reconciled-new' });
+  const otherAccount = accountAuthHeaders(store, 'reconcile-viewer', 'reconcile-viewer-token');
+  try {
+    const rows = [
+      { id: 'expired-paused', status: 'paused' as const, clusterName: 'cka-expired' },
+      { id: 'orphan-no-cluster', status: 'running' as const, clusterName: null },
+      ...Array.from({ length: 5 }, (_, index) => ({
+        id: `orphan-dead-${index}`,
+        status: 'running' as const,
+        clusterName: `cka-dead-${index}`,
+      })),
+    ];
+    for (const row of rows) {
+      store.createSession({
+        id: row.id,
+        accountId: 'reconcile-owner',
+        kind: 'exercise',
+        examId: null,
+        exerciseNumber: null,
+        status: row.status,
+        clusterName: row.clusterName,
+        createdAt: '2026-12-28T10:00:00.000Z',
+        startedAt: '2026-12-28T10:00:00.000Z',
+        updatedAt: row.status === 'paused' ? '2026-12-28T10:00:00.000Z' : '2026-12-30T10:00:00.000Z',
+      });
+    }
+
+    const emptyList = await app.inject({ method: 'GET', url: '/api/sessions', headers: otherAccount });
+    assert.equal(emptyList.statusCode, 200);
+    // Other-account rows are not exposed even though they consume capacity.
+    assert.equal((emptyList.json() as { sessions: unknown[] }).sessions.length, 0);
+
+    const created = await app.inject({ method: 'POST', url: '/api/sessions', payload: {} });
+    assert.equal(created.statusCode, 201, 'expired/orphaned rows must be reconciled before capacity rejection');
+    const createdBody = created.json() as { resourceCapacity: { limit: number; used: number; available: number } };
+    assert.deepEqual(createdBody.resourceCapacity, { limit: 7, used: 1, available: 6 });
+    assert.equal(sessions.list().length, 1);
+    assert.equal(store.getSession('orphan-no-cluster')?.status, 'failed');
+    assert.equal(store.getSession('orphan-dead-0')?.status, 'failed');
+    assert.equal(store.getSession('expired-paused')?.status, 'failed');
   } finally {
     await app.close();
   }

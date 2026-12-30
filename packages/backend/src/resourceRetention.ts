@@ -6,6 +6,8 @@ export const MAX_CONCURRENT_LEARNER_RESOURCES = 7 as const;
 
 export interface ResourceCapacity {
   limit: typeof MAX_CONCURRENT_LEARNER_RESOURCES;
+  used: number;
+  available: number;
 }
 
 export interface ResourceRetention {
@@ -17,9 +19,14 @@ export interface ResourceRetention {
   displayTimeZone: 'Asia/Jakarta';
 }
 
-export const resourceCapacity: ResourceCapacity = {
-  limit: MAX_CONCURRENT_LEARNER_RESOURCES,
-};
+export function resourceCapacityFor(used: number): ResourceCapacity {
+  const boundedUsed = Math.max(0, Math.min(MAX_CONCURRENT_LEARNER_RESOURCES, Math.trunc(used)));
+  return {
+    limit: MAX_CONCURRENT_LEARNER_RESOURCES,
+    used: boundedUsed,
+    available: MAX_CONCURRENT_LEARNER_RESOURCES - boundedUsed,
+  };
+}
 
 const DISPLAY_TIME_ZONE = 'Asia/Jakarta' as const;
 

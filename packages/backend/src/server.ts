@@ -38,7 +38,7 @@ import { SessionCapacityError, type Session, type SessionManager } from './sessi
 import type { TaskCheck, TaskVerifyResult } from './grader/types.ts';
 import type { SessionFilter, SessionStatus, Store } from './store.ts';
 import { summariseInsight, summariseMapping, summariseUsage } from './summary.ts';
-import { resourceCapacity, resourceRetentionFor } from './resourceRetention.ts';
+import { resourceCapacityFor, resourceRetentionFor } from './resourceRetention.ts';
 import { setupExercise } from './tasks/setup.ts';
 import {
   attachTerminal,
@@ -364,7 +364,7 @@ function questionFor(
   return withSolution ? { ...base, solution: question.solution } : base;
 }
 
-function sessionView(session: Session, now: number) {
+function sessionView(session: Session, now: number, capacity = resourceCapacityFor(0)) {
   return {
     id: session.id,
     cluster: session.cluster.name,
@@ -384,7 +384,7 @@ function sessionView(session: Session, now: number) {
       lastActivityAt: session.lastActivityAt ?? session.createdAt,
       nowMs: now,
     }),
-    resourceCapacity,
+    resourceCapacity: capacity,
   };
 }
 
@@ -394,6 +394,7 @@ function sessionSummaryWire(
   planPath?: number[] | null,
   title?: string | null,
   nowMs = Date.now(),
+  capacity = resourceCapacityFor(0),
 ) {
   return {
     id: row.id,
@@ -414,7 +415,7 @@ function sessionSummaryWire(
       lastActivityAt: row.updatedAt,
       nowMs,
     }),
-    resourceCapacity,
+    resourceCapacity: capacity,
   };
 }
 
@@ -1136,6 +1137,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       metrics.recordLabProvision('error', durationSeconds);
       throw err;
     }
+  };
+  const currentResourceCapacity = () => {
+    const manager = deps.sessions as SessionManager & { resourceCapacity?: () => ReturnType<typeof resourceCapacityFor> };
+    return typeof manager.resourceCapacity === 'function' ? manager.resourceCapacity() : resourceCapacityFor(0);
   };
 
   const emitLockscreenAudit = (
@@ -2690,7 +2695,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const owner = account.id;
     const session = await deps.sessions.attachCluster(request.params.name, owner);
     await auditAdmin(account, 'cluster_attached', 'cluster', request.params.name, { sessionId: session.id });
-    return sessionView(session, deps.sessions.now().getTime());
+    return sessionView(session, deps.sessions.now().getTime(), currentResourceCapacity());
   });
 
   app.post<{ Params: { name: string } }>('/api/admin/clusters/:name/stop', async (request, reply) => {
@@ -2793,7 +2798,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       cluster = await provisionWithMetrics(() => deps.sessions.createBlankCluster(title, owner));
     } catch (error) {
       if (error instanceof SessionCapacityError) {
-        return reply.code(429).send({ error: error.code, resourceCapacity });
+        return reply.code(429).send({ error: error.code, resourceCapacity: currentResourceCapacity() });
       }
       throw error;
     }
@@ -3350,10 +3355,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           if (existing.status === 'paused') {
             const resumed = await deps.sessions.resume(existing.id);
             if (resumed) {
-              return reply.code(200).send(sessionView(resumed, deps.sessions.now().getTime()));
+              return reply.code(200).send(sessionView(resumed, deps.sessions.now().getTime(), currentResourceCapacity()));
             }
           } else {
-            return reply.code(200).send(sessionView(existing, deps.sessions.now().getTime()));
+            return reply.code(200).send(sessionView(existing, deps.sessions.now().getTime(), currentResourceCapacity()));
           }
         }
         const initialLab =
@@ -3367,11 +3372,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           );
         } catch (error) {
           if (error instanceof SessionCapacityError) {
-            return reply.code(429).send({ error: error.code, resourceCapacity });
+            return reply.code(429).send({ error: error.code, resourceCapacity: currentResourceCapacity() });
           }
           throw error;
         }
-        return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
+        return reply.code(201).send(sessionView(session, deps.sessions.now().getTime(), currentResourceCapacity()));
       }
 
       // A session can start as a single-lab practice attempt instead of a timed
@@ -3408,7 +3413,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         for (const candidateId of pausedIds) {
           const resumed = await deps.sessions.resume(candidateId);
           if (resumed) {
-            return reply.code(200).send(sessionView(resumed, deps.sessions.now().getTime()));
+            return reply.code(200).send(sessionView(resumed, deps.sessions.now().getTime(), currentResourceCapacity()));
           }
         }
         if (body.resumeOnly) {
@@ -3423,11 +3428,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         );
       } catch (error) {
         if (error instanceof SessionCapacityError) {
-          return reply.code(429).send({ error: error.code, resourceCapacity });
+          return reply.code(429).send({ error: error.code, resourceCapacity: currentResourceCapacity() });
         }
         throw error;
       }
-      return reply.code(201).send(sessionView(session, deps.sessions.now().getTime()));
+      return reply.code(201).send(sessionView(session, deps.sessions.now().getTime(), currentResourceCapacity()));
     },
   );
 
@@ -3466,6 +3471,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         const durableStore = deps.store;
         const storeForSessions = callerAccount ? accountStore(callerAccount.id) : durableStore;
         const nowMs = deps.sessions.now().getTime();
+        const capacity = currentResourceCapacity();
         const rows = callerAccount
           ? storeForSessions.listSessions(filter)
           : deps.store
@@ -3483,6 +3489,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               storeForSessions.getLearnerState<string>(`session:title:${row.id}`) ??
               null,
               nowMs,
+              capacity,
             ),
           ),
         };
@@ -3517,6 +3524,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             deps.sessions.get(row.id)?.planPath ?? null,
             deps.sessions.get(row.id)?.title ?? null,
             deps.sessions.now().getTime(),
+            currentResourceCapacity(),
           ),
         ),
       };
@@ -3544,7 +3552,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           });
         }
       }
-      return sessionView(updated, deps.sessions.now().getTime());
+      return sessionView(updated, deps.sessions.now().getTime(), currentResourceCapacity());
     },
   );
 
@@ -3554,14 +3562,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     await terminalSandboxManager.reapSessionContainer(request.params.id);
     const paused = await deps.sessions.pause(request.params.id);
     if (!paused) return reply.code(404).send({ error: 'session not found' });
-    return sessionView(paused, deps.sessions.now().getTime());
+    return sessionView(paused, deps.sessions.now().getTime(), currentResourceCapacity());
   };
 
   const handleResume = async (request: import('fastify').FastifyRequest<{ Params: { id: string } }>, reply: import('fastify').FastifyReply) => {
     if (!enforceLabAccess(request, reply)) return reply;
     const resumed = await deps.sessions.resume(request.params.id);
     if (!resumed) return reply.code(404).send({ error: 'session not found' });
-    return sessionView(resumed, deps.sessions.now().getTime());
+    return sessionView(resumed, deps.sessions.now().getTime(), currentResourceCapacity());
   };
 
   /** Pause a live session: detach, persist `paused`, keep the cluster running. */
@@ -3580,14 +3588,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (!assertCallerOwnsSession(request, reply, request.params.id, active)) return reply;
     const recovered = await deps.sessions.recoverInterrupted(request.params.id);
     if (!recovered) return reply.code(410).send({ error: 'SESSION_UNAVAILABLE', message: 'This session no longer has a surviving cluster. Start a new lab to continue.' });
-    return sessionView(recovered, deps.sessions.now().getTime());
+    return sessionView(recovered, deps.sessions.now().getTime(), currentResourceCapacity());
   };
   app.post<{ Params: { id: string } }>('/api/sessions/:id/recover', handleRecoverInterrupted);
 
   app.get<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
     if (!enforceLabAccess(request, reply)) return reply;
     const session = await deps.sessions.getOrRehydrate(request.params.id);
-    if (session) return sessionView(session, deps.sessions.now().getTime());
+    if (session) return sessionView(session, deps.sessions.now().getTime(), currentResourceCapacity());
 
     // A live session that isn't in memory died in a previous process. Report
     // its durable `interrupted` status so the client can offer a restart rather
