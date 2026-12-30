@@ -256,6 +256,48 @@ test('reattaches a surviving managed sandbox after backend state loss before Dri
   }
 });
 
+test('captures an actual workspace file from a running labeled survivor before replacement cleanup', async () => {
+  const sessionId = 'sess-labeled-survivor';
+  const content = Buffer.from('survived backend restart\n');
+  const encodedPath = Buffer.from('from-survivor.txt').toString('base64');
+  const encodedContent = content.toString('base64');
+  const calls: string[] = [];
+  const runner: CommandRunner = {
+    async run(_command, args): Promise<CommandResult> {
+      if (args[0] === 'ps') {
+        calls.push('ps');
+        return { code: 0, stdout: 'survivor-id\n', stderr: '' };
+      }
+      if (args[0] === 'inspect' && args[1] === '--format') {
+        calls.push('inspect');
+        return { code: 0, stdout: `terminal\t${sessionId}\ttrue\n`, stderr: '' };
+      }
+      if (args[0] === 'exec') {
+        calls.push('exec');
+        return { code: 0, stdout: `${encodedPath}\t600\t1735550000\t${encodedContent}\n`, stderr: '' };
+      }
+      if (args[0] === 'rm' && args[1] === '-f') {
+        calls.push('rm');
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({ runner, env: { CKA_TERMINAL_SANDBOX_MODE: 'container' } });
+  try {
+    const recover = (manager as unknown as { recoverExistingContainerState: (id: string) => Promise<unknown> }).recoverExistingContainerState;
+    assert.ok(await recover.call(manager, sessionId));
+    const captured = await manager.captureWorkspace(sessionId, 1);
+    assert.equal(captured.files.length, 1);
+    assert.equal(captured.files[0]?.path, 'from-survivor.txt');
+    assert.equal(Buffer.from(captured.files[0]!.contentBase64, 'base64').toString(), 'survived backend restart\n');
+    await manager.reapSessionContainer(sessionId);
+    assert.ok(calls.indexOf('exec') >= 0 && calls.indexOf('exec') < calls.indexOf('rm'), `capture must precede replacement cleanup: ${calls.join(',')}`);
+  } finally {
+    await manager.close();
+  }
+});
+
 test('restores a file recovered from surviving /workspace when Drive has no files', async () => {
   const sessionId = 'sess-recovered-workspace-file';
   const root = mkdtempSync(join(tmpdir(), 'cka-recovered-workspace-'));

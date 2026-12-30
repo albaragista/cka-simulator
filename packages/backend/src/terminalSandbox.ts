@@ -2709,7 +2709,9 @@ export class TerminalSandboxManager {
       if (parts.length !== 4) throw new SandboxUnavailableError('Terminal workspace capture was malformed');
       const path = Buffer.from(parts[0]!, 'base64').toString('utf8');
       const epoch = Number(parts[2]);
-      const row = validateWorkspaceFileRecord({ labNumber, path, contentBase64: parts[3], sha256: createHash('sha256').update(Buffer.from(parts[3]!, 'base64')).digest('hex'), mode: Number.parseInt(parts[1]!, 10), modifiedAt: new Date(epoch * 1000).toISOString() }, labNumber);
+      // `stat -c %a` emits permissions as octal text (e.g. `600`), while the
+      // workspace record stores the numeric mode used by chmod (0o600).
+      const row = validateWorkspaceFileRecord({ labNumber, path, contentBase64: parts[3], sha256: createHash('sha256').update(Buffer.from(parts[3]!, 'base64')).digest('hex'), mode: Number.parseInt(parts[1]!, 8), modifiedAt: new Date(epoch * 1000).toISOString() }, labNumber);
       files.push(row);
     }
     const snapshot = { files, revision: workspaceRevision(files), updatedAt: new Date().toISOString() };
@@ -2842,20 +2844,70 @@ export class TerminalSandboxManager {
   }
 
   private async recoverExistingContainerState(sessionId: string): Promise<SessionSandboxState | undefined> {
-    const containerName = sandboxContainerNameFor(sessionId);
-    const result = await this.runner.run(
+    // Backend restarts can leave a valid labeled sandbox behind even when its
+    // deterministic name is no longer the only usable lookup key (for example
+    // after Docker recreated/renamed the container). Discover running labeled
+    // candidates first so recovery captures the real /workspace before launch
+    // is allowed to replace anything. Keep the name lookup as a compatibility
+    // fallback for older Docker/test implementations without `ps` output.
+    const listed = await this.runner.run(
       'docker',
       [
-        'inspect',
-        '--format',
-        '{{index .Config.Labels "cka.sandbox"}}\t{{index .Config.Labels "cka.session"}}\t{{.State.Running}}',
-        containerName,
+        'ps',
+        '-q',
+        '--filter',
+        'status=running',
+        '--filter',
+        `label=${SANDBOX_LABEL_KEY}=${SANDBOX_LABEL_VALUE}`,
+        '--filter',
+        `label=${SANDBOX_SESSION_LABEL_KEY}=${sessionId}`,
       ],
       { timeoutMs: 4_000 },
     ).catch(() => null);
-    if (!result || result.code !== 0) return undefined;
-    const [sandboxLabel, ownerLabel, running] = result.stdout.trim().split('\t');
-    if (sandboxLabel !== SANDBOX_LABEL_VALUE || ownerLabel !== sessionId || running !== 'true') return undefined;
+    const candidates = listed?.code === 0
+      ? listed.stdout.split(/\r?\n/).map((line) => line.trim()).filter(isSafeDockerToken)
+      : [];
+    const deterministicName = sandboxContainerNameFor(sessionId);
+    if (candidates.length === 0) candidates.push(deterministicName);
+
+    let containerName: string | undefined;
+    for (const candidate of candidates) {
+      const result = await this.runner.run(
+        'docker',
+        [
+          'inspect',
+          '--format',
+          '{{index .Config.Labels "cka.sandbox"}}\t{{index .Config.Labels "cka.session"}}\t{{.State.Running}}',
+          candidate,
+        ],
+        { timeoutMs: 4_000 },
+      ).catch(() => null);
+      if (!result || result.code !== 0) continue;
+      const [sandboxLabel, ownerLabel, running] = result.stdout.trim().split('\t');
+      if (sandboxLabel === SANDBOX_LABEL_VALUE && ownerLabel === sessionId && running === 'true') {
+        containerName = candidate;
+        break;
+      }
+    }
+    if (!containerName && !candidates.includes(deterministicName)) {
+      const result = await this.runner.run(
+        'docker',
+        [
+          'inspect',
+          '--format',
+          '{{index .Config.Labels "cka.sandbox"}}\t{{index .Config.Labels "cka.session"}}\t{{.State.Running}}',
+          deterministicName,
+        ],
+        { timeoutMs: 4_000 },
+      ).catch(() => null);
+      if (result?.code === 0) {
+        const [sandboxLabel, ownerLabel, running] = result.stdout.trim().split('\t');
+        if (sandboxLabel === SANDBOX_LABEL_VALUE && ownerLabel === sessionId && running === 'true') {
+          containerName = deterministicName;
+        }
+      }
+    }
+    if (!containerName) return undefined;
     const state: SessionSandboxState = {
       sessionId,
       clusterName: '',
