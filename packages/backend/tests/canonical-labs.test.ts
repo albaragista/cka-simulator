@@ -40,8 +40,8 @@ test('canonical Lab 10 materializes static-pod Verify commands with provenance',
   assert.equal(projection.verificationRows[1]!.actionable, true);
   assert.equal(projection.verificationRows[1]!.source.path, exercise.sourcePath);
   const effective = checkSetFor(exercise);
-  assert.equal(effective.source, 'derived');
-  assert.equal(effective.checks.length, 2);
+  assert.equal(effective.source, 'authored');
+  assert.equal(effective.checks.length, 8);
   assert.deepEqual(projection.actionableChecks.map((check) => check.id), effective.checks.map((check) => check.id));
 });
 
@@ -70,7 +70,7 @@ test('GET /api/admin/canonical-labs exposes effective Lab 1 and Lab 10 projectio
     const lab1 = labs.find((lab) => lab.number === 1)!;
     const lab10 = labs.find((lab) => lab.number === 10)!;
     assert.equal(lab1.verificationRows.length, 3);
-    assert.equal(lab10.actionableChecks[0]!.id, '10-derived-1');
+    assert.equal(lab10.actionableChecks[0]!.id, '10-static-path');
     assert.equal(lab10.source.path, content.byNumber.get(10)!.sourcePath);
   } finally { await app.close(); store.close(); }
 });

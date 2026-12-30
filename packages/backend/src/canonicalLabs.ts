@@ -130,4 +130,3 @@ export function projectCanonicalLab(exercise: Exercise): CanonicalLabProjection 
 export function projectCanonicalLabs(exercises: Exercise[]): CanonicalLabProjection[] {
   return exercises.map(projectCanonicalLab).sort((a, b) => a.number - b.number);
 }
-

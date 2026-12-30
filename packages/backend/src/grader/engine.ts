@@ -22,7 +22,7 @@ export function describeExpectation(expect: Expectation): string {
 }
 
 export function evaluateExpectation(expect: Expectation, result: { code: number; stdout: string; stderr: string }): boolean {
-  const combined = `${result.stdout}\n${result.stderr}`;
+  const combined = result.stderr ? `${result.stdout}\n${result.stderr}` : result.stdout;
   switch (expect.kind) {
     case 'exit-zero':
       return result.code === 0;

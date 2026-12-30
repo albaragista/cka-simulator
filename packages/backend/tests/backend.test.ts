@@ -13,7 +13,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { createClusterClient } from '../src/cluster/client.ts';
+import { createClusterClient, resolveKubectlBinary } from '../src/cluster/client.ts';
+import { selectedKubectlBinary } from '../src/cli.ts';
 import { ClusterManager, KIND_NODE_IMAGE, sessionClusterName } from '../src/cluster/kind.ts';
 import { loadContent } from '../src/content.ts';
 import { examStatus, MINUTE_MS, revealQuestion, startExam, submitExam } from '../src/exam.ts';
@@ -111,6 +112,39 @@ test('createClusterClient always targets the session kubeconfig', async () => {
   assert.equal(calls[1]!.args[0], '-c');
   assert.match(calls[1]!.args[1]!, /k\(\) \{ '\/opt\/kubectl' "\$@"; \}/);
   assert.equal(calls[1]!.env?.KUBECONFIG, '/tmp/s.kubeconfig');
+});
+
+test('createClusterClient does not re-read CKA_KUBECTL when the caller selected a binary', async () => {
+  const calls: string[] = [];
+  const previous = process.env.CKA_KUBECTL;
+  process.env.CKA_KUBECTL = '/usr/local/bin/kubectl';
+  try {
+    const runner: CommandRunner = {
+      async run(command, args) {
+        calls.push([command, ...args].join(' '));
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    };
+    const client = createClusterClient({ runner, kubeconfig: '/tmp/s.kubeconfig', clusterName: 'cka-test', kubectlBinary: 'kubectl' });
+    await client.kubectl(['version', '--client']);
+    assert.equal(calls[0], 'kubectl --kubeconfig /tmp/s.kubeconfig version --client');
+    assert.equal(resolveKubectlBinary('kubectl'), 'kubectl');
+  } finally {
+    if (previous === undefined) delete process.env.CKA_KUBECTL;
+    else process.env.CKA_KUBECTL = previous;
+  }
+});
+
+test('selectedKubectlBinary does not fall back to an invalid CKA_KUBECTL override', () => {
+  const previous = process.env.CKA_KUBECTL;
+  process.env.CKA_KUBECTL = '/usr/local/bin/kubectl';
+  try {
+    assert.equal(selectedKubectlBinary(undefined), 'kubectl');
+    assert.equal(resolveKubectlBinary(selectedKubectlBinary(undefined)), 'kubectl');
+  } finally {
+    if (previous === undefined) delete process.env.CKA_KUBECTL;
+    else process.env.CKA_KUBECTL = previous;
+  }
 });
 
 // ---------------------------------------------------------------------------
