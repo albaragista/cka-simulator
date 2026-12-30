@@ -29,6 +29,7 @@ export { parseServerTerminalFrame };
 
 export const RESIZE_DEBOUNCE_MS = 100;
 export const TERMINAL_HANDSHAKE_TIMEOUT_MS = 15_000;
+export const TERMINAL_HEARTBEAT_INTERVAL_MS = 30_000;
 
 export type TerminalStatus = 'connecting' | 'open' | 'closed' | 'error' | 'policy_locked';
 
@@ -97,6 +98,8 @@ export interface TerminalConnectionOptions {
   clearTimeoutFn?: (handle: TimeoutHandle) => void;
   /** Maximum time to wait for the first server frame proving sandbox readiness. */
   handshakeTimeoutMs?: number;
+  /** Keep an open, otherwise-quiet sandbox lease alive. */
+  heartbeatIntervalMs?: number;
 }
 
 export interface TerminalConnectionHandle {
@@ -293,6 +296,7 @@ export function connectTerminalSession(
     setTimeoutFn = (fn: () => void, ms: number) => globalThis.setTimeout(fn, ms),
     clearTimeoutFn = (handle: TimeoutHandle) => globalThis.clearTimeout(handle),
     handshakeTimeoutMs = TERMINAL_HANDSHAKE_TIMEOUT_MS,
+    heartbeatIntervalMs = TERMINAL_HEARTBEAT_INTERVAL_MS,
   } = options;
 
   const debounceMs =
@@ -320,6 +324,7 @@ export function connectTerminalSession(
   let pendingResize: ResizeDimensions | null = null;
   let resizeTimer: TimeoutHandle | null = null;
   let handshakeTimer: TimeoutHandle | null = null;
+  let heartbeatTimer: TimeoutHandle | null = null;
 
   const handshakeTimeout =
     typeof handshakeTimeoutMs === 'number' && Number.isFinite(handshakeTimeoutMs) && handshakeTimeoutMs >= 0
@@ -344,6 +349,29 @@ export function connectTerminalSession(
       clearTimeoutFn(handshakeTimer);
       handshakeTimer = null;
     }
+  };
+
+  const clearHeartbeatTimer = (): void => {
+    if (heartbeatTimer !== null) {
+      clearTimeoutFn(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
+
+  const heartbeatInterval =
+    typeof heartbeatIntervalMs === 'number' && Number.isFinite(heartbeatIntervalMs) && heartbeatIntervalMs > 0
+      ? heartbeatIntervalMs
+      : TERMINAL_HEARTBEAT_INTERVAL_MS;
+
+  const scheduleHeartbeat = (): void => {
+    clearHeartbeatTimer();
+    heartbeatTimer = setTimeoutFn(() => {
+      heartbeatTimer = null;
+      if (isSocketReady()) {
+        socket!.send(JSON.stringify({ type: 'heartbeat' }));
+        scheduleHeartbeat();
+      }
+    }, heartbeatInterval);
   };
 
   const isSocketReady = (): boolean =>
@@ -424,6 +452,7 @@ export function connectTerminalSession(
 
   const completeHandshake = (): void => {
     clearHandshakeTimer();
+    scheduleHeartbeat();
     handshakeComplete = true;
     clearPendingResizeTimer();
     lastSentResize = null;
@@ -467,23 +496,24 @@ export function connectTerminalSession(
     }
     socket = ws;
     clearHandshakeTimer();
-    handshakeTimer = setTimeoutFn(() => {
-      if (cancelled || closed || socket !== ws || handshakeComplete) return;
-      handshakeTimer = null;
-      handshakeComplete = false;
-      closed = true;
-      socket = null;
-      onDisconnect?.({ code: null, reason: 'terminal_handshake_timeout', suppressed: false });
-      onStatus?.('error');
-      ws.onopen = null;
-      ws.onmessage = null;
-      ws.onclose = null;
-      ws.onerror = null;
-      ws.close(1000, 'terminal_handshake_timeout');
-    }, handshakeTimeout);
 
     ws.onopen = () => {
       if (cancelled || closed || socket !== ws) return;
+      clearHandshakeTimer();
+      handshakeTimer = setTimeoutFn(() => {
+        if (cancelled || closed || socket !== ws || handshakeComplete) return;
+        handshakeTimer = null;
+        handshakeComplete = false;
+        closed = true;
+        socket = null;
+        onDisconnect?.({ code: null, reason: 'terminal_handshake_timeout', suppressed: false });
+        onStatus?.('error');
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.close(1000, 'terminal_handshake_timeout');
+      }, handshakeTimeout);
       clearPendingResizeTimer();
       lastSentResize = null;
       if (ticket !== null) {
@@ -521,6 +551,7 @@ export function connectTerminalSession(
     ws.onclose = (event) => {
       if (cancelled || socket !== ws) return;
       clearHandshakeTimer();
+      clearHeartbeatTimer();
       closed = true;
       resetResizeState();
       const closeCode = typeof event?.code === 'number' ? event.code : null;
@@ -580,6 +611,7 @@ export function connectTerminalSession(
     ws.onerror = () => {
       if (cancelled || socket !== ws) return;
       clearHandshakeTimer();
+      clearHeartbeatTimer();
       clearPendingResizeTimer();
       if (shouldSuppressTransientDisconnect?.()) {
         return;
@@ -635,6 +667,7 @@ export function connectTerminalSession(
       closed = true;
       handshakeComplete = false;
       clearHandshakeTimer();
+      clearHeartbeatTimer();
       resetResizeState();
       const activeSocket = socket;
       socket = null;

@@ -250,6 +250,30 @@ test('attachTerminal bridges PTY output, input, resize and close', () => {
   assert.equal(killed, true);
 });
 
+test('attachTerminal treats heartbeat as activity without forwarding it to the PTY', () => {
+  const messageHandlers: ((data: string) => void)[] = [];
+  const written: string[] = [];
+  let activityCount = 0;
+  const pty: PtyProcessLike = {
+    onData: () => {},
+    onExit: () => {},
+    write: (data) => written.push(data),
+    resize: () => {},
+    kill: () => {},
+  };
+  const socket: TerminalSocket = {
+    send: () => {},
+    close: () => {},
+    onMessage: (handler) => messageHandlers.push(handler),
+    onClose: () => {},
+  };
+
+  attachTerminal(socket, pty, { onActivity: () => activityCount++ });
+  messageHandlers[0]!(JSON.stringify({ type: 'heartbeat' }));
+  assert.equal(activityCount, 1);
+  assert.deepEqual(written, []);
+});
+
 // ---------------------------------------------------------------------------
 // HTTP API
 // ---------------------------------------------------------------------------

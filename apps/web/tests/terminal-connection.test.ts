@@ -5,6 +5,7 @@ import { ApiRequestError } from '../src/lib/api.ts';
 import {
   connectTerminalSession,
   RESIZE_DEBOUNCE_MS,
+  TERMINAL_HEARTBEAT_INTERVAL_MS,
   TERMINAL_HANDSHAKE_TIMEOUT_MS,
   type TerminalAdminOverrideState,
   type TerminalLike,
@@ -209,7 +210,7 @@ test('ticketed mode (production & preview) sends ONLY ticket on open, gates resi
     fakeTimers.advance(RESIZE_DEBOUNCE_MS);
     assert.equal(ws.sent.length, 4);
     assert.deepEqual(JSON.parse(ws.sent[3]!), { type: 'resize', cols: 140, rows: 44 });
-    assert.equal(fakeTimers.activeCount(), 0);
+    assert.equal(fakeTimers.activeCount(), 1); // heartbeat lease timer remains until dispose
 
     ws.triggerMessage('No resources found\r\n');
     assert.deepEqual(term.output, ['root@controlplane:~# ', 'No resources found\r\n']);
@@ -419,6 +420,64 @@ test('unresponsive terminal handshake times out instead of leaving the UI in con
   assert.deepEqual(socket!.closeCalls, [{ code: 1000, reason: 'terminal_handshake_timeout' }]);
   assert.equal(fakeTimers.activeCount(), 0);
 
+  handle.dispose();
+});
+
+test('handshake timeout does not start until the WebSocket is open', () => {
+  const term = new FakeTerminal();
+  const fakeTimers = createFakeTimers();
+  const statuses: TerminalStatus[] = [];
+  let socket: FakeSocket | null = null;
+  connectTerminalSession({
+    sessionId: 'delayed-open',
+    term,
+    refit: () => {},
+    onStatus: (status) => statuses.push(status),
+    currentOrigin: 'http://localhost:5173',
+    env: { PROD: true },
+    createWebSocket: (url) => {
+      socket = new FakeSocket(url);
+      return socket;
+    },
+    openReadyState: WS_OPEN,
+    handshakeTimeoutMs: 100,
+    setTimeoutFn: fakeTimers.setTimeoutFn,
+    clearTimeoutFn: fakeTimers.clearTimeoutFn,
+  });
+
+  fakeTimers.advance(1000);
+  assert.deepEqual(statuses, ['connecting']);
+  socket!.triggerOpen();
+  fakeTimers.advance(100);
+  assert.deepEqual(statuses, ['connecting', 'error']);
+});
+
+test('open terminal sends heartbeats to keep an otherwise-quiet sandbox lease alive', () => {
+  const term = new FakeTerminal();
+  const fakeTimers = createFakeTimers();
+  const sockets: FakeSocket[] = [];
+  const handle = connectTerminalSession({
+    sessionId: 'heartbeat-session',
+    term,
+    refit: () => {},
+    currentOrigin: 'http://localhost:5173',
+    env: { PROD: true },
+    createWebSocket: (url) => {
+      const ws = new FakeSocket(url);
+      sockets.push(ws);
+      return ws;
+    },
+    openReadyState: WS_OPEN,
+    setTimeoutFn: fakeTimers.setTimeoutFn,
+    clearTimeoutFn: fakeTimers.clearTimeoutFn,
+    heartbeatIntervalMs: TERMINAL_HEARTBEAT_INTERVAL_MS,
+  });
+
+  const ws = sockets[0]!;
+  ws.triggerOpen();
+  ws.triggerMessage(JSON.stringify({ type: 'output', data: 'ready' }));
+  fakeTimers.advance(TERMINAL_HEARTBEAT_INTERVAL_MS);
+  assert.deepEqual(JSON.parse(ws.sent.at(-1)!), { type: 'heartbeat' });
   handle.dispose();
 });
 
@@ -720,7 +779,7 @@ test('dispose() closes active and connecting sockets with WS code 1000 and reaso
     ws.triggerOpen();
     ws.triggerMessage('learner@cka-sandbox:~$ ');
     handle.sendResize(130, 40);
-    assert.equal(fakeTimers.activeCount(), 1);
+    assert.equal(fakeTimers.activeCount(), 2); // resize debounce + heartbeat lease timer
 
     handle.dispose();
     assert.equal(ws.closed, true);
