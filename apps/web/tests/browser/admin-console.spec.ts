@@ -33,7 +33,7 @@ test('authenticated admin can navigate to the Admin Console and load durable pan
 });
 
 test('top-level Admin Console navigation exposes exactly four accessible sections', async ({ page }) => {
-  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false } }) }));
+  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'CKA_ADMIN', banned: false } }) }));
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false }) }));
   for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
   await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
@@ -51,7 +51,7 @@ test('top-level Admin Console navigation exposes exactly four accessible section
 });
 
 test('JSON grading editor exposes tabs, add/remove controls, and blocks save for invalid JSON', async ({ page }) => {
-  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false } }) }));
+  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'CKA_ADMIN', banned: false } }) }));
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false }) }));
   for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
   await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
@@ -70,7 +70,7 @@ test('JSON grading editor exposes tabs, add/remove controls, and blocks save for
 });
 
 test('existing canonical overrides populate verification evidence and actionable rows for Lab 1 and Lab 10', async ({ page }) => {
-  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false }, neonAuthConfigured: true }) }));
+  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'CKA_ADMIN', banned: false }, neonAuthConfigured: true }) }));
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false, expiresAt: null }) }));
   for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
   await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
@@ -92,7 +92,7 @@ test('existing canonical overrides populate verification evidence and actionable
 });
 
 test('verify-block rows open complete without import/copy and blank actionable rows stay hidden', async ({ page }) => {
-  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false } }) }));
+  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'CKA_ADMIN', banned: false } }) }));
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false, expiresAt: null }) }));
   for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
   await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
@@ -111,7 +111,7 @@ test('verify-block rows open complete without import/copy and blank actionable r
 });
 
 test('canonical editor saves arbitrary reference text unchanged', async ({ page }) => {
-  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false } }) }));
+  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'CKA_ADMIN', banned: false } }) }));
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false, expiresAt: null }) }));
   for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
   await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
@@ -139,7 +139,7 @@ test.describe('canonical editor mobile regression', () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
   test('shows derived Lab 1 and Lab 10 checks without import/copy controls', async ({ page }) => {
-    await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false } }) }));
+    await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'CKA_ADMIN', banned: false } }) }));
     await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: false, configured: false, unlocked: false }) }));
     await page.route('**/api/admin/**', (route) => {
       const url = route.request().url();
@@ -189,7 +189,7 @@ test('cancelled destructive actions do not call the admin API', async ({ page })
 
 test('shows read-only lockscreen protection state for enabled and disabled startup configuration', async ({ page }) => {
   await page.route('**/api/lockscreen/status', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ enabled: true, configured: true, unlocked: true, expiresAt: '2026-12-27T12:00:00.000Z' }) }));
-  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'admin', banned: false } }) }));
+  await page.route('**/api/auth/session', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, authenticated: true, user: { email: 'admin@example.com', role: 'CKA_ADMIN', banned: false } }) }));
   for (const path of ['users', 'labs', 'activity', 'sessions', 'clusters', 'resources']) await page.route(`**/api/admin/${path}`, (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ [path]: [] }) }));
   await page.route('**/api/admin/aws-resources', (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ available: false }) }));
   await page.goto('/#admin');
