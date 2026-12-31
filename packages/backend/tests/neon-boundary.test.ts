@@ -1153,6 +1153,67 @@ test('Neon admin activity hydrates Date-valued audit timestamps for authenticate
   }
 });
 
+test('Neon auth routes hydrate Date-valued admin rows without leaking a generic 500', async () => {
+  const pool = new FakeNeonPgPool();
+  const token = 'neon-auth-date-token';
+  const now = '2026-12-27T00:00:00.000Z';
+  await pool.query(`INSERT INTO "cka_production"."auth_accounts" (id, provider, provider_sub, email, name, picture_url, scopes, access_token_enc, refresh_token_enc, token_expires_at, created_at, updated_at, role, banned) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, [
+    'neon-auth-date', 'google', 'neon-auth-date-sub', 'allowed@example.test', 'Learner', null, 'profile', 'enc', null, '2099-01-01T00:00:00.000Z', now, now, null, false,
+  ]);
+  await pool.query(`INSERT INTO "cka_production"."auth_sessions" (id, account_id, expires_at, created_at, last_seen_at) VALUES ($1,$2,$3,$4,$5)`, [
+    sha256Hex(token), 'neon-auth-date', '2099-01-01T00:00:00.000Z', now, now,
+  ]);
+  const date = new Date('2026-12-26T23:59:00.000Z');
+  await pool.query(`INSERT INTO "cka_production"."admin_labs" (id, title, description, domain, metadata_json, published, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [
+    'date-lab', 'Date Lab', null, null, '{}', false, date, date,
+  ]);
+  await pool.query(`INSERT INTO "cka_production"."admin_override_requests" (id, actor_account_id, environment, lab_id, session_id, command_hash, block_reason, admin_reason, status, expires_at, token_hash, confirmed_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, [
+    'date-override', 'neon-auth-date', 'production', 'date-lab', null, 'h'.repeat(64), 'blocked', 'review', 'pending', date, null, date, date,
+  ]);
+
+  const { store, sync } = createNeonBackedStore(pool, 'cka_production');
+  const content = loadContent();
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const app = buildServer({
+    content,
+    sessions,
+    store,
+    neonStoreSync: sync,
+    authEnv: {
+      CKA_PUBLIC_MODE: 'true',
+      CKA_ALLOWED_ORIGINS: 'http://localhost:5173',
+      CKA_AUTH_ALLOWED_EMAILS: 'allowed@example.test',
+      GOOGLE_CLIENT_ID: 'client-id',
+      GOOGLE_CLIENT_SECRET: 'client-secret',
+      GOOGLE_REDIRECT_URI: 'http://localhost:5173/api/auth/google/callback',
+      CKA_TOKEN_ENCRYPTION_KEY: '1'.repeat(64),
+    },
+  });
+  try {
+    const session = await app.inject({ method: 'GET', url: '/api/auth/session', headers: { cookie: `cka_session=${token}` } });
+    assert.equal(session.statusCode, 200);
+    assert.equal(session.json().authenticated, true);
+
+    const start = await app.inject({ method: 'GET', url: '/api/auth/google/start?scope=profile' });
+    assert.equal(start.statusCode, 302);
+    assert.match(String(start.headers.location), /^https:\/\/accounts\.google\.com\//);
+
+    // A transient Neon failure remains opaque and fail-closed on both auth
+    // entry points; it must not become Fastify's generic internal_server_error.
+    pool.failNextQueryError = new Error('simulated Neon hydration failure');
+    const failedSession = await app.inject({ method: 'GET', url: '/api/auth/session', headers: { cookie: `cka_session=${token}` } });
+    assert.equal(failedSession.statusCode, 503);
+    assert.deepEqual(failedSession.json(), { error: 'AUTH_STORAGE_UNAVAILABLE' });
+    pool.failNextQueryError = new Error('simulated Neon hydration failure');
+    const failedStart = await app.inject({ method: 'GET', url: '/api/auth/google/start?scope=profile' });
+    assert.equal(failedStart.statusCode, 503);
+    assert.deepEqual(failedStart.json(), { error: 'AUTH_STORAGE_UNAVAILABLE' });
+  } finally {
+    await app.close();
+    store.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 4. Zero-DB /health, /ready, /api/health & Lazy Pool + Fail-Closed Startup
 // ---------------------------------------------------------------------------
