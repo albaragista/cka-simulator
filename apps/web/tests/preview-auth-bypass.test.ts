@@ -88,10 +88,6 @@ class FakeSocket implements TerminalSocketLike {
     this.readyState = WS_OPEN;
     this.onopen?.({});
   }
-
-  triggerMessage(data: string): void {
-    this.onmessage?.({ data });
-  }
 }
 
 class FakeTerminal implements TerminalLike {
@@ -281,7 +277,6 @@ test('Stage 4 same-origin *.trycloudflare.com connects WS directly while Vercel/
     assert.equal(sockets.length, 1);
     assert.equal(sockets[0]!.url, 'wss://demo-preview.trycloudflare.com/ws/terminal?session=stage4-1');
     sockets[0]!.triggerOpen();
-    sockets[0]!.triggerMessage(JSON.stringify({ type: 'admin_override', active: false, available: false, expiresAt: null }));
     assert.deepEqual(statuses, ['connecting', 'open']);
     assert.deepEqual(JSON.parse(sockets[0]!.sent[0]!), { type: 'resize', cols: 120, rows: 36 });
     handle.dispose();

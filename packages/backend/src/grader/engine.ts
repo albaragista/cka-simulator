@@ -22,7 +22,7 @@ export function describeExpectation(expect: Expectation): string {
 }
 
 export function evaluateExpectation(expect: Expectation, result: { code: number; stdout: string; stderr: string }): boolean {
-  const combined = result.stderr ? `${result.stdout}\n${result.stderr}` : result.stdout;
+  const combined = `${result.stdout}\n${result.stderr}`;
   switch (expect.kind) {
     case 'exit-zero':
       return result.code === 0;
@@ -49,7 +49,6 @@ export function evaluateExpectation(expect: Expectation, result: { code: number;
 }
 
 export function commandOf(check: Check): string {
-  if (check.displayCommand) return check.displayCommand;
   if (check.script) {
     const first = check.script.split('\n').find((line) => line.trim() && !line.trim().startsWith('#'));
     return first?.trim() ?? check.script.trim();

@@ -28,8 +28,6 @@ export type {
 export { parseServerTerminalFrame };
 
 export const RESIZE_DEBOUNCE_MS = 100;
-export const TERMINAL_HANDSHAKE_TIMEOUT_MS = 15_000;
-export const TERMINAL_HEARTBEAT_INTERVAL_MS = 30_000;
 
 export type TerminalStatus = 'connecting' | 'open' | 'closed' | 'error' | 'policy_locked';
 
@@ -96,10 +94,6 @@ export interface TerminalConnectionOptions {
   /** Optional timer injection for deterministic unit tests. */
   setTimeoutFn?: (fn: () => void, ms: number) => TimeoutHandle;
   clearTimeoutFn?: (handle: TimeoutHandle) => void;
-  /** Maximum time to wait for the first server frame proving sandbox readiness. */
-  handshakeTimeoutMs?: number;
-  /** Keep an open, otherwise-quiet sandbox lease alive. */
-  heartbeatIntervalMs?: number;
 }
 
 export interface TerminalConnectionHandle {
@@ -256,16 +250,14 @@ const NOOP_HANDLE: TerminalConnectionHandle = {
  *   proxying `./run.sh` with neither `VITE_PREVIEW_API_BASE_URL` nor
  *   `VITE_PREVIEW_WS_BASE_URL` configured): connects directly to
  *   `/ws/terminal?session=...` without requesting a ticket or sending a ticket
- *   frame, but waits for the first server frame before emitting `'open'` and
- *   restoring the Drive workspace. This prevents workspace restore from racing
- *   the backend sandbox/container attach.
+ *   frame, emitting `'open'` and the initial `resize` frame on `socket.onopen`.
  * - In `'production'` and all other `'preview'` modes (Vercel Preview,
  *   `VITE_ALLOWED_PREVIEW_ORIGINS`, or configured `VITE_PREVIEW_*_BASE_URL`):
  *   requests a one-use ticket first, sends ONLY `{ type: 'ticket', ticket }` on
  *   `socket.onopen`, and gates `'open'` plus all outbound `resize`/`input`
- *   frames until the first server PTY/control message arrives on
- *   `socket.onmessage` (proving the backend terminal is attached and avoiding
- *   both the ticket redemption race and the local workspace-restore race).
+ *   frames until the first server PTY message arrives on `socket.onmessage`
+ *   (proving async ticket redemption completed on the backend and avoiding the
+ *   `1008 invalid terminal ticket` handshake race).
  * - Deduplicates unchanged `(cols, rows)` resize frames per connection, sends
  *   the initial resize immediately upon open/handshake readiness, and applies a
  *   trailing debounce (`RESIZE_DEBOUNCE_MS = 100`) to subsequent dimension
@@ -295,8 +287,6 @@ export function connectTerminalSession(
     resizeDebounceMs = RESIZE_DEBOUNCE_MS,
     setTimeoutFn = (fn: () => void, ms: number) => globalThis.setTimeout(fn, ms),
     clearTimeoutFn = (handle: TimeoutHandle) => globalThis.clearTimeout(handle),
-    handshakeTimeoutMs = TERMINAL_HANDSHAKE_TIMEOUT_MS,
-    heartbeatIntervalMs = TERMINAL_HEARTBEAT_INTERVAL_MS,
   } = options;
 
   const debounceMs =
@@ -323,13 +313,6 @@ export function connectTerminalSession(
   let lastSentResize: ResizeDimensions | null = null;
   let pendingResize: ResizeDimensions | null = null;
   let resizeTimer: TimeoutHandle | null = null;
-  let handshakeTimer: TimeoutHandle | null = null;
-  let heartbeatTimer: TimeoutHandle | null = null;
-
-  const handshakeTimeout =
-    typeof handshakeTimeoutMs === 'number' && Number.isFinite(handshakeTimeoutMs) && handshakeTimeoutMs >= 0
-      ? handshakeTimeoutMs
-      : TERMINAL_HANDSHAKE_TIMEOUT_MS;
 
   const clearPendingResizeTimer = (): void => {
     if (resizeTimer !== null) {
@@ -342,36 +325,6 @@ export function connectTerminalSession(
     clearPendingResizeTimer();
     lastSentResize = null;
     pendingResize = null;
-  };
-
-  const clearHandshakeTimer = (): void => {
-    if (handshakeTimer !== null) {
-      clearTimeoutFn(handshakeTimer);
-      handshakeTimer = null;
-    }
-  };
-
-  const clearHeartbeatTimer = (): void => {
-    if (heartbeatTimer !== null) {
-      clearTimeoutFn(heartbeatTimer);
-      heartbeatTimer = null;
-    }
-  };
-
-  const heartbeatInterval =
-    typeof heartbeatIntervalMs === 'number' && Number.isFinite(heartbeatIntervalMs) && heartbeatIntervalMs > 0
-      ? heartbeatIntervalMs
-      : TERMINAL_HEARTBEAT_INTERVAL_MS;
-
-  const scheduleHeartbeat = (): void => {
-    clearHeartbeatTimer();
-    heartbeatTimer = setTimeoutFn(() => {
-      heartbeatTimer = null;
-      if (isSocketReady()) {
-        socket!.send(JSON.stringify({ type: 'heartbeat' }));
-        scheduleHeartbeat();
-      }
-    }, heartbeatInterval);
   };
 
   const isSocketReady = (): boolean =>
@@ -451,8 +404,6 @@ export function connectTerminalSession(
   };
 
   const completeHandshake = (): void => {
-    clearHandshakeTimer();
-    scheduleHeartbeat();
     handshakeComplete = true;
     clearPendingResizeTimer();
     lastSentResize = null;
@@ -495,42 +446,25 @@ export function connectTerminalSession(
       return;
     }
     socket = ws;
-    clearHandshakeTimer();
 
     ws.onopen = () => {
       if (cancelled || closed || socket !== ws) return;
-      clearHandshakeTimer();
-      handshakeTimer = setTimeoutFn(() => {
-        if (cancelled || closed || socket !== ws || handshakeComplete) return;
-        handshakeTimer = null;
-        handshakeComplete = false;
-        closed = true;
-        socket = null;
-        onDisconnect?.({ code: null, reason: 'terminal_handshake_timeout', suppressed: false });
-        onStatus?.('error');
-        ws.onopen = null;
-        ws.onmessage = null;
-        ws.onclose = null;
-        ws.onerror = null;
-        ws.close(1000, 'terminal_handshake_timeout');
-      }, handshakeTimeout);
       clearPendingResizeTimer();
       lastSentResize = null;
       if (ticket !== null) {
         // One-use ticket is sent as the sole first frame; never in the URL.
         // Do not emit 'open' or send resize/input while async server ticket
-        // redemption is still in flight. Unticketed localhost connections also
-        // wait for the server's first frame below so backend sandbox setup is
-        // complete before Drive restoration starts.
+        // redemption is still in flight.
         ws.send(terminalTicketFrame(ticket));
         return;
       }
+      completeHandshake();
     };
 
     ws.onmessage = (event) => {
       if (cancelled || closed || socket !== ws) return;
       if (typeof event.data !== 'string') return;
-      if (!handshakeComplete) {
+      if (!handshakeComplete && ticket !== null) {
         completeHandshake();
       }
       const frame = parseServerTerminalFrame(event.data);
@@ -550,8 +484,6 @@ export function connectTerminalSession(
 
     ws.onclose = (event) => {
       if (cancelled || socket !== ws) return;
-      clearHandshakeTimer();
-      clearHeartbeatTimer();
       closed = true;
       resetResizeState();
       const closeCode = typeof event?.code === 'number' ? event.code : null;
@@ -610,8 +542,6 @@ export function connectTerminalSession(
 
     ws.onerror = () => {
       if (cancelled || socket !== ws) return;
-      clearHandshakeTimer();
-      clearHeartbeatTimer();
       clearPendingResizeTimer();
       if (shouldSuppressTransientDisconnect?.()) {
         return;
@@ -666,8 +596,6 @@ export function connectTerminalSession(
       cancelled = true;
       closed = true;
       handshakeComplete = false;
-      clearHandshakeTimer();
-      clearHeartbeatTimer();
       resetResizeState();
       const activeSocket = socket;
       socket = null;

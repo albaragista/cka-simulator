@@ -11,7 +11,6 @@ import { useVisualViewport } from '../hooks/useVisualViewport.ts';
 import { useMobileMode } from '../lib/mobileMode.ts';
 import {
   getKnowledgeRead,
-  getLabNotes,
   getSession,
   getSubmittedExam,
   listExercises,
@@ -42,18 +41,14 @@ import { getKnowledgeForLab } from '../lib/knowledgeBase.ts';
 import { deadlineAfterSubmit, deadlineFrom, isRevealed, isSubmitted, nextRevealPhase, nextSubmitPhase, revealedCount, submitButton, submitToast, type RevealPhase, type SubmitPhase } from '../lib/examState.ts';
 import { formatDuration, pauseRemaining, resumeDeadline } from '../lib/timer.ts';
 import { PauseOverlay } from '../components/PauseOverlay.tsx';
-import type { ExerciseSummary, HistoryEntry, MockExamDetail, MockQuestion, QuestionResultWire, ResourceRetentionWire, SessionSummaryWire, SessionView, SubmitReason, TaskSystemState, TaskVerifyResultWire } from '../lib/types.ts';
+import type { ExerciseSummary, HistoryEntry, MockExamDetail, MockQuestion, QuestionResultWire, SessionSummaryWire, SessionView, SubmitReason, TaskSystemState, TaskVerifyResultWire } from '../lib/types.ts';
 import { allPassed, nextUnlockedIndex, rowStates } from '../lib/taskChecklist.ts';
 import { passingExerciseNumbers } from '../lib/history.ts';
-import type { LabNoteSummary } from '../lib/api.ts';
 
 const RESYNC_MS = 30_000;
 const CONFIRM_MS = 4_000;
 /** Re-render at least this often so the clock never waits on the server resync. */
 const MIN_TICK_MS = 500;
-const TASK_PANE_DEFAULT_PX = 480;
-const TASK_PANE_MIN_PX = 352;
-const TASK_PANE_MAX_RATIO = 0.55;
 
 export type MobileWorkspaceTab = 'task' | 'terminal' | 'aux';
 
@@ -77,8 +72,6 @@ interface ExamScreenProps {
   exitingSession?: boolean;
   /** Called when the server confirms an updated SessionView (e.g. lab switch PATCH). */
   onSessionUpdated?: (session: SessionView) => void;
-  /** Latest Drive workspace revision for conflict-aware pause/end sync. */
-  onWorkspaceRevisionChange?: (revision: string | null) => void;
   /** Present when the server admin passphrase lock screen is enabled and unlocked. */
   onLock?: () => void;
   locking?: boolean;
@@ -114,7 +107,6 @@ export function ExamScreen({
   switchingSession = false,
   exitingSession = false,
   onSessionUpdated,
-  onWorkspaceRevisionChange,
   onLock,
   locking = false,
   mobileMode,
@@ -123,32 +115,12 @@ export function ExamScreen({
 }: ExamScreenProps) {
   const { isMobileMode: detectedMobileMode } = useMobileMode();
   const isMobileMode = mobileMode ?? detectedMobileMode;
-  const isLabOnly = exam === null;
   useVisualViewport({ pinScrollTop: isMobileMode });
 
   const [mobileTab, setMobileTab] = useState<MobileWorkspaceTab>(initialMobileTab);
-  const [mobileAuxView, setMobileAuxView] = useState<'nav' | 'ref'>(() => (isLabOnly && initialMobileTab === 'aux' ? 'ref' : 'nav'));
   const [taskPeekExpanded, setTaskPeekExpanded] = useState(false);
-  const [taskPaneWidth, setTaskPaneWidth] = useState(() => {
-    try {
-      const stored = Number(window.localStorage.getItem('cka:task-pane-width'));
-      return Number.isFinite(stored) && stored >= TASK_PANE_MIN_PX ? stored : TASK_PANE_DEFAULT_PX;
-    } catch {
-      return TASK_PANE_DEFAULT_PX;
-    }
-  });
-  const [labNotes, setLabNotes] = useState<LabNoteSummary[]>([]);
-  const [notesOpen, setNotesOpen] = useState(false);
-  const noteFocusRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    try {
-      window.localStorage.setItem('cka:task-pane-width', String(taskPaneWidth));
-    } catch {
-      // Browser storage is optional.
-    }
-  }, [taskPaneWidth]);
-
+  const isLabOnly = exam === null;
   const questions = exam?.questions ?? [];
   const first = questions[0]?.number ?? 1;
   const total = questions.length;
@@ -633,32 +605,6 @@ export function ExamScreen({
     void labSwitchControllerRef.current?.selectLab(nextLab);
   }, []);
 
-  const refreshLabNotes = useCallback(() => {
-    if (!isLabOnly) return;
-    void getLabNotes(session.id)
-      .then((result) => setLabNotes(result.notes))
-      .catch(() => undefined);
-  }, [isLabOnly, session.id]);
-
-  useEffect(() => {
-    refreshLabNotes();
-  }, [refreshLabNotes]);
-
-  useEffect(() => {
-    if (noteFocusRef.current !== lab) return;
-    const target = noteFocusRef.current;
-    noteFocusRef.current = null;
-    window.requestAnimationFrame(() => document.getElementById(`lab-note-${target}`)?.focus());
-  }, [lab]);
-
-  const jumpToSavedNote = useCallback((exerciseNumber: number) => {
-    noteFocusRef.current = exerciseNumber;
-    setNotesOpen(false);
-    setMobileAuxView('nav');
-    setMobileTab('task');
-    selectLab(exerciseNumber);
-  }, [selectLab]);
-
   const exercisesGuardRef = useRef<LatestRequestGuard | null>(null);
   useEffect(() => {
     const guard = createLatestRequestGuard();
@@ -829,7 +775,7 @@ export function ExamScreen({
 
   return (
     <div
-      className="relative flex h-full flex-col overflow-hidden bg-ink"
+      className="flex h-full flex-col overflow-hidden bg-ink"
       style={{ height: 'var(--app-vvh, 100dvh)' }}
     >
       <TopBar
@@ -853,10 +799,6 @@ export function ExamScreen({
         onLock={onLock}
         locking={locking}
       />
-
-      {session.resourceRetention ? (
-        <ResourceRetentionBanner retention={session.resourceRetention} />
-      ) : null}
 
       {showMobileWorkspaceTabs ? (
         <div
@@ -1027,7 +969,6 @@ export function ExamScreen({
             mobileMode={isMobileMode}
             visible={true}
             suppressDisconnectBanner={suppressTerminalDisconnect}
-            onWorkspaceRevisionChange={onWorkspaceRevisionChange}
           />
         ) : (
           <>
@@ -1040,7 +981,6 @@ export function ExamScreen({
                     : 'hidden'
                   : 'flex max-h-[45%] min-h-0 w-full shrink-0 flex-col overflow-hidden border-b border-ink-line lg:max-h-none lg:w-auto lg:border-b-0'
               }
-              style={!isMobileMode ? { width: `${taskPaneWidth}px` } : undefined}
             >
               {mode === 'exercise' ? (
                 <ExercisePanel
@@ -1074,13 +1014,11 @@ export function ExamScreen({
                   onSelfCheck={(index) => {
                     if (lab !== null) handleSelfCheck({ kind: 'lab', number: lab }, index);
                   }}
-                  onNotesChanged={refreshLabNotes}
                   referenceOpen={referenceOpen}
                   onToggleReference={() => {
                     setDocViewer(null);
                     if (isMobileMode) {
                       setReferenceOpen(true);
-                      setMobileAuxView('ref');
                       setMobileTab('aux');
                     } else {
                       setReferenceOpen((v) => !v);
@@ -1128,10 +1066,6 @@ export function ExamScreen({
               )}
             </div>
 
-            {!isMobileMode ? (
-              <TaskPaneResizeHandle width={taskPaneWidth} onWidthChange={setTaskPaneWidth} />
-            ) : null}
-
             <div
               data-testid="exam-terminal-pane-slot"
               className={
@@ -1173,24 +1107,15 @@ export function ExamScreen({
               ) : null}
               <TerminalPane
                 sessionId={session.id}
-                exerciseNumber={lab ?? session.exerciseNumber ?? null}
                 cluster={session.cluster}
                 onBackHome={onExit}
                 mobileMode={isMobileMode}
                 visible={!isMobileMode || mobileTab === 'terminal'}
                 suppressDisconnectBanner={suppressTerminalDisconnect}
-                onWorkspaceRevisionChange={onWorkspaceRevisionChange}
               />
             </div>
 
-            {isMobileMode && mode === 'exercise' && mobileTab === 'aux' ? (
-              <div role="tablist" aria-label="Mobile exercise auxiliary view" className="flex shrink-0 gap-1 border-t border-ink-line bg-ink-2 p-1.5">
-                <button type="button" role="tab" aria-selected={mobileAuxView === 'nav'} onClick={() => setMobileAuxView('nav')} className={`min-h-[36px] flex-1 rounded border px-2 text-[12px] ${mobileAuxView === 'nav' ? 'border-green/50 bg-green/15 text-green' : 'border-ink-line text-inv-muted'}`}>Navigate</button>
-                <button type="button" role="tab" aria-selected={mobileAuxView === 'ref'} onClick={() => setMobileAuxView('ref')} className={`min-h-[36px] flex-1 rounded border px-2 text-[12px] ${mobileAuxView === 'ref' ? 'border-green/50 bg-green/15 text-green' : 'border-ink-line text-inv-muted'}`}>Reference</button>
-              </div>
-            ) : null}
-
-            {!isMobileMode || (mobileTab === 'aux' && (mode === 'exam' || mobileAuxView === 'nav')) ? (
+            {!isMobileMode || (mode === 'exam' && mobileTab === 'aux') ? (
               <Navigator
                 total={questions.length}
                 current={current}
@@ -1199,26 +1124,18 @@ export function ExamScreen({
                 visited={visited}
                 allDone={allDone}
                 mobileMode={isMobileMode}
-                mode={mode}
-                exercises={exercises}
-                passedNumbers={passedNumbers}
-                noteNumbers={new Set(labNotes.map((note) => note.exerciseNumber))}
-                onOpenNotes={mode === 'exercise' ? () => setNotesOpen(true) : undefined}
                 onSelect={(n) => {
-                  if (mode === 'exercise') selectLab(n);
-                  else goTo(n);
-                  if (isMobileMode) setMobileTab('task');
+                  goTo(n);
+                  if (isMobileMode) {
+                    setMobileTab('task');
+                  }
                 }}
               />
             ) : null}
 
-            {mode === 'exercise' && notesOpen ? (
-              <SavedNotesDrawer notes={labNotes} exercises={exercises} onClose={() => setNotesOpen(false)} onSelect={jumpToSavedNote} />
-            ) : null}
-
             {mode === 'exercise' &&
             (isMobileMode
-              ? mobileTab === 'aux' && mobileAuxView === 'ref'
+              ? mobileTab === 'aux'
               : Boolean(docViewer || (referenceOpen && activeKnowledge))) ? (
               <aside
                 aria-label={docViewer ? docViewer.label : 'Lab Knowledge Reference'}
@@ -1253,7 +1170,6 @@ export function ExamScreen({
                         setDocViewer(null);
                         setReferenceOpen(false);
                         if (isMobileMode) {
-                          setMobileAuxView('nav');
                           setMobileTab('task');
                         }
                       }}
@@ -1392,174 +1308,5 @@ export function ExamScreen({
         </div>
       ) : null}
     </div>
-  );
-}
-
-function ResourceRetentionBanner({ retention }: { retention: ResourceRetentionWire }) {
-  const deadline = retention.deletesAt
-    ? new Intl.DateTimeFormat('en-US', {
-        timeZone: retention.displayTimeZone,
-        year: 'numeric',
-        month: 'short',
-        day: 'numeric',
-        hour: 'numeric',
-        minute: '2-digit',
-        timeZoneName: 'short',
-      }).format(new Date(retention.deletesAt))
-    : null;
-  const scheduled = retention.status === 'scheduled';
-  const recycled = retention.status === 'recycled';
-
-  return (
-    <aside
-      role={scheduled || recycled ? 'alert' : 'status'}
-      data-testid="resource-retention-banner"
-      className={[
-        'flex shrink-0 items-start gap-2 border-b px-3 py-2 text-[12px] leading-[1.45] sm:px-4',
-        scheduled
-          ? 'border-time/40 bg-time/10 text-caution'
-          : recycled
-            ? 'border-critical/40 bg-critical/10 text-critical'
-            : 'border-ink-line bg-ink-2 text-inv-muted',
-      ].join(' ')}
-    >
-      <span aria-hidden className="mt-0.5 text-[14px]">{scheduled ? '⚠' : recycled ? '!' : '◷'}</span>
-      <div>
-        {scheduled && deadline ? (
-          <p>
-            This {retention.sessionKind === 'path' ? 'Path' : 'standalone'} container is scheduled for deletion after {retention.retentionHours} hours of inactivity, at <strong>{deadline} (GMT+7 / WIB)</strong>. Save important work; notes and Drive snapshots remain available.
-          </p>
-        ) : recycled ? (
-          <p>This container has reached its recycle threshold. Durable notes and Drive snapshots remain available.</p>
-        ) : (
-          <p>
-            If paused or stopped, this {retention.sessionKind === 'path' ? 'Path' : 'standalone'} container is retained for {retention.retentionHours} hours before recycling.
-          </p>
-        )}
-      </div>
-    </aside>
-  );
-}
-
-function TaskPaneResizeHandle({
-  width,
-  onWidthChange,
-}: {
-  width: number;
-  onWidthChange: (width: number) => void;
-}) {
-  const dragging = useRef(false);
-  const startX = useRef(0);
-  const startWidth = useRef(width);
-  const viewportWidth = typeof window === 'undefined' ? 1280 : window.innerWidth;
-
-  useEffect(() => {
-    const move = (event: PointerEvent) => {
-      if (!dragging.current) return;
-      const max = Math.max(TASK_PANE_MIN_PX, Math.round(window.innerWidth * TASK_PANE_MAX_RATIO));
-      onWidthChange(Math.min(max, Math.max(TASK_PANE_MIN_PX, startWidth.current + event.clientX - startX.current)));
-    };
-    const up = () => {
-      dragging.current = false;
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-    };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
-    return () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
-    };
-  }, [onWidthChange]);
-
-  const setBound = (value: number) => {
-    const max = Math.max(TASK_PANE_MIN_PX, Math.round(viewportWidth * TASK_PANE_MAX_RATIO));
-    onWidthChange(Math.min(max, Math.max(TASK_PANE_MIN_PX, value)));
-  };
-
-  return (
-    <div
-      role="separator"
-      aria-label="Resize task panel"
-      aria-orientation="vertical"
-      aria-valuemin={TASK_PANE_MIN_PX}
-      aria-valuemax={Math.max(TASK_PANE_MIN_PX, Math.round(viewportWidth * TASK_PANE_MAX_RATIO))}
-      aria-valuenow={Math.round(width)}
-      tabIndex={0}
-      data-testid="task-pane-resizer"
-      onPointerDown={(event) => {
-        dragging.current = true;
-        startX.current = event.clientX;
-        startWidth.current = width;
-        document.body.style.cursor = 'col-resize';
-        document.body.style.userSelect = 'none';
-        event.preventDefault();
-      }}
-      onKeyDown={(event) => {
-        if (event.key === 'ArrowLeft') {
-          event.preventDefault();
-          setBound(width - 24);
-        } else if (event.key === 'ArrowRight') {
-          event.preventDefault();
-          setBound(width + 24);
-        } else if (event.key === 'Home') {
-          event.preventDefault();
-          setBound(TASK_PANE_MIN_PX);
-        } else if (event.key === 'End') {
-          event.preventDefault();
-          setBound(Math.round(window.innerWidth * TASK_PANE_MAX_RATIO));
-        }
-      }}
-      className="hidden w-1 shrink-0 cursor-col-resize border-x border-ink-line bg-ink-2 transition-colors hover:bg-green/30 focus:bg-green/30 focus:outline-none lg:block"
-    />
-  );
-}
-
-function SavedNotesDrawer({
-  notes,
-  exercises,
-  onClose,
-  onSelect,
-}: {
-  notes: LabNoteSummary[];
-  exercises: ExerciseSummary[];
-  onClose: () => void;
-  onSelect: (exerciseNumber: number) => void;
-}) {
-  const titles = new Map(exercises.map((exercise) => [exercise.number, exercise.title]));
-  return (
-    <aside
-      aria-label="Saved notes"
-      data-testid="saved-notes-drawer"
-      className="absolute inset-y-0 right-[72px] z-20 flex w-[min(22rem,calc(100%-72px))] flex-col border-l border-ink-line bg-ink-2 shadow-lift"
-    >
-      <div className="flex items-center justify-between gap-3 border-b border-ink-line px-4 py-3">
-        <div>
-          <h2 className="text-sm font-semibold text-inv">Saved notes</h2>
-          <p className="text-[11.5px] text-inv-muted">Account notes by lab</p>
-        </div>
-        <button type="button" onClick={onClose} aria-label="Close saved notes" className="rounded px-2 py-1 text-inv-muted hover:bg-white/5 hover:text-inv">✕</button>
-      </div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">
-        {notes.length === 0 ? (
-          <p className="rounded-md border border-ink-line bg-ink px-3 py-4 text-[12.5px] leading-5 text-inv-muted">No saved notes yet. Add a note from any lab to keep it here.</p>
-        ) : (
-          <ul className="space-y-2">
-            {notes.map((note) => (
-              <li key={note.exerciseNumber}>
-                <button type="button" onClick={() => onSelect(note.exerciseNumber)} className="w-full rounded-md border border-ink-line bg-ink px-3 py-2 text-left transition-colors hover:border-green/50 hover:bg-ink-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[11px] text-green">Lab {note.exerciseNumber}</span>
-                    <time className="text-[10.5px] text-inv-muted">{new Date(note.updatedAt).toLocaleDateString()}</time>
-                  </div>
-                  <p className="mt-1 text-[12px] font-medium text-inv">{titles.get(note.exerciseNumber) ?? 'Untitled lab'}</p>
-                  <p className="mt-1 line-clamp-3 whitespace-pre-wrap text-[12px] leading-5 text-inv-muted">{note.note}</p>
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-    </aside>
   );
 }

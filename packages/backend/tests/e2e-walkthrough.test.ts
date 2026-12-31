@@ -114,7 +114,7 @@ function makeServer(opts: {
   });
   const token = `mock-user-reset-token-${sha256Hex(dbPath)}`;
   const account = store.upsertAuthAccount({ providerSub: 'mock-user', email: 'mock@example.com', name: 'Mock', pictureUrl: null, scopes: 'openid', accessTokenEnc: 'x', refreshTokenEnc: null, tokenExpiresAt: '2030-01-01T00:00:00.000Z' });
-  if (opts.admin) store.updateAuthAccountModeration(account.id, 'CKA_ADMIN', false);
+  if (opts.admin) store.updateAuthAccountModeration(account.id, 'admin', false);
   try { store.createAuthSession({ id: sha256Hex(token), accountId: account.id, expiresAt: '2030-01-01T00:00:00.000Z', createdAt: '2026-01-01T00:00:00.000Z', lastSeenAt: '2026-01-01T00:00:00.000Z' }); } catch { /* same DB restart */ }
   return {
     app,
@@ -306,36 +306,6 @@ test('E2E mock-user: paused session survives backend restart when cluster lives,
   } finally {
     await run3.app.close();
     run3.store.close();
-  }
-});
-
-test('E2E mock-user: interrupted session can recover the surviving cluster after backend restart', async () => {
-  const sharedClusters = new Set<string>();
-  const run1 = makeServer({ liveClusters: sharedClusters });
-  let sessionId = '';
-  try {
-    const created = await run1.app.inject({ method: 'POST', url: '/api/sessions', payload: { exerciseNumber: 1 } });
-    sessionId = (created.json() as { id: string }).id;
-  } finally {
-    await run1.app.close();
-    run1.store.close();
-  }
-
-  const run2 = makeServer({ dbPath: run1.dbPath, liveClusters: sharedClusters });
-  try {
-    run2.store.sweepInterrupted(new Date().toISOString());
-    assert.equal(run2.store.getSession(sessionId)?.status, 'interrupted');
-    const recovered = await run2.app.inject({
-      method: 'POST',
-      url: `/api/sessions/${sessionId}/recover`,
-    });
-    assert.equal(recovered.statusCode, 200);
-    assert.equal((recovered.json() as { id: string; status: string }).id, sessionId);
-    assert.equal((recovered.json() as { status: string }).status, 'running');
-    assert.equal(run2.getCreateCalls(), 0);
-  } finally {
-    await run2.app.close();
-    run2.store.close();
   }
 });
 

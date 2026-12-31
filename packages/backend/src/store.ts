@@ -26,7 +26,7 @@ export interface LabRow {
   accountId: string;
   title: string;
   taskSteps: string[];
-  commandValidations: Array<{ command: string; expectedOutput?: string; pattern?: string; expectedExitCode?: number }>;
+  commandValidations: Array<{ command: string; expectedOutput?: string; pattern?: string }>;
   references: Array<{ label: string; url: string }>;
   domainId: string;
   notes: string;
@@ -177,9 +177,8 @@ export interface SyncStateRow {
 }
 
 export interface AdminAuditRow { id: string; actorAccountId: string; action: string; targetType: string; targetId: string | null; metadata: unknown; createdAt: string; }
-export interface AdminLabRow { id: string; title: string; description: string | null; domain: string | null; metadata: unknown; published: boolean; archived: boolean; sourceLabId: string | null; createdAt: string; updatedAt: string; }
+export interface AdminLabRow { id: string; title: string; description: string | null; domain: string | null; metadata: unknown; published: boolean; createdAt: string; updatedAt: string; }
 export interface AdminOverrideRow { id: string; actorAccountId: string; environment: string; labId: string | null; sessionId: string | null; commandHash: string; blockReason: string; adminReason: string; status: 'pending' | 'confirmed' | 'consumed' | 'expired' | 'denied'; expiresAt: string; tokenHash: string | null; confirmedAt: string | null; createdAt: string; }
-export interface AdminOverrideImportResult { overridesInserted: number; auditsInserted: number; conflicts: string[]; }
 
 /** Upsert input for an OAuth account. */
 export interface UpsertAuthAccountInput {
@@ -359,8 +358,6 @@ CREATE TABLE IF NOT EXISTS admin_labs (
   domain TEXT,
   metadata_json TEXT NOT NULL,
   published INTEGER NOT NULL DEFAULT 0,
-  archived INTEGER NOT NULL DEFAULT 0,
-  source_lab_id TEXT UNIQUE,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -408,8 +405,6 @@ export interface Store {
   updateSessionExercise(id: string, exerciseNumber: number, when?: string): void;
   /** Mark a session finished (completed|failed|interrupted) and stamp `finished_at`. */
   markSessionFinished(id: string, status: 'completed' | 'failed' | 'interrupted', when?: string): void;
-  /** Remove a dead machine-local cluster binding while preserving the session row. */
-  clearSessionCluster(id: string, when?: string): void;
   getSession(id: string): SessionRow | null;
   /**
    * Every session row, newest activity first. With no filter this is `DESC
@@ -478,13 +473,11 @@ export interface Store {
   listAuthAccounts?(): AuthAccountRow[];
   listAuthSessions?(): AuthSessionRow[];
   revokeAuthSessions?(accountId: string): number;
-  appendAdminAudit?(row: Omit<AdminAuditRow, 'id'> & { id?: string }): AdminAuditRow;
+  appendAdminAudit?(row: Omit<AdminAuditRow, 'id'>): AdminAuditRow;
   listAdminAudit?(limit?: number): AdminAuditRow[];
-  listAdminOverrides?(): AdminOverrideRow[];
-  importAdminOverrides?(overrides: AdminOverrideRow[], audits: AdminAuditRow[]): AdminOverrideImportResult;
   listAdminLabs?(): AdminLabRow[];
   createAdminLab?(input: Omit<AdminLabRow, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }): AdminLabRow;
-  updateAdminLab?(id: string, patch: Partial<Pick<AdminLabRow, 'title' | 'description' | 'domain' | 'metadata' | 'published' | 'archived'>>): AdminLabRow | null;
+  updateAdminLab?(id: string, patch: Partial<Pick<AdminLabRow, 'title' | 'description' | 'domain' | 'metadata' | 'published'>>): AdminLabRow | null;
   createAdminOverride?(row: Omit<AdminOverrideRow, 'id' | 'createdAt'> & { id?: string }): AdminOverrideRow;
   getAdminOverride?(id: string): AdminOverrideRow | null;
   confirmAdminOverride?(id: string, tokenHash: string, confirmedAt: string): boolean;
@@ -600,8 +593,6 @@ function migrate(db: DatabaseSync): void {
   try { db.exec('ALTER TABLE auth_accounts ADD COLUMN role TEXT'); } catch { /* already migrated */ }
   try { db.exec('ALTER TABLE auth_accounts ADD COLUMN banned INTEGER NOT NULL DEFAULT 0'); } catch { /* already migrated */ }
   db.exec(SCHEMA_ADMIN);
-  try { db.exec('ALTER TABLE admin_labs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0'); } catch { /* already migrated */ }
-  try { db.exec('ALTER TABLE admin_labs ADD COLUMN source_lab_id TEXT'); } catch { /* already migrated */ }
 
   if (row.user_version < CURRENT_VERSION) {
     db.exec(`PRAGMA user_version = ${CURRENT_VERSION};`);
@@ -640,7 +631,6 @@ function makeStore(db: DatabaseSync, path: string): Store {
     markFinished: db.prepare(
       'UPDATE sessions SET status = ?, finished_at = ?, updated_at = ? WHERE id = ?',
     ),
-    clearSessionCluster: db.prepare('UPDATE sessions SET cluster_name = NULL, updated_at = ? WHERE id = ?'),
     getSession: db.prepare('SELECT * FROM sessions WHERE id = ?'),
     allSessions: db.prepare('SELECT * FROM sessions ORDER BY updated_at DESC'),
     listSessions: db.prepare(
@@ -659,12 +649,10 @@ function makeStore(db: DatabaseSync, path: string): Store {
     listAuthSessions: db.prepare('SELECT * FROM auth_sessions ORDER BY last_seen_at DESC'),
     revokeAuthSessions: db.prepare('DELETE FROM auth_sessions WHERE account_id = ?'),
     insertAdminAudit: db.prepare('INSERT INTO admin_audit_log (id, actor_account_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
-    getAdminAudit: db.prepare('SELECT * FROM admin_audit_log WHERE id = ?'),
     listAdminAudit: db.prepare('SELECT * FROM admin_audit_log ORDER BY created_at DESC LIMIT ?'),
-    listAdminOverrides: db.prepare('SELECT * FROM admin_override_requests ORDER BY created_at ASC, id ASC'),
     listAdminLabs: db.prepare('SELECT * FROM admin_labs ORDER BY updated_at DESC'),
-    insertAdminLab: db.prepare('INSERT INTO admin_labs (id, title, description, domain, metadata_json, published, archived, source_lab_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
-    updateAdminLab: db.prepare('UPDATE admin_labs SET title = COALESCE(?, title), description = COALESCE(?, description), domain = COALESCE(?, domain), metadata_json = COALESCE(?, metadata_json), published = COALESCE(?, published), archived = COALESCE(?, archived), updated_at = ? WHERE id = ?'),
+    insertAdminLab: db.prepare('INSERT INTO admin_labs (id, title, description, domain, metadata_json, published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+    updateAdminLab: db.prepare('UPDATE admin_labs SET title = COALESCE(?, title), description = COALESCE(?, description), domain = COALESCE(?, domain), metadata_json = COALESCE(?, metadata_json), published = COALESCE(?, published), updated_at = ? WHERE id = ?'),
     getAdminLab: db.prepare('SELECT * FROM admin_labs WHERE id = ?'),
     insertAdminOverride: db.prepare('INSERT INTO admin_override_requests (id, actor_account_id, environment, lab_id, session_id, command_hash, block_reason, admin_reason, status, expires_at, token_hash, confirmed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
     getAdminOverride: db.prepare('SELECT * FROM admin_override_requests WHERE id = ?'),
@@ -961,10 +949,6 @@ function makeStore(db: DatabaseSync, path: string): Store {
       q.markFinished.run(status, at, at, id);
     },
 
-    clearSessionCluster(id, when) {
-      q.clearSessionCluster.run(when ?? nowIso(), id);
-    },
-
     getSession(id) {
       const r = q.getSession.get(id) as Record<string, unknown> | undefined;
       return r ? rowToSession(r) : null;
@@ -1185,7 +1169,7 @@ function makeStore(db: DatabaseSync, path: string): Store {
       return Number(q.revokeAuthSessions.run(accountId).changes ?? 0);
     },
     appendAdminAudit(input) {
-      const row: AdminAuditRow = { id: input.id ?? randomUUID(), ...input };
+      const row: AdminAuditRow = { id: randomUUID(), ...input };
       q.insertAdminAudit.run(row.id, row.actorAccountId, row.action, row.targetType, val(row.targetId), JSON.stringify(row.metadata ?? {}), row.createdAt);
       return row;
     },
@@ -1196,63 +1180,22 @@ function makeStore(db: DatabaseSync, path: string): Store {
         metadata: JSON.parse(r.metadata_json as string), createdAt: r.created_at as string,
       }));
     },
-    listAdminOverrides() {
-      return (q.listAdminOverrides.all() as Record<string, unknown>[]).map((r) => ({
-        id: r.id as string, actorAccountId: r.actor_account_id as string, environment: r.environment as string,
-        labId: (r.lab_id as string | null) ?? null, sessionId: (r.session_id as string | null) ?? null,
-        commandHash: r.command_hash as string, blockReason: r.block_reason as string, adminReason: r.admin_reason as string,
-        status: r.status as AdminOverrideRow['status'], expiresAt: r.expires_at as string,
-        tokenHash: (r.token_hash as string | null) ?? null, confirmedAt: (r.confirmed_at as string | null) ?? null,
-        createdAt: r.created_at as string,
-      }));
-    },
-    importAdminOverrides(overrides, audits) {
-      const conflicts: string[] = [];
-      let overridesInserted = 0;
-      let auditsInserted = 0;
-      const same = (a: Record<string, unknown>, b: AdminOverrideRow) =>
-        a.actor_account_id === b.actorAccountId && a.environment === b.environment && (a.lab_id ?? null) === b.labId &&
-        (a.session_id ?? null) === b.sessionId && a.command_hash === b.commandHash && a.block_reason === b.blockReason &&
-        a.admin_reason === b.adminReason && a.status === b.status && a.expires_at === b.expiresAt &&
-        (a.token_hash ?? null) === b.tokenHash && (a.confirmed_at ?? null) === b.confirmedAt && a.created_at === b.createdAt;
-      const sameAudit = (a: Record<string, unknown>, b: AdminAuditRow) =>
-        a.actor_account_id === b.actorAccountId && a.action === b.action && a.target_type === b.targetType &&
-        (a.target_id ?? null) === b.targetId && a.metadata_json === JSON.stringify(b.metadata ?? {}) && a.created_at === b.createdAt;
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        for (const row of overrides) {
-          const existing = q.getAdminOverride.get(row.id) as Record<string, unknown> | undefined;
-          if (existing) { if (!same(existing, row)) conflicts.push(`override:${row.id}`); continue; }
-          q.insertAdminOverride.run(row.id, row.actorAccountId, row.environment, val(row.labId), val(row.sessionId), row.commandHash, row.blockReason, row.adminReason, row.status, row.expiresAt, val(row.tokenHash), val(row.confirmedAt), row.createdAt);
-          overridesInserted++;
-        }
-        for (const row of audits) {
-          const existing = q.getAdminAudit.get(row.id) as Record<string, unknown> | undefined;
-          if (existing) { if (!sameAudit(existing, row)) conflicts.push(`audit:${row.id}`); continue; }
-          q.insertAdminAudit.run(row.id, row.actorAccountId, row.action, row.targetType, val(row.targetId), JSON.stringify(row.metadata ?? {}), row.createdAt);
-          auditsInserted++;
-        }
-        db.exec('COMMIT');
-      } catch (err) { db.exec('ROLLBACK'); throw err; }
-      return { overridesInserted, auditsInserted, conflicts };
-    },
     listAdminLabs() {
       return (q.listAdminLabs.all() as Record<string, unknown>[]).map((r) => ({
         id: r.id as string, title: r.title as string, description: (r.description as string | null) ?? null,
         domain: (r.domain as string | null) ?? null, metadata: JSON.parse(r.metadata_json as string),
-        published: r.published === 1, archived: r.archived === 1, sourceLabId: (r.source_lab_id as string | null) ?? null,
-        createdAt: r.created_at as string, updatedAt: r.updated_at as string,
+        published: r.published === 1, createdAt: r.created_at as string, updatedAt: r.updated_at as string,
       }));
     },
     createAdminLab(input) {
-      const now = nowIso(); const row: AdminLabRow = { id: input.id ?? randomUUID(), title: input.title, description: input.description ?? null, domain: input.domain ?? null, metadata: input.metadata ?? {}, published: Boolean(input.published), archived: Boolean(input.archived), sourceLabId: input.sourceLabId ?? null, createdAt: now, updatedAt: now };
-      q.insertAdminLab.run(row.id, row.title, val(row.description), val(row.domain), JSON.stringify(row.metadata), row.published ? 1 : 0, row.archived ? 1 : 0, val(row.sourceLabId), now, now); return row;
+      const now = nowIso(); const row: AdminLabRow = { id: input.id ?? randomUUID(), title: input.title, description: input.description ?? null, domain: input.domain ?? null, metadata: input.metadata ?? {}, published: Boolean(input.published), createdAt: now, updatedAt: now };
+      q.insertAdminLab.run(row.id, row.title, val(row.description), val(row.domain), JSON.stringify(row.metadata), row.published ? 1 : 0, now, now); return row;
     },
     updateAdminLab(id, patch) {
       const current = q.getAdminLab.get(id) as Record<string, unknown> | undefined; if (!current) return null;
       const metadata = patch.metadata === undefined ? null : JSON.stringify(patch.metadata);
-      q.updateAdminLab.run(val(patch.title), val(patch.description), val(patch.domain), metadata, patch.published === undefined ? null : (patch.published ? 1 : 0), patch.archived === undefined ? null : (patch.archived ? 1 : 0), nowIso(), id);
-      const r = q.getAdminLab.get(id) as Record<string, unknown>; return { id: r.id as string, title: r.title as string, description: (r.description as string | null) ?? null, domain: (r.domain as string | null) ?? null, metadata: JSON.parse(r.metadata_json as string), published: r.published === 1, archived: r.archived === 1, sourceLabId: (r.source_lab_id as string | null) ?? null, createdAt: r.created_at as string, updatedAt: r.updated_at as string };
+      q.updateAdminLab.run(val(patch.title), val(patch.description), val(patch.domain), metadata, patch.published === undefined ? null : (patch.published ? 1 : 0), nowIso(), id);
+      const r = q.getAdminLab.get(id) as Record<string, unknown>; return { id: r.id as string, title: r.title as string, description: (r.description as string | null) ?? null, domain: (r.domain as string | null) ?? null, metadata: JSON.parse(r.metadata_json as string), published: r.published === 1, createdAt: r.created_at as string, updatedAt: r.updated_at as string };
     },
     createAdminOverride(input) {
       const row: AdminOverrideRow = { id: input.id ?? randomUUID(), ...input, createdAt: nowIso() };

@@ -53,7 +53,6 @@ function makeTestServer(initialNow = '2026-06-15T10:00:00.000Z') {
     sessions,
     store,
     authNow: () => new Date(nowMs),
-    authEnv: { CKA_AUTH_ALLOWED_EMAILS: 'alice@example.com,bob@example.com,alice-isolated@example.com,bob-isolated@example.com,plan-alice@example.com,plan-bob@example.com' },
   });
 
   function account(name: string) {

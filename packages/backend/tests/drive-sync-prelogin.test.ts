@@ -2165,9 +2165,7 @@ test('(f) P1-2: all 6 UI endpoint groups stay intact after localhost upload_loca
       headers: { cookie: localCookie },
     });
     assert.equal(localLabProg.statusCode, 200);
-    assert.equal(localLabProg.json().note, 'check etcd');
-    assert.equal(localLabProg.json().elapsedMs, 45_000);
-    assert.equal(typeof localLabProg.json().noteUpdatedAt, 'string');
+    assert.deepEqual(localLabProg.json(), { note: 'check etcd', elapsedMs: 45_000 });
 
     // Grade lab while authenticated -> persisted attempt detail carries synced note, elapsedMs, and accountId
     const gradeRes = await localApp.inject({
@@ -2245,9 +2243,7 @@ test('(f) P1-2: all 6 UI endpoint groups stay intact after localhost upload_loca
       headers: { cookie: neonAuth.cookie },
     });
     assert.equal(neonLabProg.statusCode, 200);
-    assert.equal(neonLabProg.json().note, 'check etcd');
-    assert.equal(neonLabProg.json().elapsedMs, 45_000);
-    assert.equal(typeof neonLabProg.json().noteUpdatedAt, 'string');
+    assert.deepEqual(neonLabProg.json(), { note: 'check etcd', elapsedMs: 45_000 });
 
     const neonSessions = await neonInst.app.inject({ method: 'GET', url: '/api/sessions', headers: { cookie: neonAuth.cookie } });
     assert.equal(neonSessions.statusCode, 200);

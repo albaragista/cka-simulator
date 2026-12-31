@@ -607,42 +607,6 @@ pipeline {
           }
           env.APPROVED_ARTIFACT_DIGEST = provDigest
 
-          // Schema changes are migrated by the separately managed, approval-gated job
-          // only after the immutable artifact has been validated. Test-only PRs do not
-          // trigger this downstream job.
-          sh '''#!/usr/bin/env bash
-            set +x
-            set -euo pipefail
-            node ./ci/validate-neon-migration.mjs --detect
-          '''
-          def migrationRequired = false
-          if (fileExists('.ci/neon-migration.env')) {
-            migrationRequired = readFile('.ci/neon-migration.env').contains('NEON_MIGRATION_REQUIRED=true')
-          }
-          if (migrationRequired) {
-            def migrationTarget = env.EFFECTIVE_DEPLOY_ENV == 'production' ? 'production' : 'preview'
-            def migrationJob = env.NEON_MIGRATION_JOB_NAME ?: 'cka-neon-migration'
-            echo "Migration schema changed; triggering ${migrationJob} for ${migrationTarget} at ${env.HEAD_SHA}."
-            def migrationBuild = build(
-              job: migrationJob,
-              wait: true,
-              propagate: false,
-              parameters: [
-                string(name: 'TARGET', value: migrationTarget),
-                string(name: 'REVISION', value: env.HEAD_SHA),
-                string(name: 'REASON', value: "sample ${env.PR_NUMBER ?: env.HEAD_BRANCH ?: 'branch'} schema change")
-              ]
-            )
-            def migrationResult = migrationBuild?.result ?: 'FAILURE'
-            if (migrationResult != 'SUCCESS') {
-              error("Neon migration job ${migrationJob} returned ${migrationResult}; restart/deploy is blocked.")
-            }
-            env.NEON_MIGRATION_STATUS = 'SUCCESS'
-          } else {
-            env.NEON_MIGRATION_STATUS = 'NOT_REQUIRED'
-            echo 'No Neon migration SQL changed; downstream migration job not triggered.'
-          }
-
           // 2. Bind Production AWS & SSH credentials strictly post-2-tap-gate (SSM-DEPLOY-02 / SSMSSH-05)
           def awsCredId = env.AWS_CREDENTIALS_ID ?: 'aws-prod-ssm-refresh'
           def ec2CredId = env.EC2_INSTANCE_CREDENTIAL_ID ?: 'prod-ec2-instance-id'
@@ -779,7 +743,6 @@ pipeline {
         notifyTelegram('build_verdict', [
           BUILD_RESULT: verdictResult,
           MERGE_COMPLETED: env.MERGE_COMPLETED ?: 'false',
-          NEON_MIGRATION_STATUS: env.NEON_MIGRATION_STATUS ?: 'NOT_RUN',
           DECIDED_BY: env.DECIDED_BY ?: env.APPROVED_BY ?: '',
           CANCEL_REASON: env.CANCEL_REASON_LAST ?: '',
           FAILED_STAGE: (verdictResult == 'FAILURE' || verdictResult == 'UNSTABLE') ? (env.LAST_STAGE ?: '') : '',

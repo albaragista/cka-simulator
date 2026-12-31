@@ -84,11 +84,7 @@ registerHooks({
 });
 
 const { SessionTabs } = await import('../src/components/SessionTabs.tsx');
-const {
-  TerminalPane,
-  shouldReconnectForWorkspaceRetry,
-  shouldMarkWorkspaceRestoreUnavailable,
-} = await import('../src/components/TerminalPane.tsx');
+const { TerminalPane } = await import('../src/components/TerminalPane.tsx');
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WS_OPEN = 1;
@@ -854,12 +850,6 @@ test('Fix 4: shouldShowTerminalDisconnectCallout and TerminalPane SSR suppress t
     assert.equal(policyHtml.includes('data-testid="terminal-disconnect-callout"'), false);
   }
 
-  assert.equal(shouldReconnectForWorkspaceRetry('open'), false);
-  assert.equal(shouldReconnectForWorkspaceRetry('closed'), true);
-  assert.equal(shouldMarkWorkspaceRestoreUnavailable('closed', 'restoring', true), false);
-  assert.equal(shouldMarkWorkspaceRestoreUnavailable('closed', 'restoring', false), true);
-  assert.equal(shouldMarkWorkspaceRestoreUnavailable('open', 'restoring', false), false);
-
   // useTerminal source guard: suppressTransientDisconnect is NOT in main effect deps and unload events are wired
   const useTerminalSrc = readFileSync(path.join(WEB_ROOT, 'src/hooks/useTerminal.ts'), 'utf8');
   assert.match(useTerminalSrc, /beforeunload/);
@@ -895,7 +885,6 @@ test('Fix 4: connectTerminalSession detaches listeners on dispose, suppresses tr
 
     const ws = sockets[0]!;
     ws.triggerOpen();
-    ws.triggerMessage(JSON.stringify({ type: 'admin_override', active: false, available: false, expiresAt: null }));
     assert.deepEqual(statuses, ['connecting', 'open']);
 
     handle.dispose();
@@ -935,7 +924,6 @@ test('Fix 4: connectTerminalSession detaches listeners on dispose, suppresses tr
 
     const ws = sockets[0]!;
     ws.triggerOpen();
-    ws.triggerMessage(JSON.stringify({ type: 'admin_override', active: false, available: false, expiresAt: null }));
     ws.triggerError();
     assert.deepEqual(statuses, ['connecting', 'open']);
 
@@ -983,7 +971,6 @@ test('Fix 4: connectTerminalSession detaches listeners on dispose, suppresses tr
 
     const ws = sockets[0]!;
     ws.triggerOpen();
-    ws.triggerMessage(JSON.stringify({ type: 'admin_override', active: false, available: false, expiresAt: null }));
     ws.triggerClose(1008, scenario.reason);
     assert.equal(locks, scenario.lock);
     assert.deepEqual(statuses, ['connecting', 'open', scenario.expectedStatus]);

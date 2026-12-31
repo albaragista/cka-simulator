@@ -22,7 +22,6 @@ import {
   buildNeonPoolConfig,
   createNeonBackedStore,
   createNeonEnvironmentAdapter,
-  createNeonAuthUserRoleUpdater,
   type PgClientLike,
   type PgPoolLike,
   type PgQueryResult,
@@ -863,27 +862,6 @@ test('admin migration creates durable tables in both runtime Neon namespaces', (
   assert.equal(/CREATE TABLE IF NOT EXISTS admin_(?:audit_log|labs|lab_permissions|override_requests)/.test(sql), false, 'admin tables must never be created in public');
 });
 
-test('Neon Auth role updater writes the authoritative user row and fails closed when absent', async () => {
-  const calls: Array<{ sql: string; params: readonly unknown[] }> = [];
-  const pool = {
-    query: async (sql: string, params: readonly unknown[]) => {
-      calls.push({ sql, params });
-      return { rows: [{ id: 'neon-user-1' }], rowCount: 1 };
-    },
-  } as unknown as PgPoolLike;
-  const updateRole = createNeonAuthUserRoleUpdater(pool);
-  await updateRole('neon-user-1', 'lab_approved');
-  assert.deepEqual(calls, [{
-    sql: 'UPDATE neon_auth."user" SET role = $1 WHERE id = $2 RETURNING id',
-    params: ['lab_approved', 'neon-user-1'],
-  }]);
-
-  const missing = {
-    query: async () => ({ rows: [], rowCount: 0 }),
-  } as unknown as PgPoolLike;
-  await assert.rejects(() => createNeonAuthUserRoleUpdater(missing)('missing', 'user'), /NEON_AUTH_USER_NOT_FOUND/);
-});
-
 test('NeonSchemaBootstrapper runs DDL lazily once and resets on transient error', async () => {
   const pool = new FakeNeonPgPool();
   const bootstrapper = new NeonSchemaBootstrapper(pool, 'cka_production');
@@ -1120,7 +1098,7 @@ test('Neon admin activity hydrates Date-valued audit timestamps for authenticate
   const now = '2026-12-27T00:00:00.000Z';
   const auditCreatedAt = new Date('2026-12-26T23:59:00.000Z');
   await pool.query(`INSERT INTO "cka_production"."auth_accounts" (id, provider, provider_sub, email, name, picture_url, scopes, access_token_enc, refresh_token_enc, token_expires_at, created_at, updated_at, role, banned) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, [
-    'neon-admin-date', 'google', 'neon-admin-date-sub', 'admin@example.test', 'Admin', null, 'profile', 'enc', null, '2099-01-01T00:00:00.000Z', now, now, 'CKA_ADMIN', false,
+    'neon-admin-date', 'google', 'neon-admin-date-sub', 'admin@example.test', 'Admin', null, 'profile', 'enc', null, '2099-01-01T00:00:00.000Z', now, now, 'admin', false,
   ]);
   await pool.query(`INSERT INTO "cka_production"."auth_sessions" (id, account_id, expires_at, created_at, last_seen_at) VALUES ($1,$2,$3,$4,$5)`, [
     sha256Hex(token), 'neon-admin-date', '2099-01-01T00:00:00.000Z', now, now,

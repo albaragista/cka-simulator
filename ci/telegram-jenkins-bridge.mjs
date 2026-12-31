@@ -31,10 +31,9 @@ export const DEFAULT_LOCAL_PREVIEW_HEALTHZ_TIMEOUT_MS = 1500;
 export const DEFAULT_BRIDGE_ROOT_DIR = path.join(os.homedir(), '.orca', 'cka-telegram-bridge');
 
 export const PROD_SSM_REFRESH_JOB = 'prod-ssm-refresh';
-export const NEON_MIGRATION_JOB = 'cka-neon-migration';
 export const ALLOWED_LISTEN_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 export const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
-export const ALLOWED_JENKINS_JOBS = new Set(['sample', PROD_SSM_REFRESH_JOB, NEON_MIGRATION_JOB]);
+export const ALLOWED_JENKINS_JOBS = new Set(['sample', PROD_SSM_REFRESH_JOB]);
 export const ALLOWED_BASE_BRANCHES = new Set(['development', 'main']);
 export const VALID_EVENTS = new Set(['build_started', 'approval_requested', 'build_verdict']);
 export const VALID_VERDICT_RESULTS = new Set(['SUCCESS', 'FAILURE', 'ABORTED', 'UNSTABLE']);

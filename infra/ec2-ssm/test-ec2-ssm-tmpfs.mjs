@@ -38,8 +38,6 @@ const REQUIRED_CKA_KEYS = [
   'NEON_AUTH_JWKS_URL',
   'NODE_ENV',
   'PORT',
-  'RESEND_API_KEY',
-  'RESEND_FROM_EMAIL',
 ];
 
 const REQUIRED_ALLOY_KEYS = [
@@ -68,7 +66,6 @@ const CANARY_SECRETS = {
   ].join(''),
   GRAFANA_API_KEY: ['graf', 'canary', 'val', '332109'].join('-'),
   CKA_METRICS_BEARER_TOKEN: ['mtok', 'canary', 'val', '221098'].join('-'),
-  RESEND_API_KEY: ['re', 'canary', 'key', '110987'].join('_'),
 };
 
 function makeFullParameterList(overrides = {}) {
@@ -97,8 +94,6 @@ function makeFullParameterList(overrides = {}) {
     NEON_AUTH_JWKS_URL: 'https://auth.example.invalid/.well-known/jwks.json',
     NODE_ENV: 'production',
     PORT: '5174',
-    RESEND_API_KEY: CANARY_SECRETS.RESEND_API_KEY,
-    RESEND_FROM_EMAIL: 'CKA Simulator <auth@example.invalid>',
     GRAFANA_LOKI_URL: 'https://logs.example.invalid/loki/api/v1/push',
     GRAFANA_LOKI_USER: '100001',
     GRAFANA_PROMETHEUS_URL: 'https://prom.example.invalid/api/prom/push',
@@ -110,7 +105,7 @@ function makeFullParameterList(overrides = {}) {
 
   return Object.entries(baseValues).map(([key, value]) => ({
     Name: `/cka-simulator/production/${key}`,
-    Type: key === 'RESEND_FROM_EMAIL' ? 'String' : 'SecureString',
+    Type: 'SecureString',
     Value: value,
   }));
 }
@@ -261,7 +256,7 @@ function readText(relPath) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Multi-page SSM --next-token pagination, 26+6 keys, permissions, secret isolation, zero eval & zero leak
+// 1. Multi-page SSM --next-token pagination, 24+6 keys, permissions, secret isolation, zero eval & zero leak
 // ---------------------------------------------------------------------------
 {
   const { dir, binDir, runRoot } = makeTempWorkspace('cka-ssm-paginated-');
@@ -320,10 +315,10 @@ function readText(relPath) {
     assert.equal(fs.lstatSync(alloyDir).mode & 0o777, 0o700, 'cka-alloy dir must be 0700');
     assert.equal(fs.lstatSync(alloyFile).mode & 0o777, 0o400, 'alloy.env must be 0400');
 
-    // Verify least-privilege key isolation between cka.env and alloy.env (26 required + shared token).
+    // Verify least-privilege key isolation between cka.env and alloy.env (24 required + shared token).
     const ckaRaw = fs.readFileSync(ckaFile, 'utf8');
     const ckaKeys = new Set(ckaRaw.trim().split('\n').map((l) => l.split('=', 1)[0]));
-    assert.equal(REQUIRED_CKA_KEYS.length, 26, 'Expected 26 required cka-simulator keys');
+    assert.equal(REQUIRED_CKA_KEYS.length, 24, 'Expected 24 required cka-simulator keys');
     for (const k of REQUIRED_CKA_KEYS) {
       assert.ok(ckaKeys.has(k), `cka.env missing required key ${k}`);
     }

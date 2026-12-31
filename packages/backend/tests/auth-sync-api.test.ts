@@ -1262,7 +1262,6 @@ test('createMainServer wires durable store into server and closes it cleanly on 
     dbPath,
     workDir: join(dir, 'sessions'),
     logger: false,
-    env: { ...process.env, CKA_PREVIEW_CALLBACK_SIGNING_SECRET: 'main-preview-callback-signing-secret-123456789' },
     authEnv: {
       GOOGLE_CLIENT_ID: 'main-client.apps.googleusercontent.com',
       GOOGLE_CLIENT_SECRET: 'main-secret',

@@ -76,11 +76,6 @@ export async function detectKubectl(
   return undefined;
 }
 
-/** Keep the startup probe's decision authoritative for downstream clients. */
-export function selectedKubectlBinary(detected: string | undefined): string {
-  return detected ?? 'kubectl';
-}
-
 export interface CliServeOptions extends MainServerOptions {
   /** Skip probing PATH for `kubectl` (useful in isolated tests). */
   skipKubectlDetection?: boolean;
@@ -121,7 +116,7 @@ export async function createCliServer(options: CliServeOptions = {}) {
     ...options,
     env: runtimeEnv,
     runner,
-    kubectlBinary: selectedKubectlBinary(kubectl),
+    kubectlBinary: kubectl,
     workDir,
     logger: options.logger ?? false,
     sweepOrphanSandboxesOnStartup:

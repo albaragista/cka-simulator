@@ -29,21 +29,6 @@ import {
   type PrepStep,
   type PrepStepResult,
 } from './tasks/exam-setup.ts';
-import {
-  MAX_CONCURRENT_LEARNER_RESOURCES,
-  resourceCapacityFor,
-  resourceRetentionFor,
-} from './resourceRetention.ts';
-
-export class SessionCapacityError extends Error {
-  readonly code = 'RESOURCE_CAPACITY_REACHED';
-  readonly limit = MAX_CONCURRENT_LEARNER_RESOURCES;
-
-  constructor() {
-    super(`maximum of ${MAX_CONCURRENT_LEARNER_RESOURCES} learner resources reached`);
-    this.name = 'SessionCapacityError';
-  }
-}
 
 export type PrepStepStatus = 'pending' | 'running' | 'ok' | 'failed';
 
@@ -71,8 +56,6 @@ export interface Session {
   cluster: ClusterHandle;
   client: ClusterClient;
   createdAt: string;
-  /** Last lifecycle activity used to calculate paused-resource retention. */
-  lastActivityAt?: string;
   /** Present for timed exam attempts; absent for free-form practice. */
   exam?: ExamState;
   /** Seeding progress of the broken exam environment; absent for practice. */
@@ -134,77 +117,9 @@ export class SessionManager {
   private readonly sessions = new Map<string, Session>();
   private readonly prepTasks = new Map<string, Promise<void>>();
   private readonly sockets = new Map<string, Set<{ close(): void }>>();
-  /** Synchronous reservations close the race between concurrent create calls. */
-  private pendingResourceReservations = 0;
 
   constructor(deps: SessionManagerDeps) {
     this.deps = deps;
-  }
-
-  /** Capacity metadata intentionally exposes only aggregate server-owned counts. */
-  resourceCapacity(): ReturnType<typeof resourceCapacityFor> {
-    return resourceCapacityFor(this.retainedResourceCount() + this.pendingResourceReservations);
-  }
-
-  private retainedResourceCount(): number {
-    const ids = new Set<string>();
-    for (const session of this.sessions.values()) {
-      if (session.status === 'completed' || session.status === 'failed') continue;
-      if ((session.status === 'paused' || session.status === 'interrupted') && resourceRetentionFor({
-        status: session.status,
-        planPath: session.planPath,
-        lastActivityAt: session.lastActivityAt ?? session.createdAt,
-      }).status === 'recycled') continue;
-      ids.add(session.id);
-    }
-    for (const row of this.deps.store?.listSessions() ?? []) {
-      if (row.status === 'completed' || row.status === 'failed') continue;
-      if ((row.status === 'paused' || row.status === 'interrupted') && resourceRetentionFor({
-        status: row.status,
-        planPath: this.deps.store?.getLearnerState<number[]>(`session:planPath:${row.id}`),
-        lastActivityAt: row.updatedAt,
-      }).status === 'recycled') continue;
-      if (!row.clusterName) continue;
-      ids.add(row.id);
-    }
-    return ids.size;
-  }
-
-  private reserveResourceSlot(): () => void {
-    if (this.retainedResourceCount() + this.pendingResourceReservations >= MAX_CONCURRENT_LEARNER_RESOURCES) {
-      throw new SessionCapacityError();
-    }
-    this.pendingResourceReservations += 1;
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this.pendingResourceReservations -= 1;
-    };
-  }
-
-  /**
-   * Remove expired retention rows and durable rows whose cluster disappeared
-   * while this process was offline before admitting another resource.
-   */
-  private async reconcileCapacityResources(): Promise<void> {
-    if (!this.deps.store) return;
-    await this.recycleExpired(this.now());
-    for (const row of this.deps.store.listSessions()) {
-      if (row.status === 'completed' || row.status === 'failed' || this.sessions.has(row.id)) continue;
-      if (!row.clusterName || !(await this.deps.clusters.exists(row.clusterName).catch(() => false))) {
-        // A resource that disappeared while the backend was offline is an
-        // interrupted learner session, not a failed submission. Keeping this
-        // lifecycle state preserves retention visibility and makes the row
-        // eligible for the normal interrupted-session recovery/recycle flow.
-        const at = this.now().toISOString();
-        this.deps.store.markSessionFinished(row.id, 'interrupted', at);
-        // The cluster binding is machine-local and no longer points to a live
-        // resource. Preserve the interrupted learner row without consuming a
-        // capacity slot or attempting a dead reattach later.
-        this.deps.store.clearSessionCluster(row.id, at);
-      }
-    }
   }
 
   /** Track a live terminal socket for `sessionId`; returns an untrack cleanup callback. */
@@ -264,9 +179,7 @@ export class SessionManager {
     status: 'preparing' | 'running' | 'paused' | 'grading' | 'completed' | 'failed' | 'interrupted',
   ): void {
     session.status = status;
-    const when = this.now().toISOString();
-    session.lastActivityAt = when;
-    this.deps.store?.updateSessionStatus(session.id, status, when);
+    this.deps.store?.updateSessionStatus(session.id, status, this.now().toISOString());
   }
 
   /**
@@ -279,9 +192,8 @@ export class SessionManager {
     status: 'preparing' | 'running' | 'paused' | 'grading' | 'completed' | 'failed' | 'interrupted',
   ): Promise<void> {
     session.status = status;
-    const when = this.now().toISOString();
-    session.lastActivityAt = when;
     if (!this.deps.store) return;
+    const when = this.now().toISOString();
     try {
       if (this.deps.runWithBackgroundStore) {
         await this.deps.runWithBackgroundStore(() => {
@@ -308,16 +220,8 @@ export class SessionManager {
    * after seeding finishes. Writes the session through to the store.
    */
   async create(options: CreateSessionOptions = {}): Promise<Session> {
-    await this.reconcileCapacityResources();
-    const releaseReservation = this.reserveResourceSlot();
     const id = (this.deps.newId ?? randomUUID)();
-    let handle: ClusterHandle;
-    try {
-      handle = await this.deps.clusters.create(sessionClusterName(id));
-    } catch (error) {
-      releaseReservation();
-      throw error;
-    }
+    const handle = await this.deps.clusters.create(sessionClusterName(id));
     const startedAt = this.now();
     const initialStatus = options.exam ? 'preparing' : 'running';
     const session: Session = {
@@ -326,7 +230,6 @@ export class SessionManager {
       cluster: handle,
       client: this.deps.makeClient(handle),
       createdAt: startedAt.toISOString(),
-      lastActivityAt: startedAt.toISOString(),
       status: initialStatus,
     };
     if (options.exam) {
@@ -355,7 +258,6 @@ export class SessionManager {
     }
     if (options.planPath && options.planPath.length > 0) {
       session.planPath = [...options.planPath];
-      this.deps.store?.setLearnerState(`session:planPath:${id}`, session.planPath);
     }
     // Store before starting prep so reads work while seeding runs.
     this.sessions.set(id, session);
@@ -371,7 +273,6 @@ export class SessionManager {
       startedAt: session.prep ? null : session.createdAt,
       updatedAt: session.createdAt,
     });
-    releaseReservation();
     if (session.prep) {
       if (this.deps.flushStore) {
         await this.deps.flushStore();
@@ -481,9 +382,7 @@ export class SessionManager {
       cluster: handle,
       client: this.deps.makeClient(handle),
       createdAt: row.createdAt,
-      lastActivityAt: row.updatedAt,
       title: this.deps.store?.getLearnerState<string>(`session:title:${row.id}`) ?? undefined,
-      planPath: this.deps.store?.getLearnerState<number[]>(`session:planPath:${row.id}`) ?? undefined,
       status: 'paused',
       workspaceSubpath: rehydratedSubpath,
       workspaceDir:
@@ -636,76 +535,6 @@ export class SessionManager {
     if (session.exam) {
       session.exam = resumeExam(session.exam, this.now().getTime());
     }
-    this.persist(session, 'running');
-    return session;
-  }
-
-  /** Recycle paused/interrupted resources whose server-owned retention deadline has passed. */
-  async recycleExpired(now = this.now()): Promise<string[]> {
-    if (!this.deps.store) return [];
-    const recycled: string[] = [];
-    const rows = this.deps.store.listSessions({ status: ['paused', 'interrupted'] });
-    for (const row of rows) {
-      const planPath = this.deps.store.getLearnerState<number[]>(`session:planPath:${row.id}`);
-      const retention = resourceRetentionFor({
-        status: row.status,
-        planPath,
-        lastActivityAt: row.updatedAt,
-        nowMs: now.getTime(),
-      });
-      if (retention.status !== 'recycled') continue;
-      const live = this.sessions.get(row.id);
-      if (live) {
-        this.detachSockets(row.id);
-        await this.deps.clusters.delete(live.cluster.name).catch(() => {});
-        this.sessions.delete(row.id);
-      } else if (row.clusterName) {
-        await this.deps.clusters.delete(row.clusterName).catch(() => {});
-      }
-      this.deps.store.markSessionFinished(row.id, 'interrupted', now.toISOString());
-      recycled.push(row.id);
-    }
-    return recycled;
-  }
-
-  /** Recover a boot-interrupted session only when its original cluster survives. */
-  async recoverInterrupted(id: string): Promise<Session | null> {
-    const current = this.sessions.get(id);
-    if (current) {
-      if (current.status === 'interrupted') this.persist(current, 'running');
-      return current.status === 'running' ? current : null;
-    }
-    const row = this.deps.store?.getSession(id);
-    if (!row || row.status !== 'interrupted' || !row.clusterName) return null;
-    const alive = await this.deps.clusters.exists(row.clusterName).catch(() => false);
-    if (!alive) return null;
-    const handle: ClusterHandle = {
-      name: row.clusterName,
-      context: this.deps.clusters.contextFor(row.clusterName),
-      kubeconfig: this.deps.clusters.kubeconfigFor(row.clusterName),
-    };
-    const workspaceSubpath = row.exerciseNumber !== null
-      ? this.subpathForExercise(row.exerciseNumber)
-      : row.kind === 'exam' && row.examId
-        ? this.subpathForMock(row.examId, new Date(row.createdAt))
-        : this.subpathForBlank(row.id);
-    const session: Session = {
-      id: row.id,
-      accountId: row.accountId ?? null,
-      cluster: handle,
-      client: this.deps.makeClient(handle),
-      createdAt: row.createdAt,
-      title: this.deps.store?.getLearnerState<string>(`session:title:${row.id}`) ?? undefined,
-      status: 'interrupted',
-      workspaceSubpath,
-      workspaceDir: row.exerciseNumber !== null
-        ? this.workspaceForExercise(row.exerciseNumber)
-        : row.kind === 'exam' && row.examId
-          ? this.workspaceForMock(row.examId, new Date(row.createdAt))
-          : this.workspaceForBlank(row.id),
-      ...(row.exerciseNumber !== null ? { exerciseNumber: row.exerciseNumber } : {}),
-    };
-    this.sessions.set(row.id, session);
     this.persist(session, 'running');
     return session;
   }
@@ -901,17 +730,9 @@ export class SessionManager {
     customTitle?: string,
     accountId?: string,
   ): Promise<{ id: string; name: string; context: string; kubeconfig: string; title: string }> {
-    await this.reconcileCapacityResources();
-    const releaseReservation = this.reserveResourceSlot();
     const id = randomUUID();
     const name = `cka-blank-${id.slice(0, 8)}`;
-    let cluster: ClusterHandle;
-    try {
-      cluster = await this.deps.clusters.create(name);
-    } catch (error) {
-      releaseReservation();
-      throw error;
-    }
+    const cluster = await this.deps.clusters.create(name);
     const createdAt = this.now().toISOString();
     const title = customTitle?.trim() || 'Blank Cluster';
     const session: Session = {
@@ -942,7 +763,6 @@ export class SessionManager {
       accountId ? `account:${accountId}:session:title:${id}` : `session:title:${id}`,
       title,
     );
-    releaseReservation();
     return { id, ...cluster, title };
   }
 }

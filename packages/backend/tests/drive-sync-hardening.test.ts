@@ -2058,9 +2058,7 @@ test('SEC-43-01(b): cross-account and post-logout unauthenticated requests to /a
       headers: { cookie: alice.cookie },
     });
     assert.equal(aliceGetProg.statusCode, 200);
-    assert.equal(aliceGetProg.json().note, 'alice note');
-    assert.equal(aliceGetProg.json().elapsedMs, 1200);
-    assert.equal(typeof aliceGetProg.json().noteUpdatedAt, 'string');
+    assert.deepEqual(aliceGetProg.json(), { note: 'alice note', elapsedMs: 1200 });
     const alicePatch = await srv.app.inject({
       method: 'PATCH',
       url: `/api/sessions/${aliceExId}`,
@@ -2179,8 +2177,8 @@ test('Track B: public Neon role approval reaches session routes while pending an
         ...(route.payload === undefined ? {} : { payload: route.payload }),
       });
       const adminRoute = route.url.startsWith('/api/admin/');
-      assert.equal(denied.statusCode, 403, `${route.method} ${route.url} must be denied while banned`);
-      assert.equal(denied.json().error, adminRoute ? 'FORBIDDEN' : 'ACCOUNT_BANNED');
+      assert.equal(denied.statusCode, adminRoute ? 401 : 403, `${route.method} ${route.url} must be denied while banned`);
+      assert.equal(denied.json().error, adminRoute ? 'UNAUTHORIZED' : 'ACCOUNT_BANNED');
       assert.equal(srv.sessions.get(sessionId)?.status, 'running', `${route.method} ${route.url} must not touch lifecycle`);
     }
   } finally {

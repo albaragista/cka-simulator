@@ -35,11 +35,9 @@ import {
 import {
   createNeonEnvironmentAdapter,
   createNeonAuthUserLookup,
-  createNeonAuthUserRoleUpdater,
   type NeonEnvironmentAdapter,
   type PgPoolLike,
 } from './neonBoundary.ts';
-import { createResendApprovalEmailSender } from './approvalEmail.ts';
 import {
   EnvelopeVerifier,
   InMemoryJobStore,
@@ -59,7 +57,7 @@ import {
 import { buildServer, type ServerDeps } from './server.ts';
 import { SessionManager } from './sessions.ts';
 import { createProcessRunner, type CommandRunner } from './shell.ts';
-import { openStore, type SessionRow, type Store } from './store.ts';
+import { openStore, type Store } from './store.ts';
 import { resolveTerminalAdminConfig } from './terminalAdmin.ts';
 import {
   TerminalSandboxManager,
@@ -74,28 +72,6 @@ import {
 
 const PORT = Number(process.env.PORT ?? 5174);
 const HOST = process.env.HOST ?? '127.0.0.1';
-
-/** Keep a briefly interrupted session's labeled sandbox through one restart. */
-export const RECOVERABLE_INTERRUPTED_SANDBOX_MAX_AGE_MS = 15 * 60 * 1000;
-
-export function recoverableSandboxSessionIds(
-  rows: readonly Pick<SessionRow, 'id' | 'status' | 'clusterName' | 'updatedAt'>[],
-  nowMs = Date.now(),
-  maxAgeMs = RECOVERABLE_INTERRUPTED_SANDBOX_MAX_AGE_MS,
-): ReadonlySet<string> {
-  const ids = new Set<string>();
-  for (const row of rows) {
-    if (row.status === 'running' || row.status === 'preparing') {
-      ids.add(row.id);
-      continue;
-    }
-    if (row.status !== 'interrupted' || !row.clusterName) continue;
-    const updatedMs = Date.parse(row.updatedAt);
-    const ageMs = nowMs - updatedMs;
-    if (Number.isFinite(updatedMs) && ageMs >= 0 && ageMs <= maxAgeMs) ids.add(row.id);
-  }
-  return ids;
-}
 
 export interface MainServerOptions {
   dbPath?: string;
@@ -351,18 +327,12 @@ export function createMainServer(options: MainServerOptions = {}) {
   const workDir = options.workDir ?? runtimeEnv.CKA_WORK_DIR ?? join(REPO_ROOT, '.cka', 'sessions');
 
   let store: Store;
-  let preserveSandboxSessions: ReadonlySet<string> = new Set();
   if (neonAdapter) {
     // Under Neon mode, never open a local disk SQLite file and never query Postgres at boot.
     store = neonAdapter.store;
   } else {
     store = openStore(options.dbPath ?? runtimeEnv.CKA_DB_PATH);
-    const bootNow = new Date();
-    preserveSandboxSessions = recoverableSandboxSessionIds(
-      store.listSessions({ status: ['running', 'preparing', 'interrupted'] }),
-      bootNow.getTime(),
-    );
-    const interrupted = store.sweepInterrupted(bootNow.toISOString());
+    const interrupted = store.sweepInterrupted(new Date().toISOString());
     if (interrupted.length > 0) {
       console.log(`Marked ${interrupted.length} interrupted session(s) from a previous run.`);
     }
@@ -446,7 +416,7 @@ export function createMainServer(options: MainServerOptions = {}) {
       runtimeEnv,
       mandatoryContainerSandbox,
     );
-    void sweepOrphanedTerminalSandboxes(options.terminalSandboxRunner ?? runner, preserveSandboxSessions)
+    void sweepOrphanedTerminalSandboxes(options.terminalSandboxRunner ?? runner)
       .then(() => {
         if (shouldSweepArtifacts) {
           sweepOrphanedSandboxArtifacts(sandboxRuntimeDir);
@@ -491,20 +461,9 @@ export function createMainServer(options: MainServerOptions = {}) {
     terminalPolicyAuditLog: options.terminalPolicyAuditLog,
     terminalAuditStdout: options.terminalAuditStdout,
     neonAuthUserLookup: neonAdapter ? createNeonAuthUserLookup(neonAdapter.pool) : undefined,
-    neonAuthUserRoleUpdater: neonAdapter ? createNeonAuthUserRoleUpdater(neonAdapter.pool) : undefined,
-    approvalEmailSender: createResendApprovalEmailSender(runtimeEnv),
   });
 
-  // Keep recycle enforcement bounded and independent of health requests. The
-  // exact deadline is calculated from each paused row's last activity, while
-  // this hourly sweep only removes resources that are already expired.
-  const resourceRecycleTimer = setInterval(() => {
-    void sessions.recycleExpired().catch(() => {});
-  }, 60 * 60 * 1000);
-  resourceRecycleTimer.unref?.();
-
   app.addHook('onClose', async () => {
-    clearInterval(resourceRecycleTimer);
     if (!options.terminalSandboxManager) {
       await terminalSandboxManager.close();
     }

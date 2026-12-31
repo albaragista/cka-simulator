@@ -54,8 +54,7 @@ export interface TerminalSocket {
 
 export type TerminalMessage =
   | { type: 'input'; data: string }
-  | { type: 'resize'; cols: number; rows: number }
-  | { type: 'heartbeat' };
+  | { type: 'resize'; cols: number; rows: number };
 
 export const TERMINAL_MIN_COLS = 1;
 export const TERMINAL_MAX_COLS = 500;
@@ -241,11 +240,6 @@ export function attachTerminal(
     }
     if (message && typeof message === 'object' && message.type === 'input' && typeof message.data === 'string') {
       handleInputChunk(message.data);
-    } else if (message && typeof message === 'object' && message.type === 'heartbeat') {
-      // Keep an open, otherwise-quiet terminal session alive.  Heartbeats are
-      // deliberately side-effect free apart from refreshing the sandbox idle
-      // lease; they are not forwarded to the PTY.
-      options.onActivity?.();
     } else if (message && typeof message === 'object' && message.type === 'resize') {
       const dims = validateTerminalDimensions(
         (message as { cols?: unknown }).cols,

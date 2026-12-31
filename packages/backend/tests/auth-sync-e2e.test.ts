@@ -555,24 +555,6 @@ test('US-2: profile-only user gets 403 DRIVE_SCOPE_REQUIRED on every Drive route
       assert.equal(res.statusCode, 403, `${req.method} ${req.url} should require drive scope`);
       assert.equal(res.json().error, 'DRIVE_SCOPE_REQUIRED');
     }
-
-    // Terminal workspace persistence is a hard prerequisite: a profile-only
-    // account receives the dedicated 428 gate instead of opening a temporary
-    // local workspace.
-    for (const url of [
-      '/api/sessions/missing/workspace/preflight',
-      '/api/sessions/missing/workspace/restore',
-      '/api/sessions/missing/workspace/sync',
-    ]) {
-      const res = await device.app.inject({
-        method: 'POST',
-        url,
-        payload: { exerciseNumber: 12 },
-        headers: { cookie, origin: LOCAL_ORIGIN },
-      });
-      assert.equal(res.statusCode, 428, `${url} should block terminal workspace without Drive scope`);
-      assert.equal(res.json().error, 'WORKSPACE_SYNC_REQUIRED');
-    }
   } finally {
     await device.close();
   }

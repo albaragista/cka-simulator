@@ -69,23 +69,6 @@ export interface SessionView {
    * test fixtures) that predate paused sessions still type-check.
    */
   status?: SessionStatus;
-  resourceRetention?: ResourceRetentionWire;
-  resourceCapacity?: ResourceCapacityWire;
-}
-
-export interface ResourceCapacityWire {
-  limit: 7;
-  used: number;
-  available: number;
-}
-
-export interface ResourceRetentionWire {
-  sessionKind: 'path' | 'standalone';
-  retentionHours: 24 | 48;
-  status: 'active' | 'scheduled' | 'recycled' | 'unknown';
-  lastActivityAt: string | null;
-  deletesAt: string | null;
-  displayTimeZone: 'Asia/Jakarta';
 }
 
 export interface MockExamSummary {
@@ -343,8 +326,6 @@ export interface SessionSummaryWire {
   startedAt: string | null;
   finishedAt: string | null;
   updatedAt: string;
-  resourceRetention: ResourceRetentionWire;
-  resourceCapacity: ResourceCapacityWire;
 }
 
 /** `GET /api/sessions` payload. */
@@ -625,35 +606,6 @@ export interface DriveSyncResponse {
 export interface DriveSyncSettingsPatch {
   enabled?: boolean;
   autoSync?: boolean;
-}
-
-export type WorkspaceSyncStatus = 'restoring' | 'synced' | 'syncing' | 'error' | 'blocked';
-export interface WorkspacePreflightResponse {
-  ok: true;
-  status: 'ready';
-  revision: string | null;
-  fileCount: number;
-  byteCount: number;
-}
-export interface WorkspaceRestoreResponse {
-  ok: true;
-  restoredFileCount: number;
-  byteCount: number;
-  revision: string | null;
-  status: 'synced';
-}
-export interface WorkspaceSyncResponse {
-  ok: true;
-  revision: string;
-  syncedAt: string;
-  fileCount: number;
-  byteCount: number;
-  status: 'synced';
-}
-export interface WorkspaceConflict {
-  path: string;
-  local: { sha256: string; modifiedAt: string } | null;
-  drive: { sha256: string; modifiedAt: string } | null;
 }
 
 // ---- Calendar Planner Exam & Score Prediction ------------------------------
