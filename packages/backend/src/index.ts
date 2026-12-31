@@ -13,7 +13,7 @@ export {
 } from './previewMockRunner.ts';
 export { createClusterClient, type ClusterClientOptions } from './cluster/client.ts';
 
-export { SessionManager, type Session, type SessionManagerDeps, type CreateSessionOptions } from './sessions.ts';
+export { SessionCapacityError, SessionManager, type Session, type SessionManagerDeps, type CreateSessionOptions } from './sessions.ts';
 export { startExam, submitExam, examStatus, MINUTE_MS, type ExamState, type ExamTiming, type SubmitReason } from './exam.ts';
 export { setupExercise, type SetupReport, type SetupStepResult, type SettableExercise } from './tasks/setup.ts';
 

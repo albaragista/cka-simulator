@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 
 import {
   attachCluster,
@@ -27,7 +27,8 @@ import {
   statusTone,
   type StatusTone,
 } from '../lib/workspaceLabels.ts';
-import type { ExerciseSummary, SessionSummaryWire, SessionView } from '../lib/types.ts';
+import type { ExerciseSummary, ResourceRetentionWire, SessionSummaryWire, SessionView } from '../lib/types.ts';
+import { retentionMessage } from '../lib/resourceRetention.ts';
 import { PAGE_SIZE, Pagination, paginateSlice } from './Pagination.tsx';
 
 interface PracticeSessionsProps {
@@ -37,6 +38,9 @@ interface PracticeSessionsProps {
   exercises?: ExerciseSummary[];
   /** External refresh signal (bump the counter to reload the list). */
   refreshToken?: number;
+  /** Show the non-sensitive global capacity state only when this account has no visible rows. */
+  resourceCapacityError?: boolean;
+  onResourceCapacityRefresh?: () => void;
 }
 
 /**
@@ -49,8 +53,15 @@ interface PracticeSessionsProps {
  * with a case-insensitive A–Z text box that narrows without changing the
  * underlying newest-first order.
  */
-export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }: PracticeSessionsProps) {
+export function PracticeSessions({
+  onResumed,
+  exercises = [],
+  refreshToken = 0,
+  resourceCapacityError = false,
+  onResourceCapacityRefresh,
+}: PracticeSessionsProps) {
   const [rows, setRows] = useState<SessionSummaryWire[]>([]);
+  const [retentionById, setRetentionById] = useState<Record<string, ResourceRetentionWire>>({});
   const [clusters, setClusters] = useState<AdminClusterItem[]>([]);
   const [filter, setFilter] = useState('');
   const [sessionPage, setSessionPage] = useState(1);
@@ -65,14 +76,30 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     Promise.all([
-      listSessions({ kind: 'exercise', status: ['running', 'paused'] }),
+      listSessions({ kind: 'exercise', status: ['running', 'paused'] }, { signal: controller.signal }),
       listAdminClusters(clusterPrefix).catch(() => ({ clusters: [] })),
     ])
       .then(([sRes, cRes]) => {
         if (active) {
           setRows(sRes.sessions);
           setClusters(cRes.clusters);
+          void Promise.all(
+            sRes.sessions.map(async (row) => {
+              try {
+                const view = await getSession(row.id, { signal: controller.signal });
+                return [row.id, view.resourceRetention] as const;
+              } catch {
+                return [row.id, undefined] as const;
+              }
+            }),
+          ).then((details) => {
+            if (!active) return;
+            const next: Record<string, ResourceRetentionWire> = {};
+            for (const [id, retention] of details) if (retention) next[id] = retention;
+            setRetentionById(next);
+          });
         }
       })
       .catch((cause: unknown) => {
@@ -80,6 +107,7 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [refreshToken, clusterPrefix]);
 
@@ -91,6 +119,19 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
       ]);
       setRows(sRes.sessions);
       setClusters(cRes.clusters);
+      const details = await Promise.all(
+        sRes.sessions.map(async (row) => {
+          try {
+            const view = await getSession(row.id);
+            return [row.id, view.resourceRetention] as const;
+          } catch {
+            return [row.id, undefined] as const;
+          }
+        }),
+      );
+      const next: Record<string, ResourceRetentionWire> = {};
+      for (const [id, retention] of details) if (retention) next[id] = retention;
+      setRetentionById(next);
     } catch (cause: unknown) {
       setError((cause as Error).message);
     }
@@ -109,6 +150,29 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
   );
   const pagedSessions = useMemo(() => paginateSlice(visible, sessionPage, PAGE_SIZE), [visible, sessionPage]);
   const pagedClusters = useMemo(() => paginateSlice(clusters, dockerPage, PAGE_SIZE), [clusters, dockerPage]);
+
+  const capacityBanner = resourceCapacityError && active.length === 0 ? (
+    <div
+      role="alert"
+      data-testid="resource-capacity-banner"
+      className="rounded-lg border border-time/50 bg-time/10 px-4 py-3 text-[13px] text-caution"
+    >
+      <p className="font-semibold">Learner resource capacity is currently full.</p>
+      <p className="mt-1 leading-5">
+        The global limit is 7 active learner container resources. This account currently has no visible sessions. Refresh the Session page and retry later.
+      </p>
+      <button
+        type="button"
+        onClick={() => {
+          onResourceCapacityRefresh?.();
+          void reload();
+        }}
+        className="mt-2 rounded border border-time/50 px-2.5 py-1 text-[12px] font-semibold text-caution hover:bg-time/15"
+      >
+        Refresh sessions
+      </button>
+    </div>
+  ) : null;
 
   const act = async (id: string, action: 'resume' | 'destroy', status?: string) => {
     setBusy({ id, action });
@@ -338,7 +402,7 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
       >
         <h3 className="text-sm font-semibold text-inv">Create Blank Cluster</h3>
         <p className="mt-1 text-xs text-inv-muted">
-          Enter a name for this sandbox cluster session.
+          Blank resources are standalone and retained for 24 hours after pause or stop. The exact deletion deadline appears in Asia/Jakarta (GMT+7 / WIB). Maximum active learner container resources: 7.
         </p>
         <input
           type="text"
@@ -493,6 +557,7 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
         {resourceBar}
         {clearModalEl}
         {blankModalEl}
+        {capacityBanner}
         <p className="rounded-lg border border-critical/40 bg-critical/12 px-4 py-3 text-[13px] text-critical">{error}</p>
         {dockerContainersEl}
       </div>
@@ -505,6 +570,7 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
         {resourceBar}
         {clearModalEl}
         {blankModalEl}
+        {capacityBanner}
         {notice ? <p className="rounded-lg border border-green/40 bg-green/10 px-4 py-2.5 text-[12.5px] text-green">{notice}</p> : null}
         <p className="rounded-lg border border-ink-line bg-ink-2 px-4 py-3 text-[13px] text-inv-muted">
           No active practice sessions. Start a lab to open one.
@@ -549,7 +615,10 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
           <tbody className="divide-y divide-ink-line">
             {pagedSessions.map((row) => {
               const title = row.exerciseNumber != null ? labTitles.get(row.exerciseNumber) : undefined;
+              const retention = retentionById[row.id];
+              const retentionState = retention ? retentionMessage(retention) : null;
               return (
+                <Fragment key={row.id}>
                 <tr key={row.id} className="bg-ink-2/40">
                   <td className="px-4 py-2.5 text-inv">
                     {row.exerciseNumber != null ? (
@@ -609,6 +678,31 @@ export function PracticeSessions({ onResumed, exercises = [], refreshToken = 0 }
                     </div>
                   </td>
                 </tr>
+                {retentionState ? (
+                  <tr key={`${row.id}-retention`} className="bg-ink-2/20">
+                    <td colSpan={5} className="px-3 pb-2 pt-0 sm:px-4">
+                      <aside
+                        role={retentionState.tone === 'neutral' ? 'status' : 'alert'}
+                        aria-label={`Resource retention for ${row.id}`}
+                        data-testid={`session-retention-${row.id}`}
+                        className={`rounded border px-2.5 py-1.5 text-[11.5px] leading-5 ${
+                          retentionState.tone === 'warning'
+                            ? 'border-time/40 bg-time/10 text-caution'
+                            : retentionState.tone === 'danger'
+                              ? 'border-critical/40 bg-critical/10 text-critical'
+                              : 'border-ink-line bg-ink text-inv-muted'
+                        }`}
+                      >
+                        <span className="font-semibold">Resource retention:</span>{' '}
+                        {retentionState.text}{' '}
+                        {retentionState.deadline ? (
+                          <strong>{retentionState.deadline} (WIB)</strong>
+                        ) : null}
+                      </aside>
+                    </td>
+                  </tr>
+                ) : null}
+                </Fragment>
               );
             })}
             {visible.length === 0 ? (

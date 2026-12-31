@@ -71,6 +71,7 @@ test('terminal ticket routes enforce origin before ownership and ticket issuance
   store.createSession({ id: 'boundary-session', accountId: account.id, kind: 'exercise', examId: null, exerciseNumber: 1, status: 'running', clusterName: null, createdAt: '2026-01-01T00:00:00.000Z' });
   const app = buildServer({
     content: loadContent(), store,
+    authEnv: { CKA_AUTH_ALLOWED_EMAILS: 'boundary@example.com' },
     sessions: { get: (id: string) => id === 'boundary-session' ? ({ id } as never) : null } as never,
     sandboxRuntimeDir: getSharedTestSandboxRuntimeDir(),
     productionBoundary: { jobs: new InMemoryJobStore(), runnerVerifier: new EnvelopeVerifier('runner'), callbackVerifier: new EnvelopeVerifier('callback'), tickets: new TerminalTicketStore() },

@@ -43,6 +43,10 @@ import type {
   SessionStatus,
   SessionView,
   SetupReportWire,
+  WorkspaceRestoreResponse,
+  WorkspacePreflightResponse,
+  WorkspaceConflict,
+  WorkspaceSyncResponse,
   SolutionBlock,
   StudyPathSummary,
   StudyPathView,
@@ -59,6 +63,7 @@ export class ApiRequestError extends Error {
   readonly retryAfterSeconds?: number;
   /** Optional non-negative integer remaining attempts before lockout (e.g., 401 admin unlock). */
   readonly remainingAttempts?: number;
+  readonly details?: { conflicts?: WorkspaceConflict[]; remoteRevision?: string };
   /** Set when the backend no longer knows the session (it restarted). */
   sessionsLost = false;
 
@@ -68,6 +73,7 @@ export class ApiRequestError extends Error {
     code?: string,
     retryAfterSeconds?: number,
     remainingAttempts?: number,
+    details?: { conflicts?: WorkspaceConflict[]; remoteRevision?: string },
   ) {
     super(message);
     this.name = 'ApiRequestError';
@@ -75,6 +81,7 @@ export class ApiRequestError extends Error {
     this.code = code;
     this.retryAfterSeconds = retryAfterSeconds;
     this.remainingAttempts = remainingAttempts;
+    this.details = details;
   }
 }
 
@@ -122,6 +129,11 @@ export function isLabAccessPendingApprovalError(error: unknown): boolean {
     error.status === 403 &&
     error.code === 'LAB_ACCESS_PENDING_APPROVAL'
   );
+}
+
+/** True only for the server's non-sensitive global learner capacity rejection. */
+export function isResourceCapacityReachedError(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.code === 'RESOURCE_CAPACITY_REACHED';
 }
 
 function parsePositiveRetryAfterSeconds(value: unknown): number | undefined {
@@ -177,6 +189,8 @@ export async function request<T>(
             code?: unknown;
             retryAfterSeconds?: unknown;
             remainingAttempts?: unknown;
+            conflicts?: unknown;
+            remoteRevision?: unknown;
           })
         : null;
     const rawMessage =
@@ -204,6 +218,17 @@ export async function request<T>(
       obj.remainingAttempts >= 0
         ? Math.floor(obj.remainingAttempts)
         : undefined;
+    const details = {
+      ...(Array.isArray(obj?.conflicts) ? {
+        conflicts: obj.conflicts.filter((item): item is WorkspaceConflict => {
+          if (!item || typeof item !== 'object' || typeof (item as { path?: unknown }).path !== 'string') return false;
+          const row = item as { local?: unknown; drive?: unknown };
+          const validMeta = (value: unknown): boolean => value === null || (typeof value === 'object' && typeof (value as { sha256?: unknown }).sha256 === 'string' && typeof (value as { modifiedAt?: unknown }).modifiedAt === 'string');
+          return validMeta(row.local) && validMeta(row.drive);
+        }),
+      } : {}),
+      ...(typeof obj?.remoteRevision === 'string' ? { remoteRevision: obj.remoteRevision } : {}),
+    };
     const statusText = response.statusText?.trim();
     const statusFallback = statusText
       ? `request failed (${response.status} ${statusText})`
@@ -216,6 +241,7 @@ export async function request<T>(
       code,
       retryAfterSeconds,
       remainingAttempts,
+      details,
     );
 
     // The backend keeps sessions in memory: a restart makes every held session
@@ -740,6 +766,11 @@ export function resumeSession(id: string, options?: { signal?: AbortSignal }): P
   return request<SessionView>(`/api/sessions/${encodeURIComponent(id)}/resume`, init);
 }
 
+/** Rehydrate a session marked interrupted after backend restart, if its cluster survives. */
+export function recoverInterruptedSession(id: string): Promise<SessionView> {
+  return request<SessionView>(`/api/sessions/${encodeURIComponent(id)}/recover`, { method: 'POST' });
+}
+
 // ---- Usage, insight & admin reset -----------------------------------------
 
 /** Aggregated study usage (totals + per-day activity). */
@@ -919,6 +950,13 @@ export function getAttendance(): Promise<{ days: DayActivity[] }> {
 export interface LabProgress {
   note: string;
   elapsedMs: number;
+  noteUpdatedAt?: string | null;
+}
+
+export interface LabNoteSummary {
+  exerciseNumber: number;
+  note: string;
+  updatedAt: string;
 }
 
 /** The lab's persisted progress (note + elapsed timer); zeroes when unset. */
@@ -936,6 +974,11 @@ export function saveLabProgress(
     method: 'PUT',
     body: JSON.stringify(patch),
   });
+}
+
+/** List durable account-scoped notes for the current learner session. */
+export function getLabNotes(sessionId: string): Promise<{ notes: LabNoteSummary[] }> {
+  return request<{ notes: LabNoteSummary[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/lab-notes`);
 }
 
 function labProgressPath(sessionId: string, exerciseNumber: number): string {
@@ -1180,8 +1223,22 @@ export function startGoogleAuth(scope: GoogleAuthScope, returnTo?: string): void
   window.location.assign(buildGoogleAuthStartUrl(scope, returnTo));
 }
 
-export function getAuthSession(): Promise<AuthSessionWire> {
-  return request<AuthSessionWire>('/api/auth/session');
+export async function getAuthSession(): Promise<AuthSessionWire> {
+  const session = await request<AuthSessionWire>('/api/auth/session');
+  // Keep older preview fixtures/backends usable while the Drive fields are
+  // being rolled out. An authenticated session without a Drive object is
+  // still authenticated; it simply cannot auto-sync or restore a workspace.
+  return {
+    ...session,
+    drive: session.drive ?? {
+      scopeGranted: false,
+      enabled: false,
+      autoSync: false,
+      lastSyncedAt: null,
+      lastStatus: 'idle',
+      lastError: null,
+    },
+  };
 }
 
 /**
@@ -1259,6 +1316,31 @@ export function updateDriveSyncSettings(
 export function deleteDriveRemoteBackup(): Promise<{ ok: true; deleted: true }> {
   return request<{ ok: true; deleted: true }>('/api/sync/drive/remote', {
     method: 'DELETE',
+  });
+}
+
+export function restoreTerminalWorkspace(sessionId: string, exerciseNumber: number, signal?: AbortSignal): Promise<WorkspaceRestoreResponse> {
+  return request<WorkspaceRestoreResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/restore`, {
+    method: 'POST',
+    body: JSON.stringify({ exerciseNumber, resolution: 'restore_drive' }),
+    signal,
+  });
+}
+
+export function preflightTerminalWorkspace(sessionId: string, exerciseNumber: number): Promise<WorkspacePreflightResponse> {
+  return request<WorkspacePreflightResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/preflight`, {
+    method: 'POST',
+    body: JSON.stringify({ exerciseNumber }),
+  });
+}
+
+export function syncTerminalWorkspace(
+  sessionId: string,
+  body: { exerciseNumber: number; baseRevision?: string; resolutions?: Array<{ path: string; action: 'keep_local' | 'keep_drive' | 'skip' }> },
+): Promise<WorkspaceSyncResponse> {
+  return request<WorkspaceSyncResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/sync`, {
+    method: 'POST',
+    body: JSON.stringify(body),
   });
 }
 

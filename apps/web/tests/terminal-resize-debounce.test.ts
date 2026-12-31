@@ -197,9 +197,10 @@ test('1. Initial connect sends resize once immediately in both local and tickete
     assert.equal(ws.sent.length, 0);
 
     ws.triggerOpen();
+    ws.triggerMessage('learner@cka-sandbox:~$ ');
     assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 96, rows: 28 }]);
-    assert.equal(timers.activeCount(), 0);
-    assert.equal(timers.scheduledCount(), 0);
+    assert.equal(timers.activeCount(), 1, 'the heartbeat lease remains scheduled while the socket is open');
+    assert.equal(timers.scheduledCount(), 2, 'handshake and heartbeat timers were scheduled');
 
     handle.dispose();
   }
@@ -244,19 +245,19 @@ test('1. Initial connect sends resize once immediately in both local and tickete
     handle.sendResize(84, 24);
     handle.sendResize(90, 30);
     assert.equal(resizeFrames(ws).length, 0);
-    assert.equal(timers.activeCount(), 0);
+    assert.equal(timers.activeCount(), 1, 'the handshake timeout remains armed before the first server frame');
 
     // Server confirms handshake -> flushes latest pending resize once immediately
     ws.triggerMessage('root@controlplane:~# ');
     assert.deepEqual(statuses, ['connecting', 'open']);
     assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 90, rows: 30 }]);
-    assert.equal(timers.activeCount(), 0);
+    assert.equal(timers.activeCount(), 1, 'the heartbeat lease remains scheduled after handshake');
 
     handle.dispose();
   }
 });
 
-test('2. Rapid identical (cols, rows) spam emits 0 extra WS frames and schedules 0 timers, and invalid dimensions are rejected', () => {
+test('2. Rapid identical (cols, rows) spam emits 0 extra WS frames and schedules no resize timers, and invalid dimensions are rejected', () => {
   assert.equal(normalizeResizeDimensions(0, 24), null);
   assert.equal(normalizeResizeDimensions(80, 0), null);
   assert.equal(normalizeResizeDimensions(-1, 24), null);
@@ -287,6 +288,7 @@ test('2. Rapid identical (cols, rows) spam emits 0 extra WS frames and schedules
 
   const ws = sockets[0]!;
   ws.triggerOpen();
+    ws.triggerMessage('learner@cka-sandbox:~$ ');
   assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 80, rows: 24 }]);
 
   // 50 consecutive identical resize calls (simulating 60fps Mobile Safari rAF ticks) -> 0 extra frames, 0 timers
@@ -302,8 +304,8 @@ test('2. Rapid identical (cols, rows) spam emits 0 extra WS frames and schedules
 
   timers.advance(500);
   assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 80, rows: 24 }]);
-  assert.equal(timers.activeCount(), 0);
-  assert.equal(timers.scheduledCount(), 0);
+  assert.equal(timers.activeCount(), 1, 'the heartbeat lease remains scheduled while the socket is open');
+  assert.equal(timers.scheduledCount(), 2, 'handshake and heartbeat timers were scheduled');
 
   handle.dispose();
 });
@@ -331,6 +333,7 @@ test('3. Rapid changing resize storm collapses via ~100ms trailing debounce to 1
 
   const ws = sockets[0]!;
   ws.triggerOpen();
+  ws.triggerMessage('learner@cka-sandbox:~$ ');
   assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 80, rows: 24 }]);
 
   // 3a. Rapid changing storm within < 100ms collapses to 1 final frame
@@ -345,7 +348,7 @@ test('3. Rapid changing resize storm collapses via ~100ms trailing debounce to 1
   // Just before 100ms elapses: 0 intermediate frames emitted
   timers.advance(99);
   assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 80, rows: 24 }]);
-  assert.equal(timers.activeCount(), 1);
+  assert.equal(timers.activeCount(), 2, 'heartbeat plus the pending resize timer are active');
 
   // At 100ms: 1 trailing frame with final dimensions
   timers.advance(1);
@@ -353,14 +356,14 @@ test('3. Rapid changing resize storm collapses via ~100ms trailing debounce to 1
     { type: 'resize', cols: 80, rows: 24 },
     { type: 'resize', cols: 80, rows: 16 },
   ]);
-  assert.equal(timers.activeCount(), 0);
+  assert.equal(timers.activeCount(), 1, 'the heartbeat lease remains scheduled after resize');
 
   // 3b. Oscillation 80x16 -> 80x20 -> 80x16 within < 100ms cancels out and emits 0 extra frames
   handle.sendResize(80, 20);
-  assert.equal(timers.activeCount(), 1);
+  assert.equal(timers.activeCount(), 2, 'heartbeat plus the pending resize timer are active');
   timers.advance(40);
   handle.sendResize(80, 16);
-  assert.equal(timers.activeCount(), 0);
+  assert.equal(timers.activeCount(), 1, 'the heartbeat lease remains scheduled after oscillation cancellation');
   timers.advance(200);
   assert.deepEqual(resizeFrames(ws), [
     { type: 'resize', cols: 80, rows: 24 },
@@ -377,7 +380,7 @@ test('3. Rapid changing resize storm collapses via ~100ms trailing debounce to 1
     { type: 'resize', cols: 80, rows: 16 },
     { type: 'resize', cols: 80, rows: 28 },
   ]);
-  assert.equal(timers.activeCount(), 0);
+  assert.equal(timers.activeCount(), 1, 'the heartbeat lease remains scheduled after the trailing resize');
 
   handle.dispose();
 });
@@ -407,6 +410,7 @@ test('4. Reconnect cleanly resets lastSentResize so the new connection immediate
   const conn1 = openConnection();
   const ws1 = sockets[0]!;
   ws1.triggerOpen();
+  ws1.triggerMessage('learner@cka-sandbox:~$ ');
   assert.deepEqual(resizeFrames(ws1), [{ type: 'resize', cols: 80, rows: 24 }]);
 
   // Simulate disconnect + reconnect with unchanged terminal dimensions (80x24)
@@ -416,8 +420,9 @@ test('4. Reconnect cleanly resets lastSentResize so the new connection immediate
   const conn2 = openConnection();
   const ws2 = sockets[1]!;
   ws2.triggerOpen();
+  ws2.triggerMessage('learner@cka-sandbox:~$ ');
   assert.deepEqual(resizeFrames(ws2), [{ type: 'resize', cols: 80, rows: 24 }]);
-  assert.equal(timers.activeCount(), 0);
+  assert.equal(timers.activeCount(), 1, 'the heartbeat lease remains scheduled after reconnect');
 
   // Deduplication still holds on the reconnected socket
   conn2.sendResize(80, 24);
@@ -451,11 +456,12 @@ test('5. Dispose, socket onclose, and socket onerror cancel pending debounce tim
 
     const ws = sockets[0]!;
     ws.triggerOpen();
+    ws.triggerMessage('learner@cka-sandbox:~$ ');
     assert.equal(resizeFrames(ws).length, 1);
 
     // Queue a debounced resize change
     handle.sendResize(80, 16);
-    assert.equal(timers.activeCount(), 1);
+    assert.equal(timers.activeCount(), 2, 'heartbeat plus the pending resize timer are active');
     timers.advance(50);
 
     if (termination === 'dispose') {
@@ -528,6 +534,7 @@ test('6. Refit consolidation preserves zero-dimension host guard, coalesces over
 
   const ws = sockets[0]!;
   ws.triggerOpen();
+  ws.triggerMessage('learner@cka-sandbox:~$ ');
   // Hidden mobile tab (0x0): fit() MUST NOT run, initial default term dimensions sent once
   assert.equal(fitCalls, 0);
   assert.deepEqual(resizeFrames(ws), [{ type: 'resize', cols: 80, rows: 24 }]);
@@ -568,7 +575,7 @@ test('6. Refit consolidation preserves zero-dimension host guard, coalesces over
   scheduler.scheduleRefit({ force: true });
   raf.flushFrame();
   assert.equal(fitCalls, 2);
-  assert.equal(timers.activeCount(), 0);
+  assert.equal(timers.activeCount(), 1, 'the heartbeat lease remains scheduled until dispose');
   assert.equal(resizeFrames(ws).length, 2);
 
   // Keyboard opens (390x280) -> single coalesced fit -> debounced 100ms -> 1 resize frame
