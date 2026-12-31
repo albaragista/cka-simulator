@@ -160,6 +160,9 @@ In **Manage Jenkins -> Credentials -> System -> Global credentials**:
 | `prod-ec2-ssm-ssh-key` | **SSH Username with private key** | Required for `ssh-session` / `auto` fallback | Binds `0600` private key (`SSM_SSH_KEY_FILE`) & SSH username (`SSM_SSH_USER`, e.g. `ubuntu`), bound strictly after 2-tap gate |
 | `prod-ec2-ssm-known-hosts` | **Secret file** | Required for `ssh-session` / `auto` fallback | Binds pinned ED25519 `known_hosts` (`SSM_SSH_KNOWN_HOSTS_FILE`), bound strictly after 2-tap gate |
 | `telegram-bridge-hook-token` | **Secret text** | Optional | Enables 2-tap Telegram approval cards & build verdicts via `ci/telegram-jenkins-bridge.mjs` |
+| `grafana-production-annotation-token` | **Secret text** | Required for production deployment markers | Grafana service-account token with permission to create annotations; bound only after SSM deploy and nominal post-deploy smoke |
+
+Set the non-secret Jenkins global environment variable `GRAFANA_ANNOTATION_URL` to the Grafana HTTP API endpoint ending in `/api/annotations` (or set `GRAFANA_URL` and the Jenkinsfile derives that path). The `Grafana production deployment marker` stage runs only after a production SSM deployment and successful mandatory smoke gates, and sends the exact commit SHA, artifact digest, Jenkins build URL, `production`, `deployment`, and `health:nominal` tags. The token is passed through Jenkins Secret Text binding and is never placed in source, command arguments, or log output.
 
 ---
 

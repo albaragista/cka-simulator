@@ -50,6 +50,17 @@
         "iconColor": "rgba(0, 211, 255, 1)",
         "name": "Annotations & Alerts",
         "type": "dashboard"
+      },
+      {
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "iconColor": "rgba(255, 152, 0, 1)",
+        "name": "Production deployments",
+        "tags": ["deployment", "production", "cka-simulator"],
+        "type": "dashboard"
       }
     ]
   },

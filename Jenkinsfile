@@ -793,6 +793,44 @@ pipeline {
         }
       }
     }
+
+    stage('Grafana production deployment marker') {
+      when {
+        allOf {
+          expression { env.SSM_DEPLOYED == 'true' }
+          expression { env.EFFECTIVE_DEPLOY_ENV == 'production' }
+          expression { env.EFFECTIVE_POST_DEPLOY_SMOKE == 'true' }
+        }
+      }
+      steps {
+        script {
+          env.LAST_STAGE = env.STAGE_NAME
+          // Reaching this stage means the mandatory post-deploy smoke stage passed.
+          env.HEALTH_NOMINAL = 'true'
+          def grafanaUrl = env.GRAFANA_ANNOTATION_URL ?: ((env.GRAFANA_URL ?: '').replaceAll('/+$', '') + '/api/annotations')
+          def grafanaCredId = env.GRAFANA_ANNOTATION_CREDENTIAL_ID ?: 'grafana-production-annotation-token'
+          if (!grafanaUrl || grafanaUrl == '/api/annotations') {
+            error("${grafanaCredId} is required and GRAFANA_ANNOTATION_URL or GRAFANA_URL must be configured for the production marker.")
+          }
+          withEnv([
+            "GRAFANA_ANNOTATION_URL=${grafanaUrl}",
+            "DEPLOY_ENV=${env.EFFECTIVE_DEPLOY_ENV}",
+            "GIT_COMMIT=${env.GIT_COMMIT}",
+            "APPROVED_ARTIFACT_DIGEST=${env.APPROVED_ARTIFACT_DIGEST}",
+            "BUILD_URL=${env.BUILD_URL ?: ''}",
+            'HEALTH_NOMINAL=true'
+          ]) {
+            withCredentials([string(credentialsId: grafanaCredId, variable: 'GRAFANA_ANNOTATION_TOKEN')]) {
+              sh '''#!/usr/bin/env bash
+                set +x
+                set -euo pipefail
+                node ./ci/grafana-production-annotation.mjs
+              '''
+            }
+          }
+        }
+      }
+    }
   }
   post {
     always {
