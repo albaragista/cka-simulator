@@ -122,6 +122,16 @@ export interface AuthSyncRouteDeps {
   };
 }
 
+/**
+ * Neon hydration is a dependency of authenticated auth operations, but its
+ * database errors must not escape as Fastify's generic `internal_server_error`.
+ * Keep the response deliberately opaque and fail closed while allowing the
+ * caller to retry after the storage boundary recovers.
+ */
+function sendAuthStorageUnavailable(reply: FastifyReply) {
+  return reply.code(503).send({ error: 'AUTH_STORAGE_UNAVAILABLE' });
+}
+
 function decodeJwtPart(value: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
@@ -949,7 +959,11 @@ export function registerAuthAndSyncRoutes(
       };
     }
 
-    await deps.ensureStoreHydrated?.();
+    try {
+      await deps.ensureStoreHydrated?.();
+    } catch {
+      return sendAuthStorageUnavailable(reply);
+    }
     const nowMs = getNow().getTime();
     const nowIso = new Date(nowMs).toISOString();
     const auth = resolveAuthenticatedAccount(request, deps.store, nowMs, {
@@ -1181,7 +1195,11 @@ export function registerAuthAndSyncRoutes(
         });
       }
 
-      await deps.ensureStoreHydrated?.();
+      try {
+        await deps.ensureStoreHydrated?.();
+      } catch {
+        return sendAuthStorageUnavailable(reply);
+      }
 
       const returnTo = sanitizeReturnTo(request.query?.returnTo);
       const nowMs = getNow().getTime();

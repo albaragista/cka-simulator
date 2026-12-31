@@ -943,9 +943,32 @@ export function createNeonBackedStore(
       const insertAudit = db.prepare('INSERT OR REPLACE INTO admin_audit_log (id, actor_account_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
       for (const r of adminAudit.rows) insertAudit.run(r.id as string, r.actor_account_id as string, r.action as string, r.target_type as string, val(r.target_id as string | null), r.metadata_json as string, normalizeTimestamp(r.created_at));
       const insertLab = db.prepare('INSERT OR REPLACE INTO admin_labs (id, title, description, domain, metadata_json, published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-      for (const r of adminLabs.rows) insertLab.run(r.id as string, r.title as string, val(r.description as string | null), val(r.domain as string | null), r.metadata_json as string, r.published === true ? 1 : 0, r.created_at as string, r.updated_at as string);
+      for (const r of adminLabs.rows) insertLab.run(
+        r.id as string,
+        r.title as string,
+        val(r.description as string | null),
+        val(r.domain as string | null),
+        r.metadata_json as string,
+        r.published === true ? 1 : 0,
+        normalizeTimestamp(r.created_at),
+        normalizeTimestamp(r.updated_at),
+      );
       const insertOverride = db.prepare('INSERT OR REPLACE INTO admin_override_requests (id, actor_account_id, environment, lab_id, session_id, command_hash, block_reason, admin_reason, status, expires_at, token_hash, confirmed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
-      for (const r of adminOverrides.rows) insertOverride.run(r.id as string, r.actor_account_id as string, r.environment as string, val(r.lab_id as string | null), val(r.session_id as string | null), r.command_hash as string, r.block_reason as string, r.admin_reason as string, r.status as string, r.expires_at as string, val(r.token_hash as string | null), val(r.confirmed_at as string | null), r.created_at as string);
+      for (const r of adminOverrides.rows) insertOverride.run(
+        r.id as string,
+        r.actor_account_id as string,
+        r.environment as string,
+        val(r.lab_id as string | null),
+        val(r.session_id as string | null),
+        r.command_hash as string,
+        r.block_reason as string,
+        r.admin_reason as string,
+        r.status as string,
+        normalizeTimestamp(r.expires_at),
+        val(r.token_hash as string | null),
+        r.confirmed_at === null || r.confirmed_at === undefined ? null : normalizeTimestamp(r.confirmed_at),
+        normalizeTimestamp(r.created_at),
+      );
 
       const upsertLab = db.prepare(
         `INSERT OR REPLACE INTO labs (id, account_id, title, task_steps, command_validations, references_json, domain_id, notes, published, created_at, updated_at)
