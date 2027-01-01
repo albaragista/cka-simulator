@@ -4696,8 +4696,8 @@ test('SBXKC-01: exercise labs and mock exams copy read-only kubeconfig to writab
   //    to writable 0600 $HOME/.kube/config before DEBUG trap, preserve edits across
   //    re-source & nested bash -i, and never follow symlinks.
   const cases = [
-    { label: 'exercise-lab', initialWorkspaceSubpath: 'lab-01-pod-basics' },
-    { label: 'mock-exam', initialWorkspaceSubpath: 'mock-exam/mock-1-20261221-120000' },
+    { label: 'exercise-lab', initialWorkspaceSubpath: 'lab-01-pod-basics', emptyTarget: true },
+    { label: 'mock-exam', initialWorkspaceSubpath: 'mock-exam/mock-1-20261221-120000', emptyTarget: false },
   ];
 
   for (const tc of cases) {
@@ -4743,6 +4743,13 @@ test('SBXKC-01: exercise labs and mock exams copy read-only kubeconfig to writab
         ETCDCTL_API: '3',
       };
 
+      // An empty restored target must be repopulated from the mounted source;
+      // the other case exercises a genuinely missing target.
+      if (tc.emptyTarget) {
+        mkdirSync(join(homeDir, '.kube'), { recursive: true, mode: 0o700 });
+        writeFileSync(join(homeDir, '.kube', 'config'), '', { encoding: 'utf8', mode: 0o600 });
+      }
+
       // Simulate `kn exercise-01` creating a lock file + modifying $HOME/.kube/config,
       // then re-sourcing ~/.bashrc and launching a nested bash -i subshell.
       const out = execFileSync(
@@ -4757,6 +4764,10 @@ test('SBXKC-01: exercise labs and mock exams copy read-only kubeconfig to writab
             'printf "# namespace: exercise-01\\n" >> "$KUBECONFIG"',
             `source ${JSON.stringify(rcPath)}`,
             'printf "KC2=%s\\n" "$KUBECONFIG"',
+            'printf "PERSIST=%s\\n" "$(grep -c \'# namespace: exercise-01\' "$KUBECONFIG")"',
+            ': > "$KUBECONFIG"',
+            '__cka_materialize_kubeconfig',
+            'test -s "$KUBECONFIG" && printf "RESTORED=1\\n"',
             'bash --rcfile "$HOME/.bashrc" -c \'printf "KC3=%s\\n" "$KUBECONFIG"\'',
           ].join('\n'),
         ],
@@ -4767,9 +4778,11 @@ test('SBXKC-01: exercise labs and mock exams copy read-only kubeconfig to writab
       assert.ok(out.includes(`KC1=${expectedKc}`), `${tc.label}: KUBECONFIG must point to $HOME/.kube/config (got: ${out})`);
       assert.ok(out.includes('WRITABLE=1'), `${tc.label}: $HOME/.kube/config must be writable`);
       assert.ok(out.includes(`KC2=${expectedKc}`), `${tc.label}: re-sourcing must keep KUBECONFIG at $HOME/.kube/config`);
+      assert.ok(out.includes('PERSIST=1'), `${tc.label}: re-sourcing must preserve a non-empty learner edit`);
+      assert.ok(out.includes('RESTORED=1'), `${tc.label}: empty target must be rematerialized from the read-only source`);
       assert.ok(out.includes(`KC3=${expectedKc}`), `${tc.label}: nested bash must keep KUBECONFIG at $HOME/.kube/config`);
       assert.equal(statSync(expectedKc).mode & 0o777, 0o600, `${tc.label}: $HOME/.kube/config must have mode 0600`);
-      assert.ok(readFileSync(expectedKc, 'utf8').includes('# namespace: exercise-01'), `${tc.label}: edits must persist across re-source`);
+      assert.ok(readFileSync(expectedKc, 'utf8').includes('current-context:'), `${tc.label}: rematerialized kubeconfig must remain readable and active`);
       assert.equal(readFileSync(roKcPath, 'utf8'), SAMPLE_HOST_KUBECONFIG, `${tc.label}: source :ro kubeconfig must remain untouched`);
 
       // Symlink guard: pre-existing $HOME/.kube/config symlink must not be overwritten or exported
