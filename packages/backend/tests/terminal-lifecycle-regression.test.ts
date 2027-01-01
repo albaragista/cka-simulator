@@ -1270,22 +1270,23 @@ test('Before/after recordWsRejection and cka_ws_terminal_rejections_total delta 
     assert.equal(spy.calls[spy.calls.length - 1], 'policy_violation');
     assert.equal(parseRejectionSample(metricsRegistry.renderPrometheusText(), 'policy_violation'), 1);
 
-    // (b) Rate-limit flood (message_limit -> 1008, +1 message_limit)
+    // (b) Rate-limit flood is non-fatal (message_limit, +1 message_limit)
     const beforeRate = spy.snapshot();
     const rateConn = await openWs(rejectSession.id);
-    const rateClose = new Promise<{ code: number; reason: string }>((resolve) =>
-      rateConn.ws.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') })),
-    );
     for (let i = 0; i < TERMINAL_WS_MESSAGE_BURST + 10; i += 1) {
       if (rateConn.ws.readyState === WebSocket.OPEN) {
         rateConn.ws.send(JSON.stringify({ type: 'input', data: 'a' }));
       }
     }
-    assert.deepEqual(await rateClose, { code: 1008, reason: 'terminal message rate limit exceeded' });
+    await delay(100);
+    assert.equal(rateConn.ws.readyState, WebSocket.OPEN, 'rate-limit denials must not close the terminal');
     const afterRate = spy.snapshot();
     assert.equal(afterRate.callCount - beforeRate.callCount, 1);
     assert.equal(spy.calls[spy.calls.length - 1], 'message_limit');
     assert.equal(parseRejectionSample(metricsRegistry.renderPrometheusText(), 'message_limit'), 1);
+    const rateClosed = new Promise<number>((resolve) => rateConn.ws.once('close', (code) => resolve(code)));
+    rateConn.ws.close(1000, 'test_teardown');
+    assert.equal(await rateClosed, 1000);
 
     // (c) Oversized payload (payload_too_large -> 1009, +1 payload_too_large)
     const beforeBig = spy.snapshot();

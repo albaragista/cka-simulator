@@ -142,9 +142,9 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
     lines.push(`export ${name}=${shellQuote(value)}`);
   }
 
-  // Startup self-check is local-only and deliberately best-effort: it validates
-  // the selected kubectl executable without touching Neon or a cluster API.
-  lines.push('kubectl version --client >/dev/null 2>&1 || true');
+  // Startup self-check is local-only and must fail loudly if the selected
+  // executable differs from the detected runnable kubectl.
+  lines.push('kubectl version --client');
 
   lines.push(func('ssh', 'cka_ssh "$@"'));
 

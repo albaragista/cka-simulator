@@ -465,8 +465,8 @@ test('Lab 10 actionable checks validate both passing evidence and failed state',
   const passingOutput = [
     '/etc/kubernetes/manifests',
     '',
-    'UID=pod-uid NODE=control-plane',
-    'replacement UID=new-pod-uid',
+    'POD_UID=pod-uid NODE=control-plane',
+    'replacement POD_UID=new-pod-uid',
     '',
     '',
   ];

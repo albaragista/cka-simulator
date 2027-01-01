@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import test from 'node:test';
 
 import { examShellBootstrap } from '../src/examEnv.ts';
 import { loadContent } from '../src/content.ts';
+import { detectKubectl } from '../src/cli.ts';
 import {
   actionableCheckFromCheck,
   checkSetFor,
@@ -14,11 +18,46 @@ import {
   lab17DebugNodeFromCommand,
 } from '../src/terminalPolicy.ts';
 
+test('US-1 kubectl detection skips an unrunnable PATH hit and selects the first runnable candidate', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cka-kubectl-detect-'));
+  const badDir = join(root, 'bad');
+  const goodDir = join(root, 'good');
+  mkdirSync(badDir);
+  mkdirSync(goodDir);
+  const bad = join(badDir, 'kubectl');
+  const good = join(goodDir, 'kubectl');
+  writeFileSync(bad, 'bad');
+  writeFileSync(good, 'good');
+  try {
+    const runner = {
+      async run(command: string) {
+        return { code: command === bad ? 126 : 0, stdout: '', stderr: '' };
+      },
+    };
+    assert.equal(await detectKubectl(runner, { PATH: `${badDir}${delimiter}${goodDir}` }), good);
+  } finally {
+    assert.equal(existsSync(good), true);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Wave 1 kubectl bootstrap resolves the selected binary first and self-checks locally', () => {
   const rc = examShellBootstrap({ kubectlBinary: '/opt/kubectl', kubeconfig: '/tmp/k', clusterName: 'cka-test' });
   assert.match(rc, /export PATH='\/opt':"\$PATH"/);
   assert.match(rc, /kubectl\(\) \{ '\/opt\/kubectl' "\$@"; \}/);
-  assert.match(rc, /kubectl version --client >\/dev\/null 2>&1 \|\| true/);
+  assert.match(rc, /kubectl version --client\n/);
+});
+
+test('US-2 materializes kubeconfig from the mounted source after an empty or restored workspace', () => {
+  const rc = examShellBootstrap({
+    kubeconfig: '/etc/cka-sandbox/kubeconfig',
+    initialWorkspaceSubpath: 'lab-11-node-filesystem',
+    sandboxBroker: { socketPath: '/run/cka/broker.sock', token: 'token', context: 'workstation' },
+  });
+  assert.match(rc, /command cp -- '\/etc\/cka-sandbox\/kubeconfig' "\$HOME\/\.kube\/config"/);
+  assert.match(rc, /mkdir -p -- "\/workspace\/\$__sub".*__cka_materialize_kubeconfig/);
+  assert.equal(rc.includes("cp -- '/workspace"), false, 'workspace wipe/restore must not be the kubeconfig source');
+  assert.equal(rc.includes("cp -- '/etc/cka-sandbox/kubeconfig'"), true);
 });
 
 test('node-filesystem labs normalize sudo across learner task, hint, and solution text', () => {
