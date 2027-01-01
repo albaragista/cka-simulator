@@ -474,12 +474,19 @@ function runRedactionTestSuite(relPath, stages, { includeNginx = false, nginxSta
   const severityMatches = raw.match(/^\s+severity:\s*(?:critical|warning)\b/gm) ?? [];
   assert.equal(severityMatches.length, 6, 'All 6 alert rules must declare critical or warning severity');
 
-  // QA P1-1: CKANeonIdleWakeRegression must use `unless` (not `and ... absent(...)`).
+  // QA P1-1 & CBB-49: CKANeonIdleWakeRegression must use `unless` against cumulative
+  // cka_http_requests_total (excluding health|metrics|static_spa|not_found), never absent()
+  // or a rolling increase(...[15m]) window against the process-lifetime pool latch.
   assert.ok(
     raw.includes(
-      '(max by (environment) (cka_neon_pool_initialized{environment=~"preview|production"}) == 1) unless (sum by (environment) (increase(cka_http_requests_total{route_group!~"health|metrics|static_spa", environment=~"preview|production"}[15m])) > 0)',
+      '(max by (environment) (cka_neon_pool_initialized{environment=~"preview|production"}) == 1) unless (sum by (environment) (cka_http_requests_total{route_group!~"health|metrics|static_spa|not_found", environment=~"preview|production"}) > 0)',
     ),
-    'CKANeonIdleWakeRegression must use unless-based PromQL without absent()',
+    'CKANeonIdleWakeRegression must use unless-based cumulative counter guard excluding not_found',
+  );
+  assert.doesNotMatch(
+    raw,
+    /increase\(cka_http_requests_total\{[^}]*route_group!~[^}]*\}\[\d+[smhd]\]\)/,
+    'CKANeonIdleWakeRegression must not compare latched cka_neon_pool_initialized against a rolling increase() window',
   );
   assert.doesNotMatch(raw, /\babsent\(/, 'Alerts YAML must not use absent() in CKANeonIdleWakeRegression');
 

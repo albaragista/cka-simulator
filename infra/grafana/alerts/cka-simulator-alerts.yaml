@@ -256,8 +256,8 @@ groups:
           service: cka-backend
           category: cost-guard
         annotations:
-          summary: "Neon PostgreSQL pool remained initialized with zero user API traffic"
-          description: "cka_neon_pool_initialized stayed at 1 for 10 minutes despite zero non-health/non-metrics user API requests over 15 minutes, risking Neon Free Tier 100 CU-hours/month exhaustion."
+          summary: "Neon PostgreSQL pool initialized with zero user API traffic since boot"
+          description: "cka_neon_pool_initialized stayed at 1 for 10 minutes with zero non-health/non-metrics/non-static/non-404 API requests recorded since process start, risking Neon Free Tier 100 CU-hours/month exhaustion."
           runbook: "Audit recent changes to /api/health, /api/ready, /api/metrics, and middleware to confirm zero DB queries or background timers wake the Neon compute."
         data:
           - refId: A
@@ -266,7 +266,10 @@ groups:
               to: 0
             datasourceUid: "${DS_PROMETHEUS}"
             model:
-              expr: '(max by (environment) (cka_neon_pool_initialized{environment=~"preview|production"}) == 1) unless (sum by (environment) (increase(cka_http_requests_total{route_group!~"health|metrics|static_spa", environment=~"preview|production"}[15m])) > 0)'
+              # cka_neon_pool_initialized is a process-lifetime latch (LazyPgPool never unsets it on idle),
+              # so guard it against the matching cumulative counter since boot rather than a rolling [15m]
+              # increase() window (which flapped during normal idle periods and missed the first counter sample).
+              expr: '(max by (environment) (cka_neon_pool_initialized{environment=~"preview|production"}) == 1) unless (sum by (environment) (cka_http_requests_total{route_group!~"health|metrics|static_spa|not_found", environment=~"preview|production"}) > 0)'
               instant: true
               refId: A
           - refId: B
