@@ -2516,12 +2516,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const commandValidations = projection.verificationRows.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, gradeable: !item.evidenceOnly, ...(item.condition ? { expectedOutput: item.condition } : {}) }));
     const actionableChecks = checkSetFor(effective).checks.map((check) => {
       const normalized = { ...actionableCheckFromCheck(check), expectedExitCode: check.expectedExitCode ?? 0 } as Record<string, unknown>;
-      // Keep the legacy display fields for existing clients while preserving
-      // the lossless ActionableCheck fields above (argv/script and expectation
-      // kind/value/pattern/flags are never reconstructed from prose).
-      normalized.command = commandOf(check);
-      normalized.expected = describeExpectation(check.expect);
-      if (check.expectedValue !== undefined) normalized.expectedOutput = check.expectedValue;
       return normalized;
     });
     return { effective: { ...effective, commandValidations, actionableChecks }, projection, override: row ?? null };
@@ -4319,12 +4313,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const now = monotonicNowMs();
       const cached = terminalCapabilityCache.get(capabilityKey);
       if (cached && cached.expiresAt > now) {
-        if (!adminCapabilityValid) {
+        if (adminCapabilityValid && !cached.admin) {
           terminalCapabilityCache.delete(capabilityKey);
           revokeAdminCapability();
           return false;
         }
-        if (!cached.admin && adminCapabilityValid) revokeAdminCapability();
         return cached.allowed;
       }
       try {
@@ -4927,11 +4920,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           onAllowedCommand: (line, context) => {
             if (session.exerciseNumber === 17 && context === 'workstation') {
               const debugNode = lab17DebugNodeFromCommand(line);
-              const boundNode = debugNode && isLab17AllowlistedDebugNode(debugNode, session.cluster.name)
-                ? (debugNode.startsWith(`${session.cluster.name}-`) ? debugNode : `${session.cluster.name}-${debugNode}`)
-                : null;
-              lab17NodeDebugProvenance = boundNode !== null;
-              lab17DebugNodeName = boundNode;
+              if (debugNode) {
+                const boundNode = isLab17AllowlistedDebugNode(debugNode, session.cluster.name)
+                  ? (debugNode.startsWith(`${session.cluster.name}-`) ? debugNode : `${session.cluster.name}-${debugNode}`)
+                  : null;
+                lab17NodeDebugProvenance = boundNode !== null;
+                lab17DebugNodeName = boundNode;
+              }
             }
           },
           onActivity: () => terminalSandboxManager.touchActivity(session.id),

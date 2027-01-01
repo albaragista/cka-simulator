@@ -47,6 +47,15 @@ const NODE_FILESYSTEM_LABS = new Set([10, 11, 12, 29]);
  * broker can forward it.  Normalize every learner-facing text surface (tasks,
  * hints and solutions), not only the Lab 10 solution/cleanup blocks.
  */
+function stripSudoDeep(value: unknown): unknown {
+  if (typeof value === 'string') return value.replace(/\bsudo\s+/g, '');
+  if (Array.isArray(value)) return value.map(stripSudoDeep);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, stripSudoDeep(child)]));
+  }
+  return value;
+}
+
 function normalizeNodeFilesystemExercise(exercise: Exercise): Exercise {
   // Preserve Lab 10's reviewed node-shell choreography while fixing the
   // learner-facing sudo command in the later node-filesystem labs.
@@ -62,33 +71,7 @@ function normalizeNodeFilesystemExercise(exercise: Exercise): Exercise {
     exercise = { ...exercise, solution: { ...exercise.solution, blocks: solutionBlocks }, cleanupBlocks };
   }
   if (!NODE_FILESYSTEM_LABS.has(exercise.number)) return exercise;
-  const normalize = (value: string): string => value.replace(/\bsudo\s+/g, '');
-  const normalizeBlock = <T extends { content: string }>(block: T): T => ({
-    ...block,
-    content: normalize(block.content),
-  });
-  return {
-    ...exercise,
-    taskText: exercise.taskText.map(normalize),
-    tasks: exercise.tasks.map((task) => ({
-      ...task,
-      text: normalize(task.text),
-      continuation: task.continuation.map(normalize),
-    })),
-    hints: exercise.hints.map((hint) => ({
-      ...hint,
-      items: hint.items.map(normalize),
-      prose: hint.prose.map(normalize),
-    })),
-    solution: {
-      ...exercise.solution,
-      prose: exercise.solution.prose.map(normalize),
-      blocks: exercise.solution.blocks.map(normalizeBlock),
-    },
-    cleanupBlocks: exercise.cleanupBlocks.map(normalizeBlock),
-    verifyBlocks: exercise.verifyBlocks.map(normalizeBlock),
-    setupBlocks: exercise.setupBlocks.map(normalizeBlock),
-  };
+  return stripSudoDeep(exercise) as Exercise;
 }
 
 function readJson<T>(path: string): T {

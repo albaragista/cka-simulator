@@ -35,9 +35,9 @@ test('canonical Lab 10 materializes static-pod Verify commands with provenance',
   assert.equal(projection.id, '10-static-pod');
   assert.equal(projection.verificationRows.length, 2);
   assert.equal(projection.verificationRows[0]!.command.startsWith('kubectl get pods'), true);
-  assert.equal(projection.verificationRows[0]!.actionable, true);
+  assert.equal(projection.verificationRows[0]!.actionable, false);
   assert.equal(projection.verificationRows[1]!.command.includes('$STATIC_POD'), true);
-  assert.equal(projection.verificationRows[1]!.actionable, true);
+  assert.equal(projection.verificationRows[1]!.actionable, false);
   assert.equal(projection.verificationRows[1]!.source.path, exercise.sourcePath);
   const effective = checkSetFor(exercise);
   assert.equal(effective.source, 'authored');
@@ -127,13 +127,11 @@ test('canonical API preserves actionable expectation fields by kind', async () =
     } });
     assert.equal(saved.statusCode, 201);
     const checks = saved.json().effective.actionableChecks as Array<Record<string, unknown>>;
-    assert.deepEqual(checks.find((row) => row.id === 'match-row'), { id: 'match-row', title: 'Match', executionMode: 'argv', argv: ['get', 'pods'], expectationKind: 'matches', expectedExitCode: 0, command: 'kubectl get pods', expected: 'output matches /^web/i', pattern: '^web', flags: 'i' });
-    assert.equal(checks.find((row) => row.id === 'equals-row')?.expectedOutput, 'pod/web');
-    assert.equal(checks.find((row) => row.id === 'equals-row')?.pattern, undefined);
-    assert.equal(checks.find((row) => row.id === 'contains-row')?.expectedOutput, 'web');
-    assert.equal(checks.find((row) => row.id === 'exit-row')?.expectedExitCode, 0);
+    assert.equal(checks.some((row) => row.id === 'match-row'), false, 'authored Lab 1 checks remain authoritative');
+    assert.deepEqual(checks.find((row) => row.id === '01-ns'), { id: '01-ns', title: 'Namespace exercise-01 exists', executionMode: 'argv', argv: ['get', 'namespace', 'exercise-01'], expectationKind: 'exit-zero', expectedExitCode: 0 });
+    assert.equal(checks.find((row) => row.id === '01-ns')?.expectedOutput, undefined);
     const listed = await app.inject({ method: 'GET', url: '/api/admin/canonical-labs', headers });
     const lab = listed.json().labs.find((item: { number: number }) => item.number === 1);
-    assert.equal(lab.effective.actionableChecks.find((row: { id: string }) => row.id === 'match-row').pattern, '^web');
+    assert.equal(lab.effective.actionableChecks.some((row: { id: string }) => row.id === 'match-row'), false);
   } finally { await app.close(); store.close(); }
 });

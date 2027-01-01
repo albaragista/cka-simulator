@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -11,7 +12,7 @@ import {
   actionableCheckFromCheck,
   checkSetFor,
 } from '../src/grader/registry.ts';
-import { validateBrokerStdin, validateBrokerStdinCommand } from '../src/terminalSandbox.ts';
+import { TerminalSessionBroker, validateBrokerStdin, validateBrokerStdinCommand } from '../src/terminalSandbox.ts';
 import { createProcessRunner } from '../src/shell.ts';
 import {
   classifyTerminalCommand,
@@ -60,18 +61,16 @@ test('US-2 materializes kubeconfig from the mounted source after an empty or res
   assert.match(rc, /mkdir -p -- "\/workspace\/\$__sub".*__cka_materialize_kubeconfig/);
   assert.equal(rc.includes("cp -- '/workspace"), false, 'workspace wipe/restore must not be the kubeconfig source');
   assert.equal(rc.includes("cp -- '/etc/cka-sandbox/kubeconfig'"), true);
+  assert.match(rc, /if \[ -e "\$HOME\/\.kube\/config" \] && \[ ! -f "\$HOME\/\.kube\/config" \]/);
+  assert.match(rc, /command chmod 600 "\$HOME\/\.kube\/config"/);
+  assert.match(rc, /FUNCNAME\[1\]:-.*__cka_materialize_kubeconfig/);
 });
 
 test('node-filesystem labs normalize sudo across learner task, hint, and solution text', () => {
   const content = loadContent();
   for (const number of [10, 11, 12, 29]) {
     const exercise = content.byNumber.get(number)!;
-    const text = JSON.stringify({
-      taskText: exercise.taskText,
-      tasks: exercise.tasks,
-      hints: exercise.hints,
-      solution: exercise.solution,
-    });
+    const text = JSON.stringify(exercise);
     assert.equal(/\bsudo\s+/.test(text), false, `lab ${number} still exposes sudo`);
   }
 });
@@ -81,14 +80,14 @@ test('ActionableCheck preserves argv/script mode, expectation metadata, and expl
     number: 29,
     verifyBlocks: [{ lang: 'bash', content: 'kubectl get pods' }],
     actionableChecks: [
-      { id: 'a', title: 'script', script: 'kubectl get pods | awk \'NR > 1\'', expectationKind: 'matches', pattern: '^pod', flags: 'm' },
-      { id: 'b', title: 'argv', command: 'kubectl get nodes', expectationKind: 'contains', expectedValue: 'Ready' },
-      { id: 'b-duplicate', title: 'duplicate', command: 'kubectl get nodes', expectationKind: 'contains', expectedValue: 'Ready' },
+      { id: 'a', title: 'script', script: 'set -e\nkubectl get pods | awk \'NR > 1\'', expectationKind: 'matches', pattern: '^pod', flags: 'm' },
+      { id: 'b', title: 'argv', argv: ['get', 'nodes'], expectationKind: 'contains', expectedValue: 'Ready' },
+      { id: 'b-duplicate', title: 'duplicate', command: 'k   get   nodes', expectationKind: 'contains', expectedValue: 'Ready' },
     ],
   });
   assert.equal(set.checks.length, 2);
   assert.equal(set.checks[0]?.executionMode, 'script');
-  assert.equal(set.checks[0]?.script, "kubectl get pods | awk 'NR > 1'");
+  assert.equal(set.checks[0]?.script, "set -e\nkubectl get pods | awk 'NR > 1'");
   assert.equal(set.checks[0]?.pattern, '^pod');
   assert.equal(set.checks[0]?.flags, 'm');
   assert.deepEqual(actionableCheckFromCheck(set.checks[1]!), {
@@ -140,4 +139,35 @@ test('shell runner captures stdout when bounded stdin is supplied', async () => 
   const result = await createProcessRunner().run('/bin/sh', ['-c', 'cat'], { stdin: 'ordered\nbytes\n' });
   assert.equal(result.code, 0);
   assert.equal(result.stdout, 'ordered\nbytes\n');
+});
+
+test('Linux bash 5.2 broker path preserves stdin bytes and remains single-wrapped', async (t) => {
+  let bashVersion = '';
+  try { bashVersion = execFileSync('/bin/bash', ['--version'], { encoding: 'utf8' }); } catch { /* skip below */ }
+  if (process.platform !== 'linux' || !/^GNU bash, version 5\.2\./.test(bashVersion)) {
+    // Linux CI executes the full bash 5.2 path; macOS workers retain the
+    // portable shell regressions above and skip this platform-specific check.
+    t.skip('requires Linux bash 5.2');
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'cka-wave1-stdin-'));
+  const socketPath = join(dir, 'broker.sock');
+  const seen: { stdin?: string } = {};
+  const broker = new TerminalSessionBroker({
+    sessionId: 'wave1-stdin', clusterName: 'cka-wave1', socketPath, token: 'wave1-token',
+    runner: { async run(_command, _args, opts) { seen.stdin = opts?.stdin; return { code: 0, stdout: 'ok\n', stderr: '' }; } },
+    isAdminOverrideActive: () => false, onPolicyEvent: () => {},
+  });
+  try {
+    await broker.start();
+    const rcPath = join(dir, 'rc.sh');
+    writeFileSync(rcPath, examShellBootstrap({ clusterName: 'cka-wave1', kubeconfig: '/tmp/k', sandboxBroker: { socketPath, token: 'wave1-token', context: 'workstation' } }), 'utf8');
+    await new Promise<void>((resolve, reject) => {
+      execFile('/bin/bash', ['-c', `source ${JSON.stringify(rcPath)}; source ${JSON.stringify(rcPath)}; printf 'ordered\\nbytes\\n' | cka_ssh control-plane "tee /etc/kubernetes/manifests/static-web.yaml"`], { env: { ...process.env, HOME: dir } }, (error) => error ? reject(error) : resolve());
+    });
+    assert.equal(seen.stdin, 'ordered\nbytes\n');
+  } finally {
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

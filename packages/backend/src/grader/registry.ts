@@ -87,12 +87,14 @@ function normalizeRows(exerciseNumber: number, rows: unknown[] = [], kind: 'veri
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
     const row = raw as Record<string, unknown>;
     if (kind === 'verification' && row.gradeable === false) return;
+    const argvRaw = Array.isArray(row.argv) && row.argv.every((item) => typeof item === 'string') ? row.argv as string[] : undefined;
+    const argvCommand = argvRaw && argvRaw.length > 0 ? `kubectl ${argvRaw.join(' ')}` : undefined;
     const scriptRaw = typeof row.script === 'string' ? row.script : undefined;
     const script = scriptRaw && scriptRaw.trim() ? scriptRaw : undefined;
-    const command = script ?? (typeof row.command === 'string' ? row.command.trim() : '');
+    const command = script ?? (typeof row.command === 'string' ? row.command.trim() : argvCommand ?? '');
     if (!command) return;
     if (/\x00/.test(command) || (!script && /[\r\n]/.test(command))) return;
-    const args = script ? null : tokenizeKubectl(command);
+    const args = script ? null : argvRaw ? [...argvRaw] : tokenizeKubectl(command);
     if (!script && !args) return;
     const idRaw = typeof row.id === 'string' ? row.id.trim() : '';
     const id = idRaw || `${String(exerciseNumber).padStart(2, '0')}-${kind}-${index + 1}`;
@@ -240,12 +242,18 @@ export function checkSetFor(exercise: DerivableExercise): CheckSet {
   const authored = AUTHORED_BY_NUMBER.get(exercise.number);
   const set = authored ?? (explicit.length > 0 ? { exerciseNumber: exercise.number, source: 'derived' as const, checks: [] } : deriveChecks(exercise));
   const checks: Check[] = set.checks.filter(isActionableCheck).map((check) => ({ ...check, expectedExitCode: check.expectedExitCode ?? 0 }));
-  const seenExplicit = new Set(checks.map((check) => `${check.id}\n${check.script ?? `kubectl ${check.args.join(' ')}`}`));
+  if (authored) return { ...set, checks };
+  const canonicalCommand = (check: Check): string => {
+    if (check.script) return check.script.trim().replace(/\s+/g, ' ');
+    return `kubectl ${check.args.join(' ')}`.replace(/^kubectl kubectl\b/, 'kubectl').replace(/^kubectl k\b/, 'kubectl').replace(/\s+/g, ' ').trim();
+  };
+  const seenIds = new Set(checks.map((check) => check.id));
+  const seenCommands = new Set(checks.map(canonicalCommand));
   for (const check of explicit) {
-    const command = check.script ?? `kubectl ${check.args.join(' ')}`;
-    const key = `${check.id}\n${command}`;
-    if (seenExplicit.has(key) || [...seenExplicit].some((entry) => entry.endsWith(`\n${command}`))) continue;
-    seenExplicit.add(key);
+    const command = canonicalCommand(check);
+    if (seenIds.has(check.id) || seenCommands.has(command)) continue;
+    seenIds.add(check.id);
+    seenCommands.add(command);
     checks.push(check);
   }
   return { ...set, checks };
