@@ -25,7 +25,7 @@ import {
   type ScryptDeriveFn,
 } from './lockscreen.ts';
 import { createClusterClient } from './cluster/client.ts';
-import { detectKubectl, selectedKubectlBinary } from './kubectl.ts';
+import { assertKubectlParity, detectKubectl, selectedKubectlBinary } from './kubectl.ts';
 import { ClusterManager, type ClusterManagerLike } from './cluster/kind.ts';
 import { defaultContentDir, loadContent, REPO_ROOT } from './content.ts';
 import {
@@ -541,16 +541,7 @@ async function main(): Promise<void> {
   if (!detectedKubectl) {
     throw new Error('kubectl startup self-check failed: no runnable kubectl detected');
   }
-  const parityClient = createClusterClient({
-    runner,
-    kubeconfig: '/dev/null',
-    clusterName: 'startup-parity',
-    kubectlBinary: detectedKubectl,
-  });
-  const parity = await parityClient.shell('kubectl version --client');
-  if (parity.code !== 0) {
-    throw new Error(`kubectl startup parity failed for ${detectedKubectl}: ${parity.stderr.trim()}`);
-  }
+  await assertKubectlParity(runner, detectedKubectl);
   const { app } = createMainServer({ runner, kubectlBinary: selectedKubectlBinary(detectedKubectl) });
 
   const shutdown = async () => {

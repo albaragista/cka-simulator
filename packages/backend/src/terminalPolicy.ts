@@ -149,8 +149,16 @@ export function lab17DebugNodeFromCommand(rawCommand: string): string | null {
   const parts = rawCommand.trim().split(/\s+/);
   if (parts.length < 3 || !/^(?:kubectl|k)$/.test(parts[0]!) || parts[1] !== 'debug') return null;
   const target = parts.find((part) => part.startsWith('node/'));
-  if (!target || !/^node\/(?:control-plane|worker[0-9]+)$/.test(target)) return null;
+  if (!target || !/^node\/[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/.test(target)) return null;
   return target.slice('node/'.length);
+}
+
+/** Match the actual kind node name for this session, including cluster prefixes. */
+export function isLab17AllowlistedDebugNode(nodeName: string, clusterName: string): boolean {
+  if (!/^[a-z0-9][a-z0-9.-]{0,62}$/.test(nodeName) || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(clusterName)) return false;
+  const prefix = `${clusterName}-`;
+  if (nodeName === 'control-plane' || nodeName === 'worker' || /^worker[0-9]+$/.test(nodeName)) return true;
+  return nodeName === `${prefix}control-plane` || nodeName === `${prefix}worker` || new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}worker[0-9]+$`).test(nodeName);
 }
 
 /**

@@ -142,10 +142,6 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
     lines.push(`export ${name}=${shellQuote(value)}`);
   }
 
-  // Startup self-check is local-only and must fail loudly if the selected
-  // executable differs from the detected runnable kubectl.
-  lines.push('kubectl version --client');
-
   lines.push(func('ssh', 'cka_ssh "$@"'));
 
   // SBXPROMPT-02 & SBXPROMPT-03: Configure static, subshell-free workstation
@@ -228,15 +224,18 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
     // `readonly -f` so learner commands cannot redefine them).
     if ((opts.sandboxBroker.context ?? 'workstation') === 'workstation') initLines.push(
       '  __cka_materialize_kubeconfig() {',
+      '    [ "${__CKA_KUBECONFIG_MATERIALIZING:-0}" = 1 ] && return 0',
+      '    __CKA_KUBECONFIG_MATERIALIZING=1',
       '    if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ] && [ ! -L "$HOME/.kube" ] && [ ! -L "$HOME/.kube/config" ] && [ -f ' + shellQuote(opts.kubeconfig ?? '') + ' ]; then',
-      '      command mkdir -p -- "$HOME/.kube" 2>/dev/null || return 0',
+      '      command mkdir -p -- "$HOME/.kube" 2>/dev/null || { __CKA_KUBECONFIG_MATERIALIZING=0; return 0; }',
       '      if [ ! -e "$HOME/.kube/config" ] || { [ -f "$HOME/.kube/config" ] && [ ! -s "$HOME/.kube/config" ]; }; then',
-      '        (umask 077 && command cp -- ' + shellQuote(opts.kubeconfig ?? '') + ' "$HOME/.kube/config" && command chmod 600 "$HOME/.kube/config") 2>/dev/null || return 0',
+      '        (umask 077 && command cp -- ' + shellQuote(opts.kubeconfig ?? '') + ' "$HOME/.kube/config" && command chmod 600 "$HOME/.kube/config") 2>/dev/null || { __CKA_KUBECONFIG_MATERIALIZING=0; return 0; }',
       '      fi',
       '      if [ -f "$HOME/.kube/config" ] && [ -w "$HOME/.kube/config" ]; then',
       '        export KUBECONFIG="$HOME/.kube/config"',
       '      fi',
       '    fi',
+      '    __CKA_KUBECONFIG_MATERIALIZING=0',
       '  }',
     );
     initLines.push(
@@ -266,7 +265,27 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       '      json="${json}${sep}$(__cka_json_escape "$arg")"',
       '      sep=","',
       '    done',
-      '    json="${json}]}"',
+      '    json="${json}]"',
+      '    local __cka_capture_stdin=0',
+      '    case " $* " in *" tee "*|*" cat "*|*" bash "*|*" sh "*|*" dash "*|*" zsh "*|*" ash "*|*" python "*|*" perl "*|*" ruby "*|*" node "*|*" awk "*|*" sed "*) __cka_capture_stdin=1 ;; esac',
+      '    if [ "$#" -gt 1 ] && [ ! -t 0 ] && [ "$__cka_capture_stdin" -eq 1 ]; then',
+      '      local LC_ALL=C __cka_head=/usr/bin/head __cka_stdin_blob __cka_stdin_payload',
+      '      [ -x "$__cka_head" ] || __cka_head=/bin/head',
+      '      local __cka_first __cka_rest',
+      '      IFS= read -r -t 1 -n 1 __cka_first || __cka_first=""',
+      '      if [ -n "$__cka_first" ]; then',
+      '        __cka_stdin_blob=$("$__cka_head" -c 4096; printf "\\001") || { printf "ssh: unable to read bounded stdin\\n" >&2; return 255; }',
+      '        __cka_rest=${__cka_stdin_blob%$"\\001"}',
+      '        __cka_stdin_payload="${__cka_first}${__cka_rest}"',
+      '      else',
+      '        __cka_stdin_payload=""',
+      '      fi',
+      '      if [ -n "$__cka_stdin_payload" ]; then',
+      '        if [ "${#__cka_stdin_payload}" -gt 4096 ]; then printf "ssh: stdin exceeds 4096 bytes\\n" >&2; return 255; fi',
+      '        json="${json},\\"stdin\\":$(__cka_json_escape "$__cka_stdin_payload")"',
+      '      fi',
+      '    fi',
+      '    json="${json}}"',
       '    if [ "$#" -eq 1 ]; then',
       '      curl -sS --max-time 5 --unix-socket "$__CKA_BROKER_SOCK" \\',
       '        -H "X-CKA-Broker-Token: $__CKA_BROKER_TOK" \\',

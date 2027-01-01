@@ -34,6 +34,7 @@ export interface ActionableCheck {
   expectedValue?: string;
   pattern?: string;
   flags?: string;
+  phase?: 'live' | 'post-cleanup';
   hint?: string;
   weight?: number;
 }
@@ -86,10 +87,11 @@ function normalizeRows(exerciseNumber: number, rows: unknown[] = [], kind: 'veri
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
     const row = raw as Record<string, unknown>;
     if (kind === 'verification' && row.gradeable === false) return;
-    const script = typeof row.script === 'string' && row.script.trim() ? row.script.trim() : undefined;
+    const scriptRaw = typeof row.script === 'string' ? row.script : undefined;
+    const script = scriptRaw && scriptRaw.trim() ? scriptRaw : undefined;
     const command = script ?? (typeof row.command === 'string' ? row.command.trim() : '');
     if (!command) return;
-    if (/[\x00\r\n]/.test(command)) return;
+    if (/\x00/.test(command) || (!script && /[\r\n]/.test(command))) return;
     const args = script ? null : tokenizeKubectl(command);
     if (!script && !args) return;
     const idRaw = typeof row.id === 'string' ? row.id.trim() : '';
@@ -105,6 +107,7 @@ function normalizeRows(exerciseNumber: number, rows: unknown[] = [], kind: 'veri
     };
     if (typeof row.hint === 'string' && row.hint.trim()) check.hint = row.hint.trim();
     if (typeof row.weight === 'number' && Number.isFinite(row.weight) && row.weight > 0) check.weight = row.weight;
+    if (row.phase === 'live' || row.phase === 'post-cleanup') check.phase = row.phase;
     normalized.push(check);
   });
   return normalized;
@@ -245,27 +248,26 @@ export function checkSetFor(exercise: DerivableExercise): CheckSet {
     seenExplicit.add(key);
     checks.push(check);
   }
-  if (!AUTHORED_BY_NUMBER.has(exercise.number) || explicit.length > 0) return { ...set, checks };
-  const existing = new Set(checks.map((check) => check.script?.trim().replace(/^k\b/, 'kubectl').replace(/\s+/g, ' ')));
-  const derived = deriveChecks(exercise).checks.filter((check) => {
-    const command = check.script?.trim().replace(/^k\b/, 'kubectl').replace(/\s+/g, ' ');
-    return command && !existing.has(command);
-  });
-  return { ...set, checks: [...checks, ...derived] };
+  return { ...set, checks };
 }
 
 export function actionableCheckFromCheck(check: Check): ActionableCheck {
+  const authored = check.expect;
+  const expectedValue = check.expectedValue ?? (authored.kind === 'contains' || authored.kind === 'not-contains' || authored.kind === 'equals' ? authored.value : undefined);
+  const pattern = check.pattern ?? (authored.kind === 'matches' ? authored.pattern : undefined);
+  const flags = check.flags ?? (authored.kind === 'matches' ? authored.flags : undefined);
   return {
     id: check.id,
     title: check.title,
     executionMode: check.executionMode ?? (check.script ? 'script' : 'argv'),
     ...(check.script ? { script: check.script } : { argv: [...check.args] }),
     expectationKind: check.expectationKind ?? check.expect.kind,
-    ...(check.expectedValue !== undefined ? { expectedValue: check.expectedValue } : {}),
-    ...(check.pattern !== undefined ? { pattern: check.pattern } : {}),
-    ...(check.flags !== undefined ? { flags: check.flags } : {}),
+    ...(expectedValue !== undefined ? { expectedValue } : {}),
+    ...(pattern !== undefined ? { pattern } : {}),
+    ...(flags !== undefined ? { flags } : {}),
     ...(check.hint !== undefined ? { hint: check.hint } : {}),
     ...(check.weight !== undefined ? { weight: check.weight } : {}),
+    ...(check.phase !== undefined ? { phase: check.phase } : {}),
   };
 }
 

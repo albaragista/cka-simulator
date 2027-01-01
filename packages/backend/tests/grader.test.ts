@@ -179,6 +179,20 @@ test('gradeCheckSet runs script checks through shell and args checks through kub
   assert.equal(report.score, 100);
 });
 
+test('gradeCheckSet preserves passed live verdicts while grading cleanup checks', async () => {
+  const calls: string[] = [];
+  const report = await gradeCheckSet({ exerciseNumber: 10, source: 'authored', checks: [
+    { id: 'live', title: 'live', args: ['get', 'pod'], expect: { kind: 'exit-zero' }, phase: 'live' },
+    { id: 'cleanup', title: 'cleanup', args: ['get', 'pod'], expect: { kind: 'exit-zero' }, phase: 'post-cleanup' },
+  ] }, {
+    async kubectl() { calls.push('kubectl'); return { code: 1, stdout: '', stderr: 'gone' }; },
+    async shell() { calls.push('shell'); return { code: 1, stdout: '', stderr: 'gone' }; },
+  }, { priorPassed: { live: true } });
+  assert.equal(report.results[0]?.passed, true);
+  assert.equal(report.results[1]?.passed, false);
+  assert.deepEqual(calls, ['kubectl']);
+});
+
 test('gradeCheckSet returns 0 for an empty check set', async () => {
   const report = await gradeCheckSet({ exerciseNumber: 1, source: 'derived', checks: [] }, fakeClient({}));
   assert.equal(report.score, 0);
@@ -425,7 +439,7 @@ test('every approved lab exposes at least one actionable checklist row', () => {
   const exercises = loadContent().exercises;
   const empty = exercises.filter((exercise) => labTaskChecks(exercise).length === 0).map((exercise) => exercise.number);
   assert.deepEqual(empty, []);
-  assert.equal(labTaskChecks(exercises.find((exercise) => exercise.number === 10)!).length, 8);
+  assert.equal(labTaskChecks(exercises.find((exercise) => exercise.number === 10)!).length, 6);
   assert.equal(labTaskChecks(exercises.find((exercise) => exercise.number === 17)!).length, 1);
   const lab18Rows = labTaskChecks(exercises.find((exercise) => exercise.number === 18)!);
   assert.equal(lab18Rows.length, 2);

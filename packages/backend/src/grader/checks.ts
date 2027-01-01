@@ -19,11 +19,12 @@ function check(
   title: string,
   args: string[],
   expect: Expectation,
-  extra: { weight?: number; hint?: string } = {},
+  extra: { weight?: number; hint?: string; phase?: 'live' | 'post-cleanup' } = {},
 ): Check {
   const result: Check = { id, title, args, expect };
   if (extra.weight !== undefined) result.weight = extra.weight;
   if (extra.hint) result.hint = extra.hint;
+  if (extra.phase) result.phase = extra.phase;
   return result;
 }
 
@@ -32,11 +33,12 @@ function scriptCheck(
   title: string,
   script: string,
   expect: Expectation,
-  extra: { weight?: number; hint?: string } = {},
+  extra: { weight?: number; hint?: string; phase?: 'live' | 'post-cleanup' } = {},
 ): Check {
   const result: Check = { id, title, args: [], script, expect };
   if (extra.weight !== undefined) result.weight = extra.weight;
   if (extra.hint) result.hint = extra.hint;
+  if (extra.phase) result.phase = extra.phase;
   return result;
 }
 
@@ -288,7 +290,7 @@ const exercise10: Check[] = [
     'kubelet staticPodPath is configured',
     "ssh control-plane \"set -eu; path=\\$(awk -F: '/^[[:space:]]*staticPodPath:/{gsub(/[[:space:]]/,\\\"\\\",\\$2); print \\$2; exit}' /var/lib/kubelet/config.yaml); test -n \\\"\\$path\\\"; test -d \\\"\\$path\\\"; printf \\\"%s\\\\n\\\" \\\"\\$path\\\"\"",
     { kind: 'matches', pattern: '^/[^\\n]+\\n?$' },
-    { hint: 'Inspect the active kubelet config on the control-plane node and use its staticPodPath.' },
+    { hint: 'Inspect the active kubelet config on the control-plane node and use its staticPodPath.', phase: 'live' },
   ),
   scriptCheck(
     '10-ready-image-port',
@@ -301,7 +303,7 @@ const exercise10: Check[] = [
       '[ "$READY" = true ] && [ "$IMAGE" = nginx:1.27 ] && [ "$PORT" = 80 ]',
     ].join('\n'),
     { kind: 'exit-zero' },
-    { hint: 'The mirror pod must be Ready, use image nginx:1.27, and declare containerPort 80.' },
+    { hint: 'The mirror pod must be Ready, use image nginx:1.27, and declare containerPort 80.', phase: 'live' },
   ),
   scriptCheck(
     '10-uid-node',
@@ -313,7 +315,7 @@ const exercise10: Check[] = [
       '[ -n "$POD_UID" ] && [ -n "$NODE" ] && printf "POD_UID=%s NODE=%s\\n" "$POD_UID" "$NODE"',
     ].join('\n'),
     { kind: 'matches', pattern: '^POD_UID=\\S+ NODE=\\S+\\n?$' },
-    { hint: 'Record metadata.uid from the mirror pod itself and its spec.nodeName.' },
+    { hint: 'Record metadata.uid from the mirror pod itself and its spec.nodeName.', phase: 'live' },
   ),
   scriptCheck(
     '10-delete-recreate',
@@ -330,29 +332,29 @@ const exercise10: Check[] = [
       'echo "FAIL: static-web mirror pod was not recreated" >&2; exit 1',
     ].join('\n'),
     { kind: 'exit-zero' },
-    { hint: 'Delete the mirror pod by its discovered name and wait for kubelet to recreate it with a new UID.' },
+    { hint: 'Delete the mirror pod by its discovered name and wait for kubelet to recreate it with a new UID.', phase: 'live' },
   ),
   scriptCheck(
     '10-manifest-removed',
     'static-web.yaml is removed from the configured manifest directory',
     "ssh control-plane \"set -eu; path=\\$(awk -F: '/^[[:space:]]*staticPodPath:/{gsub(/[[:space:]]/,\\\"\\\",\\$2); print \\$2; exit}' /var/lib/kubelet/config.yaml); test -n \\\"\\$path\\\"; test ! -e \\\"\\$path/static-web.yaml\\\"\"",
     { kind: 'exit-zero' },
-    { hint: 'Remove only static-web.yaml from the actual kubelet staticPodPath.' },
+    { hint: 'Remove only static-web.yaml from the actual kubelet staticPodPath.', phase: 'post-cleanup' },
   ),
   scriptCheck(
     '10-mirror-absent',
     'static-web mirror pod is absent after manifest removal',
     [
-      'set -eu',
+      'set -euo pipefail',
       'for attempt in $(seq 1 20); do',
-      "  pods=$(kubectl get pods -A --no-headers -o custom-columns='NAME:.metadata.name' | awk '$1 ~ /^static-web-/ { print $1 }' || true)",
+      "  pods=$(kubectl get pods -A --no-headers -o custom-columns='NAME:.metadata.name' | awk '$1 ~ /^static-web-/ { print $1 }')",
       '  test -z "$pods" && exit 0',
       '  sleep 1',
       'done',
       'echo "FAIL: static-web mirror pod is still present" >&2; exit 1',
     ].join('\n'),
     { kind: 'exit-zero' },
-    { hint: 'Wait with bounded polling until no static-web mirror pod remains.' },
+    { hint: 'Wait with bounded polling until no static-web mirror pod remains.', phase: 'post-cleanup' },
   ),
 ];
 

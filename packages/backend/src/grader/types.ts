@@ -53,6 +53,8 @@ export interface Check {
   expectedValue?: string;
   pattern?: string;
   flags?: string;
+  /** Lifecycle phase for checks that may be evaluated before cleanup. */
+  phase?: 'live' | 'post-cleanup';
 }
 
 export interface CheckSet {

@@ -12,8 +12,10 @@ import {
   checkSetFor,
 } from '../src/grader/registry.ts';
 import { validateBrokerStdin, validateBrokerStdinCommand } from '../src/terminalSandbox.ts';
+import { createProcessRunner } from '../src/shell.ts';
 import {
   classifyTerminalCommand,
+  isLab17AllowlistedDebugNode,
   isExactLab17ChrootHostCommand,
   lab17DebugNodeFromCommand,
 } from '../src/terminalPolicy.ts';
@@ -45,7 +47,7 @@ test('Wave 1 kubectl bootstrap resolves the selected binary first and self-check
   const rc = examShellBootstrap({ kubectlBinary: '/opt/kubectl', kubeconfig: '/tmp/k', clusterName: 'cka-test' });
   assert.match(rc, /export PATH='\/opt':"\$PATH"/);
   assert.match(rc, /kubectl\(\) \{ '\/opt\/kubectl' "\$@"; \}/);
-  assert.match(rc, /kubectl version --client\n/);
+  assert.doesNotMatch(rc, /kubectl version --client/);
 });
 
 test('US-2 materializes kubeconfig from the mounted source after an empty or restored workspace', () => {
@@ -62,7 +64,7 @@ test('US-2 materializes kubeconfig from the mounted source after an empty or res
 
 test('node-filesystem labs normalize sudo across learner task, hint, and solution text', () => {
   const content = loadContent();
-  for (const number of [11, 12, 29]) {
+  for (const number of [10, 11, 12, 29]) {
     const exercise = content.byNumber.get(number)!;
     const text = JSON.stringify({
       taskText: exercise.taskText,
@@ -101,6 +103,7 @@ test('Lab 10 authored checks preserve static-pod verification order and own UID 
     '10-static-path', '10-ready-image-port', '10-uid-node',
     '10-delete-recreate', '10-manifest-removed', '10-mirror-absent',
   ]);
+  assert.deepEqual(checks.map((check) => check.phase), ['live', 'live', 'live', 'live', 'post-cleanup', 'post-cleanup']);
   assert.match(checks[2]!.script!, /UID=.*metadata\.uid/);
 });
 
@@ -108,6 +111,9 @@ test('Lab 17 chroot exception requires exact command and server provenance', () 
   assert.equal(isExactLab17ChrootHostCommand('chroot /host'), true);
   assert.equal(isExactLab17ChrootHostCommand('chroot /host /bin/sh'), false);
   assert.equal(lab17DebugNodeFromCommand('kubectl debug node/worker1 -it --image=busybox'), 'worker1');
+  assert.equal(lab17DebugNodeFromCommand('kubectl debug node/cka-test-worker2 -it --image=busybox'), 'cka-test-worker2');
+  assert.equal(isLab17AllowlistedDebugNode('cka-test-worker2', 'cka-test'), true);
+  assert.equal(isLab17AllowlistedDebugNode('evil-worker', 'cka-test'), false);
   assert.equal(lab17DebugNodeFromCommand('kubectl debug node/evil; chroot /host'), null);
   assert.equal(classifyTerminalCommand('chroot /host', { context: 'node' }).action, 'blocked');
   assert.equal(classifyTerminalCommand('chroot /host', { context: 'node', allowLab17ChrootHost: true }).action, 'allow');
@@ -120,7 +126,18 @@ test('broker stdin is ordered, bounded, and rejects control injection without lo
   assert.throws(() => validateBrokerStdin('ok\u0000bad'), /control_byte/);
   assert.throws(() => validateBrokerStdin('ok\u0007bad'), /control_byte/);
   validateBrokerStdinCommand('cat > /etc/kubernetes/manifests/static-web.yaml');
+  validateBrokerStdinCommand('tee -a /var/lib/kubelet/config.yaml');
   assert.throws(() => validateBrokerStdinCommand('cat > /tmp/escape'), /not_allowlisted/);
   assert.throws(() => validateBrokerStdinCommand('cat $(echo /etc/kubernetes/manifests/x)'), /interpolation/);
   assert.throws(() => validateBrokerStdinCommand('cat > /etc/kubernetes/../passwd'), /traversal/);
+  for (const interpreter of ['bash -c cat', 'sh -c cat', 'dash -c cat', 'zsh -c cat', 'ash -c cat', 'python -c x', 'perl -e x', 'ruby -e x', 'node -e x', 'awk 1', 'sed s/x/y/']) {
+    assert.throws(() => validateBrokerStdinCommand(interpreter), /interpreter_forbidden/);
+  }
+  assert.throws(() => validateBrokerStdinCommand('tee /etc/kubernetes/manifests/x | cat'), /interpolation/);
+});
+
+test('shell runner captures stdout when bounded stdin is supplied', async () => {
+  const result = await createProcessRunner().run('/bin/sh', ['-c', 'cat'], { stdin: 'ordered\nbytes\n' });
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, 'ordered\nbytes\n');
 });

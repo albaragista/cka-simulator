@@ -38,7 +38,7 @@ export interface ContentBundle {
  * Normalize the legacy bundled exercise here because the content submodule is
  * not present in every native checkout used to run the app.
  */
-const NODE_FILESYSTEM_LABS = new Set([11, 12, 29]);
+const NODE_FILESYSTEM_LABS = new Set([10, 11, 12, 29]);
 
 /**
  * The workstation is intentionally read-only and the broker forwards node
@@ -59,7 +59,7 @@ function normalizeNodeFilesystemExercise(exercise: Exercise): Exercise {
       if (!block.content.includes('/etc/kubernetes/manifests') || block.content.includes('ssh control-plane')) return block;
       return { ...block, content: `ssh control-plane "${block.content.replace(/\n/g, ' && ')}"` };
     });
-    return { ...exercise, solution: { ...exercise.solution, blocks: solutionBlocks }, cleanupBlocks };
+    exercise = { ...exercise, solution: { ...exercise.solution, blocks: solutionBlocks }, cleanupBlocks };
   }
   if (!NODE_FILESYSTEM_LABS.has(exercise.number)) return exercise;
   const normalize = (value: string): string => value.replace(/\bsudo\s+/g, '');

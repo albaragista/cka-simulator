@@ -41,7 +41,7 @@ test('canonical Lab 10 materializes static-pod Verify commands with provenance',
   assert.equal(projection.verificationRows[1]!.source.path, exercise.sourcePath);
   const effective = checkSetFor(exercise);
   assert.equal(effective.source, 'authored');
-  assert.equal(effective.checks.length, 8);
+  assert.equal(effective.checks.length, 6);
   assert.deepEqual(projection.actionableChecks.map((check) => check.id), effective.checks.map((check) => check.id));
 });
 
@@ -97,7 +97,7 @@ test('canonical override save accepts arbitrary references and round-trips norma
     assert.equal(saved.statusCode, 201);
     const body = saved.json();
     assert.equal(body.effective.commandValidations[0].expectedExitCode, 0);
-    assert.ok(body.effective.actionableChecks.some((check: { command: string }) => check.command === 'k get pod web -n exercise-01'));
+    assert.ok(body.effective.commandValidations.some((check: { command: string }) => check.command === 'k get pod web -n exercise-01'));
     const listed = await app.inject({ method: 'GET', url: '/api/admin/canonical-labs', headers });
     const lab = listed.json().labs.find((item: { number: number }) => item.number === 1);
     assert.equal(lab.effective.commandValidations[0].command, 'k get pod web -n exercise-01');
@@ -127,7 +127,7 @@ test('canonical API preserves actionable expectation fields by kind', async () =
     } });
     assert.equal(saved.statusCode, 201);
     const checks = saved.json().effective.actionableChecks as Array<Record<string, unknown>>;
-    assert.deepEqual(checks.find((row) => row.id === 'match-row'), { id: 'match-row', title: 'Match', command: 'kubectl get pods', expectedExitCode: 0, expected: 'output matches /^web/i', pattern: '^web', flags: 'i' });
+    assert.deepEqual(checks.find((row) => row.id === 'match-row'), { id: 'match-row', title: 'Match', executionMode: 'argv', argv: ['get', 'pods'], expectationKind: 'matches', expectedExitCode: 0, command: 'kubectl get pods', expected: 'output matches /^web/i', pattern: '^web', flags: 'i' });
     assert.equal(checks.find((row) => row.id === 'equals-row')?.expectedOutput, 'pod/web');
     assert.equal(checks.find((row) => row.id === 'equals-row')?.pattern, undefined);
     assert.equal(checks.find((row) => row.id === 'contains-row')?.expectedOutput, 'web');

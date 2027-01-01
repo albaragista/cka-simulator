@@ -50,12 +50,8 @@ export function createProcessRunner(): CommandRunner {
           timer = setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs);
           timer.unref?.();
         }
-        if (opts.stdin !== undefined) {
-          child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
-        } else {
-          child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
-          child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
-        }
+        child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
+        child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
         child.on('error', (error) => {
           if (timer) clearTimeout(timer);
           reject(error);

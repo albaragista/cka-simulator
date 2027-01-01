@@ -1312,21 +1312,22 @@ export function validateBrokerStdin(stdin: unknown): string | null {
   return stdin;
 }
 
-const BROKER_NODE_DESTINATION_PREFIXES = ['/etc/kubernetes/manifests/', '/var/lib/kubelet/'] as const;
+const BROKER_SAFE_DESTINATION = String.raw`(?:/etc/kubernetes/manifests|/var/lib/kubelet)/[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*`;
 
 /** Guard the shell command paired with heredoc bytes; never interpolate bytes into it. */
 export function validateBrokerStdinCommand(command: string): void {
   if (typeof command !== 'string' || command.length === 0) throw new Error('broker_command_empty');
   if (/[\x00\r\n]/.test(command) || /\.\.(?:\/|$)/.test(command)) throw new Error('broker_command_traversal');
-  if (/(?:\$\(|`|\beval\b|\b(?:sh|bash)\s+-c\b|&&|\|\||;)/.test(command)) {
+  if (/[|;&`$(){}\\]/.test(command) || /\s(?:&&|\|\|)\s?/.test(command)) {
     throw new Error('broker_command_interpolation');
   }
-  const absolutePaths = command.match(/\/(?:[^\s"'`;&|<>]|\\ )+/g) ?? [];
-  for (const path of absolutePaths) {
-    if (!BROKER_NODE_DESTINATION_PREFIXES.some((prefix) => path.startsWith(prefix))) {
-      throw new Error('broker_destination_not_allowlisted');
-    }
+  if (/(?:^|[\s/])(?:bash|sh|dash|zsh|ash|python(?:3)?|perl|ruby|node|awk|sed)(?:$|[\s/])/.test(command)) {
+    throw new Error('broker_interpreter_forbidden');
   }
+  const destination = `(?:${BROKER_SAFE_DESTINATION})`;
+  const tee = new RegExp(`^tee(?:\\s+-a)?\\s+(${destination})$`);
+  const cat = new RegExp(`^cat\\s+>{1,2}\\s*(${destination})$`);
+  if (!tee.test(command) && !cat.test(command)) throw new Error('broker_write_command_not_allowlisted');
 }
 
 export class TerminalSessionBroker {

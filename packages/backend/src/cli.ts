@@ -14,8 +14,8 @@ import { assertValidPreviewAuthBypassConfig } from './auth/previewBypass.ts';
 import { hashPassphrase } from './lockscreen.ts';
 import { createMainServer, type MainServerOptions } from './main.ts';
 import { createProcessRunner, type CommandRunner } from './shell.ts';
-import { detectKubectl, selectedKubectlBinary } from './kubectl.ts';
-export { detectKubectl, selectedKubectlBinary } from './kubectl.ts';
+import { assertKubectlParity, detectKubectl, selectedKubectlBinary } from './kubectl.ts';
+export { assertKubectlParity, detectKubectl, selectedKubectlBinary } from './kubectl.ts';
 
 /**
  * kubectl for this machine. The first PATH hit can be a foreign-arch binary
@@ -55,6 +55,7 @@ export async function createCliServer(options: CliServeOptions = {}) {
 
   if (kubectl) {
     console.log(`Using kubectl ${kubectl}`);
+    await assertKubectlParity(runner, kubectl);
   }
 
   const workDir = options.workDir ?? runtimeEnv.CKA_WORK_DIR ?? join(homedir(), '.cka-simulator', 'kubeconfigs');

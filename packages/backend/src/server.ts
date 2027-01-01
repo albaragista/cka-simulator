@@ -67,6 +67,7 @@ import {
   makeTerminalPolicyNoticeFrame,
   sanitizeCommandPreview,
   lab17DebugNodeFromCommand,
+  isLab17AllowlistedDebugNode,
   TERMINAL_WS_CLOSE_REASONS,
   type TerminalPolicyContext,
   type TerminalPolicyDecision,
@@ -1034,6 +1035,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   const wsRateLimitConfig = resolveTerminalWsRateLimitConfig(terminalRuntimeEnv, deps.wsRateLimit);
   const terminalCapabilityCache = new Map<string, { expiresAt: number; allowed: boolean; admin: boolean }>();
   const TERMINAL_CAPABILITY_CACHE_TTL_MS = 30_000;
+  const invalidateTerminalCapabilityCache = (): void => terminalCapabilityCache.clear();
   const terminalAdminConfig: TerminalAdminConfig =
     deps.terminalAdminConfig ?? resolveTerminalAdminConfigSafe(terminalRuntimeEnv);
   const terminalAdminNowMs = (): number =>
@@ -1450,6 +1452,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           const liveUser = await deps.neonAuthUserLookup(liveAccount.providerSub, liveAccount.email);
           if (!liveUser) {
             deps.store.deleteAuthSession(liveSessionHash);
+            invalidateTerminalCapabilityCache();
             return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
           }
           const liveRole = liveUser.role ?? null;
@@ -1461,9 +1464,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               liveBanned,
               new Date((deps.authNow ?? (() => new Date()))().getTime()).toISOString(),
             );
+            invalidateTerminalCapabilityCache();
           }
         } catch {
           deps.store.deleteAuthSession(liveSessionHash);
+          invalidateTerminalCapabilityCache();
           return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'Authentication required.' });
         }
       }
@@ -2509,15 +2514,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const effective = applyCanonicalOverride(source, row);
     const projection = projectCanonicalLabs([effective])[0]!;
     const commandValidations = projection.verificationRows.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, gradeable: !item.evidenceOnly, ...(item.condition ? { expectedOutput: item.condition } : {}) }));
-    const actionableChecks = projection.actionableChecks.map((item) => {
-      const expectation = item.expectation && typeof item.expectation === 'object' ? item.expectation as Record<string, unknown> : {};
-      const normalized: Record<string, unknown> = { id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, expected: item.expected };
-      if (expectation.kind === 'matches' && typeof expectation.pattern === 'string') {
-        normalized.pattern = expectation.pattern;
-        if (typeof expectation.flags === 'string') normalized.flags = expectation.flags;
-      } else if ((expectation.kind === 'equals' || expectation.kind === 'contains') && typeof expectation.value === 'string') {
-        normalized.expectedOutput = expectation.value;
-      }
+    const actionableChecks = checkSetFor(effective).checks.map((check) => {
+      const normalized = { ...actionableCheckFromCheck(check), expectedExitCode: check.expectedExitCode ?? 0 } as Record<string, unknown>;
+      // Keep the legacy display fields for existing clients while preserving
+      // the lossless ActionableCheck fields above (argv/script and expectation
+      // kind/value/pattern/flags are never reconstructed from prose).
+      normalized.command = commandOf(check);
+      normalized.expected = describeExpectation(check.expect);
+      if (check.expectedValue !== undefined) normalized.expectedOutput = check.expectedValue;
       return normalized;
     });
     return { effective: { ...effective, commandValidations, actionableChecks }, projection, override: row ?? null };
@@ -2600,6 +2604,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return reply.code(503).send({ error: 'NEON_AUTH_ROLE_UPDATE_UNAVAILABLE' });
     }
     deps.store?.updateAuthAccountModeration(target.id, role === 'user' ? null : role, banned);
+    invalidateTerminalCapabilityCache();
     await auditAdmin(actor, 'user_moderation_updated', 'user', target.id, { role, banned });
     const updated = deps.store?.getAuthAccount(target.id) ?? { ...target, role, banned, updatedAt: new Date().toISOString() };
     const notification = isApproval ? await sendApprovalNotification(updated) : { notificationStatus: 'not_requested' as const };
@@ -2618,7 +2623,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post<{ Params: { id: string } }>('/api/admin/users/:id/revoke-sessions', async (request, reply) => {
     const actor = await requireAdminConsole(request, reply); if (!actor) return reply;
     if (!enforceLocalCsrf(request, reply)) return reply;
-    const revoked = deps.store?.revokeAuthSessions?.(request.params.id) ?? 0; await auditAdmin(actor, 'sessions_revoked', 'user', request.params.id, { revoked }); return { revoked };
+    const revoked = deps.store?.revokeAuthSessions?.(request.params.id) ?? 0; invalidateTerminalCapabilityCache(); await auditAdmin(actor, 'sessions_revoked', 'user', request.params.id, { revoked }); return { revoked };
   });
   app.get('/api/admin/activity', async (request, reply) => { const a = await requireAdminConsole(request, reply); if (!a) return reply; return { activity: deps.store?.listAdminAudit?.(200) ?? [] }; });
   app.get('/api/admin/sessions', async (request, reply) => { const a = await requireAdminConsole(request, reply); if (!a) return reply; return { sessions: deps.store?.listSessions() ?? [] }; });
@@ -3998,7 +4003,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       let report: import('./grader/types.ts').GradeReport;
       try {
-        report = await gradeCheckSet(checkSetFor(exercise), session.client);
+        report = await gradeCheckSet(checkSetFor(exercise), session.client, { priorPassed: session.checkVerdicts });
+        for (const result of report.results) if (result.passed) {
+          const check = checkSetFor(exercise).checks.find((candidate) => candidate.id === result.id);
+          if (check?.phase === 'live') (session.checkVerdicts ??= {})[result.id] = true;
+        }
       } catch (err) {
         metrics.recordExamGrade('exercise', 'error');
         throw err;
@@ -4055,6 +4064,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (!task) return reply.code(404).send({ error: `task ${index} not found` });
 
     const verdict = await runSingleCheck(task.check, session.client);
+    if (verdict.passed && task.check.phase === 'live') (session.checkVerdicts ??= {})[task.check.id] = true;
     const payload: TaskVerifyResult = {
       index,
       title: task.title,
@@ -4309,6 +4319,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const now = monotonicNowMs();
       const cached = terminalCapabilityCache.get(capabilityKey);
       if (cached && cached.expiresAt > now) {
+        if (!adminCapabilityValid) {
+          terminalCapabilityCache.delete(capabilityKey);
+          revokeAdminCapability();
+          return false;
+        }
         if (!cached.admin && adminCapabilityValid) revokeAdminCapability();
         return cached.allowed;
       }
@@ -4515,8 +4530,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       let launchedSandboxCleanup: (() => Promise<void>) | null = null;
       let activeBroker: import('./terminalSandbox.ts').TerminalSessionBroker | null = null;
       let lab17NodeDebugProvenance = false;
+      let lab17DebugNodeName: string | null = null;
+      let lab17ActiveNodeName: string | null = null;
       const isLab17ChrootAllowed = (): boolean =>
-        session.exerciseNumber === 17 && currentContext === 'node' && lab17NodeDebugProvenance;
+        session.exerciseNumber === 17 && currentContext === 'node' && lab17NodeDebugProvenance &&
+        lab17DebugNodeName !== null && lab17ActiveNodeName === lab17DebugNodeName;
 
       const clearPendingResizeTimer = (): void => {
         if (resizeTimer !== null) {
@@ -4534,6 +4552,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         hostWorkspaceDir?: string;
       }): void => {
         lab17NodeDebugProvenance = false;
+        lab17DebugNodeName = null;
+        lab17ActiveNodeName = null;
         latestWorkspaceSwitch = params;
         if (!workstationPty || !workstationReady) return;
         if (activeChildNodePty) {
@@ -4555,7 +4575,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
       };
 
-      const attachInteractiveNodePty = async (containerName: string): Promise<void> => {
+      const attachInteractiveNodePty = async (containerName: string, nodeSuffix?: string): Promise<void> => {
         if (cleanedUp || activeChildNodePty) return;
         // SEC-40-01 (b): Provision immutable root-owned `/etc/cka-node-policy/{bashrc,bin}`
         // before spawning interactive `docker exec -it <node> /bin/bash --rcfile /etc/cka-node-policy/bashrc -i`.
@@ -4578,6 +4598,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           return;
         }
         activeChildNodePty = childPty;
+        lab17ActiveNodeName = nodeSuffix && isLab17AllowlistedDebugNode(nodeSuffix, session.cluster.name)
+          ? (nodeSuffix.startsWith(`${session.cluster.name}-`) ? nodeSuffix : `${session.cluster.name}-${nodeSuffix}`)
+          : null;
         lastChildNodePty = childPty;
         currentContext = 'node';
         const initialNodeCols = pendingResize?.cols ?? currentCols;
@@ -4594,6 +4617,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             lastChildAppliedRows = null;
             currentContext = 'workstation';
             lab17NodeDebugProvenance = false;
+            lab17ActiveNodeName = null;
             ptyDataSink?.('\r\nConnection to node closed.\r\n');
             if (pendingWorkspaceSwitch || latestWorkspaceSwitch) {
               const pending = pendingWorkspaceSwitch ?? latestWorkspaceSwitch;
@@ -4874,7 +4898,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
                 return true;
               }
               if (pinned.remoteCommand === null) {
-                void attachInteractiveNodePty(pinned.containerName).catch((err) => {
+                void attachInteractiveNodePty(pinned.containerName, pinned.nodeSuffix).catch((err) => {
                   ptyDataSink?.(`\r\nssh: ${(err as Error).message}\r\n`);
                   rawWorkstationPty.write('\r');
                 });
@@ -4901,8 +4925,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           isLab17ChrootAllowed,
           onPolicyDecision: (line, decision) => handlePolicyEvent(line, decision, 'prefilter'),
           onAllowedCommand: (line, context) => {
-            if (session.exerciseNumber === 17 && context === 'workstation' && lab17DebugNodeFromCommand(line)) {
-              lab17NodeDebugProvenance = true;
+            if (session.exerciseNumber === 17 && context === 'workstation') {
+              const debugNode = lab17DebugNodeFromCommand(line);
+              const boundNode = debugNode && isLab17AllowlistedDebugNode(debugNode, session.cluster.name)
+                ? (debugNode.startsWith(`${session.cluster.name}-`) ? debugNode : `${session.cluster.name}-${debugNode}`)
+                : null;
+              lab17NodeDebugProvenance = boundNode !== null;
+              lab17DebugNodeName = boundNode;
             }
           },
           onActivity: () => terminalSandboxManager.touchActivity(session.id),
@@ -5014,8 +5043,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             isAdminOverrideActive: () => terminalAdminController.isOverrideActive(session.id),
             isLab17ChrootAllowed,
             onPolicyEvent: (ev) => handlePolicyEvent(ev.command, ev.decision, ev.source),
-            onInteractiveSsh: async (containerName) => {
-              await attachInteractiveNodePty(containerName);
+            onInteractiveSsh: async (containerName, nodeSuffix) => {
+              await attachInteractiveNodePty(containerName, nodeSuffix);
             },
             onForceClose: () => {
               if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {

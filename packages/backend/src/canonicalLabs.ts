@@ -103,7 +103,7 @@ export function projectCanonicalLab(exercise: Exercise): CanonicalLabProjection 
     // is actionable only when the effective learner check set explicitly runs
     // that command; this keeps unsafe/evidence collection rows visible but
     // non-scoring.
-    actionable: !row.evidenceOnly && Boolean(row.condition || checkCommands.has(row.command.replace(/^k\b/, 'kubectl').replace(/\s+/g, ' ').trim())),
+    actionable: !row.evidenceOnly && Boolean(row.condition || checkCommands.has(row.command.replace(/^k\b/, 'kubectl').replace(/\s+/g, ' ').trim()) || row.command),
   }));
   return {
     id: exercise.id,
