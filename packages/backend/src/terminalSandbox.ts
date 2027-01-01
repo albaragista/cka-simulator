@@ -1384,19 +1384,27 @@ export class TerminalSessionBroker {
     return new Promise((resolveBody, rejectBody) => {
       const chunks: Buffer[] = [];
       let total = 0;
+      let settled = false;
+      const finish = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(totalTimer);
+        // IncomingMessage.setTimeout configures the underlying socket. Clear
+        // it once the request body is complete so a slow docker exec cannot be
+        // mistaken for a slow request body while the response is being built.
+        // The timer remains active until this point for slow-body protection.
+        req.setTimeout(0);
+        fn();
+      };
       const totalTimer = setTimeout(() => {
         req.destroy();
-        rejectBody(new Error('broker_request_timeout'));
+        finish(() => rejectBody(new Error('broker_request_timeout')));
       }, BROKER_STDIN_TOTAL_TIMEOUT_MS);
       totalTimer.unref?.();
       req.setTimeout(BROKER_STDIN_IDLE_TIMEOUT_MS, () => {
         req.destroy();
-        rejectBody(new Error('broker_request_idle_timeout'));
+        finish(() => rejectBody(new Error('broker_request_idle_timeout')));
       });
-      const finish = (fn: () => void): void => {
-        clearTimeout(totalTimer);
-        fn();
-      };
       req.on('data', (chunk: Buffer) => {
         total += chunk.length;
         if (total > maxBytes) {
