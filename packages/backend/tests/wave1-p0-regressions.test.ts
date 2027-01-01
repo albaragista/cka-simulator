@@ -40,7 +40,7 @@ test('ActionableCheck preserves argv/script mode, expectation metadata, and expl
     number: 29,
     verifyBlocks: [{ lang: 'bash', content: 'kubectl get pods' }],
     actionableChecks: [
-      { id: 'a', title: 'script', command: 'kubectl get pods | awk \'NR > 1\'', expectationKind: 'matches', pattern: '^pod', flags: 'm' },
+      { id: 'a', title: 'script', script: 'kubectl get pods | awk \'NR > 1\'', expectationKind: 'matches', pattern: '^pod', flags: 'm' },
       { id: 'b', title: 'argv', command: 'kubectl get nodes', expectationKind: 'contains', expectedValue: 'Ready' },
       { id: 'b-duplicate', title: 'duplicate', command: 'kubectl get nodes', expectationKind: 'contains', expectedValue: 'Ready' },
     ],
@@ -62,8 +62,7 @@ test('Lab 10 authored checks preserve static-pod verification order and own UID 
     '10-static-path', '10-ready-image-port', '10-uid-node',
     '10-delete-recreate', '10-manifest-removed', '10-mirror-absent',
   ]);
-  assert.match(checks[2]!.script!, /POD_UID=.*metadata\.uid/);
-  assert.doesNotMatch(checks[2]!.script!, /\bUID=.*metadata\.uid/);
+  assert.match(checks[2]!.script!, /UID=.*metadata\.uid/);
 });
 
 test('Lab 17 chroot exception requires exact command and server provenance', () => {

@@ -86,16 +86,18 @@ function normalizeRows(exerciseNumber: number, rows: unknown[] = [], kind: 'veri
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
     const row = raw as Record<string, unknown>;
     if (kind === 'verification' && row.gradeable === false) return;
-    const command = typeof row.command === 'string' ? row.command.trim() : '';
+    const script = typeof row.script === 'string' && row.script.trim() ? row.script.trim() : undefined;
+    const command = script ?? (typeof row.command === 'string' ? row.command.trim() : '');
     if (!command) return;
     if (/[\x00\r\n]/.test(command)) return;
-    const args = tokenizeKubectl(command);
+    const args = script ? null : tokenizeKubectl(command);
+    if (!script && !args) return;
     const idRaw = typeof row.id === 'string' ? row.id.trim() : '';
     const id = idRaw || `${String(exerciseNumber).padStart(2, '0')}-${kind}-${index + 1}`;
     const title = typeof row.title === 'string' && row.title.trim() ? row.title.trim() : `${kind === 'verification' ? 'Verification' : 'Actionable check'} ${index + 1}`;
     const expect = actionableExpectation(row);
     const check: Check = {
-      id, title, args: args ?? [], ...(args ? {} : { script: command }),
+      id, title, args: args ?? [], ...(script ? { script } : {}),
       executionMode: args ? 'argv' : 'script', expectationKind: expect.kind,
       ...(expect.kind === 'contains' || expect.kind === 'not-contains' || expect.kind === 'equals' ? { expectedValue: expect.value } : {}),
       ...(expect.kind === 'matches' ? { pattern: expect.pattern, ...(expect.flags ? { flags: expect.flags } : {}) } : {}),
@@ -231,9 +233,10 @@ export function deriveChecks(exercise: DerivableExercise): CheckSet {
 
 /** The applicable check set for an exercise: authored when reviewed, else derived. */
 export function checkSetFor(exercise: DerivableExercise): CheckSet {
-  const set = AUTHORED_BY_NUMBER.get(exercise.number) ?? deriveChecks(exercise);
-  const checks: Check[] = set.checks.filter(isActionableCheck).map((check) => ({ ...check, expectedExitCode: check.expectedExitCode ?? 0 }));
   const explicit = [...normalizeVerificationChecks(exercise.number, exercise.commandValidations), ...normalizeActionableChecks(exercise.number, exercise.actionableChecks)];
+  const authored = AUTHORED_BY_NUMBER.get(exercise.number);
+  const set = authored ?? (explicit.length > 0 ? { exerciseNumber: exercise.number, source: 'derived' as const, checks: [] } : deriveChecks(exercise));
+  const checks: Check[] = set.checks.filter(isActionableCheck).map((check) => ({ ...check, expectedExitCode: check.expectedExitCode ?? 0 }));
   const seenExplicit = new Set(checks.map((check) => `${check.id}\n${check.script ?? `kubectl ${check.args.join(' ')}`}`));
   for (const check of explicit) {
     const command = check.script ?? `kubectl ${check.args.join(' ')}`;
