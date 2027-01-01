@@ -148,6 +148,9 @@ export function lab17DebugNodeFromCommand(rawCommand: string): string | null {
   if (typeof rawCommand !== 'string' || /[;|&`$<>\r\n]/.test(rawCommand)) return null;
   const parts = rawCommand.trim().split(/\s+/);
   if (parts.length < 3 || !/^(?:kubectl|k)$/.test(parts[0]!) || parts[1] !== 'debug') return null;
+  // `--` begins the command executed in the debug container. Never scan
+  // tokens after it for a node target or interactive flags.
+  if (parts.includes('--')) return null;
   const target = parts.find((part) => part.startsWith('node/'));
   if (!target || !/^node\/[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/.test(target)) return null;
   return target.slice('node/'.length);
@@ -1650,6 +1653,7 @@ export class TerminalInputLineTracker {
         this.buffer = '';
         this.cursorOffset = 0;
         passthrough += ch;
+        flushPassthrough();
         continue;
       }
 
@@ -1661,6 +1665,7 @@ export class TerminalInputLineTracker {
             this.buffer.slice(this.cursorOffset + 1);
         }
         passthrough += ch;
+        flushPassthrough();
         continue;
       }
 

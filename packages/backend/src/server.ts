@@ -4526,11 +4526,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       let lab17DebugNodeName: string | null = null;
       let lab17ActiveNodeName: string | null = null;
       let lab17DebugProcessActive = false;
+      let lab17PromptTail = '';
       const isLab17ChrootAllowed = (): boolean =>
         session.exerciseNumber === 17 && currentContext === 'node' && !activeChildNodePty && lab17DebugProcessActive && lab17NodeDebugProvenance &&
         lab17DebugNodeName !== null && lab17ActiveNodeName === lab17DebugNodeName;
 
       const clearLab17DebugProvenance = (): void => {
+        lab17PromptTail = '';
         lab17NodeDebugProvenance = false;
         lab17DebugNodeName = null;
         lab17ActiveNodeName = null;
@@ -4710,7 +4712,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               // A returned workstation prompt is authoritative evidence that
               // kubectl debug exited (including failed/non-interactive starts).
               // Keep this narrow so a debug-shell prompt cannot clear provenance.
-              if (lab17DebugProcessActive && /(?:^|[\r\n])learner@cka-sandbox:[^\r\n]*[$#] ?$/.test(chunk)) {
+              lab17PromptTail = `${lab17PromptTail}${chunk}`.slice(-2048);
+              const promptText = lab17PromptTail
+                .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
+                .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+                .replace(/\x1b[ -/]*[@-~]/g, '');
+              if (lab17DebugProcessActive && /(?:^|[\r\n])learner@cka-sandbox:[^\r\n]*[$#] ?$/.test(promptText)) {
                 clearLab17DebugProvenance();
               }
               if (!workstationReady && (chunk.includes('learner@cka-sandbox') || chunk.includes('$ '))) {
@@ -4939,13 +4946,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               if (boundNode) {
                 // The line passed the server prefilter and is now being sent to
                 // the real workstation PTY with interactive stdin+tty flags.
+                lab17PromptTail = '';
                 lab17NodeDebugProvenance = true;
                 lab17DebugNodeName = boundNode;
                 lab17ActiveNodeName = boundNode;
                 lab17DebugProcessActive = true;
                 currentContext = 'node';
               }
-            } else if (/^(?:exit|logout)\s*$/.test(line.trim()) || /^(?:ssh|cka_ssh)\s+/.test(line.trim())) {
+            } else if (/^(?:exit|logout)(?:\s+\d+)?\s*$/.test(line.trim()) || /^(?:ssh|cka_ssh)\s+/.test(line.trim())) {
               clearLab17DebugProvenance();
             }
           },

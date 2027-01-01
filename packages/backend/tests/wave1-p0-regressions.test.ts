@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
@@ -21,6 +21,7 @@ import {
   lab17DebugNodeFromCommand,
   lab17InteractiveDebugNodeFromCommand,
   resolveLab17AllowlistedDebugNode,
+  TerminalInputLineTracker,
 } from '../src/terminalPolicy.ts';
 
 test('US-1 kubectl detection skips an unrunnable PATH hit and selects the first runnable candidate', async () => {
@@ -134,11 +135,46 @@ test('Lab 17 chroot exception requires exact command and server provenance', () 
   assert.equal(lab17InteractiveDebugNodeFromCommand('kubectl debug node/worker -i -t --image=busybox'), 'worker');
   assert.equal(lab17InteractiveDebugNodeFromCommand('kubectl debug node/worker --stdin=false --tty=true'), null);
   assert.equal(lab17InteractiveDebugNodeFromCommand('kubectl debug node/worker'), null);
+  assert.equal(lab17InteractiveDebugNodeFromCommand('kubectl debug node/worker -- true -it'), null);
+  assert.equal(lab17InteractiveDebugNodeFromCommand('kubectl debug node/worker -- ls -it'), null);
+  assert.equal(lab17InteractiveDebugNodeFromCommand('kubectl debug node/worker -- sh -c echo'), null);
   assert.equal(resolveLab17AllowlistedDebugNode('worker', 'cka-test'), 'cka-test-worker');
   assert.equal(resolveLab17AllowlistedDebugNode('cka-test-worker', 'cka-test'), 'cka-test-worker');
   assert.equal(classifyTerminalCommand('chroot /host', { context: 'node' }).action, 'blocked');
   assert.equal(classifyTerminalCommand('chroot /host', { context: 'node', allowLab17ChrootHost: true }).action, 'allow');
   assert.equal(classifyTerminalCommand('chroot /host', { context: 'workstation', allowLab17ChrootHost: true }).action, 'blocked');
+});
+
+test('Lab 17 prompt provenance uses a bounded ANSI-stripped rolling tail and numeric exits', () => {
+  const source = readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8');
+  assert.ok(source.includes('lab17PromptTail = `${lab17PromptTail}${chunk}`.slice(-2048);'));
+  assert.ok(source.includes('.replace(/\\x1b\\][^\\x07]*(?:\\x07|\\x1b\\\\)/g, \'\')'));
+  assert.ok(source.includes('learner@cka-sandbox:[^\\r\\n]*[$#]'));
+  assert.ok(source.includes('/^(?:exit|logout)(?:\\s+\\d+)?\\s*$/'));
+});
+
+test('terminal input flushes Ctrl+C and Ctrl+D before same-chunk command classification', () => {
+  for (const cancel of ['\x03', '\x04']) {
+    const tracker = new TerminalInputLineTracker();
+    let allowLab17Chroot = true;
+    const forwarded: string[] = [];
+    const decisions: string[] = [];
+    tracker.processChunk(`${cancel}chroot /host\r`, {
+      onPassthrough: (data) => {
+        forwarded.push(data);
+        if (data === cancel) allowLab17Chroot = false;
+      },
+      onSubmitLine: (line) => {
+        decisions.push(classifyTerminalCommand(line, {
+          context: 'node',
+          allowLab17ChrootHost: allowLab17Chroot,
+        }).action);
+        return 'block';
+      },
+    });
+    assert.deepEqual(forwarded, [cancel]);
+    assert.deepEqual(decisions, ['blocked']);
+  }
 });
 
 test('DEBUG does not bypass policy checks for unsafe ssh redirections', () => {
@@ -150,6 +186,8 @@ test('DEBUG does not bypass policy checks for unsafe ssh redirections', () => {
   assert.doesNotMatch(rc, /ssh\\ \*\|cka_ssh\\ \*\) return 0/);
   assert.match(rc, /--data-binary "\$cmd"/);
   assert.match(rc, /\*"\/etc\/kubernetes\/manifests\/"\*\)/);
+  assert.match(rc, /\$cmd.*\*";"\*/);
+  assert.match(rc, /\$cmd.*\*\$'\\n'\*/);
 });
 
 test('broker stdin is ordered, bounded, and rejects control injection without logging bytes', () => {
