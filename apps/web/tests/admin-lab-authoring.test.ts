@@ -31,6 +31,20 @@ test('canonical mapping reads normalized verification and actionable rows from e
   assert.deepEqual(form.actionableChecks, [{ title: 'Pods are running', command: 'kubectl get pods', expectedOutput: '', pattern: '', exitStatus: 0 }]);
 });
 
+test('canonical payload preserves lossless expectation and execution schema fields', () => {
+  const form = canonicalFormFromLab({ effective: {
+    title: 'Lab 10', domain: 'storage', commandValidations: [{
+      command: 'kubectl get pod web -o jsonpath={.status.phase}',
+      expectationKind: 'matches', expectedValue: '', pattern: '^Running$', flags: 'i', executionMode: 'script',
+    }],
+  }});
+  const row = (buildCanonicalLabPayload(form).content as Record<string, unknown>).commandValidations as Array<Record<string, unknown>>;
+  assert.deepEqual(row[0], {
+    command: 'kubectl get pod web -o jsonpath={.status.phase}', gradeable: true,
+    pattern: '^Running$', flags: 'i', expectationKind: 'matches', executionMode: 'script', exitStatus: 0,
+  });
+});
+
 test('canonical mapping reads backend provenance projection rows when effective grading fields are absent', () => {
   const form = canonicalFormFromLab({
     title: 'Lab 10', domain: 'storage',
