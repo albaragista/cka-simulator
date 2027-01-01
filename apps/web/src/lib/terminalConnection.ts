@@ -39,6 +39,25 @@ export interface TerminalDisconnectDetail {
   suppressed: boolean;
 }
 
+export type TerminalDisconnectReason =
+  | 'rate_limited'
+  | 'revalidation_required'
+  | 'sandbox_unavailable'
+  | 'sandbox_capacity_exceeded';
+
+/** Map backend close reasons to stable, user-facing terminal error categories. */
+export function classifyTerminalDisconnect(
+  code: number | null,
+  reason: string,
+): TerminalDisconnectReason | null {
+  const normalized = reason.toLowerCase();
+  if (normalized.includes('rate_limited') || normalized.includes('rate limit')) return 'rate_limited';
+  if (normalized.includes('revalidation_required') || normalized.includes('revalidation')) return 'revalidation_required';
+  if (code === 1013 || normalized.includes('sandbox_capacity_exceeded')) return 'sandbox_capacity_exceeded';
+  if (code === 1011 || normalized.includes('sandbox_unavailable')) return 'sandbox_unavailable';
+  return null;
+}
+
 export interface ResizeDimensions {
   cols: number;
   rows: number;
