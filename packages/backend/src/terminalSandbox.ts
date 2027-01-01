@@ -2872,6 +2872,18 @@ export class TerminalSandboxManager {
       'done',
       'mkdir -p -- "$root"',
       'find "$stage" -depth -type d -empty -delete',
+      ...(workspaceSubpath ? [] : [
+        // The mounted kubeconfig lives outside the wiped workspace. Restore it
+        // only for the legacy root workspace, and never follow learner symlinks
+        // or replace a non-regular destination.
+        `if [ -f ${shellQuote(SANDBOX_CONTAINER_KUBECONFIG)} ] && [ ! -L "$root/.kube" ] && [ ! -L "$root/.kube/config" ]; then`,
+        '  mkdir -p -- "$root/.kube"',
+        '  if [ -e "$root/.kube/config" ] && [ ! -f "$root/.kube/config" ]; then exit 78; fi',
+        '  if [ ! -e "$root/.kube/config" ] || [ ! -s "$root/.kube/config" ]; then umask 077; cp -- ' + shellQuote(SANDBOX_CONTAINER_KUBECONFIG) + ' "$root/.kube/config"; fi',
+        '  chmod 600 "$root/.kube/config"',
+        '  [ -f "$root/.kube/config" ] && [ -r "$root/.kube/config" ] || exit 78',
+        'fi',
+      ]),
     ].join('\n');
     let result: Awaited<ReturnType<CommandRunner['run']>> | undefined;
     for (let attempt = 0; attempt < 3; attempt += 1) {

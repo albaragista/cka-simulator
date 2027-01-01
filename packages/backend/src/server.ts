@@ -2513,7 +2513,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   const canonicalPayload = (source: Exercise, row: import('./store.ts').AdminLabRow | undefined) => {
     const effective = applyCanonicalOverride(source, row);
     const projection = projectCanonicalLabs([effective])[0]!;
-    const commandValidations = projection.verificationRows.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, gradeable: !item.evidenceOnly, ...(item.condition ? { expectedOutput: item.condition } : {}) }));
+    const commandValidations = projection.verificationRows.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, gradeable: !item.evidenceOnly, ...(item.condition ? { condition: item.condition } : {}) }));
     const actionableChecks = checkSetFor(effective).checks.map((check) => {
       const normalized = { ...actionableCheckFromCheck(check), expectedExitCode: check.expectedExitCode ?? 0 } as Record<string, unknown>;
       return normalized;
@@ -4784,6 +4784,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         const cleanupPty = (): Promise<void> => {
           if (cleanupPromise) return cleanupPromise;
           cleanedUp = true;
+          lab17NodeDebugProvenance = false;
+          lab17DebugNodeName = null;
+          lab17ActiveNodeName = null;
           clearPendingResizeTimer();
           try { activeChildNodePty?.kill(); } catch { /* best effort */ }
           activeChildNodePty = null;

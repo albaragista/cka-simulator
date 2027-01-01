@@ -244,7 +244,7 @@ export function checkSetFor(exercise: DerivableExercise): CheckSet {
   const checks: Check[] = set.checks.filter(isActionableCheck).map((check) => ({ ...check, expectedExitCode: check.expectedExitCode ?? 0 }));
   if (authored) return { ...set, checks };
   const canonicalCommand = (check: Check): string => {
-    if (check.script) return check.script.trim().replace(/\s+/g, ' ');
+    if (check.script) return check.script.trim().replace(/^k(?=\s)/, 'kubectl').replace(/\s+/g, ' ');
     return `kubectl ${check.args.join(' ')}`.replace(/^kubectl kubectl\b/, 'kubectl').replace(/^kubectl k\b/, 'kubectl').replace(/\s+/g, ' ').trim();
   };
   const seenIds = new Set(checks.map((check) => check.id));

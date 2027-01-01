@@ -97,11 +97,20 @@ test('canonical override save accepts arbitrary references and round-trips norma
     assert.equal(saved.statusCode, 201);
     const body = saved.json();
     assert.equal(body.effective.commandValidations[0].expectedExitCode, 0);
+    assert.ok(body.effective.commandValidations.some((check: { condition?: string; expectedOutput?: string }) => typeof check.condition === 'string' && check.expectedOutput === undefined));
     assert.ok(body.effective.commandValidations.some((check: { command: string }) => check.command === 'k get pod web -n exercise-01'));
     const listed = await app.inject({ method: 'GET', url: '/api/admin/canonical-labs', headers });
     const lab = listed.json().labs.find((item: { number: number }) => item.number === 1);
     assert.equal(lab.effective.commandValidations[0].command, 'k get pod web -n exercise-01');
     assert.deepEqual(lab.override.metadata.content.references[0], { label: 'Pod skeleton', url: '../../skeletons/pod.yaml' });
+
+    const lab29 = await app.inject({ method: 'POST', url: '/api/admin/canonical-labs/29/override', headers, payload: {
+      content: { verifyBlocks: [{ lang: 'bash', content: '# Must show Ready\nk get pods' }] },
+    } });
+    assert.equal(lab29.statusCode, 201);
+    const lab29Check = (lab29.json().effective.commandValidations as Array<Record<string, unknown>>).find((check) => check.command === 'k get pods');
+    assert.equal(lab29Check?.expectedOutput, undefined, 'prose conditions must not become equality expectations');
+    assert.equal(typeof lab29Check?.condition, 'string');
   } finally { await app.close(); store.close(); }
 });
 

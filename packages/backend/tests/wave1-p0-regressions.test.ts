@@ -51,6 +51,21 @@ test('Wave 1 kubectl bootstrap resolves the selected binary first and self-check
   assert.doesNotMatch(rc, /kubectl version --client/);
 });
 
+test('DEBUG ssh routing is newline-tolerant, single-wrapped, and stdin-safe', () => {
+  const rc = examShellBootstrap({
+    clusterName: 'cka-test',
+    kubeconfig: '/etc/cka-sandbox/kubeconfig',
+    sandboxBroker: { socketPath: '/run/cka/broker.sock', token: 'token', context: 'workstation' },
+  });
+  const sshRoute = rc.indexOf('ssh\\ *|cka_ssh\\ *) return 0');
+  const manifestRoute = rc.indexOf('*"/etc/kubernetes/manifests/"*)');
+  assert.ok(sshRoute >= 0 && sshRoute < manifestRoute, 'ssh must bypass manifest forwarding before it can be wrapped again');
+  assert.match(rc, /while \[\[ "\$cmd" == \$'\\n'\* \]\]/);
+  assert.match(rc, /read -r -t 1 -N 1/);
+  assert.match(rc, /control byte in argument/);
+  assert.match(rc, /wait "\$__cka_head_pid"/);
+});
+
 test('US-2 materializes kubeconfig from the mounted source after an empty or restored workspace', () => {
   const rc = examShellBootstrap({
     kubeconfig: '/etc/cka-sandbox/kubeconfig',

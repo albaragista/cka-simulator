@@ -480,6 +480,10 @@ test('container workspace restore uses allowlisted atomic staging for empty and 
       assert.match(script, /-type f -delete/);
       assert.match(script, /-type d -empty -delete/);
       assert.match(script, /mv --/);
+      assert.match(script, /\/etc\/cka-sandbox\/kubeconfig/);
+      assert.match(script, /\[ ! -L "\$root\/\.kube" \] && \[ ! -L "\$root\/\.kube\/config" \]/);
+      assert.match(script, /if \[ -e "\$root\/\.kube\/config" \] && \[ ! -f "\$root\/\.kube\/config" \]; then exit 78; fi/);
+      assert.match(script, /chmod 600 "\$root\/\.kube\/config"/);
     }
     const cleanupScript = scripts[0]!;
     const cleanupStage = cleanupScript.split('\n').find((line) => line.startsWith('cleanup_stage()'));
