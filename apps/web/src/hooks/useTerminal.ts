@@ -17,6 +17,7 @@ import {
   type TerminalAdminOverrideState,
   type TerminalConnectionHandle,
   type TerminalDisconnectDetail,
+  type TerminalDisconnectReason,
   type TerminalPolicyDisconnectReason,
   type TerminalPolicyNotice,
   type TerminalRefitScheduler,
@@ -26,6 +27,7 @@ import {
 export type {
   TerminalAdminOverrideState,
   TerminalDisconnectDetail,
+  TerminalDisconnectReason,
   TerminalPolicyDisconnectReason,
   TerminalPolicyNotice,
   TerminalStatus,
@@ -55,6 +57,75 @@ export interface TerminalSessionControl {
   pageUnloading: boolean;
   showKeyboard: () => void;
   hideKeyboard: () => void;
+}
+
+/** Keep pasted input below the server's per-frame byte/DoS budget. */
+export const TERMINAL_INPUT_CHUNK_BYTES = 4 * 1024;
+export const TERMINAL_INPUT_COALESCE_MS = 8;
+
+export interface TerminalInputCoalescer {
+  push(data: string): void;
+  flush(): void;
+  dispose(): void;
+}
+
+/**
+ * Coalesce xterm's rapid key events and split large pastes on UTF-8 byte
+ * boundaries. The server counts bytes, not JavaScript code units, so using
+ * TextEncoder here keeps multibyte input within the same hard 4 KiB frame cap.
+ */
+export function createTerminalInputCoalescer(
+  send: (data: string) => void,
+  setTimeoutFn: (fn: () => void, ms: number) => ReturnType<typeof setTimeout> = (fn, ms) => setTimeout(fn, ms),
+  clearTimeoutFn: (handle: ReturnType<typeof setTimeout>) => void = (handle) => clearTimeout(handle),
+): TerminalInputCoalescer {
+  const encoder = new TextEncoder();
+  let pending = '';
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const flushChunks = (): void => {
+    while (pending.length > 0) {
+      let bytes = 0;
+      let end = 0;
+      for (const character of pending) {
+        const characterBytes = encoder.encode(character).byteLength;
+        if (end > 0 && bytes + characterBytes > TERMINAL_INPUT_CHUNK_BYTES) break;
+        bytes += characterBytes;
+        end += character.length;
+        if (bytes === TERMINAL_INPUT_CHUNK_BYTES) break;
+      }
+      if (end === 0) end = pending.slice(0, 1).length;
+      send(pending.slice(0, end));
+      pending = pending.slice(end);
+    }
+  };
+
+  const flush = (): void => {
+    if (timer !== null) {
+      clearTimeoutFn(timer);
+      timer = null;
+    }
+    if (disposed || pending.length === 0) return;
+    flushChunks();
+  };
+
+  return {
+    push(data: string): void {
+      if (disposed || !data) return;
+      pending += data;
+      if (encoder.encode(pending).byteLength >= TERMINAL_INPUT_CHUNK_BYTES) {
+        flush();
+        return;
+      }
+      if (timer === null) timer = setTimeoutFn(flush, TERMINAL_INPUT_COALESCE_MS);
+    },
+    flush,
+    dispose(): void {
+      flush();
+      disposed = true;
+    },
+  };
 }
 
 const THEME = {
@@ -277,7 +348,8 @@ export function useTerminalSession(
     });
     connectionRef.current = connection;
 
-    const inputDisposable = term.onData((data) => connection.sendInput(data));
+    const inputCoalescer = createTerminalInputCoalescer((data) => connection.sendInput(data));
+    const inputDisposable = term.onData((data) => inputCoalescer.push(data));
 
     const observer = new ResizeObserver(() => {
       if (!canMeasureTerminalHost(container)) return;
@@ -355,6 +427,7 @@ export function useTerminalSession(
       observer.disconnect();
       refitScheduler.dispose();
       inputDisposable.dispose();
+      inputCoalescer.dispose();
       connection.dispose();
       term.dispose();
       if (refitSchedulerRef.current === refitScheduler) refitSchedulerRef.current = null;

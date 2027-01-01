@@ -21,6 +21,11 @@ export interface CanonicalVerificationCommand {
   exitStatus?: number;
   gradeable?: boolean;
   expect?: unknown;
+  /** Lossless grading schema fields; legacy expectedOutput/pattern remain supported. */
+  expectationKind?: 'exit-zero' | 'contains' | 'equals' | 'matches' | 'exit-nonzero' | string;
+  expectedValue?: string;
+  flags?: string;
+  executionMode?: 'argv' | 'script' | string;
 }
 
 function isBlankActionableCheck(value: unknown): boolean {
@@ -54,12 +59,16 @@ export const emptyCanonicalLabForm: CanonicalLabForm = {
 function asArray<T>(value: unknown): T[] { return Array.isArray(value) ? value as T[] : []; }
 function asTextArray(value: unknown): string[] { return asArray<unknown>(value).filter((item): item is string => typeof item === 'string'); }
 
-function expectationFields(item: Record<string, unknown>): Pick<CanonicalVerificationCommand, 'expectedOutput' | 'pattern' | 'exitStatus'> {
+function expectationFields(item: Record<string, unknown>): Pick<CanonicalVerificationCommand, 'expectedOutput' | 'pattern' | 'exitStatus' | 'expectationKind' | 'expectedValue' | 'flags' | 'executionMode'> {
   const expect = item.expect && typeof item.expect === 'object' && !Array.isArray(item.expect) ? item.expect as Record<string, unknown> : null;
   const kind = expect?.kind;
   return {
     ...(typeof item.expectedOutput === 'string' ? { expectedOutput: item.expectedOutput } : typeof expect?.value === 'string' && (kind === 'equals' || kind === 'contains') ? { expectedOutput: expect.value } : {}),
     ...(typeof item.pattern === 'string' ? { pattern: item.pattern } : typeof expect?.pattern === 'string' && kind === 'matches' ? { pattern: expect.pattern } : {}),
+    ...(typeof item.expectationKind === 'string' ? { expectationKind: item.expectationKind } : {}),
+    ...(typeof item.expectedValue === 'string' ? { expectedValue: item.expectedValue } : {}),
+    ...(typeof item.flags === 'string' ? { flags: item.flags } : typeof expect?.flags === 'string' ? { flags: expect.flags } : {}),
+    ...(item.executionMode === 'argv' || item.executionMode === 'script' ? { executionMode: item.executionMode } : {}),
     exitStatus: typeof item.exitStatus === 'number' && Number.isInteger(item.exitStatus) ? item.exitStatus : kind === 'exit-nonzero' ? 1 : 0,
   };
 }
@@ -169,7 +178,20 @@ export function buildCanonicalLabPayload(form: CanonicalLabForm): Record<string,
     content: {
       title: form.title.trim(), summary: form.description.trim(), materials: form.materials.map((x) => x.trim()).filter(Boolean),
       taskText: form.taskSteps.map((x) => x.trim()), hints: form.hints, solution: form.solution,
-      commandValidations: form.verificationCommands.map((row) => ({ ...(row.id ? { id: row.id } : {}), ...(row.title ? { title: row.title } : {}), command: row.command.trim(), gradeable: row.gradeable !== false, ...(row.expectedOutput ? { expectedOutput: row.expectedOutput.trim() } : {}), ...(row.pattern ? { pattern: row.pattern.trim() } : {}), ...(typeof row.exitStatus === 'number' ? { exitStatus: row.exitStatus } : {}), ...(row.expect ? { expect: row.expect } : {}) })),
+      commandValidations: form.verificationCommands.map((row) => ({
+        ...(row.id ? { id: row.id } : {}),
+        ...(row.title ? { title: row.title } : {}),
+        command: row.command.trim(),
+        gradeable: row.gradeable !== false,
+        ...(row.expectedOutput ? { expectedOutput: row.expectedOutput.trim() } : {}),
+        ...(row.pattern ? { pattern: row.pattern.trim() } : {}),
+        ...(row.flags ? { flags: row.flags } : {}),
+        ...(row.expectedValue ? { expectedValue: row.expectedValue } : {}),
+        ...(row.expectationKind ? { expectationKind: row.expectationKind } : {}),
+        ...(row.executionMode ? { executionMode: row.executionMode } : {}),
+        ...(typeof row.exitStatus === 'number' ? { exitStatus: row.exitStatus } : {}),
+        ...(row.expect ? { expect: row.expect } : {}),
+      })),
       verifyBlocks: form.verifyBlocks,
       actionableChecks: form.actionableChecks.filter((item) => !isBlankActionableCheck(item)), references: form.references.map((row) => ({ label: row.label, url: row.url })),
       setupProse: form.setupProse.map((x) => x.trim()), setupBlocks: form.setupBlocks, cleanupBlocks: form.cleanupBlocks,

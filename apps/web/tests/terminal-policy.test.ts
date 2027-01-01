@@ -82,9 +82,20 @@ const {
   TerminalPane,
   TerminalPolicyBanner,
   TerminalPolicyDisconnectCallout,
+  TerminalConnectionErrorCallout,
   TerminalRestrictionInfoBanner,
   shouldCheckpointWorkspaceOnDisconnect,
 } = await import('../src/components/TerminalPane.tsx');
+
+test('reason-specific rate-limit UX is distinct from policy lockout UX', () => {
+  const html = renderToStaticMarkup(React.createElement(TerminalConnectionErrorCallout, {
+    reason: 'rate_limited', onReconnect: () => {},
+  }));
+  assert.match(html, /data-testid="terminal-connection-error-callout"/);
+  assert.match(html, /data-reason="rate_limited"/);
+  assert.match(html, /rate-limited/i);
+  assert.doesNotMatch(html, /5\/5 blocked commands/);
+});
 
 function jsonResponse(
   body: unknown,
