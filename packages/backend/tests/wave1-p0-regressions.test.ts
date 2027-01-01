@@ -19,6 +19,8 @@ import {
   isLab17AllowlistedDebugNode,
   isExactLab17ChrootHostCommand,
   lab17DebugNodeFromCommand,
+  lab17InteractiveDebugNodeFromCommand,
+  resolveLab17AllowlistedDebugNode,
 } from '../src/terminalPolicy.ts';
 
 test('US-1 kubectl detection skips an unrunnable PATH hit and selects the first runnable candidate', async () => {
@@ -51,15 +53,14 @@ test('Wave 1 kubectl bootstrap resolves the selected binary first and self-check
   assert.doesNotMatch(rc, /kubectl version --client/);
 });
 
-test('DEBUG ssh routing is newline-tolerant, single-wrapped, and stdin-safe', () => {
+test('DEBUG ssh routing is newline-tolerant, policy-checked, and stdin-safe', () => {
   const rc = examShellBootstrap({
     clusterName: 'cka-test',
     kubeconfig: '/etc/cka-sandbox/kubeconfig',
     sandboxBroker: { socketPath: '/run/cka/broker.sock', token: 'token', context: 'workstation' },
   });
-  const sshRoute = rc.indexOf('ssh\\ *|cka_ssh\\ *) return 0');
   const manifestRoute = rc.indexOf('*"/etc/kubernetes/manifests/"*)');
-  assert.ok(sshRoute >= 0 && sshRoute < manifestRoute, 'ssh must bypass manifest forwarding before it can be wrapped again');
+  assert.ok(manifestRoute >= 0, 'manifest forwarding must remain available');
   assert.match(rc, /while \[\[ "\$cmd" == \$'\\n'\* \]\]/);
   assert.match(rc, /read -r -t 1 -N 1/);
   assert.match(rc, /control byte in argument/);
@@ -129,9 +130,26 @@ test('Lab 17 chroot exception requires exact command and server provenance', () 
   assert.equal(isLab17AllowlistedDebugNode('cka-test-worker2', 'cka-test'), true);
   assert.equal(isLab17AllowlistedDebugNode('evil-worker', 'cka-test'), false);
   assert.equal(lab17DebugNodeFromCommand('kubectl debug node/evil; chroot /host'), null);
+  assert.equal(lab17InteractiveDebugNodeFromCommand('k debug node/worker -it --image=busybox'), 'worker');
+  assert.equal(lab17InteractiveDebugNodeFromCommand('kubectl debug node/worker -i -t --image=busybox'), 'worker');
+  assert.equal(lab17InteractiveDebugNodeFromCommand('kubectl debug node/worker --stdin=false --tty=true'), null);
+  assert.equal(lab17InteractiveDebugNodeFromCommand('kubectl debug node/worker'), null);
+  assert.equal(resolveLab17AllowlistedDebugNode('worker', 'cka-test'), 'cka-test-worker');
+  assert.equal(resolveLab17AllowlistedDebugNode('cka-test-worker', 'cka-test'), 'cka-test-worker');
   assert.equal(classifyTerminalCommand('chroot /host', { context: 'node' }).action, 'blocked');
   assert.equal(classifyTerminalCommand('chroot /host', { context: 'node', allowLab17ChrootHost: true }).action, 'allow');
   assert.equal(classifyTerminalCommand('chroot /host', { context: 'workstation', allowLab17ChrootHost: true }).action, 'blocked');
+});
+
+test('DEBUG does not bypass policy checks for unsafe ssh redirections', () => {
+  const rc = examShellBootstrap({
+    clusterName: 'cka-test',
+    kubeconfig: '/etc/cka-sandbox/kubeconfig',
+    sandboxBroker: { socketPath: '/run/cka/broker.sock', token: 'token', context: 'workstation' },
+  });
+  assert.doesNotMatch(rc, /ssh\\ \*\|cka_ssh\\ \*\) return 0/);
+  assert.match(rc, /--data-binary "\$cmd"/);
+  assert.match(rc, /\*"\/etc\/kubernetes\/manifests\/"\*\)/);
 });
 
 test('broker stdin is ordered, bounded, and rejects control injection without logging bytes', () => {
@@ -167,10 +185,10 @@ test('Linux bash 5.2 broker path preserves stdin bytes and remains single-wrappe
   }
   const dir = mkdtempSync(join(tmpdir(), 'cka-wave1-stdin-'));
   const socketPath = join(dir, 'broker.sock');
-  const seen: { stdin?: string } = {};
+  const seen: { stdin?: string; calls: number } = { calls: 0 };
   const broker = new TerminalSessionBroker({
     sessionId: 'wave1-stdin', clusterName: 'cka-wave1', socketPath, token: 'wave1-token',
-    runner: { async run(_command, _args, opts) { seen.stdin = opts?.stdin; return { code: 0, stdout: 'ok\n', stderr: '' }; } },
+    runner: { async run(_command, _args, opts) { seen.calls += 1; seen.stdin = opts?.stdin; return { code: 0, stdout: 'ok\n', stderr: '' }; } },
     isAdminOverrideActive: () => false, onPolicyEvent: () => {},
   });
   try {
@@ -181,6 +199,20 @@ test('Linux bash 5.2 broker path preserves stdin bytes and remains single-wrappe
       execFile('/bin/bash', ['-c', `source ${JSON.stringify(rcPath)}; source ${JSON.stringify(rcPath)}; printf 'ordered\\nbytes\\n' | cka_ssh control-plane "tee /etc/kubernetes/manifests/static-web.yaml"`], { env: { ...process.env, HOME: dir } }, (error) => error ? reject(error) : resolve());
     });
     assert.equal(seen.stdin, 'ordered\nbytes\n');
+    const callsAfterValid = seen.calls;
+    const runInvalid = (byte: string): Promise<{ code: number; stderr: string }> => new Promise((resolve) => {
+      execFile('/bin/bash', ['-c', `source ${JSON.stringify(rcPath)}; printf '${byte}' | cka_ssh control-plane "tee /etc/kubernetes/manifests/static-web.yaml"`], {
+        env: { ...process.env, HOME: dir },
+      }, (error, _stdout, stderr) => resolve({ code: typeof error?.code === 'number' ? error.code : 0, stderr }));
+    });
+    const invalid = await runInvalid('\\001');
+    assert.equal(invalid.code, 255);
+    assert.match(invalid.stderr, /control byte in stdin/);
+    assert.equal(seen.calls, callsAfterValid, 'invalid C0 stdin must fail before any broker request');
+    const bell = await runInvalid('\\007');
+    assert.equal(bell.code, 255);
+    assert.match(bell.stderr, /control byte in stdin/);
+    assert.equal(seen.calls, callsAfterValid, 'bell stdin must fail before any broker request');
   } finally {
     await broker.close();
     rmSync(dir, { recursive: true, force: true });

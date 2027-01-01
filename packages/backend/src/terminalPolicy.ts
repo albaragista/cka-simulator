@@ -153,12 +153,34 @@ export function lab17DebugNodeFromCommand(rawCommand: string): string | null {
   return target.slice('node/'.length);
 }
 
+/** Return a debug target only when kubectl requested an interactive TTY. */
+export function lab17InteractiveDebugNodeFromCommand(rawCommand: string): string | null {
+  const node = lab17DebugNodeFromCommand(rawCommand);
+  if (!node) return null;
+  const parts = rawCommand.trim().split(/\s+/).slice(2);
+  let stdin = false;
+  let tty = false;
+  for (const part of parts) {
+    if (part === '-i' || part === '--stdin' || part === '--stdin=true') stdin = true;
+    if (part === '-t' || part === '--tty' || part === '--tty=true') tty = true;
+    if (part === '-it' || part === '-ti') { stdin = true; tty = true; }
+    if (part === '--stdin=false' || part === '--tty=false') return null;
+  }
+  return stdin && tty ? node : null;
+}
+
 /** Match the actual kind node name for this session, including cluster prefixes. */
 export function isLab17AllowlistedDebugNode(nodeName: string, clusterName: string): boolean {
   if (!/^[a-z0-9][a-z0-9.-]{0,62}$/.test(nodeName) || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(clusterName)) return false;
   const prefix = `${clusterName}-`;
   if (nodeName === 'control-plane' || nodeName === 'worker' || /^worker[0-9]+$/.test(nodeName)) return true;
   return nodeName === `${prefix}control-plane` || nodeName === `${prefix}worker` || new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}worker[0-9]+$`).test(nodeName);
+}
+
+/** Resolve short kind aliases to the concrete session cluster node name. */
+export function resolveLab17AllowlistedDebugNode(nodeName: string, clusterName: string): string | null {
+  if (!isLab17AllowlistedDebugNode(nodeName, clusterName)) return null;
+  return nodeName.startsWith(`${clusterName}-`) ? nodeName : `${clusterName}-${nodeName}`;
 }
 
 /**

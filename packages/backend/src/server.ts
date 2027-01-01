@@ -66,8 +66,8 @@ import {
   makeTerminalOutputFrame,
   makeTerminalPolicyNoticeFrame,
   sanitizeCommandPreview,
-  lab17DebugNodeFromCommand,
-  isLab17AllowlistedDebugNode,
+  lab17InteractiveDebugNodeFromCommand,
+  resolveLab17AllowlistedDebugNode,
   TERMINAL_WS_CLOSE_REASONS,
   type TerminalPolicyContext,
   type TerminalPolicyDecision,
@@ -4525,9 +4525,18 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       let lab17NodeDebugProvenance = false;
       let lab17DebugNodeName: string | null = null;
       let lab17ActiveNodeName: string | null = null;
+      let lab17DebugProcessActive = false;
       const isLab17ChrootAllowed = (): boolean =>
-        session.exerciseNumber === 17 && currentContext === 'node' && lab17NodeDebugProvenance &&
+        session.exerciseNumber === 17 && currentContext === 'node' && !activeChildNodePty && lab17DebugProcessActive && lab17NodeDebugProvenance &&
         lab17DebugNodeName !== null && lab17ActiveNodeName === lab17DebugNodeName;
+
+      const clearLab17DebugProvenance = (): void => {
+        lab17NodeDebugProvenance = false;
+        lab17DebugNodeName = null;
+        lab17ActiveNodeName = null;
+        lab17DebugProcessActive = false;
+        if (!activeChildNodePty) currentContext = 'workstation';
+      };
 
       const clearPendingResizeTimer = (): void => {
         if (resizeTimer !== null) {
@@ -4544,9 +4553,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         workspaceSubpath?: string;
         hostWorkspaceDir?: string;
       }): void => {
-        lab17NodeDebugProvenance = false;
-        lab17DebugNodeName = null;
-        lab17ActiveNodeName = null;
+        clearLab17DebugProvenance();
         latestWorkspaceSwitch = params;
         if (!workstationPty || !workstationReady) return;
         if (activeChildNodePty) {
@@ -4570,6 +4577,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
       const attachInteractiveNodePty = async (containerName: string, nodeSuffix?: string): Promise<void> => {
         if (cleanedUp || activeChildNodePty) return;
+        // A direct `ssh <node>` PTY is never Lab 17 kubectl-debug provenance.
+        // Clear any pending debug state before entering this separate context.
+        clearLab17DebugProvenance();
         // SEC-40-01 (b): Provision immutable root-owned `/etc/cka-node-policy/{bashrc,bin}`
         // before spawning interactive `docker exec -it <node> /bin/bash --rcfile /etc/cka-node-policy/bashrc -i`.
         await terminalSandboxManager.provisionNodePolicy(containerName);
@@ -4591,9 +4601,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           return;
         }
         activeChildNodePty = childPty;
-        lab17ActiveNodeName = nodeSuffix && isLab17AllowlistedDebugNode(nodeSuffix, session.cluster.name)
-          ? (nodeSuffix.startsWith(`${session.cluster.name}-`) ? nodeSuffix : `${session.cluster.name}-${nodeSuffix}`)
-          : null;
+        lab17ActiveNodeName = null;
         lastChildNodePty = childPty;
         currentContext = 'node';
         const initialNodeCols = pendingResize?.cols ?? currentCols;
@@ -4609,8 +4617,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             lastChildAppliedCols = null;
             lastChildAppliedRows = null;
             currentContext = 'workstation';
-            lab17NodeDebugProvenance = false;
-            lab17ActiveNodeName = null;
+            clearLab17DebugProvenance();
             ptyDataSink?.('\r\nConnection to node closed.\r\n');
             if (pendingWorkspaceSwitch || latestWorkspaceSwitch) {
               const pending = pendingWorkspaceSwitch ?? latestWorkspaceSwitch;
@@ -4700,6 +4707,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           onData(handler) {
             ptyDataSink = handler;
             rawWorkstationPty.onData((chunk) => {
+              // A returned workstation prompt is authoritative evidence that
+              // kubectl debug exited (including failed/non-interactive starts).
+              // Keep this narrow so a debug-shell prompt cannot clear provenance.
+              if (lab17DebugProcessActive && /(?:^|[\r\n])learner@cka-sandbox:[^\r\n]*[$#] ?$/.test(chunk)) {
+                clearLab17DebugProvenance();
+              }
               if (!workstationReady && (chunk.includes('learner@cka-sandbox') || chunk.includes('$ '))) {
                 markWorkstationReady();
               }
@@ -4784,9 +4797,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         const cleanupPty = (): Promise<void> => {
           if (cleanupPromise) return cleanupPromise;
           cleanedUp = true;
-          lab17NodeDebugProvenance = false;
-          lab17DebugNodeName = null;
-          lab17ActiveNodeName = null;
+          clearLab17DebugProvenance();
           clearPendingResizeTimer();
           try { activeChildNodePty?.kill(); } catch { /* best effort */ }
           activeChildNodePty = null;
@@ -4921,16 +4932,25 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           isLab17ChrootAllowed,
           onPolicyDecision: (line, decision) => handlePolicyEvent(line, decision, 'prefilter'),
           onAllowedCommand: (line, context) => {
-            if (session.exerciseNumber === 17 && context === 'workstation') {
-              const debugNode = lab17DebugNodeFromCommand(line);
-              if (debugNode) {
-                const boundNode = isLab17AllowlistedDebugNode(debugNode, session.cluster.name)
-                  ? (debugNode.startsWith(`${session.cluster.name}-`) ? debugNode : `${session.cluster.name}-${debugNode}`)
-                  : null;
-                lab17NodeDebugProvenance = boundNode !== null;
+            if (session.exerciseNumber !== 17) return;
+            if (context === 'workstation') {
+              const debugNode = lab17InteractiveDebugNodeFromCommand(line);
+              const boundNode = debugNode ? resolveLab17AllowlistedDebugNode(debugNode, session.cluster.name) : null;
+              if (boundNode) {
+                // The line passed the server prefilter and is now being sent to
+                // the real workstation PTY with interactive stdin+tty flags.
+                lab17NodeDebugProvenance = true;
                 lab17DebugNodeName = boundNode;
+                lab17ActiveNodeName = boundNode;
+                lab17DebugProcessActive = true;
+                currentContext = 'node';
               }
+            } else if (/^(?:exit|logout)\s*$/.test(line.trim()) || /^(?:ssh|cka_ssh)\s+/.test(line.trim())) {
+              clearLab17DebugProvenance();
             }
+          },
+          onInputData: (data) => {
+            if (lab17DebugProcessActive && /[\x03\x04]/.test(data)) clearLab17DebugProvenance();
           },
           onActivity: () => terminalSandboxManager.touchActivity(session.id),
           onDirectSshLine,
