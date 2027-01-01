@@ -23,6 +23,21 @@ export interface DerivableExercise {
   commandValidations?: unknown[];
 }
 
+/** Lossless backend-to-frontend contract for a check row. */
+export interface ActionableCheck {
+  id: string;
+  title: string;
+  executionMode: 'argv' | 'script';
+  argv?: string[];
+  script?: string;
+  expectationKind: Expectation['kind'];
+  expectedValue?: string;
+  pattern?: string;
+  flags?: string;
+  hint?: string;
+  weight?: number;
+}
+
 const AUTHORED_BY_NUMBER = new Map<number, CheckSet>(
   AUTHORED_CHECK_SETS.map((set) => [set.exerciseNumber, set]),
 );
@@ -34,7 +49,7 @@ const VERIFY_COMMAND = /^(kubectl|k|kg|kn|kgp|kgs|kgn|kd|kaf|kdel)\b/;
 const UNSAFE = /[|&;<>()`$]|\b(if|then|else|for|while|do|done|echo|exit)\b/;
 const ACTIONABLE_UNSAFE = /[\r\n;`]|&&|\|\||\$\(|[<>]/;
 
-function tokenizeKubectl(command: string): string[] | null {
+export function tokenizeKubectl(command: string): string[] | null {
   const trimmed = command.trim();
   if (!/^(?:kubectl|k)\s/.test(trimmed) || ACTIONABLE_UNSAFE.test(trimmed)) return null;
   const tokens = trimmed.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [];
@@ -43,6 +58,15 @@ function tokenizeKubectl(command: string): string[] | null {
 }
 
 function actionableExpectation(row: Record<string, unknown>): Expectation {
+  const kind = row.expectationKind;
+  const value = typeof row.expectedValue === 'string' ? row.expectedValue : undefined;
+  if (kind === 'exit-zero' || kind === 'exit-nonzero') return { kind };
+  if (kind === 'contains' && value !== undefined) return { kind, value, ignoreCase: row.ignoreCase === true };
+  if (kind === 'not-contains' && value !== undefined) return { kind, value, ignoreCase: row.ignoreCase === true };
+  if (kind === 'equals' && value !== undefined) return { kind, value, trim: row.trim !== false };
+  if (kind === 'matches' && (typeof row.pattern === 'string' || value !== undefined)) {
+    return { kind, pattern: typeof row.pattern === 'string' ? row.pattern : value!, flags: typeof row.flags === 'string' ? row.flags : undefined };
+  }
   if (typeof row.pattern === 'string' && row.pattern.length > 0) return { kind: 'matches', pattern: row.pattern, flags: typeof row.flags === 'string' ? row.flags : undefined };
   if (typeof row.expectedOutput === 'string' && row.expectedOutput.length > 0) return { kind: 'equals', value: row.expectedOutput };
   if (typeof row.expected === 'string' && row.expected.length > 0) return { kind: 'contains', value: row.expected };
@@ -64,12 +88,19 @@ function normalizeRows(exerciseNumber: number, rows: unknown[] = [], kind: 'veri
     if (kind === 'verification' && row.gradeable === false) return;
     const command = typeof row.command === 'string' ? row.command.trim() : '';
     if (!command) return;
+    if (/[\x00\r\n]/.test(command)) return;
     const args = tokenizeKubectl(command);
-    if (!args) return;
     const idRaw = typeof row.id === 'string' ? row.id.trim() : '';
     const id = idRaw || `${String(exerciseNumber).padStart(2, '0')}-${kind}-${index + 1}`;
     const title = typeof row.title === 'string' && row.title.trim() ? row.title.trim() : `${kind === 'verification' ? 'Verification' : 'Actionable check'} ${index + 1}`;
-    const check: Check = { id, title, args, expect: actionableExpectation(row), expectedExitCode: typeof row.expectedExitCode === 'number' ? row.expectedExitCode : 0 };
+    const expect = actionableExpectation(row);
+    const check: Check = {
+      id, title, args: args ?? [], ...(args ? {} : { script: command }),
+      executionMode: args ? 'argv' : 'script', expectationKind: expect.kind,
+      ...(expect.kind === 'contains' || expect.kind === 'not-contains' || expect.kind === 'equals' ? { expectedValue: expect.value } : {}),
+      ...(expect.kind === 'matches' ? { pattern: expect.pattern, ...(expect.flags ? { flags: expect.flags } : {}) } : {}),
+      expect, expectedExitCode: typeof row.expectedExitCode === 'number' ? row.expectedExitCode : 0,
+    };
     if (typeof row.hint === 'string' && row.hint.trim()) check.hint = row.hint.trim();
     if (typeof row.weight === 'number' && Number.isFinite(row.weight) && row.weight > 0) check.weight = row.weight;
     normalized.push(check);
@@ -211,13 +242,28 @@ export function checkSetFor(exercise: DerivableExercise): CheckSet {
     seenExplicit.add(key);
     checks.push(check);
   }
-  if (!AUTHORED_BY_NUMBER.has(exercise.number)) return { ...set, checks };
+  if (!AUTHORED_BY_NUMBER.has(exercise.number) || explicit.length > 0) return { ...set, checks };
   const existing = new Set(checks.map((check) => check.script?.trim().replace(/^k\b/, 'kubectl').replace(/\s+/g, ' ')));
   const derived = deriveChecks(exercise).checks.filter((check) => {
     const command = check.script?.trim().replace(/^k\b/, 'kubectl').replace(/\s+/g, ' ');
     return command && !existing.has(command);
   });
   return { ...set, checks: [...checks, ...derived] };
+}
+
+export function actionableCheckFromCheck(check: Check): ActionableCheck {
+  return {
+    id: check.id,
+    title: check.title,
+    executionMode: check.executionMode ?? (check.script ? 'script' : 'argv'),
+    ...(check.script ? { script: check.script } : { argv: [...check.args] }),
+    expectationKind: check.expectationKind ?? check.expect.kind,
+    ...(check.expectedValue !== undefined ? { expectedValue: check.expectedValue } : {}),
+    ...(check.pattern !== undefined ? { pattern: check.pattern } : {}),
+    ...(check.flags !== undefined ? { flags: check.flags } : {}),
+    ...(check.hint !== undefined ? { hint: check.hint } : {}),
+    ...(check.weight !== undefined ? { weight: check.weight } : {}),
+  };
 }
 
 /** The authored set for a lab, or `undefined` when grading falls back to derivation. */

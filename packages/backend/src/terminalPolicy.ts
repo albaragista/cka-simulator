@@ -43,6 +43,12 @@ export const TERMINAL_POLICY_CODES: readonly TerminalPolicyCode[] = [
 ] as const;
 
 export const TERMINAL_POLICY_MAX_STRIKES = 5;
+/** Stable WebSocket close taxonomy; rate-limit denials intentionally do not close. */
+export const TERMINAL_WS_CLOSE_REASONS = {
+  POLICY_VIOLATION: 'POLICY_VIOLATION',
+  ADMIN_REVALIDATION_REQUIRED: 'ADMIN_REVALIDATION_REQUIRED',
+  PAYLOAD_TOO_LARGE: 'terminal payload too large',
+} as const;
 export const TERMINAL_COMMAND_PREVIEW_MAX_LEN = 80;
 export const TERMINAL_RESOURCE_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
 export const TERMINAL_INPUT_MAX_LINE_LENGTH = 16_384;
@@ -128,6 +134,23 @@ export type TerminalPolicyDecision =
 export interface ClassifyTerminalCommandOptions {
   context: TerminalPolicyContext;
   adminOverrideActive?: boolean;
+  /** Server-proven PTY provenance for the narrowly scoped Lab 17 exception. */
+  allowLab17ChrootHost?: boolean;
+}
+
+/** Exact, non-composable Lab 17 exception: only `chroot /host` is eligible. */
+export function isExactLab17ChrootHostCommand(rawCommand: string): boolean {
+  return typeof rawCommand === 'string' && /^\s*chroot\s+\/host\s*$/.test(rawCommand);
+}
+
+/** Return the allowlisted node suffix only for a plain kubectl debug target. */
+export function lab17DebugNodeFromCommand(rawCommand: string): string | null {
+  if (typeof rawCommand !== 'string' || /[;|&`$<>\r\n]/.test(rawCommand)) return null;
+  const parts = rawCommand.trim().split(/\s+/);
+  if (parts.length < 3 || !/^(?:kubectl|k)$/.test(parts[0]!) || parts[1] !== 'debug') return null;
+  const target = parts.find((part) => part.startsWith('node/'));
+  if (!target || !/^node\/(?:control-plane|worker[0-9]+)$/.test(target)) return null;
+  return target.slice('node/'.length);
 }
 
 /**
@@ -1380,6 +1403,9 @@ export function classifyTerminalCommand(
     return { action: 'allow' };
   }
   if (typeof rawCommand !== 'string' || rawCommand.trim().length === 0) {
+    return { action: 'allow' };
+  }
+  if (options.allowLab17ChrootHost && options.context === 'node' && isExactLab17ChrootHostCommand(rawCommand)) {
     return { action: 'allow' };
   }
   return classifyInternal(rawCommand, options.context, 0);

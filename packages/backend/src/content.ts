@@ -38,31 +38,56 @@ export interface ContentBundle {
  * Normalize the legacy bundled exercise here because the content submodule is
  * not present in every native checkout used to run the app.
  */
-function normalizeNodeFilesystemExercise(exercise: Exercise): Exercise {
-  if (exercise.number !== 10) return exercise;
+const NODE_FILESYSTEM_LABS = new Set([11, 12, 29]);
 
-  const solutionBlocks = exercise.solution.blocks.map((block) => {
-    if (!block.content.includes('/etc/kubernetes/manifests') || block.content.includes('ssh control-plane')) {
-      return block;
-    }
-    return {
-      ...block,
-      content: `ssh control-plane\n${block.content}\nexit`,
-    };
-  });
-  const cleanupBlocks = exercise.cleanupBlocks.map((block) => {
-    if (!block.content.includes('/etc/kubernetes/manifests') || block.content.includes('ssh control-plane')) {
-      return block;
-    }
-    return {
-      ...block,
-      content: `ssh control-plane "${block.content.replace(/\n/g, ' && ')}"`,
-    };
+/**
+ * The workstation is intentionally read-only and the broker forwards node
+ * filesystem paths.  Older bundled exercises still teach `sudo`, which is not
+ * installed in kindest/node and causes a valid workflow to fail before the
+ * broker can forward it.  Normalize every learner-facing text surface (tasks,
+ * hints and solutions), not only the Lab 10 solution/cleanup blocks.
+ */
+function normalizeNodeFilesystemExercise(exercise: Exercise): Exercise {
+  // Preserve Lab 10's reviewed node-shell choreography while fixing the
+  // learner-facing sudo command in the later node-filesystem labs.
+  if (exercise.number === 10) {
+    const solutionBlocks = exercise.solution.blocks.map((block) => {
+      if (!block.content.includes('/etc/kubernetes/manifests') || block.content.includes('ssh control-plane')) return block;
+      return { ...block, content: `ssh control-plane\n${block.content}\nexit` };
+    });
+    const cleanupBlocks = exercise.cleanupBlocks.map((block) => {
+      if (!block.content.includes('/etc/kubernetes/manifests') || block.content.includes('ssh control-plane')) return block;
+      return { ...block, content: `ssh control-plane "${block.content.replace(/\n/g, ' && ')}"` };
+    });
+    return { ...exercise, solution: { ...exercise.solution, blocks: solutionBlocks }, cleanupBlocks };
+  }
+  if (!NODE_FILESYSTEM_LABS.has(exercise.number)) return exercise;
+  const normalize = (value: string): string => value.replace(/\bsudo\s+/g, '');
+  const normalizeBlock = <T extends { content: string }>(block: T): T => ({
+    ...block,
+    content: normalize(block.content),
   });
   return {
     ...exercise,
-    solution: { ...exercise.solution, blocks: solutionBlocks },
-    cleanupBlocks,
+    taskText: exercise.taskText.map(normalize),
+    tasks: exercise.tasks.map((task) => ({
+      ...task,
+      text: normalize(task.text),
+      continuation: task.continuation.map(normalize),
+    })),
+    hints: exercise.hints.map((hint) => ({
+      ...hint,
+      items: hint.items.map(normalize),
+      prose: hint.prose.map(normalize),
+    })),
+    solution: {
+      ...exercise.solution,
+      prose: exercise.solution.prose.map(normalize),
+      blocks: exercise.solution.blocks.map(normalizeBlock),
+    },
+    cleanupBlocks: exercise.cleanupBlocks.map(normalizeBlock),
+    verifyBlocks: exercise.verifyBlocks.map(normalizeBlock),
+    setupBlocks: exercise.setupBlocks.map(normalizeBlock),
   };
 }
 

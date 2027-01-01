@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { examShellBootstrap } from '../src/examEnv.ts';
+import { loadContent } from '../src/content.ts';
+import {
+  actionableCheckFromCheck,
+  checkSetFor,
+} from '../src/grader/registry.ts';
+import { validateBrokerStdin, validateBrokerStdinCommand } from '../src/terminalSandbox.ts';
+import {
+  classifyTerminalCommand,
+  isExactLab17ChrootHostCommand,
+  lab17DebugNodeFromCommand,
+} from '../src/terminalPolicy.ts';
+
+test('Wave 1 kubectl bootstrap resolves the selected binary first and self-checks locally', () => {
+  const rc = examShellBootstrap({ kubectlBinary: '/opt/kubectl', kubeconfig: '/tmp/k', clusterName: 'cka-test' });
+  assert.match(rc, /export PATH='\/opt':"\$PATH"/);
+  assert.match(rc, /kubectl\(\) \{ '\/opt\/kubectl' "\$@"; \}/);
+  assert.match(rc, /kubectl version --client >\/dev\/null 2>&1 \|\| true/);
+});
+
+test('node-filesystem labs normalize sudo across learner task, hint, and solution text', () => {
+  const content = loadContent();
+  for (const number of [11, 12, 29]) {
+    const exercise = content.byNumber.get(number)!;
+    const text = JSON.stringify({
+      taskText: exercise.taskText,
+      tasks: exercise.tasks,
+      hints: exercise.hints,
+      solution: exercise.solution,
+    });
+    assert.equal(/\bsudo\s+/.test(text), false, `lab ${number} still exposes sudo`);
+  }
+});
+
+test('ActionableCheck preserves argv/script mode, expectation metadata, and explicit-set authority', () => {
+  const set = checkSetFor({
+    number: 29,
+    verifyBlocks: [{ lang: 'bash', content: 'kubectl get pods' }],
+    actionableChecks: [
+      { id: 'a', title: 'script', command: 'kubectl get pods | awk \'NR > 1\'', expectationKind: 'matches', pattern: '^pod', flags: 'm' },
+      { id: 'b', title: 'argv', command: 'kubectl get nodes', expectationKind: 'contains', expectedValue: 'Ready' },
+      { id: 'b-duplicate', title: 'duplicate', command: 'kubectl get nodes', expectationKind: 'contains', expectedValue: 'Ready' },
+    ],
+  });
+  assert.equal(set.checks.length, 2);
+  assert.equal(set.checks[0]?.executionMode, 'script');
+  assert.equal(set.checks[0]?.script, "kubectl get pods | awk 'NR > 1'");
+  assert.equal(set.checks[0]?.pattern, '^pod');
+  assert.equal(set.checks[0]?.flags, 'm');
+  assert.deepEqual(actionableCheckFromCheck(set.checks[1]!), {
+    id: 'b', title: 'argv', executionMode: 'argv', argv: ['get', 'nodes'],
+    expectationKind: 'contains', expectedValue: 'Ready',
+  });
+});
+
+test('Lab 10 authored checks preserve static-pod verification order and own UID semantics', () => {
+  const checks = checkSetFor({ number: 10, verifyBlocks: [] }).checks;
+  assert.deepEqual(checks.map((check) => check.id), [
+    '10-static-path', '10-ready-image-port', '10-uid-node',
+    '10-delete-recreate', '10-manifest-removed', '10-mirror-absent',
+  ]);
+  assert.match(checks[2]!.script!, /POD_UID=.*metadata\.uid/);
+  assert.doesNotMatch(checks[2]!.script!, /\bUID=.*metadata\.uid/);
+});
+
+test('Lab 17 chroot exception requires exact command and server provenance', () => {
+  assert.equal(isExactLab17ChrootHostCommand('chroot /host'), true);
+  assert.equal(isExactLab17ChrootHostCommand('chroot /host /bin/sh'), false);
+  assert.equal(lab17DebugNodeFromCommand('kubectl debug node/worker1 -it --image=busybox'), 'worker1');
+  assert.equal(lab17DebugNodeFromCommand('kubectl debug node/evil; chroot /host'), null);
+  assert.equal(classifyTerminalCommand('chroot /host', { context: 'node' }).action, 'blocked');
+  assert.equal(classifyTerminalCommand('chroot /host', { context: 'node', allowLab17ChrootHost: true }).action, 'allow');
+  assert.equal(classifyTerminalCommand('chroot /host', { context: 'workstation', allowLab17ChrootHost: true }).action, 'blocked');
+});
+
+test('broker stdin is ordered, bounded, and rejects control injection without logging bytes', () => {
+  assert.equal(validateBrokerStdin('line-1\nline-2\r\n'), 'line-1\nline-2\r\n');
+  assert.throws(() => validateBrokerStdin('x'.repeat(4097)), /too_large/);
+  assert.throws(() => validateBrokerStdin('ok\u0000bad'), /control_byte/);
+  assert.throws(() => validateBrokerStdin('ok\u0007bad'), /control_byte/);
+  validateBrokerStdinCommand('cat > /etc/kubernetes/manifests/static-web.yaml');
+  assert.throws(() => validateBrokerStdinCommand('cat > /tmp/escape'), /not_allowlisted/);
+  assert.throws(() => validateBrokerStdinCommand('cat $(echo /etc/kubernetes/manifests/x)'), /interpolation/);
+  assert.throws(() => validateBrokerStdinCommand('cat > /etc/kubernetes/../passwd'), /traversal/);
+});

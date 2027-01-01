@@ -29,7 +29,7 @@ import { REPO_ROOT, type ContentBundle } from './content.ts';
 import { DOMAIN_IDS, layoutStudyPath, pickBestPath, type Exercise, type LearnerProfile, type StudyPath } from '@cka/content';
 import { examStatus, revealQuestion, submitExam, type SubmitReason } from './exam.ts';
 import { gradeCheckSet, runSingleCheck, commandOf, describeExpectation } from './grader/engine.ts';
-import { labTaskChecks, checkSetFor } from './grader/registry.ts';
+import { actionableCheckFromCheck, labTaskChecks, checkSetFor } from './grader/registry.ts';
 import { projectCanonicalLabs } from './canonicalLabs.ts';
 import { normalizeVerificationCommand } from './verification.ts';
 import { authoredExamCheckSet } from './grader/exam-checks.ts';
@@ -66,6 +66,8 @@ import {
   makeTerminalOutputFrame,
   makeTerminalPolicyNoticeFrame,
   sanitizeCommandPreview,
+  lab17DebugNodeFromCommand,
+  TERMINAL_WS_CLOSE_REASONS,
   type TerminalPolicyContext,
   type TerminalPolicyDecision,
 } from './terminalPolicy.ts';
@@ -1030,6 +1032,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     process.env;
   const monotonicNowMs = deps.monotonicNowMs ?? (() => performance.now());
   const wsRateLimitConfig = resolveTerminalWsRateLimitConfig(terminalRuntimeEnv, deps.wsRateLimit);
+  const terminalCapabilityCache = new Map<string, { expiresAt: number; allowed: boolean; admin: boolean }>();
+  const TERMINAL_CAPABILITY_CACHE_TTL_MS = 30_000;
   const terminalAdminConfig: TerminalAdminConfig =
     deps.terminalAdminConfig ?? resolveTerminalAdminConfigSafe(terminalRuntimeEnv);
   const terminalAdminNowMs = (): number =>
@@ -3369,7 +3373,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         resources: exercise.resources,
         runnableReason: exercise.runnableReason,
         taskChecks: labTaskChecks(exercise).map((task) => task.title),
-        taskCheckDetails: labTaskChecks(exercise).map((task) => ({ id: task.check.id, title: task.title, command: commandOf(task.check), expected: describeExpectation(task.check.expect) })),
+        taskCheckDetails: labTaskChecks(exercise).map((task) => actionableCheckFromCheck(task.check)),
         links: resolveExerciseLinks(exercise),
         cheatsheetHref: '/api/docs/cheatsheet/cka-cheatsheet.md',
       };
@@ -4301,6 +4305,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         revokeAdminCapability();
         return false;
       }
+      const capabilityKey = `${authInfo.account.providerSub}:${authInfo.account.id}`;
+      const now = monotonicNowMs();
+      const cached = terminalCapabilityCache.get(capabilityKey);
+      if (cached && cached.expiresAt > now) {
+        if (!cached.admin && adminCapabilityValid) revokeAdminCapability();
+        return cached.allowed;
+      }
       try {
         const live = await deps.neonAuthUserLookup(authInfo.account.providerSub, authInfo.account.email);
         if (!live) {
@@ -4316,8 +4327,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           return false;
         }
         const liveAccount = { ...authInfo.account, email: liveEmail || authInfo.account.email, role: liveRole, banned: liveBanned };
-        return isLabApprovedAccount(liveAccount);
+        const allowed = isLabApprovedAccount(liveAccount);
+        terminalCapabilityCache.set(capabilityKey, {
+          expiresAt: now + TERMINAL_CAPABILITY_CACHE_TTL_MS,
+          allowed,
+          admin: liveAdmin,
+        });
+        if (!allowed) revokeAdminCapability();
+        return allowed;
       } catch {
+        terminalCapabilityCache.delete(capabilityKey);
         revokeAdminCapability();
         return false;
       }
@@ -4353,33 +4372,29 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       },
       onMessage: (handler) => {
         const rateLimiter = new TerminalWsRateLimiter(wsRateLimitConfig, monotonicNowMs);
-        let rateLimitRejected = false;
+        let rateLimitAuditEmitted = false;
         const onWsMessage = async (data: import('ws').RawData) => {
-          if (rateLimitRejected) return;
           const payloadByteLength = wsRawDataByteLength(data);
           if (payloadByteLength > TERMINAL_MAX_PAYLOAD_BYTES) {
-            rateLimitRejected = true;
             socket.off('message', onWsMessage);
             metrics.recordWsRejection('payload_too_large');
             if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
-              socket.close(1009, 'terminal payload too large');
+              socket.close(1009, TERMINAL_WS_CLOSE_REASONS.PAYLOAD_TOO_LARGE);
             }
             return;
           }
           const decision = rateLimiter.consume(payloadByteLength);
           if (!decision.allowed) {
-            rateLimitRejected = true;
-            socket.off('message', onWsMessage);
-            metrics.recordWsRejection('message_limit');
-            emitTerminalAudit({
-              event: 'terminal_ws_rate_limited',
-              reason: 'message_limit',
-              limitKind: decision.limitKind,
-              sessionId: session.id,
-              accountId: callerAccountId,
-            });
-            if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
-              socket.close(1008, 'terminal message rate limit exceeded');
+            if (!rateLimitAuditEmitted) {
+              rateLimitAuditEmitted = true;
+              metrics.recordWsRejection('message_limit');
+              emitTerminalAudit({
+                event: 'terminal_ws_rate_limited',
+                reason: 'message_limit',
+                limitKind: decision.limitKind,
+                sessionId: session.id,
+                accountId: callerAccountId,
+              });
             }
             return;
           }
@@ -4390,7 +4405,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
               : Buffer.from(data);
           if (!(await revalidateTerminalCapability())) {
             metrics.recordWsRejection('unauthorized');
-            socket.close(1008, 'ADMIN_REVALIDATION_REQUIRED');
+            socket.close(1008, TERMINAL_WS_CLOSE_REASONS.ADMIN_REVALIDATION_REQUIRED);
             return;
           }
           handler(payload.toString());
@@ -4463,7 +4478,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         sessionStrikes.delete(session.id);
         metrics.recordWsRejection('policy_violation');
         if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
-          socket.close(1008, 'POLICY_VIOLATION');
+          socket.close(1008, TERMINAL_WS_CLOSE_REASONS.POLICY_VIOLATION);
         }
         void terminalSandboxManager.reapSessionContainer(session.id, activeLaunchGeneration);
       }
@@ -4499,6 +4514,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       let cleanedUp = false;
       let launchedSandboxCleanup: (() => Promise<void>) | null = null;
       let activeBroker: import('./terminalSandbox.ts').TerminalSessionBroker | null = null;
+      let lab17NodeDebugProvenance = false;
+      const isLab17ChrootAllowed = (): boolean =>
+        session.exerciseNumber === 17 && currentContext === 'node' && lab17NodeDebugProvenance;
 
       const clearPendingResizeTimer = (): void => {
         if (resizeTimer !== null) {
@@ -4515,6 +4533,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         workspaceSubpath?: string;
         hostWorkspaceDir?: string;
       }): void => {
+        lab17NodeDebugProvenance = false;
         latestWorkspaceSwitch = params;
         if (!workstationPty || !workstationReady) return;
         if (activeChildNodePty) {
@@ -4574,6 +4593,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             lastChildAppliedCols = null;
             lastChildAppliedRows = null;
             currentContext = 'workstation';
+            lab17NodeDebugProvenance = false;
             ptyDataSink?.('\r\nConnection to node closed.\r\n');
             if (pendingWorkspaceSwitch || latestWorkspaceSwitch) {
               const pending = pendingWorkspaceSwitch ?? latestWorkspaceSwitch;
@@ -4878,7 +4898,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         attachTerminal(terminalSocket, muxPty, {
           getContext: () => currentContext,
           isAdminOverrideActive: () => terminalAdminController.isOverrideActive(session.id),
+          isLab17ChrootAllowed,
           onPolicyDecision: (line, decision) => handlePolicyEvent(line, decision, 'prefilter'),
+          onAllowedCommand: (line, context) => {
+            if (session.exerciseNumber === 17 && context === 'workstation' && lab17DebugNodeFromCommand(line)) {
+              lab17NodeDebugProvenance = true;
+            }
+          },
           onActivity: () => terminalSandboxManager.touchActivity(session.id),
           onDirectSshLine,
         });
@@ -4986,6 +5012,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
             workspaceSubpath: resolvedWorkspaceSubpath,
             workspaceLabNumber: session.exerciseNumber,
             isAdminOverrideActive: () => terminalAdminController.isOverrideActive(session.id),
+            isLab17ChrootAllowed,
             onPolicyEvent: (ev) => handlePolicyEvent(ev.command, ev.decision, ev.source),
             onInteractiveSsh: async (containerName) => {
               await attachInteractiveNodePty(containerName);

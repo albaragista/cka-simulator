@@ -1291,7 +1291,42 @@ export interface TerminalSessionBrokerOptions {
   runner: CommandRunner;
   isAdminOverrideActive: () => boolean;
   onPolicyEvent: (event: BrokerPolicyEvent) => void;
+  /** Server-tracked Lab 17 debug-node provenance, never read from request headers. */
+  isLab17ChrootAllowed?: () => boolean;
   onInteractiveSsh?: (containerName: string, nodeSuffix: string) => Promise<void> | void;
+}
+
+export const BROKER_STDIN_MAX_BYTES = 4 * 1024;
+export const BROKER_STDIN_IDLE_TIMEOUT_MS = 5_000;
+export const BROKER_STDIN_TOTAL_TIMEOUT_MS = 60_000;
+
+/** Validate broker-provided stdin without logging or interpreting its bytes. */
+export function validateBrokerStdin(stdin: unknown): string | null {
+  if (stdin === undefined) return null;
+  if (typeof stdin !== 'string') throw new Error('broker_stdin_must_be_string');
+  const bytes = Buffer.byteLength(stdin, 'utf8');
+  if (bytes > BROKER_STDIN_MAX_BYTES) throw new Error('broker_stdin_too_large');
+  // NUL and other C0 controls are never valid heredoc payload bytes. Newline,
+  // CR, and TAB remain valid ordered script bytes.
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(stdin)) throw new Error('broker_stdin_control_byte');
+  return stdin;
+}
+
+const BROKER_NODE_DESTINATION_PREFIXES = ['/etc/kubernetes/manifests/', '/var/lib/kubelet/'] as const;
+
+/** Guard the shell command paired with heredoc bytes; never interpolate bytes into it. */
+export function validateBrokerStdinCommand(command: string): void {
+  if (typeof command !== 'string' || command.length === 0) throw new Error('broker_command_empty');
+  if (/[\x00\r\n]/.test(command) || /\.\.(?:\/|$)/.test(command)) throw new Error('broker_command_traversal');
+  if (/(?:\$\(|`|\beval\b|\b(?:sh|bash)\s+-c\b|&&|\|\||;)/.test(command)) {
+    throw new Error('broker_command_interpolation');
+  }
+  const absolutePaths = command.match(/\/(?:[^\s"'`;&|<>]|\\ )+/g) ?? [];
+  for (const path of absolutePaths) {
+    if (!BROKER_NODE_DESTINATION_PREFIXES.some((prefix) => path.startsWith(prefix))) {
+      throw new Error('broker_destination_not_allowlisted');
+    }
+  }
 }
 
 export class TerminalSessionBroker {
@@ -1348,17 +1383,30 @@ export class TerminalSessionBroker {
     return new Promise((resolveBody, rejectBody) => {
       const chunks: Buffer[] = [];
       let total = 0;
+      const totalTimer = setTimeout(() => {
+        req.destroy();
+        rejectBody(new Error('broker_request_timeout'));
+      }, BROKER_STDIN_TOTAL_TIMEOUT_MS);
+      totalTimer.unref?.();
+      req.setTimeout(BROKER_STDIN_IDLE_TIMEOUT_MS, () => {
+        req.destroy();
+        rejectBody(new Error('broker_request_idle_timeout'));
+      });
+      const finish = (fn: () => void): void => {
+        clearTimeout(totalTimer);
+        fn();
+      };
       req.on('data', (chunk: Buffer) => {
         total += chunk.length;
         if (total > maxBytes) {
           req.destroy();
-          rejectBody(new Error('broker_payload_too_large'));
+          finish(() => rejectBody(new Error('broker_payload_too_large')));
           return;
         }
         chunks.push(chunk);
       });
-      req.on('end', () => resolveBody(Buffer.concat(chunks).toString('utf8')));
-      req.on('error', rejectBody);
+      req.on('end', () => finish(() => resolveBody(Buffer.concat(chunks).toString('utf8'))));
+      req.on('error', (error) => finish(() => rejectBody(error)));
     });
   }
 
@@ -1396,6 +1444,7 @@ export class TerminalSessionBroker {
       const decision = classifyTerminalCommand(body, {
         context,
         adminOverrideActive: this.opts.isAdminOverrideActive(),
+        allowLab17ChrootHost: Boolean(this.opts.isLab17ChrootAllowed?.()),
       });
       if (decision.action === 'blocked') {
         this.opts.onPolicyEvent({ command: body, context, source, decision });
@@ -1456,7 +1505,7 @@ export class TerminalSessionBroker {
    * using strictly pinned argv arrays (`shell: false`) and node-mode Layer 2
    * command policy classification.
    */
-  async executeSshArgs(args: readonly string[]): Promise<{
+  async executeSshArgs(args: readonly string[], stdin?: string): Promise<{
     exitCode: number;
     stdout: string;
     stderr: string;
@@ -1476,6 +1525,7 @@ export class TerminalSessionBroker {
     const decision = classifyTerminalCommand(pinned.remoteCommand, {
       context: 'node',
       adminOverrideActive: this.opts.isAdminOverrideActive(),
+      allowLab17ChrootHost: Boolean(this.opts.isLab17ChrootAllowed?.()),
     });
     if (decision.action === 'blocked') {
       this.opts.onPolicyEvent({
@@ -1498,7 +1548,17 @@ export class TerminalSessionBroker {
     }
     dockerArgs.push(pinned.containerName, '/bin/bash', '-c', pinned.remoteCommand);
 
-    const res = await this.opts.runner.run('docker', dockerArgs, { timeoutMs: 60_000 });
+    let safeStdin: string | null;
+    try {
+      safeStdin = validateBrokerStdin(stdin);
+      if (safeStdin !== null) validateBrokerStdinCommand(pinned.remoteCommand);
+    } catch (error) {
+      return { exitCode: 126, stdout: '', stderr: `ssh: ${(error as Error).message}\n` };
+    }
+    const res = await this.opts.runner.run('docker', dockerArgs, {
+      timeoutMs: safeStdin === null ? 60_000 : BROKER_STDIN_TOTAL_TIMEOUT_MS,
+      ...(safeStdin === null ? {} : { stdin: safeStdin }),
+    });
     return {
       exitCode: res.code,
       stdout: res.stdout,
@@ -1512,8 +1572,9 @@ export class TerminalSessionBroker {
     stderr: string;
   }> {
     let args: string[];
+    let parsed: { args?: unknown; stdin?: unknown };
     try {
-      const parsed = JSON.parse(body) as { args?: unknown };
+      parsed = JSON.parse(body) as { args?: unknown; stdin?: unknown };
       if (!Array.isArray(parsed.args)) {
         return { exitCode: 255, stdout: '', stderr: 'ssh: invalid arguments\n' };
       }
@@ -1521,7 +1582,13 @@ export class TerminalSessionBroker {
     } catch {
       return { exitCode: 255, stdout: '', stderr: 'ssh: malformed broker payload\n' };
     }
-    return this.executeSshArgs(args);
+    let stdin: string | undefined;
+    try {
+      stdin = validateBrokerStdin(parsed.stdin) ?? undefined;
+    } catch (error) {
+      return { exitCode: 126, stdout: '', stderr: `ssh: ${(error as Error).message}\n` };
+    }
+    return this.executeSshArgs(args, stdin);
   }
 
   async close(): Promise<void> {
@@ -2285,6 +2352,7 @@ export class TerminalSandboxManager {
     workspaceLabNumber?: number;
     isAdminOverrideActive: () => boolean;
     onPolicyEvent: (event: BrokerPolicyEvent) => void;
+    isLab17ChrootAllowed?: () => boolean;
     onInteractiveSsh?: (containerName: string, nodeSuffix: string) => Promise<void> | void;
     onForceClose?: () => void;
   }): Promise<PreparedSandboxLaunch> {
@@ -2426,6 +2494,7 @@ export class TerminalSandboxManager {
           runner: this.runner,
           isAdminOverrideActive: params.isAdminOverrideActive,
           onPolicyEvent: params.onPolicyEvent,
+          isLab17ChrootAllowed: params.isLab17ChrootAllowed,
           onInteractiveSsh: params.onInteractiveSsh,
         });
 
