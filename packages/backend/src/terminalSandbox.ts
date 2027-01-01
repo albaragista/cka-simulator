@@ -2180,17 +2180,26 @@ export class TerminalSandboxManager {
     }
 
     const cpContainer = `${state.clusterName}-control-plane`;
-    const connectRes = await this.runner
-      .run(
-        'docker',
-        ['network', 'connect', '--alias', cpContainer, netName, cpContainer],
-        { timeoutMs: 6_000 },
-      )
-      .catch((err) => ({
-        code: 1,
-        stdout: '',
-        stderr: err instanceof Error ? err.message : String(err),
-      }));
+    // Docker can report a transient process termination as exit -1 while the
+    // control-plane endpoint is still settling. Retry only that narrow signal;
+    // every other failure remains fail-closed and never falls back to a host
+    // terminal in mandatory-container mode.
+    let connectRes: { code: number; stdout: string; stderr: string } = { code: -1, stdout: '', stderr: '' };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      connectRes = await this.runner
+        .run(
+          'docker',
+          ['network', 'connect', '--alias', cpContainer, netName, cpContainer],
+          { timeoutMs: 6_000 },
+        )
+        .catch((err) => ({
+          code: 1,
+          stdout: '',
+          stderr: err instanceof Error ? err.message : String(err),
+        }));
+      if (connectRes.code !== -1 || attempt === 2) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+    }
     if (
       connectRes.code !== 0 &&
       !/already exists in network|already connected/i.test(connectRes.stderr)

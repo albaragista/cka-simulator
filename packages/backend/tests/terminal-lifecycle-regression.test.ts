@@ -130,6 +130,48 @@ test('retains the last workspace snapshot across terminal transport cleanup for 
   }
 });
 
+test('CBB-51: retries a transient Docker network connect exit -1 without falling back to host workspace', async () => {
+  const rt = createTestSandboxRuntimeDir('workspace-network-retry-');
+  const kubeconfig = join(rt.dir, 'kc.yaml');
+  writeFileSync(kubeconfig, MINIMAL_KUBECONFIG, 'utf8');
+  const calls: string[][] = [];
+  let connectAttempts = 0;
+  const runner: CommandRunner = {
+    async run(_command, args): Promise<CommandResult> {
+      calls.push([...args]);
+      if (args[0] === 'inspect' && args[2] === '{{.Config.Image}}') return { code: 0, stdout: 'kindest/node:v1.35.1\n', stderr: '' };
+      if (args[0] === 'network' && args[1] === 'inspect') return { code: 0, stdout: 'network-id\n', stderr: '' };
+      if (args[0] === 'network' && args[1] === 'connect') {
+        connectAttempts += 1;
+        return connectAttempts === 1 ? { code: -1, stdout: '', stderr: '' } : { code: 0, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'inspect' && args[2]?.includes('.NetworkSettings.Networks')) return { code: 0, stdout: '172.20.0.2\n', stderr: '' };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  const manager = new TerminalSandboxManager({
+    env: { CKA_TERMINAL_SANDBOX_MODE: 'container', CKA_TERMINAL_SANDBOX_IMAGE: 'kindest/node:v1.35.1' },
+    runner,
+    tempBaseDir: rt.dir,
+  });
+  try {
+    const launch = await manager.prepareLaunch({
+      sessionId: 'sess-cbb-51',
+      clusterName: 'cka-cbb51',
+      kubeconfig,
+      workspaceLabNumber: 1,
+      isAdminOverrideActive: () => false,
+      onPolicyEvent: () => {},
+    });
+    assert.equal(launch.mode, 'container');
+    assert.equal(connectAttempts, 2);
+    assert.equal(calls.filter((args) => args[0] === 'network' && args[1] === 'connect').length, 2);
+  } finally {
+    await manager.close();
+    rt.cleanup();
+  }
+});
+
 test('preview virtual terminals retain Drive workspace snapshots without a managed sandbox state', async () => {
   const manager = new TerminalSandboxManager({
     env: { CKA_TERMINAL_SANDBOX_MODE: 'host' },
