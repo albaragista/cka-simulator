@@ -81,6 +81,8 @@ export interface Session {
   pendingExam?: { examId: string; durationMinutes: number };
   /** Exercise this practice session is working on, when started from a lab. */
   exerciseNumber?: number;
+  /** Passed live checks are retained when the later cleanup phase is graded. */
+  checkVerdicts?: Record<string, boolean>;
   /** Ordered lab numbers when started as a guided Plan Path session. */
   planPath?: number[];
   /** Custom user-assigned title (e.g. for Blank Cluster sessions). */

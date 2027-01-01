@@ -25,6 +25,7 @@ import {
   type ScryptDeriveFn,
 } from './lockscreen.ts';
 import { createClusterClient } from './cluster/client.ts';
+import { assertKubectlParity, detectKubectl, selectedKubectlBinary } from './kubectl.ts';
 import { ClusterManager, type ClusterManagerLike } from './cluster/kind.ts';
 import { defaultContentDir, loadContent, REPO_ROOT } from './content.ts';
 import {
@@ -535,7 +536,13 @@ export function createMainServer(options: MainServerOptions = {}) {
 }
 
 async function main(): Promise<void> {
-  const { app } = createMainServer();
+  const runner = createProcessRunner();
+  const detectedKubectl = await detectKubectl(runner, process.env);
+  if (!detectedKubectl) {
+    throw new Error('kubectl startup self-check failed: no runnable kubectl detected');
+  }
+  await assertKubectlParity(runner, detectedKubectl);
+  const { app } = createMainServer({ runner, kubectlBinary: selectedKubectlBinary(detectedKubectl) });
 
   const shutdown = async () => {
     await app.close();

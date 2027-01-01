@@ -43,6 +43,12 @@ export const TERMINAL_POLICY_CODES: readonly TerminalPolicyCode[] = [
 ] as const;
 
 export const TERMINAL_POLICY_MAX_STRIKES = 5;
+/** Stable WebSocket close taxonomy; rate-limit denials intentionally do not close. */
+export const TERMINAL_WS_CLOSE_REASONS = {
+  POLICY_VIOLATION: 'POLICY_VIOLATION',
+  ADMIN_REVALIDATION_REQUIRED: 'ADMIN_REVALIDATION_REQUIRED',
+  PAYLOAD_TOO_LARGE: 'terminal payload too large',
+} as const;
 export const TERMINAL_COMMAND_PREVIEW_MAX_LEN = 80;
 export const TERMINAL_RESOURCE_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
 export const TERMINAL_INPUT_MAX_LINE_LENGTH = 16_384;
@@ -128,6 +134,56 @@ export type TerminalPolicyDecision =
 export interface ClassifyTerminalCommandOptions {
   context: TerminalPolicyContext;
   adminOverrideActive?: boolean;
+  /** Server-proven PTY provenance for the narrowly scoped Lab 17 exception. */
+  allowLab17ChrootHost?: boolean;
+}
+
+/** Exact, non-composable Lab 17 exception: only `chroot /host` is eligible. */
+export function isExactLab17ChrootHostCommand(rawCommand: string): boolean {
+  return typeof rawCommand === 'string' && /^\s*chroot\s+\/host\s*$/.test(rawCommand);
+}
+
+/** Return the allowlisted node suffix only for a plain kubectl debug target. */
+export function lab17DebugNodeFromCommand(rawCommand: string): string | null {
+  if (typeof rawCommand !== 'string' || /[;|&`$<>\r\n]/.test(rawCommand)) return null;
+  const parts = rawCommand.trim().split(/\s+/);
+  if (parts.length < 3 || !/^(?:kubectl|k)$/.test(parts[0]!) || parts[1] !== 'debug') return null;
+  // `--` begins the command executed in the debug container. Never scan
+  // tokens after it for a node target or interactive flags.
+  if (parts.includes('--')) return null;
+  const target = parts.find((part) => part.startsWith('node/'));
+  if (!target || !/^node\/[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/.test(target)) return null;
+  return target.slice('node/'.length);
+}
+
+/** Return a debug target only when kubectl requested an interactive TTY. */
+export function lab17InteractiveDebugNodeFromCommand(rawCommand: string): string | null {
+  const node = lab17DebugNodeFromCommand(rawCommand);
+  if (!node) return null;
+  const parts = rawCommand.trim().split(/\s+/).slice(2);
+  let stdin = false;
+  let tty = false;
+  for (const part of parts) {
+    if (part === '-i' || part === '--stdin' || part === '--stdin=true') stdin = true;
+    if (part === '-t' || part === '--tty' || part === '--tty=true') tty = true;
+    if (part === '-it' || part === '-ti') { stdin = true; tty = true; }
+    if (part === '--stdin=false' || part === '--tty=false') return null;
+  }
+  return stdin && tty ? node : null;
+}
+
+/** Match the actual kind node name for this session, including cluster prefixes. */
+export function isLab17AllowlistedDebugNode(nodeName: string, clusterName: string): boolean {
+  if (!/^[a-z0-9][a-z0-9.-]{0,62}$/.test(nodeName) || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(clusterName)) return false;
+  const prefix = `${clusterName}-`;
+  if (nodeName === 'control-plane' || nodeName === 'worker' || /^worker[0-9]+$/.test(nodeName)) return true;
+  return nodeName === `${prefix}control-plane` || nodeName === `${prefix}worker` || new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}worker[0-9]+$`).test(nodeName);
+}
+
+/** Resolve short kind aliases to the concrete session cluster node name. */
+export function resolveLab17AllowlistedDebugNode(nodeName: string, clusterName: string): string | null {
+  if (!isLab17AllowlistedDebugNode(nodeName, clusterName)) return null;
+  return nodeName.startsWith(`${clusterName}-`) ? nodeName : `${clusterName}-${nodeName}`;
 }
 
 /**
@@ -1382,6 +1438,9 @@ export function classifyTerminalCommand(
   if (typeof rawCommand !== 'string' || rawCommand.trim().length === 0) {
     return { action: 'allow' };
   }
+  if (options.allowLab17ChrootHost && options.context === 'node' && isExactLab17ChrootHostCommand(rawCommand)) {
+    return { action: 'allow' };
+  }
   return classifyInternal(rawCommand, options.context, 0);
 }
 
@@ -1594,6 +1653,7 @@ export class TerminalInputLineTracker {
         this.buffer = '';
         this.cursorOffset = 0;
         passthrough += ch;
+        flushPassthrough();
         continue;
       }
 
@@ -1605,6 +1665,7 @@ export class TerminalInputLineTracker {
             this.buffer.slice(this.cursorOffset + 1);
         }
         passthrough += ch;
+        flushPassthrough();
         continue;
       }
 

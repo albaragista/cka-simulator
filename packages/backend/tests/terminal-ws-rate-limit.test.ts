@@ -252,7 +252,7 @@ test('WSRATE-01 integration: sustained multi-window typing (>600 frames includin
 // 3. WSRATE-01 & WSRATE-04 Integration: Frame Burst Flood + One-Shot Guard + Redacted Audit
 // ---------------------------------------------------------------------------
 
-test('WSRATE-01 & WSRATE-04: rapid frame flood trips 1008 once, drops excess frames before PTY, and emits redacted metadata-only audit', async () => {
+test('WSRATE-01 & WSRATE-04: rapid frame flood is non-fatal, drops excess frames, and emits redacted metadata-only audit', async () => {
   const sessionId = 'sess-ws-frame-flood';
   const session = makeLiveSession(sessionId);
   const ptyRec = createFakePtyRecorder();
@@ -280,7 +280,7 @@ test('WSRATE-01 & WSRATE-04: rapid frame flood trips 1008 once, drops excess fra
   assert.ok(addr && typeof addr !== 'string');
 
   try {
-    const closeInfo = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+    const closeInfo = await new Promise<{ closed: boolean; code?: number; reason?: string }>((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws/terminal?session=${sessionId}`);
       ws.once('message', () => {
         // Send 240 burst + 30 extra frames synchronously at frozen clock to verify one-shot guard.
@@ -290,17 +290,23 @@ test('WSRATE-01 & WSRATE-04: rapid frame flood trips 1008 once, drops excess fra
           }
         }
       });
-      ws.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }));
+      const timer = setTimeout(() => {
+        ws.close();
+        resolve({ closed: false });
+      }, 100);
+      ws.once('close', (code, reason) => {
+        clearTimeout(timer);
+        resolve({ closed: true, code, reason: reason.toString('utf8') });
+      });
       ws.once('error', reject);
     });
 
-    assert.equal(closeInfo.code, 1008);
-    assert.equal(closeInfo.reason, 'terminal message rate limit exceeded');
+    assert.equal(closeInfo.closed, false);
 
     // Exactly 240 allowed frames reached the PTY; 0 excess frames forwarded.
     assert.equal(ptyRec.writes.length, TERMINAL_WS_MESSAGE_BURST);
 
-    // One-shot guard: metric & audit incremented/emitted exactly once despite 30 buffered flood frames.
+    // Rate limiting is not a policy strike and does not close the socket.
     assert.equal(
       parsePromSample(
         metricsRegistry.renderPrometheusText(),
@@ -327,7 +333,7 @@ test('WSRATE-01 & WSRATE-04: rapid frame flood trips 1008 once, drops excess fra
 // 4. WSRATE-01 & WSRATE-04 Integration: Companion Byte-Bucket Flood
 // ---------------------------------------------------------------------------
 
-test('WSRATE-01 & WSRATE-04: byte-bucket flood (5 x 60 KiB > 256 KiB, each <= 64 KiB) closes 1008 with limitKind=bytes and zero secret leakage', async () => {
+test('WSRATE-01 & WSRATE-04: byte-bucket flood (5 x 60 KiB > 256 KiB, each <= 64 KiB) is non-fatal with limitKind=bytes and zero secret leakage', async () => {
   const sessionId = 'sess-ws-byte-flood';
   const session = makeLiveSession(sessionId);
   const ptyRec = createFakePtyRecorder();
@@ -364,7 +370,7 @@ test('WSRATE-01 & WSRATE-04: byte-bucket flood (5 x 60 KiB > 256 KiB, each <= 64
     assert.equal(Buffer.byteLength(framePayload), targetFrameBytes);
     assert.ok(Buffer.byteLength(framePayload) <= TERMINAL_MAX_PAYLOAD_BYTES);
 
-    const closeInfo = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+    const closeInfo = await new Promise<{ closed: boolean; code?: number; reason?: string }>((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws/terminal?session=${sessionId}`);
       ws.once('message', () => {
         // 5 x 60 KiB = 300 KiB > 256 KiB byte burst; frames 1..4 fit (240 KiB), frame 5 triggers byte limit.
@@ -372,12 +378,18 @@ test('WSRATE-01 & WSRATE-04: byte-bucket flood (5 x 60 KiB > 256 KiB, each <= 64
           if (ws.readyState === ws.OPEN) ws.send(framePayload);
         }
       });
-      ws.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }));
+      const timer = setTimeout(() => {
+        ws.close();
+        resolve({ closed: false });
+      }, 100);
+      ws.once('close', (code, reason) => {
+        clearTimeout(timer);
+        resolve({ closed: true, code, reason: reason.toString('utf8') });
+      });
       ws.once('error', reject);
     });
 
-    assert.equal(closeInfo.code, 1008);
-    assert.equal(closeInfo.reason, 'terminal message rate limit exceeded');
+    assert.equal(closeInfo.closed, false);
 
     // Only the first 4 frames (240 KiB <= 256 KiB) were written to PTY.
     assert.equal(ptyRec.writes.length, 4);

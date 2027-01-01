@@ -390,7 +390,7 @@ test('session lifecycle: create, setup, grade and delete', async () => {
     const report = grade.json() as { exerciseNumber: number; source: string; total: number; score: number };
     assert.equal(report.exerciseNumber, 1);
     assert.equal(report.source, 'authored');
-    assert.equal(report.total, 12);
+    assert.equal(report.total, 9);
     assert.ok(report.score >= 0 && report.score <= 100);
 
     const removed = await app.inject({ method: 'DELETE', url: `/api/sessions/${id}` });
@@ -926,7 +926,7 @@ test('static-pod lab routes manifest writes through the writable kubelet node sh
   assert.match(solution, /^ssh control-plane\n/m);
   assert.match(solution, /\/etc\/kubernetes\/manifests\/static-web\.yaml/);
   assert.match(solution, /\nexit$/m);
-  assert.match(cleanup, /^ssh control-plane "sudo rm \/etc\/kubernetes\/manifests\/static-web\.yaml"$/m);
+  assert.match(cleanup, /^ssh control-plane "rm \/etc\/kubernetes\/manifests\/static-web\.yaml"$/m);
 });
 
 test('verify-task rejects an out-of-range task index', async () => {

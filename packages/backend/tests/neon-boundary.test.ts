@@ -53,6 +53,10 @@ const STRONG_PROD_CALLBACK_SECRET = 'c'.repeat(32);
 const STRONG_PREVIEW_RUNNER_SECRET = 'p'.repeat(32);
 const STRONG_PREVIEW_CALLBACK_SECRET = 'v'.repeat(32);
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 interface FakeSchemaState {
   boundary_jobs: Map<string, Record<string, unknown>>;
   boundary_nonces: Map<string, Record<string, unknown>>;
@@ -1757,9 +1761,9 @@ test('full Neon + PR #13 + PR #21 integration: allowlist, job idempotency/callba
       ),
     );
 
-    // WSRATE-01: Per-connection token-bucket burst enforcement (240 burst -> 241st in burst closes 1008 + message_limit).
+    // WSRATE-01: Per-connection token-bucket burst enforcement is non-fatal.
     const ticketLimit = await issueTicket();
-    const limitCloseCode = await new Promise<number>((resolveClose, rejectClose) => {
+    const limitSocket = await new Promise<WebSocket>((resolveSocket, rejectSocket) => {
       const ws = new WebSocket(wsUrl, { headers: { origin: allowedOrigin, cookie: allowedCookie } });
       ws.once('open', () => {
         ws.send(JSON.stringify({ type: 'ticket', ticket: ticketLimit }));
@@ -1769,14 +1773,18 @@ test('full Neon + PR #13 + PR #21 integration: allowlist, job idempotency/callba
           }
         }, 30);
       });
-      ws.once('close', (code) => resolveClose(code));
-      ws.once('error', rejectClose);
+      ws.once('message', () => resolveSocket(ws));
+      ws.once('error', rejectSocket);
     });
-    assert.equal(limitCloseCode, 1008);
+    await delay(100);
+    assert.equal(limitSocket.readyState, WebSocket.OPEN);
     assert.match(
       metricsRegistry.renderPrometheusText(),
       /cka_ws_terminal_rejections_total\{reason="message_limit"\}\s+1\b/,
     );
+    const limitClosed = new Promise<number>((resolveClose) => limitSocket.once('close', resolveClose));
+    limitSocket.close(1000, 'test_teardown');
+    assert.equal(await limitClosed, 1000);
     wsMonotonicMs += 1_000;
   } finally {
     await app.close();

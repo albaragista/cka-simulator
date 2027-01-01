@@ -10,6 +10,7 @@ test('path sessions receive a 48-hour Jakarta-time retention contract', () => {
     status: 'paused',
     planPath: [1, 2, 3],
     lastActivityAt,
+    nowMs: Date.parse('2026-12-31T10:00:00.000Z'),
   });
 
   assert.equal(retention.sessionKind, 'path');
