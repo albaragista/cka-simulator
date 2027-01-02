@@ -373,6 +373,91 @@ test('GET /api/health and /api/exercises describe the content bundle', async () 
   }
 });
 
+test('GET /api/exercises exposes effective grading contracts for all labs', async () => {
+  const { app, content } = await testServer();
+  try {
+    const response = await app.inject({ method: 'GET', url: '/api/exercises' });
+    assert.equal(response.statusCode, 200);
+    const labs = response.json() as Array<{
+      number: number;
+      runnable: string;
+      runnableReason?: string;
+      grading: { status: string; source?: string; reason?: string };
+      actionableChecks: Array<Record<string, unknown>>;
+      commandValidations: Array<Record<string, unknown>>;
+      taskChecks: string[];
+      taskCheckDetails: Array<Record<string, unknown>>;
+    }>;
+    assert.equal(labs.length, content.exercises.length);
+    assert.equal(labs.length, 34);
+
+    for (const lab of labs) {
+      assert.ok(Array.isArray(lab.actionableChecks), `lab ${lab.number} actionableChecks`);
+      assert.ok(Array.isArray(lab.commandValidations), `lab ${lab.number} commandValidations`);
+      if (lab.runnable === 'not-on-kind') {
+        assert.equal(lab.grading.status, 'unsupported', `lab ${lab.number} classification`);
+        assert.ok(lab.grading.reason || lab.runnableReason, `lab ${lab.number} unsupported reason`);
+        assert.deepEqual(lab.actionableChecks, [], `lab ${lab.number} must not expose fake checks`);
+        assert.deepEqual(lab.commandValidations, [], `lab ${lab.number} must not expose fake validations`);
+        assert.deepEqual(lab.taskChecks, [], `lab ${lab.number} must not expose fake task checks`);
+        assert.deepEqual(lab.taskCheckDetails, [], `lab ${lab.number} must not expose fake task details`);
+        continue;
+      }
+      assert.equal(lab.grading.status, 'available', `lab ${lab.number} classification`);
+      assert.ok(lab.actionableChecks.length > 0, `lab ${lab.number} actionable checks`);
+      assert.ok(lab.commandValidations.length > 0, `lab ${lab.number} command validations`);
+      assert.equal(new Set(lab.actionableChecks.map((check) => check.id)).size, lab.actionableChecks.length, `lab ${lab.number} check ids`);
+      for (const check of lab.actionableChecks) {
+        assert.equal(typeof check.id, 'string');
+        assert.equal(typeof check.target, 'string');
+        assert.ok(check.executionMode === 'argv' || check.executionMode === 'script');
+        assert.equal(typeof check.expectationKind, 'string');
+        assert.equal(typeof check.expectedExitCode, 'number');
+        assert.ok(Array.isArray(check.argv) || typeof check.script === 'string');
+      }
+      for (const validation of lab.commandValidations) {
+        assert.equal(typeof validation.id, 'string');
+        assert.equal(typeof validation.target, 'string');
+        assert.equal(typeof validation.command, 'string');
+        assert.ok(validation.executionMode === 'argv' || validation.executionMode === 'script');
+        assert.equal(typeof validation.expectedExitCode, 'number');
+      }
+    }
+
+    const byNumber = new Map(labs.map((lab) => [lab.number, lab]));
+    for (const number of [24, 33, 34]) {
+      const lab = byNumber.get(number)!;
+      assert.equal(lab.grading.status, 'available');
+      assert.equal(lab.grading.source, 'derived');
+      assert.ok(lab.actionableChecks.length > 0);
+      assert.ok(lab.commandValidations.length > 0);
+    }
+    for (const number of [26, 27]) {
+      const lab = byNumber.get(number)!;
+      assert.equal(lab.grading.status, 'unsupported');
+      assert.deepEqual(lab.actionableChecks, []);
+      assert.deepEqual(lab.commandValidations, []);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('unsupported not-on-kind labs fail closed on grade and verify-task', async () => {
+  const { app, sessions } = await testServer();
+  try {
+    const session = await sessions.create({ exerciseNumber: 26 });
+    const grade = await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/grade`, payload: { exerciseNumber: 26 } });
+    assert.equal(grade.statusCode, 409);
+    assert.equal(grade.json().error, 'LAB_UNSUPPORTED');
+    const verify = await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/verify-task`, payload: { exerciseNumber: 26, index: 0 } });
+    assert.equal(verify.statusCode, 409);
+    assert.equal(verify.json().error, 'LAB_UNSUPPORTED');
+  } finally {
+    await app.close();
+  }
+});
+
 test('session lifecycle: create, setup, grade and delete', async () => {
   const { app } = await testServer();
   try {
