@@ -10,7 +10,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 
-import { commandOf, describeExpectation, evaluateExpectation, gradeCheckSet, runSingleCheck } from '../src/grader/engine.ts';
+import { commandOf, describeExpectation, evaluateCheck, evaluateExpectation, gradeCheckSet, runSingleCheck } from '../src/grader/engine.ts';
 import { AUTHORED_CHECK_SETS, AUTHORED_EXERCISE_NUMBERS } from '../src/grader/checks.ts';
 import { AUTHORED_EXAM_CHECK_SETS, authoredExamCheckSet } from '../src/grader/exam-checks.ts';
 import { examTaskChecks } from '../src/grader/exam-task-checks.ts';
@@ -104,6 +104,22 @@ test('evaluateExpectation separates stdout and stderr when both are present', ()
     ),
     true,
   );
+});
+
+test('evaluateCheck requires expectedExitCode for every expectation kind', () => {
+  const cases: Array<[Check['expect'], string, number]> = [
+    [{ kind: 'not-contains', value: 'forbidden' }, '', 0],
+    [{ kind: 'contains', value: 'ready' }, 'ready', 0],
+    [{ kind: 'matches', pattern: '^ready$' }, 'ready', 0],
+    [{ kind: 'equals', value: 'ready' }, 'ready', 0],
+    [{ kind: 'exit-zero' }, '', 0],
+    [{ kind: 'exit-nonzero' }, '', 7],
+  ];
+  for (const [expect, stdout, expectedExitCode] of cases) {
+    const check: Check = { id: expect.kind, title: expect.kind, args: ['get', 'pods'], expect, expectedExitCode };
+    assert.equal(evaluateCheck(check, { code: expectedExitCode === 0 ? 1 : 0, stdout, stderr: '' }), false, `${expect.kind} rejects wrong exit`);
+    assert.equal(evaluateCheck(check, { code: expectedExitCode, stdout, stderr: '' }), true, `${expect.kind} accepts matching exit/output`);
+  }
 });
 
 test('describeExpectation is human readable', () => {

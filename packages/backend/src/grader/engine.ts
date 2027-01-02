@@ -48,6 +48,12 @@ export function evaluateExpectation(expect: Expectation, result: { code: number;
   }
 }
 
+/** Check exit status first, then evaluate the declared output/exit predicate. */
+export function evaluateCheck(check: Check, result: { code: number; stdout: string; stderr: string }): boolean {
+  if (check.expectedExitCode !== undefined && result.code !== check.expectedExitCode) return false;
+  return evaluateExpectation(check.expect, result);
+}
+
 export function commandOf(check: Check): string {
   if (check.displayCommand) return check.displayCommand;
   if (check.script) {
@@ -73,7 +79,7 @@ export interface SingleCheckVerdict {
 export async function runSingleCheck(check: Check, client: ClusterClient): Promise<SingleCheckVerdict> {
   const result = check.script ? await client.shell(check.script) : await client.kubectl(check.args);
   return {
-    passed: evaluateExpectation(check.expect, result),
+    passed: evaluateCheck(check, result),
     command: commandOf(check),
     observed: snippet(`${result.stdout}${result.stderr ? `\n${result.stderr}` : ''}`),
     expected: describeExpectation(check.expect),
@@ -98,7 +104,7 @@ export async function gradeCheckSet(
     const result = preserved ? { code: 0, stdout: 'preserved live verdict', stderr: '' } : check.script
       ? await client.shell(check.script)
       : await client.kubectl(check.args);
-    const ok = preserved || evaluateExpectation(check.expect, result);
+    const ok = preserved || evaluateCheck(check, result);
     if (ok) {
       awarded += weight;
       passed += 1;

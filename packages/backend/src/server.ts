@@ -35,7 +35,7 @@ import { normalizeVerificationCommand } from './verification.ts';
 import { authoredExamCheckSet } from './grader/exam-checks.ts';
 import { examTaskChecks } from './grader/exam-task-checks.ts';
 import { SessionCapacityError, type Session, type SessionManager } from './sessions.ts';
-import type { Check, ClusterClient, TaskCheck, TaskVerifyResult } from './grader/types.ts';
+import type { TaskCheck, TaskVerifyResult } from './grader/types.ts';
 import type { SessionFilter, SessionStatus, Store } from './store.ts';
 import { summariseInsight, summariseMapping, summariseUsage } from './summary.ts';
 import { resourceCapacityFor, resourceRetentionFor } from './resourceRetention.ts';
@@ -423,27 +423,6 @@ function learnerGradingFields(exercise: ContentBundle['exercises'][number]) {
     actionableChecks: checks,
     commandValidations,
     grading: { status: 'available' as const, source: set.source },
-  };
-}
-
-/** Apply Check.expectedExitCode at the HTTP grading boundary without changing
- * the legacy engine's output-only expectation contract. */
-function expectedExitClient(client: ClusterClient, checks: Check[]): ClusterClient {
-  const byCommand = new Map(checks.map((check) => [commandOf(check), check]));
-  const enforce = (check: Check | undefined, result: import('./grader/types.ts').CommandResult) => {
-    const outputCheck = check && check.expect.kind !== 'exit-zero' && check.expect.kind !== 'exit-nonzero';
-    if (!outputCheck || check.expectedExitCode === undefined || result.code === check.expectedExitCode) return result;
-    return { ...result, stdout: '', stderr: `expected exit ${check.expectedExitCode}, got ${result.code}`, code: 255 };
-  };
-  return {
-    async kubectl(args, opts) {
-      const result = await client.kubectl(args, opts);
-      return enforce(byCommand.get(`kubectl ${args.join(' ')}`), result);
-    },
-    async shell(script, opts) {
-      const result = await client.shell(script, opts);
-      return enforce(checks.find((check) => check.script === script), result);
-    },
   };
 }
 
@@ -4118,8 +4097,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       let report: import('./grader/types.ts').GradeReport;
       try {
         const checkSet = checkSetFor(exercise);
-        const gradingClient = expectedExitClient(session.client, checkSet.checks);
-        report = await gradeCheckSet(checkSet, gradingClient, { priorPassed: session.checkVerdicts });
+        report = await gradeCheckSet(checkSet, session.client, { priorPassed: session.checkVerdicts });
         for (const result of report.results) if (result.passed) {
           const check = checkSet.checks.find((candidate) => candidate.id === result.id);
           if (check?.phase === 'live') (session.checkVerdicts ??= {})[result.id] = true;
@@ -4182,7 +4160,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const task = tasks[index];
     if (!task) return reply.code(404).send({ error: `task ${index} not found` });
 
-    const verdict = await runSingleCheck(task.check, expectedExitClient(session.client, [task.check]));
+    const verdict = await runSingleCheck(task.check, session.client);
     if (verdict.passed && task.check.phase === 'live') (session.checkVerdicts ??= {})[task.check.id] = true;
     const payload: TaskVerifyResult = {
       index,
