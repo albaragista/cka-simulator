@@ -35,7 +35,7 @@ import { normalizeVerificationCommand } from './verification.ts';
 import { authoredExamCheckSet } from './grader/exam-checks.ts';
 import { examTaskChecks } from './grader/exam-task-checks.ts';
 import { SessionCapacityError, type Session, type SessionManager } from './sessions.ts';
-import type { TaskCheck, TaskVerifyResult } from './grader/types.ts';
+import type { Check, ClusterClient, TaskCheck, TaskVerifyResult } from './grader/types.ts';
 import type { SessionFilter, SessionStatus, Store } from './store.ts';
 import { summariseInsight, summariseMapping, summariseUsage } from './summary.ts';
 import { resourceCapacityFor, resourceRetentionFor } from './resourceRetention.ts';
@@ -365,7 +365,7 @@ function learnerGradingFields(exercise: ContentBundle['exercises'][number]) {
       target: row.command,
       command: row.command,
       executionMode: check?.executionMode ?? 'argv',
-      expectedExitCode: row.expectedExitCode,
+      expectedExitCode: check?.expectedExitCode ?? row.expectedExitCode,
       gradeable: row.actionable,
       ...(check?.expectationKind ? { expectationKind: check.expectationKind } : {}),
       ...(check?.expectedValue !== undefined ? { expectedValue: check.expectedValue } : {}),
@@ -423,6 +423,27 @@ function learnerGradingFields(exercise: ContentBundle['exercises'][number]) {
     actionableChecks: checks,
     commandValidations,
     grading: { status: 'available' as const, source: set.source },
+  };
+}
+
+/** Apply Check.expectedExitCode at the HTTP grading boundary without changing
+ * the legacy engine's output-only expectation contract. */
+function expectedExitClient(client: ClusterClient, checks: Check[]): ClusterClient {
+  const byCommand = new Map(checks.map((check) => [commandOf(check), check]));
+  const enforce = (check: Check | undefined, result: import('./grader/types.ts').CommandResult) => {
+    const outputCheck = check && check.expect.kind !== 'exit-zero' && check.expect.kind !== 'exit-nonzero';
+    if (!outputCheck || check.expectedExitCode === undefined || result.code === check.expectedExitCode) return result;
+    return { ...result, stdout: '', stderr: `expected exit ${check.expectedExitCode}, got ${result.code}`, code: 255 };
+  };
+  return {
+    async kubectl(args, opts) {
+      const result = await client.kubectl(args, opts);
+      return enforce(byCommand.get(`kubectl ${args.join(' ')}`), result);
+    },
+    async shell(script, opts) {
+      const result = await client.shell(script, opts);
+      return enforce(checks.find((check) => check.script === script), result);
+    },
   };
 }
 
@@ -2607,8 +2628,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   const canonicalPayload = (source: Exercise, row: import('./store.ts').AdminLabRow | undefined) => {
     const effective = applyCanonicalOverride(source, row);
     const projection = projectCanonicalLabs([effective])[0]!;
+    if (effective.runnable === 'not-on-kind') projection.actionableChecks = [];
     const commandValidations = projection.verificationRows.map((item) => ({ id: item.id, title: item.title, command: item.command, expectedExitCode: item.expectedExitCode, gradeable: !item.evidenceOnly, ...(item.condition ? { condition: item.condition } : {}) }));
-    const actionableChecks = checkSetFor(effective).checks.map((check) => {
+    const actionableChecks = (effective.runnable === 'not-on-kind' ? [] : checkSetFor(effective).checks).map((check) => {
       const normalized = { ...actionableCheckFromCheck(check), expectedExitCode: check.expectedExitCode ?? 0 } as Record<string, unknown>;
       return normalized;
     });
@@ -3466,8 +3488,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         cleanupBlocks: exercise.cleanupBlocks,
         resources: exercise.resources,
         runnableReason: exercise.runnableReason,
-        taskChecks: labTaskChecks(exercise).map((task) => task.title),
-        taskCheckDetails: labTaskChecks(exercise).map((task) => actionableCheckFromCheck(task.check)),
+        taskChecks: exercise.runnable === 'not-on-kind' ? [] : labTaskChecks(exercise).map((task) => task.title),
+        taskCheckDetails: exercise.runnable === 'not-on-kind' ? [] : labTaskChecks(exercise).map((task) => actionableCheckFromCheck(task.check)),
         links: resolveExerciseLinks(exercise),
         cheatsheetHref: '/api/docs/cheatsheet/cka-cheatsheet.md',
       };
@@ -4089,12 +4111,17 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const number = Number(request.body?.exerciseNumber);
       const exercise = effectiveExercise(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
+      if (exercise.runnable === 'not-on-kind') {
+        return reply.code(409).send({ error: 'LAB_UNSUPPORTED', message: exercise.runnableReason ?? 'This lab is not supported on kind.' });
+      }
 
       let report: import('./grader/types.ts').GradeReport;
       try {
-        report = await gradeCheckSet(checkSetFor(exercise), session.client, { priorPassed: session.checkVerdicts });
+        const checkSet = checkSetFor(exercise);
+        const gradingClient = expectedExitClient(session.client, checkSet.checks);
+        report = await gradeCheckSet(checkSet, gradingClient, { priorPassed: session.checkVerdicts });
         for (const result of report.results) if (result.passed) {
-          const check = checkSetFor(exercise).checks.find((candidate) => candidate.id === result.id);
+          const check = checkSet.checks.find((candidate) => candidate.id === result.id);
           if (check?.phase === 'live') (session.checkVerdicts ??= {})[result.id] = true;
         }
       } catch (err) {
@@ -4146,13 +4173,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const number = Number(request.body?.exerciseNumber);
       const exercise = effectiveExercise(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
+      if (exercise.runnable === 'not-on-kind') {
+        return reply.code(409).send({ error: 'LAB_UNSUPPORTED', message: exercise.runnableReason ?? 'This lab is not supported on kind.' });
+      }
       tasks = labTaskChecks(exercise);
     }
 
     const task = tasks[index];
     if (!task) return reply.code(404).send({ error: `task ${index} not found` });
 
-    const verdict = await runSingleCheck(task.check, session.client);
+    const verdict = await runSingleCheck(task.check, expectedExitClient(session.client, [task.check]));
     if (verdict.passed && task.check.phase === 'live') (session.checkVerdicts ??= {})[task.check.id] = true;
     const payload: TaskVerifyResult = {
       index,

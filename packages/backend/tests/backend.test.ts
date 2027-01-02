@@ -385,6 +385,8 @@ test('GET /api/exercises exposes effective grading contracts for all labs', asyn
       grading: { status: string; source?: string; reason?: string };
       actionableChecks: Array<Record<string, unknown>>;
       commandValidations: Array<Record<string, unknown>>;
+      taskChecks: string[];
+      taskCheckDetails: Array<Record<string, unknown>>;
     }>;
     assert.equal(labs.length, content.exercises.length);
     assert.equal(labs.length, 34);
@@ -397,11 +399,14 @@ test('GET /api/exercises exposes effective grading contracts for all labs', asyn
         assert.ok(lab.grading.reason || lab.runnableReason, `lab ${lab.number} unsupported reason`);
         assert.deepEqual(lab.actionableChecks, [], `lab ${lab.number} must not expose fake checks`);
         assert.deepEqual(lab.commandValidations, [], `lab ${lab.number} must not expose fake validations`);
+        assert.deepEqual(lab.taskChecks, [], `lab ${lab.number} must not expose fake task checks`);
+        assert.deepEqual(lab.taskCheckDetails, [], `lab ${lab.number} must not expose fake task details`);
         continue;
       }
       assert.equal(lab.grading.status, 'available', `lab ${lab.number} classification`);
       assert.ok(lab.actionableChecks.length > 0, `lab ${lab.number} actionable checks`);
       assert.ok(lab.commandValidations.length > 0, `lab ${lab.number} command validations`);
+      assert.equal(new Set(lab.actionableChecks.map((check) => check.id)).size, lab.actionableChecks.length, `lab ${lab.number} check ids`);
       for (const check of lab.actionableChecks) {
         assert.equal(typeof check.id, 'string');
         assert.equal(typeof check.target, 'string');
@@ -433,6 +438,21 @@ test('GET /api/exercises exposes effective grading contracts for all labs', asyn
       assert.deepEqual(lab.actionableChecks, []);
       assert.deepEqual(lab.commandValidations, []);
     }
+  } finally {
+    await app.close();
+  }
+});
+
+test('unsupported not-on-kind labs fail closed on grade and verify-task', async () => {
+  const { app, sessions } = await testServer();
+  try {
+    const session = await sessions.create({ exerciseNumber: 26 });
+    const grade = await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/grade`, payload: { exerciseNumber: 26 } });
+    assert.equal(grade.statusCode, 409);
+    assert.equal(grade.json().error, 'LAB_UNSUPPORTED');
+    const verify = await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/verify-task`, payload: { exerciseNumber: 26, index: 0 } });
+    assert.equal(verify.statusCode, 409);
+    assert.equal(verify.json().error, 'LAB_UNSUPPORTED');
   } finally {
     await app.close();
   }
