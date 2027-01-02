@@ -25,10 +25,48 @@ export interface ContentBundle {
   dir: string;
   exercises: Exercise[];
   byNumber: Map<number, Exercise>;
+  /** Legacy exercise numbers accepted at API boundaries but absent from the catalog. */
+  aliases: ReadonlyMap<number, number>;
   mockExams: MockExam[];
   mockById: Map<string, MockExam>;
   /** Parsed EXAM_STRATEGY.md: 5 pre-built paths, priority buckets, readiness. */
   strategyPlan: StrategyPlan;
+}
+
+/**
+ * The upstream catalog briefly shipped CRI-dockerd twice (Exercises 18 and 26).
+ * Exercise 18 is the established learner-facing identity; 26 remains a
+ * compatibility alias so old links, sessions, and imported progress keep
+ * resolving to the same lab without creating a second catalog item.
+ */
+export const CONTENT_EXERCISE_ALIASES: ReadonlyMap<number, number> = new Map([[26, 18]]);
+
+export function resolveExerciseNumber(number: number, aliases: ReadonlyMap<number, number> = CONTENT_EXERCISE_ALIASES): number {
+  return aliases.get(number) ?? number;
+}
+
+function canonicalizeStrategyPlan(plan: StrategyPlan, aliases: ReadonlyMap<number, number>): StrategyPlan {
+  return {
+    ...plan,
+    paths: plan.paths.map((path) => ({
+      ...path,
+      steps: path.steps.map((step) => ({ ...step, exercises: step.exercises.map((n) => resolveExerciseNumber(n, aliases)) })),
+    })),
+    priorityBuckets: plan.priorityBuckets.map((bucket) => ({
+      ...bucket,
+      entries: bucket.entries.map((entry) => ({
+        ...entry,
+        exercise: resolveExerciseNumber(entry.exercise, aliases),
+        nextExercises: entry.nextExercises.map((n) => resolveExerciseNumber(n, aliases)),
+      })),
+    })),
+    quickLookup: plan.quickLookup.map((entry) => ({
+      ...entry,
+      primary: resolveExerciseNumber(entry.primary, aliases),
+      secondary: entry.secondary.map((n) => resolveExerciseNumber(n, aliases)),
+      tertiary: entry.tertiary.map((n) => resolveExerciseNumber(n, aliases)),
+    })),
+  };
 }
 
 /**
@@ -93,7 +131,10 @@ export function loadContent(dir: string = defaultContentDir()): ContentBundle {
     );
   }
 
-  const exercises = readJson<Exercise[]>(exercisesPath).map(normalizeNodeFilesystemExercise);
+  const aliases = CONTENT_EXERCISE_ALIASES;
+  const exercises = readJson<Exercise[]>(exercisesPath)
+    .filter((exercise) => resolveExerciseNumber(exercise.number, aliases) === exercise.number)
+    .map(normalizeNodeFilesystemExercise);
   const byNumber = new Map<number, Exercise>();
   for (const exercise of exercises) byNumber.set(exercise.number, exercise);
 
@@ -120,5 +161,5 @@ export function loadContent(dir: string = defaultContentDir()): ContentBundle {
     };
   }
 
-  return { dir, exercises, byNumber, mockExams, mockById, strategyPlan };
+  return { dir, exercises, byNumber, aliases, mockExams, mockById, strategyPlan: canonicalizeStrategyPlan(strategyPlan, aliases) };
 }

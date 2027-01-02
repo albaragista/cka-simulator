@@ -118,7 +118,7 @@ test('calendarPlanner honors CKA_PLANNER_TODAY, labels Today/Tomorrow, and marks
   });
 
   assert.equal(report.today, '2026-07-01');
-  assert.equal(report.allCoverage.totalExercises, 34);
+  assert.equal(report.allCoverage.totalExercises, CONTENT.exercises.length);
   assert.equal(report.schedule[0]?.date, '2026-07-01');
   assert.equal(report.schedule[0]?.label, 'Today');
   assert.equal(report.schedule[1]?.date, '2026-07-02');
@@ -225,7 +225,7 @@ test('calendarPlanner classifies exercises into MECE statusCounts', () => {
   assert.equal(completed, 1);
   assert.equal(needToImprove, 1);
   assert.equal(inProgress, 1);
-  assert.equal(completed + inProgress + needToImprove + backlog, 34);
+  assert.equal(completed + inProgress + needToImprove + backlog, CONTENT.exercises.length);
 });
 
 // ============================================================================
@@ -250,7 +250,7 @@ test('scorePrediction computes deterministic domain, milestone, and topActions',
   assert.equal(report.targetScore, 85);
   assert.equal(report.confidence, 'low');
   assert.equal(report.domains.length, 5);
-  assert.equal(report.exercises.length, 34);
+  assert.equal(report.exercises.length, CONTENT.exercises.length);
   assert.equal(report.mockExams.length, CONTENT.mockExams.length);
   assert.deepEqual(
     report.milestones.map((m) => m.label),

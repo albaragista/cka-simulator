@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { ClusterHandle, ClusterManagerLike } from './cluster/kind.ts';
 import { sessionClusterName } from './cluster/kind.ts';
-import type { ContentBundle } from './content.ts';
+import { resolveExerciseNumber, type ContentBundle } from './content.ts';
 import { startExam, pauseExam, resumeExam, type ExamState } from './exam.ts';
 import type { ClusterClient } from './grader/types.ts';
 import type { Store } from './store.ts';
@@ -141,6 +141,10 @@ export class SessionManager {
 
   constructor(deps: SessionManagerDeps) {
     this.deps = deps;
+  }
+
+  private canonicalExerciseNumber(number: number): number {
+    return resolveExerciseNumber(number, this.deps.content.aliases);
   }
 
   /** Capacity metadata intentionally exposes only aggregate server-owned counts. */
@@ -348,9 +352,10 @@ export class SessionManager {
       };
     }
     if (options.exerciseNumber !== undefined) {
-      session.exerciseNumber = options.exerciseNumber;
-      session.workspaceSubpath = this.subpathForExercise(options.exerciseNumber);
-      session.workspaceDir = this.workspaceForExercise(options.exerciseNumber);
+      const exerciseNumber = this.canonicalExerciseNumber(options.exerciseNumber);
+      session.exerciseNumber = exerciseNumber;
+      session.workspaceSubpath = this.subpathForExercise(exerciseNumber);
+      session.workspaceDir = this.workspaceForExercise(exerciseNumber);
     } else if (!options.exam) {
       session.workspaceSubpath = this.subpathForBlank(id);
       session.workspaceDir = this.workspaceForBlank(id);
@@ -366,7 +371,7 @@ export class SessionManager {
       accountId: options.accountId ?? null,
       kind: options.exam ? 'exam' : 'exercise',
       examId: options.exam?.examId ?? null,
-      exerciseNumber: options.exerciseNumber ?? null,
+      exerciseNumber: session.exerciseNumber ?? null,
       status: session.prep ? 'preparing' : 'running',
       clusterName: handle.name,
       createdAt: session.createdAt,
@@ -507,6 +512,7 @@ export class SessionManager {
    * the id is unknown.
    */
   private subpathForExercise(exerciseNumber: number): string {
+    exerciseNumber = this.canonicalExerciseNumber(exerciseNumber);
     const ex = this.deps.content?.exercises?.find((e) => e.number === exerciseNumber);
     return labWorkspaceSubpath(exerciseNumber, ex?.title ?? `lab-${exerciseNumber}`);
   }
@@ -526,7 +532,7 @@ export class SessionManager {
   resolveWorkspaceSubpath(session: Session): string | undefined {
     const ex =
       session.exerciseNumber !== undefined
-        ? this.deps.content?.exercises?.find((e) => e.number === session.exerciseNumber)
+        ? this.deps.content?.exercises?.find((e) => e.number === this.canonicalExerciseNumber(session.exerciseNumber!))
         : undefined;
     const derived = deriveWorkspaceSubpath({
       workspaceSubpath: session.workspaceSubpath,
@@ -544,6 +550,7 @@ export class SessionManager {
   }
 
   private workspaceForExercise(exerciseNumber: number): string | undefined {
+    exerciseNumber = this.canonicalExerciseNumber(exerciseNumber);
     if (this.deps.sandboxWorkspaceOnly) {
       return undefined;
     }
@@ -575,6 +582,7 @@ export class SessionManager {
   }
 
   setExercise(id: string, exerciseNumber: number): Session | null {
+    exerciseNumber = this.canonicalExerciseNumber(exerciseNumber);
     const s = this.sessions.get(id);
     if (!s) return null;
     if (s.exam || s.pendingExam) return s;
