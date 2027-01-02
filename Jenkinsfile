@@ -56,11 +56,6 @@ pipeline {
       choices: ['auto', 'staging', 'production'],
       description: 'Target deployment environment ("auto" derives production when base=main or branch=main, else staging).'
     )
-    choice(
-      name: 'NEON_MIGRATION_TARGET',
-      choices: ['auto', 'preview', 'production'],
-      description: 'Neon migration target ("auto" follows the effective deployment environment).'
-    )
   }
   environment {
     GITHUB_REPO = 'albaragista/cka-simulator'
@@ -599,15 +594,6 @@ pipeline {
             '''
           }
 
-          def requestedMigrationTarget = String.valueOf(params.NEON_MIGRATION_TARGET ?: env.NEON_MIGRATION_TARGET ?: 'auto').trim().toLowerCase()
-          if (!(requestedMigrationTarget in ['auto', 'preview', 'production'])) {
-            error("Invalid NEON_MIGRATION_TARGET '${requestedMigrationTarget}'; expected auto, preview, or production.")
-          }
-          def migrationTarget = requestedMigrationTarget == 'auto'
-            ? (env.EFFECTIVE_DEPLOY_ENV == 'production' ? 'production' : 'preview')
-            : requestedMigrationTarget
-          echo "Neon migration target resolved to ${migrationTarget}."
-
           def provDigest = sh(
             script: '''#!/usr/bin/env bash
               set +x
@@ -624,18 +610,17 @@ pipeline {
           // Schema changes are migrated by the separately managed, approval-gated job
           // only after the immutable artifact has been validated. Test-only PRs do not
           // trigger this downstream job.
-          withEnv(["TARGET=${env.EFFECTIVE_DEPLOY_ENV == 'production' ? 'production' : 'preview'}"]) {
-            sh '''#!/usr/bin/env bash
-              set +x
-              set -euo pipefail
-              node ./ci/validate-neon-migration.mjs --detect
-            '''
-          }
+          sh '''#!/usr/bin/env bash
+            set +x
+            set -euo pipefail
+            node ./ci/validate-neon-migration.mjs --detect
+          '''
           def migrationRequired = false
           if (fileExists('.ci/neon-migration.env')) {
             migrationRequired = readFile('.ci/neon-migration.env').contains('NEON_MIGRATION_REQUIRED=true')
           }
           if (migrationRequired) {
+            def migrationTarget = env.EFFECTIVE_DEPLOY_ENV == 'production' ? 'production' : 'preview'
             def migrationJob = env.NEON_MIGRATION_JOB_NAME ?: 'cka-neon-migration'
             echo "Migration schema changed; triggering ${migrationJob} for ${migrationTarget} at ${env.HEAD_SHA}."
             def migrationBuild = build(
