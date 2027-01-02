@@ -624,7 +624,7 @@ pipeline {
           // Schema changes are migrated by the separately managed, approval-gated job
           // only after the immutable artifact has been validated. Test-only PRs do not
           // trigger this downstream job.
-          withEnv(["TARGET=${migrationTarget}"]) {
+          withEnv(["TARGET=${env.EFFECTIVE_DEPLOY_ENV == 'production' ? 'production' : 'preview'}"]) {
             sh '''#!/usr/bin/env bash
               set +x
               set -euo pipefail
