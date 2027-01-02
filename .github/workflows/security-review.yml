@@ -23,7 +23,8 @@ permissions:
 jobs:
   secret-scan:
     name: Secret & Token Leak Scan
-    runs-on: [self-hosted, self-hosted-aws]
+    # All security scans use an isolated GitHub-hosted runner.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       pull-requests: read
@@ -34,21 +35,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify preinstalled Gitleaks version
-        run: |
-          expected_version='8.24.3'
-          actual_version="$(gitleaks version)"
-          printf 'Gitleaks version: %s (expected %s)\n' "$actual_version" "$expected_version"
-          test "$actual_version" = "$expected_version"
-
-      - name: Scan full repository history for leaked tokens (Gitleaks)
-        # Gitleaks 8.24.3 is preinstalled on the self-hosted runner; avoid the
-        # action's shared /tmp download/cache path while retaining redaction.
-        run: gitleaks detect --source . --verbose --redact
+      - name: Scan for leaked tokens and secrets (Gitleaks)
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
 
   dependency-audit:
     name: Dependency & Security Patch Audit
-    runs-on: [self-hosted, self-hosted-aws]
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
