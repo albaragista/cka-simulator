@@ -109,7 +109,7 @@ test('ActionableCheck preserves argv/script mode, expectation metadata, and expl
   assert.equal(set.checks[0]?.flags, 'm');
   assert.deepEqual(actionableCheckFromCheck(set.checks[1]!), {
     id: 'b', title: 'argv', executionMode: 'argv', argv: ['get', 'nodes'],
-    expectationKind: 'contains', expectedValue: 'Ready',
+    expectationKind: 'contains', expectedValue: 'Ready', expectedOutput: 'Ready',
   });
 });
 

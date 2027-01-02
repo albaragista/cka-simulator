@@ -139,6 +139,9 @@ test('canonical API preserves actionable expectation fields by kind', async () =
     assert.equal(checks.some((row) => row.id === 'match-row'), false, 'authored Lab 1 checks remain authoritative');
     assert.deepEqual(checks.find((row) => row.id === '01-ns'), { id: '01-ns', title: 'Namespace exercise-01 exists', executionMode: 'argv', argv: ['get', 'namespace', 'exercise-01'], expectationKind: 'exit-zero', expectedExitCode: 0 });
     assert.equal(checks.find((row) => row.id === '01-ns')?.expectedOutput, undefined);
+    assert.equal(checks.find((row) => row.id === '01-running')?.expectedOutput, 'Running');
+    assert.equal(checks.find((row) => row.id === '01-running')?.expectationKind, 'equals');
+    assert.equal(checks.find((row) => row.id === '01-running')?.expectedValue, 'Running');
     const listed = await app.inject({ method: 'GET', url: '/api/admin/canonical-labs', headers });
     const lab = listed.json().labs.find((item: { number: number }) => item.number === 1);
     assert.equal(lab.effective.actionableChecks.some((row: { id: string }) => row.id === 'match-row'), false);

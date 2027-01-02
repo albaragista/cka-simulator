@@ -290,6 +290,31 @@ test('deriveChecks keeps simple commands and drops unsafe or duplicated ones', (
   ]);
 });
 
+test('derived checks deduplicate command aliases', () => {
+  const set = deriveChecks(exerciseWith(33, [
+    '# Should show Running',
+    'k get pods -n exercise-33',
+    '# Should show Running',
+    'kubectl   get pods -n exercise-33',
+    '# Should show Running',
+    'kubectl get pods -n exercise-33',
+  ]));
+  assert.equal(set.checks.length, 1);
+  assert.deepEqual(set.checks[0]?.expect, { kind: 'contains', value: 'Running' });
+});
+
+test('explicit checks deduplicate exact commands but preserve different expectation kinds', () => {
+  const set = checkSetFor({ number: 34, verifyBlocks: [], commandValidations: [
+    { command: 'k get pods', expectedOutput: 'Running' },
+    { command: 'kubectl get pods', pattern: '^web' },
+    { command: 'kubectl get pods', expectedOutput: 'Running' },
+  ] });
+  assert.equal(set.checks.length, 2);
+  assert.equal(set.checks[0]?.expect.kind, 'equals');
+  assert.equal(set.checks[1]?.expect.kind, 'matches');
+  assert.equal((set.checks[1]?.expect as { pattern?: string }).pattern, '^web');
+});
+
 test('deriveChecks skips non-shell code blocks and retains every safe command', () => {
   const lines = Array.from({ length: 12 }, (_, i) => `k get pod p${i}`);
   const exercise = {
