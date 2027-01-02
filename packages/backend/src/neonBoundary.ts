@@ -942,7 +942,7 @@ export function createNeonBackedStore(
       }
       const insertAudit = db.prepare('INSERT OR REPLACE INTO admin_audit_log (id, actor_account_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
       for (const r of adminAudit.rows) insertAudit.run(r.id as string, r.actor_account_id as string, r.action as string, r.target_type as string, val(r.target_id as string | null), r.metadata_json as string, normalizeTimestamp(r.created_at));
-      const insertLab = db.prepare('INSERT OR REPLACE INTO admin_labs (id, title, description, domain, metadata_json, published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+      const insertLab = db.prepare('INSERT OR REPLACE INTO admin_labs (id, title, description, domain, metadata_json, published, archived, source_lab_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
       for (const r of adminLabs.rows) insertLab.run(
         r.id as string,
         r.title as string,
@@ -950,6 +950,8 @@ export function createNeonBackedStore(
         val(r.domain as string | null),
         r.metadata_json as string,
         r.published === true ? 1 : 0,
+        r.archived === true || r.archived === 1 ? 1 : 0,
+        val(r.source_lab_id as string | null),
         normalizeTimestamp(r.created_at),
         normalizeTimestamp(r.updated_at),
       );

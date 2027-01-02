@@ -291,8 +291,13 @@ class FakeNeonPgPool implements PgPoolLike {
       return { rows: [], rowCount: 1 };
     }
     if (tableName === 'admin_labs' && sql.startsWith('INSERT INTO')) {
-      const [id, title, description, domain, metadata, published, createdAt, updatedAt] = params;
-      state.admin_labs.set(String(id), { id, title, description, domain, metadata_json: metadata, published, created_at: createdAt, updated_at: updatedAt });
+      const [id, title, description, domain, metadata, published] = params;
+      const isLegacyInsert = params.length === 8;
+      const archived = isLegacyInsert ? false : params[6];
+      const sourceLabId = isLegacyInsert ? null : params[7];
+      const createdAt = isLegacyInsert ? params[6] : params[8];
+      const updatedAt = isLegacyInsert ? params[7] : params[9];
+      state.admin_labs.set(String(id), { id, title, description, domain, metadata_json: metadata, published, archived: archived ?? false, source_lab_id: sourceLabId ?? null, created_at: createdAt, updated_at: updatedAt });
       return { rows: [], rowCount: 1 };
     }
     if (tableName === 'admin_override_requests' && sql.startsWith('INSERT INTO')) {
@@ -1212,6 +1217,42 @@ test('Neon auth routes hydrate Date-valued admin rows without leaking a generic 
     const failedStart = await app.inject({ method: 'GET', url: '/api/auth/google/start?scope=profile' });
     assert.equal(failedStart.statusCode, 503);
     assert.deepEqual(failedStart.json(), { error: 'AUTH_STORAGE_UNAVAILABLE' });
+  } finally {
+    await app.close();
+    store.close();
+  }
+});
+
+test('CBB-50: Neon hydration preserves canonical admin lab source identity for override POST', async () => {
+  const pool = new FakeNeonPgPool();
+  const token = 'cbb-50-admin-token';
+  const now = '2026-12-27T00:00:00.000Z';
+  await pool.query(`INSERT INTO "cka_production"."auth_accounts" (id, provider, provider_sub, email, name, picture_url, scopes, access_token_enc, refresh_token_enc, token_expires_at, created_at, updated_at, role, banned) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, [
+    'cbb-50-admin', 'google', 'cbb-50-admin-sub', 'cbb-50-admin@example.test', 'Admin', null, 'profile', 'enc', null, '2099-01-01T00:00:00.000Z', now, now, 'CKA_ADMIN', false,
+  ]);
+  await pool.query(`INSERT INTO "cka_production"."auth_sessions" (id, account_id, expires_at, created_at, last_seen_at) VALUES ($1,$2,$3,$4,$5)`, [
+    sha256Hex(token), 'cbb-50-admin', '2099-01-01T00:00:00.000Z', now, now,
+  ]);
+  await pool.query(`INSERT INTO "cka_production"."admin_labs" (id, title, description, domain, metadata_json, published, archived, source_lab_id, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [
+    'canonical:1', 'Existing Pod Basics', 'Existing description', 'core', JSON.stringify({ content: {} }), true, false, 'exercise:1', now, now,
+  ]);
+
+  const { store, sync } = createNeonBackedStore(pool, 'cka_production');
+  await sync.ensureHydrated();
+  assert.equal(store.listAdminLabs!()[0]!.sourceLabId, 'exercise:1');
+  assert.equal(store.listAdminLabs!()[0]!.archived, false);
+  const content = loadContent();
+  const sessions = new SessionManager({ clusters: {} as never, content, makeClient: () => ({}) as never, store });
+  const app = buildServer({ content, sessions, store, neonStoreSync: sync, terminalEnv: { CKA_ADMIN_EMAILS: 'cbb-50-admin@example.test' }, terminalSandboxManager: {} as never, createPty: async () => ({}) as never });
+  try {
+    const response = await sync.runWithRequest(async () => app.inject({
+      method: 'POST',
+      url: '/api/admin/canonical-labs/1/override',
+      headers: { cookie: `cka_session=${token}`, origin: 'http://localhost:5173' },
+      payload: { title: 'Updated Pod Basics', content: { verifyBlocks: [{ lang: 'bash', content: 'kubectl get pods' }] } },
+    }));
+    assert.equal(response.statusCode, 200, response.body);
+    assert.equal(response.json().lab.id, 'canonical:1');
   } finally {
     await app.close();
     store.close();
