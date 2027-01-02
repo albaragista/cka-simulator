@@ -610,11 +610,13 @@ pipeline {
           // Schema changes are migrated by the separately managed, approval-gated job
           // only after the immutable artifact has been validated. Test-only PRs do not
           // trigger this downstream job.
-          sh '''#!/usr/bin/env bash
-            set +x
-            set -euo pipefail
-            node ./ci/validate-neon-migration.mjs --detect
-          '''
+          withEnv(["TARGET=${env.EFFECTIVE_DEPLOY_ENV == 'production' ? 'production' : 'preview'}"]) {
+            sh '''#!/usr/bin/env bash
+              set +x
+              set -euo pipefail
+              node ./ci/validate-neon-migration.mjs --detect
+            '''
+          }
           def migrationRequired = false
           if (fileExists('.ci/neon-migration.env')) {
             migrationRequired = readFile('.ci/neon-migration.env').contains('NEON_MIGRATION_REQUIRED=true')
