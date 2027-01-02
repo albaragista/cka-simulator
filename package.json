@@ -29,7 +29,7 @@
     "@playwright/test": "^1.66.1",
     "@types/node": "^22.10.2",
     "turbo": "^2.11.17",
-    "typescript": "^5.7.2"
+    "typescript": "^7.1.2"
   },
   "allowScripts": {
     "node-pty@1.1.0": true
