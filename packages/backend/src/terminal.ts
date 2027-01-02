@@ -23,6 +23,7 @@ import { examShellBootstrap, type SandboxBrokerShellOptions } from './examEnv.ts
 import {
   TerminalInputLineTracker,
   classifyTerminalCommand,
+  isExactLab17ChrootHostCommand,
   makeTerminalOutputFrame,
   type TerminalPolicyContext,
   type TerminalPolicyDecision,
@@ -110,6 +111,12 @@ export interface AttachTerminalOptions {
   getContext?: () => TerminalPolicyContext;
   /** Return whether Break-Glass Admin Override is currently active for this session. */
   isAdminOverrideActive?: () => boolean;
+  /** Server-owned provenance check; client-supplied context is never sufficient. */
+  isLab17ChrootAllowed?: () => boolean;
+  /** Called only after a complete line passed policy and is about to execute. */
+  onAllowedCommand?: (line: string, context: TerminalPolicyContext) => void;
+  /** Called for raw input bytes that passed through to the active PTY. */
+  onInputData?: (data: string) => void;
   /**
    * Called whenever the pre-execution line filter flags a `warning` or `blocked`
    * command. Returning `false` from a `blocked` callback cancels further handling
@@ -202,6 +209,7 @@ export function attachTerminal(
     options.onActivity?.();
     tracker.processChunk(chunk, {
       onPassthrough: (data) => {
+        options.onInputData?.(data);
         if (!socketClosed) pty.write(data);
       },
       onSubmitLine: (line) => {
@@ -210,6 +218,7 @@ export function attachTerminal(
         const decision = classifyTerminalCommand(line, {
           context,
           adminOverrideActive: isAdminOverrideActive(),
+          allowLab17ChrootHost: isExactLab17ChrootHostCommand(line) && Boolean(options.isLab17ChrootAllowed?.()),
         });
         if (decision.action === 'blocked') {
           // Cancel any partially echoed command line in the PTY before execution.
@@ -221,6 +230,7 @@ export function attachTerminal(
           options.onPolicyDecision?.(line, decision, context);
           return 'forward';
         }
+        options.onAllowedCommand?.(line, context);
         if (options.onDirectSshLine && options.onDirectSshLine(line)) {
           pty.write('\x03');
           return 'block';

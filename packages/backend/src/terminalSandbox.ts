@@ -1291,7 +1291,43 @@ export interface TerminalSessionBrokerOptions {
   runner: CommandRunner;
   isAdminOverrideActive: () => boolean;
   onPolicyEvent: (event: BrokerPolicyEvent) => void;
+  /** Server-tracked Lab 17 debug-node provenance, never read from request headers. */
+  isLab17ChrootAllowed?: () => boolean;
   onInteractiveSsh?: (containerName: string, nodeSuffix: string) => Promise<void> | void;
+}
+
+export const BROKER_STDIN_MAX_BYTES = 4 * 1024;
+export const BROKER_STDIN_IDLE_TIMEOUT_MS = 5_000;
+export const BROKER_STDIN_TOTAL_TIMEOUT_MS = 60_000;
+
+/** Validate broker-provided stdin without logging or interpreting its bytes. */
+export function validateBrokerStdin(stdin: unknown): string | null {
+  if (stdin === undefined) return null;
+  if (typeof stdin !== 'string') throw new Error('broker_stdin_must_be_string');
+  const bytes = Buffer.byteLength(stdin, 'utf8');
+  if (bytes > BROKER_STDIN_MAX_BYTES) throw new Error('broker_stdin_too_large');
+  // NUL and other C0 controls are never valid heredoc payload bytes. Newline,
+  // CR, and TAB remain valid ordered script bytes.
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(stdin)) throw new Error('broker_stdin_control_byte');
+  return stdin;
+}
+
+const BROKER_SAFE_DESTINATION = String.raw`(?:/etc/kubernetes/manifests|/var/lib/kubelet)/[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*`;
+
+/** Guard the shell command paired with heredoc bytes; never interpolate bytes into it. */
+export function validateBrokerStdinCommand(command: string): void {
+  if (typeof command !== 'string' || command.length === 0) throw new Error('broker_command_empty');
+  if (/[\x00\r\n]/.test(command) || /\.\.(?:\/|$)/.test(command)) throw new Error('broker_command_traversal');
+  if (/[|;&`$(){}\\]/.test(command) || /\s(?:&&|\|\|)\s?/.test(command)) {
+    throw new Error('broker_command_interpolation');
+  }
+  if (/(?:^|[\s/])(?:bash|sh|dash|zsh|ash|python(?:3)?|perl|ruby|node|awk|sed)(?:$|[\s/])/.test(command)) {
+    throw new Error('broker_interpreter_forbidden');
+  }
+  const destination = `(?:${BROKER_SAFE_DESTINATION})`;
+  const tee = new RegExp(`^tee(?:\\s+-a)?\\s+(${destination})$`);
+  const cat = new RegExp(`^cat\\s+>{1,2}\\s*(${destination})$`);
+  if (!tee.test(command) && !cat.test(command)) throw new Error('broker_write_command_not_allowlisted');
 }
 
 export class TerminalSessionBroker {
@@ -1348,17 +1384,38 @@ export class TerminalSessionBroker {
     return new Promise((resolveBody, rejectBody) => {
       const chunks: Buffer[] = [];
       let total = 0;
+      let settled = false;
+      const finish = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(totalTimer);
+        // IncomingMessage.setTimeout configures the underlying socket. Clear
+        // it once the request body is complete so a slow docker exec cannot be
+        // mistaken for a slow request body while the response is being built.
+        // The timer remains active until this point for slow-body protection.
+        req.setTimeout(0);
+        fn();
+      };
+      const totalTimer = setTimeout(() => {
+        req.destroy();
+        finish(() => rejectBody(new Error('broker_request_timeout')));
+      }, BROKER_STDIN_TOTAL_TIMEOUT_MS);
+      totalTimer.unref?.();
+      req.setTimeout(BROKER_STDIN_IDLE_TIMEOUT_MS, () => {
+        req.destroy();
+        finish(() => rejectBody(new Error('broker_request_idle_timeout')));
+      });
       req.on('data', (chunk: Buffer) => {
         total += chunk.length;
         if (total > maxBytes) {
           req.destroy();
-          rejectBody(new Error('broker_payload_too_large'));
+          finish(() => rejectBody(new Error('broker_payload_too_large')));
           return;
         }
         chunks.push(chunk);
       });
-      req.on('end', () => resolveBody(Buffer.concat(chunks).toString('utf8')));
-      req.on('error', rejectBody);
+      req.on('end', () => finish(() => resolveBody(Buffer.concat(chunks).toString('utf8'))));
+      req.on('error', (error) => finish(() => rejectBody(error)));
     });
   }
 
@@ -1396,6 +1453,7 @@ export class TerminalSessionBroker {
       const decision = classifyTerminalCommand(body, {
         context,
         adminOverrideActive: this.opts.isAdminOverrideActive(),
+        allowLab17ChrootHost: Boolean(this.opts.isLab17ChrootAllowed?.()),
       });
       if (decision.action === 'blocked') {
         this.opts.onPolicyEvent({ command: body, context, source, decision });
@@ -1456,7 +1514,7 @@ export class TerminalSessionBroker {
    * using strictly pinned argv arrays (`shell: false`) and node-mode Layer 2
    * command policy classification.
    */
-  async executeSshArgs(args: readonly string[]): Promise<{
+  async executeSshArgs(args: readonly string[], stdin?: string): Promise<{
     exitCode: number;
     stdout: string;
     stderr: string;
@@ -1476,6 +1534,7 @@ export class TerminalSessionBroker {
     const decision = classifyTerminalCommand(pinned.remoteCommand, {
       context: 'node',
       adminOverrideActive: this.opts.isAdminOverrideActive(),
+      allowLab17ChrootHost: Boolean(this.opts.isLab17ChrootAllowed?.()),
     });
     if (decision.action === 'blocked') {
       this.opts.onPolicyEvent({
@@ -1498,7 +1557,17 @@ export class TerminalSessionBroker {
     }
     dockerArgs.push(pinned.containerName, '/bin/bash', '-c', pinned.remoteCommand);
 
-    const res = await this.opts.runner.run('docker', dockerArgs, { timeoutMs: 60_000 });
+    let safeStdin: string | null;
+    try {
+      safeStdin = validateBrokerStdin(stdin);
+      if (safeStdin !== null) validateBrokerStdinCommand(pinned.remoteCommand);
+    } catch (error) {
+      return { exitCode: 126, stdout: '', stderr: `ssh: ${(error as Error).message}\n` };
+    }
+    const res = await this.opts.runner.run('docker', dockerArgs, {
+      timeoutMs: safeStdin === null ? 60_000 : BROKER_STDIN_TOTAL_TIMEOUT_MS,
+      ...(safeStdin === null ? {} : { stdin: safeStdin }),
+    });
     return {
       exitCode: res.code,
       stdout: res.stdout,
@@ -1512,8 +1581,9 @@ export class TerminalSessionBroker {
     stderr: string;
   }> {
     let args: string[];
+    let parsed: { args?: unknown; stdin?: unknown };
     try {
-      const parsed = JSON.parse(body) as { args?: unknown };
+      parsed = JSON.parse(body) as { args?: unknown; stdin?: unknown };
       if (!Array.isArray(parsed.args)) {
         return { exitCode: 255, stdout: '', stderr: 'ssh: invalid arguments\n' };
       }
@@ -1521,7 +1591,13 @@ export class TerminalSessionBroker {
     } catch {
       return { exitCode: 255, stdout: '', stderr: 'ssh: malformed broker payload\n' };
     }
-    return this.executeSshArgs(args);
+    let stdin: string | undefined;
+    try {
+      stdin = validateBrokerStdin(parsed.stdin) ?? undefined;
+    } catch (error) {
+      return { exitCode: 126, stdout: '', stderr: `ssh: ${(error as Error).message}\n` };
+    }
+    return this.executeSshArgs(args, stdin);
   }
 
   async close(): Promise<void> {
@@ -2180,17 +2256,26 @@ export class TerminalSandboxManager {
     }
 
     const cpContainer = `${state.clusterName}-control-plane`;
-    const connectRes = await this.runner
-      .run(
-        'docker',
-        ['network', 'connect', '--alias', cpContainer, netName, cpContainer],
-        { timeoutMs: 6_000 },
-      )
-      .catch((err) => ({
-        code: 1,
-        stdout: '',
-        stderr: err instanceof Error ? err.message : String(err),
-      }));
+    // Docker can report a transient process termination as exit -1 while the
+    // control-plane endpoint is still settling. Retry only that narrow signal;
+    // every other failure remains fail-closed and never falls back to a host
+    // terminal in mandatory-container mode.
+    let connectRes: { code: number; stdout: string; stderr: string } = { code: -1, stdout: '', stderr: '' };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      connectRes = await this.runner
+        .run(
+          'docker',
+          ['network', 'connect', '--alias', cpContainer, netName, cpContainer],
+          { timeoutMs: 6_000 },
+        )
+        .catch((err) => ({
+          code: 1,
+          stdout: '',
+          stderr: err instanceof Error ? err.message : String(err),
+        }));
+      if (connectRes.code !== -1 || attempt === 2) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+    }
     if (
       connectRes.code !== 0 &&
       !/already exists in network|already connected/i.test(connectRes.stderr)
@@ -2285,6 +2370,7 @@ export class TerminalSandboxManager {
     workspaceLabNumber?: number;
     isAdminOverrideActive: () => boolean;
     onPolicyEvent: (event: BrokerPolicyEvent) => void;
+    isLab17ChrootAllowed?: () => boolean;
     onInteractiveSsh?: (containerName: string, nodeSuffix: string) => Promise<void> | void;
     onForceClose?: () => void;
   }): Promise<PreparedSandboxLaunch> {
@@ -2426,6 +2512,7 @@ export class TerminalSandboxManager {
           runner: this.runner,
           isAdminOverrideActive: params.isAdminOverrideActive,
           onPolicyEvent: params.onPolicyEvent,
+          isLab17ChrootAllowed: params.isLab17ChrootAllowed,
           onInteractiveSsh: params.onInteractiveSsh,
         });
 
@@ -2802,6 +2889,18 @@ export class TerminalSandboxManager {
       'done',
       'mkdir -p -- "$root"',
       'find "$stage" -depth -type d -empty -delete',
+      ...(workspaceSubpath ? [] : [
+        // The mounted kubeconfig lives outside the wiped workspace. Restore it
+        // only for the legacy root workspace, and never follow learner symlinks
+        // or replace a non-regular destination.
+        `if [ -f ${shellQuote(SANDBOX_CONTAINER_KUBECONFIG)} ] && [ ! -L "$root/.kube" ] && [ ! -L "$root/.kube/config" ]; then`,
+        '  mkdir -p -- "$root/.kube"',
+        '  if [ -e "$root/.kube/config" ] && [ ! -f "$root/.kube/config" ]; then exit 78; fi',
+        '  if [ ! -e "$root/.kube/config" ] || [ ! -s "$root/.kube/config" ]; then umask 077; cp -- ' + shellQuote(SANDBOX_CONTAINER_KUBECONFIG) + ' "$root/.kube/config"; fi',
+        '  chmod 600 "$root/.kube/config"',
+        '  [ -f "$root/.kube/config" ] && [ -r "$root/.kube/config" ] || exit 78',
+        'fi',
+      ]),
     ].join('\n');
     let result: Awaited<ReturnType<CommandRunner['run']>> | undefined;
     for (let attempt = 0; attempt < 3; attempt += 1) {

@@ -47,6 +47,14 @@ export interface Check {
   weight?: number;
   /** Shown when the check fails, to help the learner. */
   hint?: string;
+  /** Stable authoring contract used by the Admin Console projection. */
+  executionMode?: 'argv' | 'script';
+  expectationKind?: Expectation['kind'];
+  expectedValue?: string;
+  pattern?: string;
+  flags?: string;
+  /** Lifecycle phase for checks that may be evaluated before cleanup. */
+  phase?: 'live' | 'post-cleanup';
 }
 
 export interface CheckSet {

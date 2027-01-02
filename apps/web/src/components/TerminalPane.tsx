@@ -4,6 +4,7 @@ import {
   useTerminalSession,
   type TerminalAdminOverrideState,
   type TerminalDisconnectDetail,
+  type TerminalDisconnectReason,
   type TerminalPolicyDisconnectReason,
   type TerminalPolicyNotice,
   type TerminalStatus,
@@ -28,6 +29,7 @@ import {
   type TerminalAdminController,
   type TerminalAdminModalState,
 } from '../lib/terminalPolicy.ts';
+import { classifyTerminalDisconnect } from '../lib/terminalConnection.ts';
 
 export interface TerminalPaneProps {
   sessionId: string | null;
@@ -257,6 +259,27 @@ export interface TerminalPolicyDisconnectCalloutProps {
   reason: TerminalPolicyDisconnectReason;
   onReconnect: () => void;
   onBackHome?: () => void;
+}
+
+export interface TerminalConnectionErrorCalloutProps {
+  reason: TerminalDisconnectReason;
+  onReconnect: () => void;
+}
+
+export function TerminalConnectionErrorCallout({ reason, onReconnect }: TerminalConnectionErrorCalloutProps) {
+  const message = reason === 'rate_limited'
+    ? 'Terminal input was rate-limited. Your lab is still running; wait a moment and reconnect.'
+    : reason === 'revalidation_required'
+      ? 'Your terminal session needs revalidation. Reconnect to refresh the secure session.'
+      : reason === 'sandbox_capacity_exceeded'
+        ? 'No sandbox capacity is available right now. Retry in a moment; your lab state is preserved.'
+        : 'The terminal sandbox is unavailable. Retry the connection; no lab state was changed.';
+  return (
+    <div role="alert" aria-live="assertive" data-testid="terminal-connection-error-callout" data-reason={reason} className="absolute inset-x-3 bottom-3 z-20 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-critical/60 bg-ink-2/95 px-3.5 py-2.5 shadow-lift backdrop-blur">
+      <span className="min-w-0 flex-1 font-mono text-[12px] text-inv">{message}</span>
+      <button type="button" data-testid="terminal-connection-reconnect" onClick={onReconnect} className="rounded-md bg-green px-2.5 py-1 text-[11.5px] font-semibold text-ink">Reconnect</button>
+    </div>
+  );
 }
 
 /** High-contrast callout shown after WS 1008 POLICY_VIOLATION or ADMIN_UNLOCK_LOCKOUT. */
@@ -508,6 +531,7 @@ export function TerminalPane({
   const [policyDisconnect, setPolicyDisconnect] = useState<TerminalPolicyDisconnectReason | null>(
     initialPolicyDisconnect,
   );
+  const [connectionErrorReason, setConnectionErrorReason] = useState<TerminalDisconnectReason | null>(null);
   const [adminModalState, setAdminModalState] = useState<TerminalAdminModalState>(
     () => initialAdminModalState ?? createInitialTerminalAdminModalState(),
   );
@@ -723,6 +747,7 @@ export function TerminalPane({
   }, [exerciseNumber, terminalSessionId, workspaceResolutions, onWorkspaceRevisionChange]);
 
   const handleDisconnect = useCallback((detail: TerminalDisconnectDetail) => {
+    setConnectionErrorReason(classifyTerminalDisconnect(detail.code, detail.reason));
     const activeSessionId = sessionIdRef.current;
     const activeExerciseNumber = exerciseNumber;
     if (shouldCheckpointWorkspaceOnDisconnect(activeSessionId, activeExerciseNumber, terminalStatusRef.current)) {
@@ -806,6 +831,7 @@ export function TerminalPane({
     setStrikeCounter({ strikes: 0, maxStrikes: 5 });
     setAdminOverride(INITIAL_ADMIN_OVERRIDE_STATE);
     setPolicyDisconnect(null);
+    setConnectionErrorReason(null);
     adminControllerRef.current?.reset();
   }, [sessionId]);
 
@@ -876,10 +902,12 @@ export function TerminalPane({
     setInfoBannerDismissed((prev) => nextInfoBannerDismissedState(prev, 'reconnect'));
     setInfoBannerExpanded(false);
     setStrikeCounter({ strikes: 0, maxStrikes: 5 });
+    setConnectionErrorReason(null);
     setReconnectKey((k) => k + 1);
   }, []);
 
   const handleTerminalReconnect = useCallback(async () => {
+    setConnectionErrorReason(null);
     if (sessionId && shouldReconnectForWorkspaceRetry(status)) {
       try {
         await recoverInterruptedSession(sessionId);
@@ -945,7 +973,9 @@ export function TerminalPane({
     sessionId,
     status,
     policyDisconnect,
-    suppressTransientDisconnect: Boolean(suppressDisconnectBanner || pageUnloading),
+    suppressTransientDisconnect: connectionErrorReason
+      ? false
+      : Boolean(suppressDisconnectBanner || pageUnloading),
     closeCode: disconnectCloseCode,
   });
   const overrideRemaining = effectiveAdminOverride.active
@@ -1099,7 +1129,10 @@ export function TerminalPane({
             onBackHome={onBackHome}
           />
         ) : null}
-        {disconnected ? (
+        {connectionErrorReason && disconnected ? (
+          <TerminalConnectionErrorCallout reason={connectionErrorReason} onReconnect={() => void handleTerminalReconnect()} />
+        ) : null}
+        {disconnected && !connectionErrorReason ? (
           <div
             role="status"
             aria-live="polite"

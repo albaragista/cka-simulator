@@ -5,9 +5,8 @@
  * and `main.ts` share one single fail-closed bootstrap path (auth allowlist,
  * Neon boundary, single-use terminal tickets, and zero-DB `/health` startup).
  */
-import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
@@ -15,6 +14,8 @@ import { assertValidPreviewAuthBypassConfig } from './auth/previewBypass.ts';
 import { hashPassphrase } from './lockscreen.ts';
 import { createMainServer, type MainServerOptions } from './main.ts';
 import { createProcessRunner, type CommandRunner } from './shell.ts';
+import { assertKubectlParity, detectKubectl, selectedKubectlBinary } from './kubectl.ts';
+export { assertKubectlParity, detectKubectl, selectedKubectlBinary } from './kubectl.ts';
 
 /**
  * kubectl for this machine. The first PATH hit can be a foreign-arch binary
@@ -22,65 +23,6 @@ import { createProcessRunner, type CommandRunner } from './shell.ts';
  * from argv and "cannot execute binary file" in the shell, so probe `version`
  * and fall through to the next match. `CKA_KUBECTL` overrides detection.
  */
-export async function detectKubectl(
-  runner: CommandRunner,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<string | undefined> {
-  const isRunnable = async (binary: string) => {
-    const result = await runner
-      .run(binary, ['version', '--client'], { timeoutMs: 4000 })
-      .catch(() => ({ code: 1 }));
-    return result.code === 0;
-  };
-
-  const override = env.CKA_KUBECTL;
-  if (override) {
-    if (await isRunnable(override)) return override;
-    console.warn(`CKA_KUBECTL=${override} is not runnable; falling back to PATH detection.`);
-  }
-
-  // Common install locations that a non-login shell (IDE, launchd, npm script)
-  // may not have on PATH.
-  const home = homedir();
-  const extraDirs = [
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    join(home, '.local', 'bin'),
-    join(home, 'bin'),
-    join(home, '.cka-simulator', 'bin'),
-  ];
-  const dirs = [...(env.PATH ?? '').split(delimiter), ...extraDirs].filter(Boolean);
-
-  const seen = new Set<string>();
-  const unrunnable: string[] = [];
-  for (const dir of dirs) {
-    const candidate = join(dir, 'kubectl');
-    if (seen.has(candidate)) continue;
-    seen.add(candidate);
-    if (!existsSync(candidate)) continue;
-    if (await isRunnable(candidate)) return candidate;
-    unrunnable.push(candidate);
-  }
-
-  if (unrunnable.length > 0) {
-    console.warn(
-      `Found kubectl at ${unrunnable.join(', ')} but none could run (wrong architecture or not executable). ` +
-        'Install a kubectl build for this machine or set CKA_KUBECTL; grading and the terminal are disabled until then.',
-    );
-  } else {
-    console.warn(
-      'kubectl is not installed (not on PATH or in common install locations). ' +
-        'Install it (https://kubernetes.io/docs/tasks/tools/) or set CKA_KUBECTL; grading and the terminal are disabled until then.',
-    );
-  }
-  return undefined;
-}
-
-/** Keep the startup probe's decision authoritative for downstream clients. */
-export function selectedKubectlBinary(detected: string | undefined): string {
-  return detected ?? 'kubectl';
-}
-
 export interface CliServeOptions extends MainServerOptions {
   /** Skip probing PATH for `kubectl` (useful in isolated tests). */
   skipKubectlDetection?: boolean;
@@ -113,6 +55,7 @@ export async function createCliServer(options: CliServeOptions = {}) {
 
   if (kubectl) {
     console.log(`Using kubectl ${kubectl}`);
+    await assertKubectlParity(runner, kubectl);
   }
 
   const workDir = options.workDir ?? runtimeEnv.CKA_WORK_DIR ?? join(homedir(), '.cka-simulator', 'kubeconfigs');

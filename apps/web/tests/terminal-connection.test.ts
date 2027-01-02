@@ -4,10 +4,12 @@ import assert from 'node:assert/strict';
 import { ApiRequestError } from '../src/lib/api.ts';
 import {
   connectTerminalSession,
+  classifyTerminalDisconnect,
   RESIZE_DEBOUNCE_MS,
   TERMINAL_HEARTBEAT_INTERVAL_MS,
   TERMINAL_HANDSHAKE_TIMEOUT_MS,
   type TerminalAdminOverrideState,
+  type TerminalDisconnectDetail,
   type TerminalLike,
   type TerminalPolicyDisconnectReason,
   type TerminalPolicyNotice,
@@ -15,6 +17,74 @@ import {
   type TerminalStatus,
   type TimeoutHandle,
 } from '../src/lib/terminalConnection.ts';
+
+test('classifies reason-specific WS closes without changing policy or lockscreen semantics', () => {
+  assert.equal(classifyTerminalDisconnect(1008, 'rate_limited'), 'rate_limited');
+  assert.equal(classifyTerminalDisconnect(1008, 'terminal message rate limit exceeded'), 'rate_limited');
+  assert.equal(classifyTerminalDisconnect(1008, 'revalidation_required'), 'revalidation_required');
+  assert.equal(classifyTerminalDisconnect(1011, 'SANDBOX_UNAVAILABLE'), 'sandbox_unavailable');
+  assert.equal(classifyTerminalDisconnect(1013, 'SANDBOX_CAPACITY_EXCEEDED'), 'sandbox_capacity_exceeded');
+  assert.equal(classifyTerminalDisconnect(1008, 'POLICY_VIOLATION'), null);
+  assert.equal(classifyTerminalDisconnect(1008, 'LOCKSCREEN_REQUIRED'), null);
+});
+
+test('one policy denial keeps the terminal open, while exactly five blocked decisions map to 1008 POLICY_VIOLATION', () => {
+  const term = new FakeTerminal();
+  const socket = new FakeSocket('ws://terminal');
+  const notices: TerminalPolicyNotice[] = [];
+  const disconnects: TerminalPolicyDisconnectReason[] = [];
+  const statuses: TerminalStatus[] = [];
+  const handle = connectTerminalSession({
+    sessionId: 'policy-sequence', term, refit: () => {}, onStatus: (status) => statuses.push(status),
+    onPolicyNotice: (notice) => notices.push(notice), onPolicyDisconnect: (reason) => disconnects.push(reason),
+    currentOrigin: 'http://localhost:5173', env: { PROD: true },
+    createWebSocket: () => socket, openReadyState: WS_OPEN,
+  });
+  socket.triggerOpen();
+  socket.triggerMessage('root@controlplane:~# ');
+  const blockedFrame = (strikes: number) => JSON.stringify({
+    type: 'policy_notice', severity: 'blocked', code: 'RESTRICTED_COMMAND', commandPreview: 'bad',
+    message: 'blocked', strikes, maxStrikes: 5, timestamp: new Date().toISOString(),
+  });
+  socket.triggerMessage(blockedFrame(1));
+  assert.equal(notices.length, 1);
+  assert.equal(socket.closed, false);
+  assert.equal(statuses.at(-1), 'open');
+  for (let strikes = 2; strikes <= 5; strikes += 1) socket.triggerMessage(blockedFrame(strikes));
+  assert.equal(notices.length, 5);
+  socket.triggerClose(1008, 'POLICY_VIOLATION');
+  assert.deepEqual(disconnects, ['policy_violation']);
+  assert.equal(statuses.at(-1), 'policy_locked');
+  assert.match(term.output.at(-1) ?? '', /5\/5 blocked commands/);
+  handle.dispose();
+});
+
+test('rate-limited close gets one reason-specific disconnect and never counts as a policy denial', () => {
+  const term = new FakeTerminal();
+  const socket = new FakeSocket('ws://terminal');
+  const notices: TerminalPolicyNotice[] = [];
+  const policies: TerminalPolicyDisconnectReason[] = [];
+  const disconnects: TerminalDisconnectDetail[] = [];
+  const statuses: TerminalStatus[] = [];
+  const handle = connectTerminalSession({
+    sessionId: 'rate-limit', term, refit: () => {}, onStatus: (status) => statuses.push(status),
+    onPolicyNotice: (notice) => notices.push(notice), onPolicyDisconnect: (reason) => policies.push(reason),
+    onDisconnect: (detail) => disconnects.push(detail), currentOrigin: 'http://localhost:5173', env: { PROD: true },
+    createWebSocket: () => socket, openReadyState: WS_OPEN,
+  });
+  socket.triggerOpen();
+  socket.triggerMessage('root@controlplane:~# ');
+  handle.sendInput('apiVersion: v1\nkind: Pod\nmetadata:\n  name: valid-paste\n');
+  assert.equal(socket.closed, false);
+  assert.equal(statuses.at(-1), 'open');
+  socket.triggerClose(1008, 'rate_limited');
+  assert.equal(notices.length, 0);
+  assert.deepEqual(policies, []);
+  assert.deepEqual(disconnects, [{ code: 1008, reason: 'rate_limited', suppressed: false }]);
+  assert.equal(statuses.at(-1), 'error');
+  assert.match(term.output.at(-1) ?? '', /session closed/);
+  handle.dispose();
+});
 
 const WS_OPEN = 1;
 const WS_CLOSED = 3;

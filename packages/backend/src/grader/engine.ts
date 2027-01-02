@@ -80,7 +80,11 @@ export async function runSingleCheck(check: Check, client: ClusterClient): Promi
   };
 }
 
-export async function gradeCheckSet(checkSet: CheckSet, client: ClusterClient): Promise<GradeReport> {
+export async function gradeCheckSet(
+  checkSet: CheckSet,
+  client: ClusterClient,
+  options: { priorPassed?: Readonly<Record<string, boolean>> } = {},
+): Promise<GradeReport> {
   const results: CheckResult[] = [];
   let weightSum = 0;
   let awarded = 0;
@@ -90,10 +94,11 @@ export async function gradeCheckSet(checkSet: CheckSet, client: ClusterClient): 
     const weight = check.weight ?? 1;
     weightSum += weight;
 
-    const result = check.script
+    const preserved = check.phase === 'live' && options.priorPassed?.[check.id] === true;
+    const result = preserved ? { code: 0, stdout: 'preserved live verdict', stderr: '' } : check.script
       ? await client.shell(check.script)
       : await client.kubectl(check.args);
-    const ok = evaluateExpectation(check.expect, result);
+    const ok = preserved || evaluateExpectation(check.expect, result);
     if (ok) {
       awarded += weight;
       passed += 1;

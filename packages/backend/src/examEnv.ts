@@ -115,12 +115,15 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       if (opts.sandboxBroker) {
         lines.push(
           'if [ -z "${__CKA_SANDBOX_RC_LOADED:-}" ]; then',
-          `  case ":$PATH:" in *:${quotedDir}:*) ;; *) export PATH=${quotedDir}:"$PATH" ;; esac`,
+          // PATH order is security- and architecture-sensitive.  A foreign
+          // kubectl earlier on PATH must never win merely because the detected
+          // binary's directory appears later in the inherited PATH.
+          `  export PATH=${quotedDir}:"$PATH"`,
           'fi',
         );
       } else {
         lines.push(
-          `case ":$PATH:" in *:${quotedDir}:*) ;; *) export PATH=${quotedDir}:"$PATH" ;; esac`,
+          `export PATH=${quotedDir}:"$PATH"`,
         );
       }
     }
@@ -128,6 +131,9 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
   lines.push('export ETCDCTL_API=3');
   if (opts.clusterName) lines.push(`export CKA_CLUSTER=${shellQuote(opts.clusterName)}`);
 
+  if (opts.kubectlBinary) {
+    lines.push(func('kubectl', `${shellQuote(opts.kubectlBinary)} "$@"`));
+  }
   for (const [name, value] of Object.entries(EXAM_ALIASES)) {
     const target = opts.kubectlBinary ? value.replace(/^kubectl\b/, shellQuote(opts.kubectlBinary)) : value;
     lines.push(func(name, `${target} "$@"`));
@@ -164,8 +170,10 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       lines.push(
         'if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ] && [ ! -L "$HOME/.kube" ] && [ ! -L "$HOME/.kube/config" ]; then',
         '  if [ ! -e "$HOME/.kube" ]; then (umask 077 && command mkdir -p -- "$HOME/.kube") 2>/dev/null || true; fi',
-        `  if [ -d "$HOME/.kube" ] && [ ! -e "$HOME/.kube/config" ] && [ -f ${quotedKubeconfig} ]; then`,
-        `    (umask 077 && command cp -- ${quotedKubeconfig} "$HOME/.kube/config" && command chmod 600 "$HOME/.kube/config") 2>/dev/null || true`,
+        `  if [ -d "$HOME/.kube" ] && [ ! -L "$HOME/.kube/config" ] && [ -f ${quotedKubeconfig} ]; then`,
+        '    if [ ! -e "$HOME/.kube/config" ] || { [ -f "$HOME/.kube/config" ] && [ ! -s "$HOME/.kube/config" ]; }; then',
+        `      (umask 077 && command cp -- ${quotedKubeconfig} "$HOME/.kube/config" && command chmod 600 "$HOME/.kube/config") 2>/dev/null || true`,
+        '    fi',
         '  fi',
         '  if [ -f "$HOME/.kube/config" ] && [ -w "$HOME/.kube/config" ] && [ -z "${__CKA_SANDBOX_RC_LOADED:-}" ]; then',
         '    export KUBECONFIG="$HOME/.kube/config"',
@@ -214,9 +222,27 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
     // Host-mediated zero-Docker-socket `cka_ssh`, strict workspace switcher
     // `__cka_switch_lab`, and out-of-band `DEBUG` policy trap (all locked via
     // `readonly -f` so learner commands cannot redefine them).
+    if ((opts.sandboxBroker.context ?? 'workstation') === 'workstation') initLines.push(
+      '  __cka_materialize_kubeconfig() {',
+      '    [ "${__CKA_KUBECONFIG_MATERIALIZING:-0}" = 1 ] && return 0',
+      '    __CKA_KUBECONFIG_MATERIALIZING=1',
+      '    if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ] && [ ! -L "$HOME/.kube" ] && [ ! -L "$HOME/.kube/config" ] && [ -f ' + shellQuote(opts.kubeconfig ?? '') + ' ]; then',
+      '      command mkdir -p -- "$HOME/.kube" 2>/dev/null || { __CKA_KUBECONFIG_MATERIALIZING=0; return 0; }',
+      '      if [ -e "$HOME/.kube/config" ] && [ ! -f "$HOME/.kube/config" ]; then __CKA_KUBECONFIG_MATERIALIZING=0; return 0; fi',
+      '      if [ ! -e "$HOME/.kube/config" ] || { [ -f "$HOME/.kube/config" ] && [ ! -s "$HOME/.kube/config" ]; }; then',
+      '        (umask 077 && command cp -- ' + shellQuote(opts.kubeconfig ?? '') + ' "$HOME/.kube/config" && command chmod 600 "$HOME/.kube/config") 2>/dev/null || { __CKA_KUBECONFIG_MATERIALIZING=0; return 0; }',
+      '      fi',
+      '      if [ -f "$HOME/.kube/config" ] && command chmod 600 "$HOME/.kube/config" 2>/dev/null && [ -r "$HOME/.kube/config" ] && [ -w "$HOME/.kube/config" ]; then',
+      '        export KUBECONFIG="$HOME/.kube/config"',
+      '      fi',
+      '    fi',
+      '    __CKA_KUBECONFIG_MATERIALIZING=0',
+      '  }',
+    );
     initLines.push(
       '  __cka_json_escape() {',
       '    local s="$1"',
+      "    case \"$s\" in *$'\\x01'*|*$'\\x02'*|*$'\\x03'*|*$'\\x04'*|*$'\\x05'*|*$'\\x06'*|*$'\\x07'*|*$'\\x08'*|*$'\\x0b'*|*$'\\x0c'*|*$'\\x0e'*|*$'\\x0f'*|*$'\\x10'*|*$'\\x11'*|*$'\\x12'*|*$'\\x13'*|*$'\\x14'*|*$'\\x15'*|*$'\\x16'*|*$'\\x17'*|*$'\\x18'*|*$'\\x19'*|*$'\\x1a'*|*$'\\x1b'*|*$'\\x1c'*|*$'\\x1d'*|*$'\\x1e'*|*$'\\x1f'*|*$'\\x7f'*) return 2 ;; esac",
       '    s=${s//\\\\/\\\\\\\\}',
       '    s=${s//\\"/\\\\\\"}',
       "    s=${s//$'\\n'/\\\\n}",
@@ -238,10 +264,46 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       '    fi',
       '    local json="{\\"args\\":[" sep="" arg',
       '    for arg in "$@"; do',
-      '      json="${json}${sep}$(__cka_json_escape "$arg")"',
+      '      local __cka_escaped_arg',
+      '      __cka_escaped_arg=$(__cka_json_escape "$arg") || { printf "ssh: control byte in argument\\n" >&2; return 255; }',
+      '      json="${json}${sep}${__cka_escaped_arg}"',
       '      sep=","',
       '    done',
-      '    json="${json}]}"',
+      '    json="${json}]"',
+      '    local __cka_capture_stdin=0',
+      '    case " $* " in *" tee "*|*" cat "*|*" bash "*|*" sh "*|*" dash "*|*" zsh "*|*" ash "*|*" python "*|*" perl "*|*" ruby "*|*" node "*|*" awk "*|*" sed "*) __cka_capture_stdin=1 ;; esac',
+      '    if [ "$#" -gt 1 ] && [ ! -t 0 ] && [ "$__cka_capture_stdin" -eq 1 ]; then',
+      "      local LC_ALL=C __cka_head=/usr/bin/head __cka_timeout=/usr/bin/timeout __cka_stdin_blob __cka_stdin_payload __cka_stdin_sentinel=$'\\x01'",
+      '      [ -x "$__cka_head" ] || __cka_head=/bin/head',
+      '      [ -x "$__cka_timeout" ] || __cka_timeout=/bin/timeout',
+      '      local __cka_first __cka_rest',
+      '      IFS= read -r -t 1 -N 1 __cka_first || __cka_first=""',
+      '      if [ -n "$__cka_first" ]; then',
+      '        if [ -x "$__cka_timeout" ]; then',
+      '          __cka_stdin_blob=$("$__cka_timeout" 5 "$__cka_head" -c 4096 && printf "%s" "$__cka_stdin_sentinel") || { printf "ssh: unable to read bounded stdin\\n" >&2; return 255; }',
+      '        else',
+      '          local __cka_stdin_file __cka_head_pid __cka_watch_pid __cka_head_status',
+      '          __cka_stdin_file=$(command mktemp /tmp/.cka-stdin.XXXXXX) || { printf "ssh: unable to allocate bounded stdin buffer\\n" >&2; return 255; }',
+      '          ("$__cka_head" -c 4096 && printf "%s" "$__cka_stdin_sentinel") >"$__cka_stdin_file" & __cka_head_pid=$!',
+      '          (sleep 5; kill "$__cka_head_pid" 2>/dev/null) & __cka_watch_pid=$!',
+      '          wait "$__cka_head_pid"; __cka_head_status=$?',
+      '          kill "$__cka_watch_pid" 2>/dev/null || :; wait "$__cka_watch_pid" 2>/dev/null || :',
+      '          if [ "$__cka_head_status" -ne 0 ]; then rm -f "$__cka_stdin_file"; printf "ssh: bounded stdin timeout\\n" >&2; return 255; fi',
+      '          __cka_stdin_blob=$(<"$__cka_stdin_file"); rm -f "$__cka_stdin_file"',
+      '        fi',
+      '        __cka_rest=${__cka_stdin_blob%"$__cka_stdin_sentinel"}',
+      '        __cka_stdin_payload="${__cka_first}${__cka_rest}"',
+      '      else',
+      '        __cka_stdin_payload=""',
+      '      fi',
+      '      if [ -n "$__cka_stdin_payload" ]; then',
+      '        if [ "${#__cka_stdin_payload}" -gt 4096 ]; then printf "ssh: stdin exceeds 4096 bytes\\n" >&2; return 255; fi',
+      '        local __cka_escaped_stdin',
+      '        __cka_escaped_stdin=$(__cka_json_escape "$__cka_stdin_payload") || { printf "ssh: control byte in stdin\\n" >&2; return 255; }',
+      '        json="${json},\\"stdin\\":${__cka_escaped_stdin}"',
+      '      fi',
+      '    fi',
+      '    json="${json}}"',
       '    if [ "$#" -eq 1 ]; then',
       '      curl -sS --max-time 5 --unix-socket "$__CKA_BROKER_SOCK" \\',
       '        -H "X-CKA-Broker-Token: $__CKA_BROKER_TOK" \\',
@@ -294,17 +356,30 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       '    if [[ ! "$__sub" =~ $__re ]]; then',
       '      return 1',
       '    fi',
-      '    command mkdir -p -- "/workspace/$__sub" && builtin cd -- "/workspace/$__sub"',
+      `    command mkdir -p -- "/workspace/$__sub" && builtin cd -- "/workspace/$__sub"${(opts.sandboxBroker.context ?? 'workstation') === 'workstation' ? ' && __cka_materialize_kubeconfig' : ''}`,
       '  }',
       '  __cka_policy_debug() {',
       '    local cmd="$1"',
       '    [ -z "$cmd" ] && return 0',
+      // Bash may prefix BASH_COMMAND with a newline when a command follows a
+      // multiline input; normalize only those framing newlines before routing.
+      '    while [[ "$cmd" == $\'\\n\'* ]]; do cmd=${cmd#$\'\\n\'}; done',
       '    # DEBUG recursively fires for commands used by this handler. Use the',
       '    # immutable call stack as the reentrancy guard; a learner assignment',
       '    # cannot disable policy checks by changing shell state.',
-      '    if [ "${FUNCNAME[1]:-}" = "__cka_policy_debug" ] || [ "${FUNCNAME[1]:-}" = "__cka_switch_lab" ] || [ "${FUNCNAME[1]:-}" = "cka_ssh" ] || [ "${FUNCNAME[1]:-}" = "__cka_json_escape" ]; then',
+      '    if [ "${FUNCNAME[1]:-}" = "__cka_policy_debug" ] || [ "${FUNCNAME[1]:-}" = "__cka_switch_lab" ] || [ "${FUNCNAME[1]:-}" = "__cka_materialize_kubeconfig" ] || [ "${FUNCNAME[1]:-}" = "cka_ssh" ] || [ "${FUNCNAME[1]:-}" = "ssh" ] || [ "${FUNCNAME[1]:-}" = "__cka_json_escape" ]; then',
       '      return 0',
       '    fi',
+      '    # A direct manifest writer is already brokered once; bypass only the',
+      '    # exact safe manifest tee form. Unsafe ssh redirections, substitutions,',
+      '    # and pipelines still reach /policy-check below.',
+      '    case "$cmd" in',
+      '      ssh\\ *|cka_ssh\\ *)',
+      '        case "$cmd" in',
+      '          *"tee /etc/kubernetes/manifests/"*)',
+      "            if [[ \"$cmd\" != *\"|\"* && \"$cmd\" != *\"&\"* && \"$cmd\" != *'$('* && \"$cmd\" != *\"<\"* && \"$cmd\" != *\">\"* && \"$cmd\" != *'`'* && \"$cmd\" != *\";\"* && \"$cmd\" != *$'\\n'* ]]; then return 0; fi ;;",
+      '        esac ;;',
+      '    esac',
       `    local __sq="'"`,
       '    local __sw_re1="^__cka_switch_lab[[:space:]]+${__sq}([a-z0-9][a-z0-9-]{0,63}|mock-exam/[a-z0-9][a-z0-9-]{0,63})${__sq}$"',
       '    local __sw_re2="^__cka_switch_lab[[:space:]]+([a-z0-9][a-z0-9-]{0,63}|mock-exam/[a-z0-9][a-z0-9-]{0,63})$"',
@@ -314,6 +389,8 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       '    case "$cmd" in',
       `      "export PS2='> '"|'export PS2="> "'|"unset PROMPT_COMMAND") return 0 ;;`,
       '    esac',
+      '    local __cka_skip_manifest_forward=0',
+      '    case "$cmd" in ssh\\ *|cka_ssh\\ *) __cka_skip_manifest_forward=1 ;; esac',
       '    local __unsafe_meta=0',
       '    case "$cmd" in',
       "      *'$('*|*'`'*|*'<('*|*'>('*|*'/dev/tcp/'*|*'/dev/udp/'*|*';'*|*'&'*|*'|'*|*'>'*|*'<'*|*$'\\n'*)",
@@ -324,7 +401,16 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       '    # DEBUG return 1 skips the original workstation command.',
       '    case "$cmd" in',
       '      *"/etc/kubernetes/manifests/"*)',
-      '        if [ "${CKA_POLICY_CONTEXT:-workstation}" = "workstation" ]; then',
+      '        if [ "$__cka_skip_manifest_forward" -eq 0 ] && [ "${CKA_POLICY_CONTEXT:-workstation}" = "workstation" ]; then',
+      '          local __forward_cmd="$cmd"',
+      '          __forward_cmd=${__forward_cmd//\\$do/--dry-run=client -o yaml}',
+      '          __forward_cmd=${__forward_cmd//\\$\\{do\\}/--dry-run=client -o yaml}',
+      '          cka_ssh control-plane "$__forward_cmd"',
+      '          return 1',
+      '        fi',
+      '        ;;',
+      '      *"/var/lib/kubelet/"*|*"/etc/kubernetes/"*)',
+      '        if [ "$__cka_skip_manifest_forward" -eq 0 ] && [ "${CKA_POLICY_CONTEXT:-workstation}" = "workstation" ]; then',
       '          local __forward_cmd="$cmd"',
       '          __forward_cmd=${__forward_cmd//\\$do/--dry-run=client -o yaml}',
       '          __forward_cmd=${__forward_cmd//\\$\\{do\\}/--dry-run=client -o yaml}',
@@ -335,7 +421,7 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       '    esac',
       '    if [ "$__unsafe_meta" = "0" ]; then',
       '      case "$cmd" in',
-      '        cka_ssh\\ *|local\\ *|return\\ *|readonly\\ *|export\\ CKA_*|export\\ PS1=*|export\\ PS2=*|export\\ USER=*|export\\ LOGNAME=*)',
+      '        local\\ *|return\\ *|readonly\\ *|export\\ CKA_*|export\\ PS1=*|export\\ PS2=*|export\\ USER=*|export\\ LOGNAME=*)',
       '          return 0 ;;',
       '      esac',
       '    fi',
@@ -357,7 +443,12 @@ export function examShellBootstrap(opts: ShellBootstrapOptions = {}): string {
       '    esac',
       '    return 0',
       '  }',
-      '  readonly -f __cka_json_escape cka_ssh __cka_switch_lab __cka_policy_debug',
+      ...((opts.sandboxBroker.context ?? 'workstation') === 'workstation' ? [
+        '  __cka_materialize_kubeconfig',
+        '  readonly -f __cka_materialize_kubeconfig __cka_json_escape cka_ssh __cka_switch_lab __cka_policy_debug',
+      ] : [
+        '  readonly -f __cka_json_escape cka_ssh __cka_switch_lab __cka_policy_debug',
+      ]),
       '  __CKA_SANDBOX_RC_LOADED=1',
       '  readonly __CKA_SANDBOX_RC_LOADED',
     );

@@ -61,6 +61,7 @@ import {
   DEFAULT_LOCAL_MAX_SANDBOXES,
   DEFAULT_PUBLIC_MAX_SANDBOXES,
   DEFAULT_SANDBOX_RUNTIME_DIR,
+  BROKER_STDIN_IDLE_TIMEOUT_MS,
   MACOS_SANDBOX_BROKER_SOCKET_MAX_BYTES,
   SANDBOX_CONTAINER_BASHRC,
   SANDBOX_CONTAINER_BIN_DIR,
@@ -482,6 +483,64 @@ test('TSB-EDGE-02: parseAndPinSshArgs and TerminalSessionBroker pin targets, rej
     assert.equal(flagRes.statusCode, 200);
     assert.equal((JSON.parse(flagRes.body) as { exitCode: number }).exitCode, 255);
     assert.equal(recordedCalls.length, 4);
+  } finally {
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('broker request body timeout is cleared after end while slow bodies still fail closed', { timeout: 25_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cka-broker-body-timeout-'));
+  const socketPath = join(dir, 'broker.sock');
+  const token = randomBytes(32).toString('hex');
+  const runner: CommandRunner = {
+    async run(): Promise<CommandResult> {
+      // This deliberately exceeds the request-body idle timeout. Once the
+      // body has ended, the broker must let the docker exec finish normally.
+      await new Promise((resolve) => setTimeout(resolve, BROKER_STDIN_IDLE_TIMEOUT_MS + 300));
+      return { code: 0, stdout: 'rm-ok\n', stderr: '' };
+    },
+  };
+  const broker = new TerminalSessionBroker({
+    sessionId: 'sess-broker-body-timeout',
+    clusterName: 'cka-timeout',
+    socketPath,
+    token,
+    runner,
+    isAdminOverrideActive: () => false,
+    onPolicyEvent: () => {},
+  });
+  try {
+    await broker.start();
+    const completed = await unixSocketPost(
+      socketPath,
+      '/ssh/exec',
+      { 'x-cka-broker-token': token, 'content-type': 'application/json' },
+      JSON.stringify({ args: ['control-plane', 'tee /etc/kubernetes/manifests/static-web.yaml'], stdin: 'rm-ok\n' }),
+    );
+    assert.equal(completed.statusCode, 200);
+    assert.equal((JSON.parse(completed.body) as { exitCode: number }).exitCode, 0);
+
+    const slowBody = await new Promise<{ statusCode?: number; error?: Error }>((resolveSlow) => {
+      const body = JSON.stringify({ args: ['control-plane', 'tee /etc/kubernetes/manifests/static-web.yaml'], stdin: 'slow\n' });
+      const req = httpRequest({
+        socketPath,
+        path: '/ssh/exec',
+        method: 'POST',
+        headers: {
+          'x-cka-broker-token': token,
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body, 'utf8'),
+        },
+      }, (res) => {
+        res.resume();
+        res.on('end', () => resolveSlow({ statusCode: res.statusCode ?? 0 }));
+      });
+      req.on('error', (error) => resolveSlow({ error }));
+      req.write(body.slice(0, 1));
+      setTimeout(() => req.end(body.slice(1)), BROKER_STDIN_IDLE_TIMEOUT_MS + 250);
+    });
+    assert.ok(slowBody.statusCode === 413 || slowBody.error, 'slow request body must be rejected');
   } finally {
     await broker.close();
     rmSync(dir, { recursive: true, force: true });
@@ -4656,6 +4715,118 @@ test('Live Docker kindest/node E2E (SBXSTAGE-MAC-03): TerminalSandboxManager.pre
   }
 });
 
+test('Live Docker broker E2E: manifest rm/ls/cat/tee survives slow exec, reconnect, and lab switch', { timeout: 180_000 }, async (t) => {
+  if (process.env.CKA_RUN_REAL_BROKER_E2E !== '1') {
+    t.skip('set CKA_RUN_REAL_BROKER_E2E=1 to run the isolated real-broker Docker regression');
+    return;
+  }
+  let kindestImage: string | undefined;
+  let runningControlPlane: string | undefined;
+  try {
+    const images = execFileSync('docker', ['images', '--format', '{{.Repository}}:{{.Tag}}'], { encoding: 'utf8' });
+    kindestImage = images.split(/\r?\n/).map((line) => line.trim()).find((line) => /^kindest\/node:[^\s<>]+$/.test(line));
+    const containers = execFileSync('docker', ['ps', '--format', '{{.Names}}'], { encoding: 'utf8' });
+    runningControlPlane = containers.split(/\r?\n/).map((line) => line.trim()).find((line) => /-control-plane$/.test(line));
+  } catch {
+    // Skip below when Docker is unavailable; this is intentionally a real-host
+    // regression and must not turn hermetic CI into an implicit Docker test.
+  }
+  const hostKubeconfig = process.env.KUBECONFIG?.split(':')[0] ?? join(process.env.HOME ?? '', '.kube', 'config');
+  if (!kindestImage || !runningControlPlane || !existsSync(hostKubeconfig)) {
+    t.skip('Docker, a running kind control-plane, and a host kubeconfig are required');
+    return;
+  }
+
+  const suffix = '-control-plane';
+  const clusterName = runningControlPlane.endsWith(suffix)
+    ? runningControlPlane.slice(0, -suffix.length)
+    : '';
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(clusterName)) {
+    t.skip('running kind control-plane name is not a safe cluster name');
+    return;
+  }
+
+  const sessionId = `sess-live-broker-${randomBytes(8).toString('hex')}`;
+  const policyEvents: Array<{ command: string; source: string; code: string }> = [];
+  const manager = new TerminalSandboxManager({
+    env: {
+      ...process.env,
+      CKA_TERMINAL_SANDBOX_MODE: 'container',
+      CKA_TERMINAL_SANDBOX_IMAGE: kindestImage,
+    },
+  });
+  let launch: Awaited<ReturnType<TerminalSandboxManager['prepareLaunch']>> | null = null;
+  let pty: PtyProcessLike | null = null;
+  let chunks: string[] = [];
+  let exited = false;
+
+  const start = async (workspaceSubpath: string): Promise<void> => {
+    launch = await manager.prepareLaunch({
+      sessionId,
+      clusterName,
+      kubeconfig: hostKubeconfig,
+      workspaceSubpath,
+      isAdminOverrideActive: () => false,
+      onPolicyEvent: (event) => policyEvents.push({ command: event.command, source: event.source, code: event.decision.code }),
+    });
+    const created = await launch.createContainer?.();
+    assert.ok(created, 'real manager launch must create a Docker container');
+    chunks = [];
+    exited = false;
+    pty = await createPty({ shell: launch.shell, args: created.startArgs, env: launch.env, cwd: launch.cwd });
+    pty.onData((chunk) => chunks.push(chunk));
+    pty.onExit(() => { exited = true; });
+    await waitFor(() => stripAnsiCodes(chunks.join('')).includes(`learner@cka-sandbox:~/${workspaceSubpath}$ `), 25_000);
+  };
+  const run = async (command: string, marker: string): Promise<string> => {
+    assert.ok(pty, 'PTY must be active');
+    pty.write(`${command}\nprintf '%s\\n' '${marker}'\n`);
+    // The PTY echoes the submitted command, so waiting for a bare marker can
+    // return before the command executes. Match a standalone output line.
+    await waitFor(() => new RegExp(`(?:^|[\\r\\n])${marker}(?:[\\r\\n]|$)`).test(stripAnsiCodes(chunks.join(''))), 25_000);
+    return stripAnsiCodes(chunks.join(''));
+  };
+
+  try {
+    await start('lab-10-static-pod');
+    // Exercise the exact workstation DEBUG -> cka_ssh -> broker path from the
+    // lab subpath, ~/.kube, and /workspace. No token or stdin bytes are logged.
+    await run("printf 'broker-manifest\\n' | cka_ssh control-plane \"tee /etc/kubernetes/manifests/cka-wave1.yaml\"", 'E2E_TEE_1');
+    assert.match(await run('cka_ssh control-plane "cat /etc/kubernetes/manifests/cka-wave1.yaml"', 'E2E_CAT_1'), /broker-manifest/);
+    assert.match(await run('cka_ssh control-plane "ls -l /etc/kubernetes/manifests/cka-wave1.yaml"', 'E2E_LS_1'), /cka-wave1\.yaml/);
+    await run('cd ~/.kube', 'E2E_HOME');
+    await run('cd /workspace', 'E2E_WORKSPACE');
+    const removed = await run('cka_ssh control-plane "rm -f /etc/kubernetes/manifests/cka-wave1.yaml"', 'E2E_RM');
+    assert.doesNotMatch(removed, /broker request failed|lab node broker unavailable/);
+
+    // A remote command that outlives the body-idle window must still return.
+    const slowExec = await run('cka_ssh control-plane "sleep 6 && echo E2E_SLOW_REMOTE"', 'E2E_SLOW');
+    assert.match(slowExec, /E2E_SLOW_REMOTE/);
+    assert.doesNotMatch(slowExec, /broker request failed|lab node broker unavailable|cka-policy: command blocked/);
+    const reconnectPty = pty as unknown as PtyProcessLike;
+    reconnectPty.kill();
+    await waitFor(() => exited, 10_000);
+    const reconnectLaunch = launch as unknown as Awaited<ReturnType<TerminalSandboxManager['prepareLaunch']>>;
+    await reconnectLaunch.cleanupContainerOnly();
+    launch = null;
+
+    // Reconnect through the same manager/session and switch to another lab
+    // subpath before repeating the manifest broker flow.
+    await start('lab-11-node-filesystem');
+    await run("printf 'broker-manifest-2\\n' | cka_ssh control-plane \"tee /etc/kubernetes/manifests/cka-wave1.yaml\"", 'E2E_TEE_2');
+    assert.match(await run('cka_ssh control-plane "cat /etc/kubernetes/manifests/cka-wave1.yaml"', 'E2E_CAT_2'), /broker-manifest-2/);
+    assert.equal(policyEvents.some((event) => event.command.includes(launch!.broker.token)), false);
+    assert.equal(policyEvents.some((event) => event.command.includes('broker-manifest')), false);
+    assert.equal(policyEvents.length, 0, 'safe manifest broker flow must emit no policy events');
+  } finally {
+    const finalPty = pty as PtyProcessLike | null;
+    if (finalPty && !exited) finalPty.kill();
+    const finalLaunch = launch as unknown as Awaited<ReturnType<TerminalSandboxManager['prepareLaunch']>> | null;
+    if (finalLaunch) await finalLaunch.cleanupContainerOnly().catch(() => {});
+    await manager.close();
+  }
+});
+
 test('SBXKC-01: exercise labs and mock exams copy read-only kubeconfig to writable 0600 $HOME/.kube/config while preserving :ro mount and symlink guards', () => {
   // 1. Container run args still mount /etc/cka-sandbox/kubeconfig :ro (TSB-EDGE-01 + SANDBOX_MOUNT_GUARD_SCRIPT)
   const runArgs = buildSandboxDockerRunArgs({
@@ -4696,8 +4867,8 @@ test('SBXKC-01: exercise labs and mock exams copy read-only kubeconfig to writab
   //    to writable 0600 $HOME/.kube/config before DEBUG trap, preserve edits across
   //    re-source & nested bash -i, and never follow symlinks.
   const cases = [
-    { label: 'exercise-lab', initialWorkspaceSubpath: 'lab-01-pod-basics' },
-    { label: 'mock-exam', initialWorkspaceSubpath: 'mock-exam/mock-1-20261221-120000' },
+    { label: 'exercise-lab', initialWorkspaceSubpath: 'lab-01-pod-basics', emptyTarget: true },
+    { label: 'mock-exam', initialWorkspaceSubpath: 'mock-exam/mock-1-20261221-120000', emptyTarget: false },
   ];
 
   for (const tc of cases) {
@@ -4743,6 +4914,13 @@ test('SBXKC-01: exercise labs and mock exams copy read-only kubeconfig to writab
         ETCDCTL_API: '3',
       };
 
+      // An empty restored target must be repopulated from the mounted source;
+      // the other case exercises a genuinely missing target.
+      if (tc.emptyTarget) {
+        mkdirSync(join(homeDir, '.kube'), { recursive: true, mode: 0o700 });
+        writeFileSync(join(homeDir, '.kube', 'config'), '', { encoding: 'utf8', mode: 0o600 });
+      }
+
       // Simulate `kn exercise-01` creating a lock file + modifying $HOME/.kube/config,
       // then re-sourcing ~/.bashrc and launching a nested bash -i subshell.
       const out = execFileSync(
@@ -4757,6 +4935,10 @@ test('SBXKC-01: exercise labs and mock exams copy read-only kubeconfig to writab
             'printf "# namespace: exercise-01\\n" >> "$KUBECONFIG"',
             `source ${JSON.stringify(rcPath)}`,
             'printf "KC2=%s\\n" "$KUBECONFIG"',
+            'printf "PERSIST=%s\\n" "$(grep -c \'# namespace: exercise-01\' "$KUBECONFIG")"',
+            ': > "$KUBECONFIG"',
+            '__cka_materialize_kubeconfig',
+            'test -s "$KUBECONFIG" && printf "RESTORED=1\\n"',
             'bash --rcfile "$HOME/.bashrc" -c \'printf "KC3=%s\\n" "$KUBECONFIG"\'',
           ].join('\n'),
         ],
@@ -4767,9 +4949,11 @@ test('SBXKC-01: exercise labs and mock exams copy read-only kubeconfig to writab
       assert.ok(out.includes(`KC1=${expectedKc}`), `${tc.label}: KUBECONFIG must point to $HOME/.kube/config (got: ${out})`);
       assert.ok(out.includes('WRITABLE=1'), `${tc.label}: $HOME/.kube/config must be writable`);
       assert.ok(out.includes(`KC2=${expectedKc}`), `${tc.label}: re-sourcing must keep KUBECONFIG at $HOME/.kube/config`);
+      assert.ok(out.includes('PERSIST=1'), `${tc.label}: re-sourcing must preserve a non-empty learner edit`);
+      assert.ok(out.includes('RESTORED=1'), `${tc.label}: empty target must be rematerialized from the read-only source`);
       assert.ok(out.includes(`KC3=${expectedKc}`), `${tc.label}: nested bash must keep KUBECONFIG at $HOME/.kube/config`);
       assert.equal(statSync(expectedKc).mode & 0o777, 0o600, `${tc.label}: $HOME/.kube/config must have mode 0600`);
-      assert.ok(readFileSync(expectedKc, 'utf8').includes('# namespace: exercise-01'), `${tc.label}: edits must persist across re-source`);
+      assert.ok(readFileSync(expectedKc, 'utf8').includes('current-context:'), `${tc.label}: rematerialized kubeconfig must remain readable and active`);
       assert.equal(readFileSync(roKcPath, 'utf8'), SAMPLE_HOST_KUBECONFIG, `${tc.label}: source :ro kubeconfig must remain untouched`);
 
       // Symlink guard: pre-existing $HOME/.kube/config symlink must not be overwritten or exported
