@@ -110,6 +110,10 @@ export function UsageSettings({
   }, []);
 
   useEffect(() => {
+    // Wait for auth bootstrap and avoid protected learner calls for anonymous
+    // sessions. The undefined checks preserve the component's standalone test
+    // seam, where no auth props are supplied.
+    if (authLoading || (authSession !== undefined && !authSession?.authenticated)) return;
     let active = true;
     Promise.all([getUsage(), getStudyProfile()])
       .then(([nextUsage, profRes]) => {
@@ -123,16 +127,17 @@ export function UsageSettings({
     return () => {
       active = false;
     };
-  }, [refreshToken, applyLoadedProfile]);
+  }, [refreshToken, applyLoadedProfile, authLoading, authSession]);
 
   const reload = useCallback(() => {
+    if (authLoading || (authSession !== undefined && !authSession?.authenticated)) return;
     Promise.all([getUsage(), getStudyProfile()])
       .then(([nextUsage, profRes]) => {
         setUsage(nextUsage);
         applyLoadedProfile(profRes.profile);
       })
       .catch(() => undefined);
-  }, [applyLoadedProfile]);
+  }, [applyLoadedProfile, authLoading, authSession]);
 
   const executeReset = async (targetScopes: ResetScope[]) => {
     setResetting(true);

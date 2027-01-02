@@ -115,6 +115,23 @@ test('GoogleDriveSyncCard renders loading, unconfigured, signed-out, profile-onl
   assert.match(notEnabledHtml, /Sign out/);
 });
 
+test('GoogleDriveSyncCard tolerates null and partial auth/Drive bootstrap state', () => {
+  for (const session of [
+    null,
+    { configured: true, authenticated: false, user: null, drive: undefined },
+    { configured: true, authenticated: true, user: null, drive: { lastStatus: undefined } },
+  ]) {
+    assert.doesNotThrow(() =>
+      renderToStaticMarkup(
+        React.createElement(GoogleDriveSyncCard, {
+          session: session as AuthSessionWire,
+          loading: false,
+        }),
+      ),
+    );
+  }
+});
+
 test('GoogleDriveSyncCard renders enabled sync controls, all status badges, and actionable error banners', () => {
   // Enabled & Synced with Auto-sync on
   const syncedHtml = renderToStaticMarkup(
