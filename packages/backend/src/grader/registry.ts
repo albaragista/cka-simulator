@@ -32,6 +32,9 @@ export interface ActionableCheck {
   script?: string;
   expectationKind: Expectation['kind'];
   expectedValue?: string;
+  /** Legacy authoring/API alias for the expectation value. Kept alongside the
+   * lossless expectation fields so older admin data can round-trip. */
+  expectedOutput?: string;
   pattern?: string;
   flags?: string;
   phase?: 'live' | 'post-cleanup';
@@ -152,6 +155,14 @@ function isActionableCheck(check: Check): boolean {
   return Boolean(check.title.trim() && (check.script?.trim() || check.args.length > 0));
 }
 
+function canonicalCommandText(command: string): string {
+  return command.trim().replace(/^k(?=\s)/, 'kubectl').replace(/\s+/g, ' ');
+}
+
+function expectationKey(expect: Check['expect']): string {
+  return JSON.stringify(expect);
+}
+
 const EVIDENCE_ONLY = /\bevidence[- ]only\b|\bnon[- ]scoring\b/i;
 const CONDITION = /\b(?:should|must|expected(?:\s+to)?|requires?)\b\s*(.*)$/i;
 
@@ -198,11 +209,16 @@ export function parseVerifyChecks(exercise: DerivableExercise): ParsedVerifyChec
       if (!VERIFY_COMMAND.test(command) || (UNSAFE.test(command) && !variableSafe)) { pending = null; continue; }
       const inline = line.match(/\s+#\s*(?:should|must|expected)\b\s*(.*)$/i);
       const expectation = conditionExpectation(inline?.[1] ?? pending?.condition ?? '');
-      if (seen.has(command)) { pending = null; continue; }
-      seen.add(command);
       const script = variables.length ? `${variables.map((name) => assignments.get(name)).join('\n')}\n${command}` : undefined;
-      if (expectation) parsed.push({ command, expect: expectation, title: pending?.title ?? inline?.[1], script });
-      else parsed.push({ command, expect: expectationFor(command), script });
+      const expect = expectation ?? expectationFor(command);
+      // Verify content is often duplicated across imported blocks and may use
+      // `k` in one place and `kubectl` in another. Keep the first occurrence;
+      // its condition is the strongest authored signal for that command.
+      const key = canonicalCommandText(command);
+      if (seen.has(key)) { pending = null; continue; }
+      seen.add(key);
+      if (expectation) parsed.push({ command, expect, title: pending?.title ?? inline?.[1], script });
+      else parsed.push({ command, expect, script });
       pending = null;
     }
   }
@@ -244,16 +260,17 @@ export function checkSetFor(exercise: DerivableExercise): CheckSet {
   const checks: Check[] = set.checks.filter(isActionableCheck).map((check) => ({ ...check, expectedExitCode: check.expectedExitCode ?? 0 }));
   if (authored) return { ...set, checks };
   const canonicalCommand = (check: Check): string => {
-    if (check.script) return check.script.trim().replace(/^k(?=\s)/, 'kubectl').replace(/\s+/g, ' ');
-    return `kubectl ${check.args.join(' ')}`.replace(/^kubectl kubectl\b/, 'kubectl').replace(/^kubectl k\b/, 'kubectl').replace(/\s+/g, ' ').trim();
+    if (check.script) return canonicalCommandText(check.script);
+    return canonicalCommandText(`kubectl ${check.args.join(' ')}`).replace(/^kubectl kubectl\b/, 'kubectl').replace(/^kubectl k\b/, 'kubectl');
   };
   const seenIds = new Set(checks.map((check) => check.id));
-  const seenCommands = new Set(checks.map(canonicalCommand));
+  const seenChecks = new Set(checks.map((check) => `${canonicalCommand(check)}\n${expectationKey(check.expect)}`));
   for (const check of explicit) {
     const command = canonicalCommand(check);
-    if (seenIds.has(check.id) || seenCommands.has(command)) continue;
+    const key = `${command}\n${expectationKey(check.expect)}`;
+    if (seenIds.has(check.id) || seenChecks.has(key)) continue;
     seenIds.add(check.id);
-    seenCommands.add(command);
+    seenChecks.add(key);
     checks.push(check);
   }
   return { ...set, checks };
@@ -271,6 +288,7 @@ export function actionableCheckFromCheck(check: Check): ActionableCheck {
     ...(check.script ? { script: check.script } : { argv: [...check.args] }),
     expectationKind: check.expectationKind ?? check.expect.kind,
     ...(expectedValue !== undefined ? { expectedValue } : {}),
+    ...(expectedValue !== undefined && (authored.kind === 'equals' || authored.kind === 'contains') ? { expectedOutput: expectedValue } : {}),
     ...(pattern !== undefined ? { pattern } : {}),
     ...(flags !== undefined ? { flags } : {}),
     ...(check.hint !== undefined ? { hint: check.hint } : {}),
