@@ -29,7 +29,7 @@ import { REPO_ROOT, type ContentBundle } from './content.ts';
 import { DOMAIN_IDS, layoutStudyPath, pickBestPath, type Exercise, type LearnerProfile, type StudyPath } from '@cka/content';
 import { examStatus, revealQuestion, submitExam, type SubmitReason } from './exam.ts';
 import { gradeCheckSet, runSingleCheck, commandOf, describeExpectation } from './grader/engine.ts';
-import { actionableCheckFromCheck, labTaskChecks, checkSetFor } from './grader/registry.ts';
+import { actionableCheckFromCheck, labTaskChecks, checkSetFor, normalizeVerificationChecks } from './grader/registry.ts';
 import { projectCanonicalLabs } from './canonicalLabs.ts';
 import { normalizeVerificationCommand } from './verification.ts';
 import { authoredExamCheckSet } from './grader/exam-checks.ts';
@@ -329,6 +329,100 @@ function exerciseSummary(exercise: ContentBundle['exercises'][number]) {
     runnable: exercise.runnable,
     requirements: exercise.requirements,
     countsTowardWeight: exercise.countsTowardWeight,
+  };
+}
+
+/**
+ * Build the learner-facing grading contract from the same check set used by
+ * POST /grade.  Content fields are optional legacy authoring data, so the API
+ * must not leak an empty `actionableChecks` field when a derived set exists.
+ * Labs that cannot run on kind are classified explicitly and never receive
+ * checks that would imply they are gradeable in this environment.
+ */
+function learnerGradingFields(exercise: ContentBundle['exercises'][number]) {
+  if (exercise.runnable === 'not-on-kind') {
+    return {
+      actionableChecks: [],
+      commandValidations: [],
+      grading: { status: 'unsupported' as const, reason: exercise.runnableReason ?? 'This lab is not supported on kind.' },
+    };
+  }
+
+  const set = checkSetFor(exercise);
+  const checks = set.checks.map((check) => ({
+    ...actionableCheckFromCheck(check),
+    target: commandOf(check),
+    command: commandOf(check),
+    expectedExitCode: check.expectedExitCode ?? 0,
+  }));
+  const byId = new Map(checks.map((check) => [check.id, check]));
+  const projection = projectCanonicalLabs([exercise])[0]!;
+  const commandValidations = projection.verificationRows.map((row) => {
+    const check = row.checkId ? byId.get(row.checkId) : undefined;
+    return {
+      id: row.id,
+      title: row.title,
+      target: row.command,
+      command: row.command,
+      executionMode: check?.executionMode ?? 'argv',
+      expectedExitCode: row.expectedExitCode,
+      gradeable: row.actionable,
+      ...(check?.expectationKind ? { expectationKind: check.expectationKind } : {}),
+      ...(check?.expectedValue !== undefined ? { expectedValue: check.expectedValue } : {}),
+      ...(check?.pattern !== undefined ? { pattern: check.pattern } : {}),
+      ...(check?.flags !== undefined ? { flags: check.flags } : {}),
+      ...(row.condition ? { condition: row.condition } : {}),
+    };
+  });
+  // Some reviewed labs (for example Lab 17) have an intentional authored
+  // check without a literal `## Verify` command. Keep the API contract
+  // complete by exposing that check as its own validation row.
+  if (commandValidations.length === 0) {
+    commandValidations.push(...checks.map((check) => ({
+      id: check.id,
+      title: check.title,
+      target: check.target,
+      command: check.target,
+      executionMode: check.executionMode,
+      expectedExitCode: check.expectedExitCode,
+      gradeable: true,
+      expectationKind: check.expectationKind,
+      ...(check.expectedValue !== undefined ? { expectedValue: check.expectedValue } : {}),
+      ...(check.pattern !== undefined ? { pattern: check.pattern } : {}),
+      ...(check.flags !== undefined ? { flags: check.flags } : {}),
+    })));
+  }
+  // Preserve explicit authoring rows (including canonical admin overrides)
+  // that are not represented by a Verify block.
+  const explicitRows = normalizeVerificationChecks(
+    exercise.number,
+    Array.isArray((exercise as unknown as Record<string, unknown>).commandValidations)
+      ? (exercise as unknown as Record<string, unknown>).commandValidations as unknown[]
+      : [],
+  );
+  const knownCommands = new Set(commandValidations.map((row) => row.command));
+  for (const check of explicitRows) {
+    const command = commandOf(check);
+    if (knownCommands.has(command)) continue;
+    knownCommands.add(command);
+    commandValidations.push({
+      id: check.id,
+      title: check.title,
+      target: command,
+      command,
+      executionMode: check.executionMode ?? (check.script ? 'script' : 'argv'),
+      expectedExitCode: check.expectedExitCode ?? 0,
+      gradeable: true,
+      expectationKind: check.expectationKind ?? check.expect.kind,
+      ...(check.expectedValue !== undefined ? { expectedValue: check.expectedValue } : {}),
+      ...(check.pattern !== undefined ? { pattern: check.pattern } : {}),
+      ...(check.flags !== undefined ? { flags: check.flags } : {}),
+    });
+  }
+  return {
+    actionableChecks: checks,
+    commandValidations,
+    grading: { status: 'available' as const, source: set.source },
   };
 }
 
@@ -3351,7 +3445,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get('/api/exercises', async () =>
     deps.content.exercises.map((source) => {
       const exercise = applyCanonicalOverride(source, canonicalOverride(source.number));
-      const effectiveFields = exercise as unknown as Record<string, unknown>;
+      const gradingFields = learnerGradingFields(exercise);
       return {
         ...exerciseSummary(exercise),
         summary: exercise.summary,
@@ -3366,8 +3460,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         context: exercise.context,
         setupProse: exercise.setupProse,
         verifyBlocks: exercise.verifyBlocks,
-        commandValidations: effectiveFields.commandValidations,
-        actionableChecks: effectiveFields.actionableChecks,
+        // Canonical content overrides remain authoritative when supplied, but
+        // the published learner API always exposes the effective grader set.
+        ...gradingFields,
         cleanupBlocks: exercise.cleanupBlocks,
         resources: exercise.resources,
         runnableReason: exercise.runnableReason,
