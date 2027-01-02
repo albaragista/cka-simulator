@@ -64,6 +64,14 @@ export interface GoogleDriveSyncCardProps {
 }
 
 const DEFAULT_RETURN_TO = '/#settings';
+const DEFAULT_DRIVE_SYNC_STATE = {
+  scopeGranted: false,
+  enabled: false,
+  autoSync: false,
+  lastSyncedAt: null,
+  lastStatus: 'idle' as DriveSyncStatus,
+  lastError: null,
+};
 
 function statusBadgeStyle(status: DriveSyncStatus): string {
   switch (status) {
@@ -112,6 +120,10 @@ export function GoogleDriveSyncCard({
   const session = isControlled ? (controlledSession ?? null) : localSession;
   const loading = isControlled ? Boolean(controlledLoading) : localLoading;
   const sessionError = isControlled ? (controlledSessionError ?? null) : localSessionError;
+  // Auth bootstrap responses can be temporarily absent or partial. Keep the
+  // card render-safe while the parent replaces them with the complete session.
+  const drive = { ...DEFAULT_DRIVE_SYNC_STATE, ...(session?.drive ?? {}) };
+  const normalizedSession = session ? { ...session, drive } : null;
 
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [busyAction, setBusyAction] = useState<
@@ -137,13 +149,13 @@ export function GoogleDriveSyncCard({
 
   useEffect(() => {
     if (
-      session?.drive.lastStatus === 'synced' ||
-      (session?.drive.lastStatus === 'idle' && !session.drive.lastError)
+      drive.lastStatus === 'synced' ||
+      (drive.lastStatus === 'idle' && !drive.lastError)
     ) {
       setDismissedErrorSignature(null);
       setConfirmOverwriteRemote(false);
     }
-  }, [session?.drive.lastStatus, session?.drive.lastError]);
+  }, [drive.lastStatus, drive.lastError]);
 
   const commitSession = useCallback(
     (next: AuthSessionWire) => {
@@ -196,8 +208,8 @@ export function GoogleDriveSyncCard({
       autoOpenPreview &&
       session?.authenticated &&
       !session.isPreviewBypass &&
-      session.drive.scopeGranted &&
-      !session.drive.enabled &&
+      drive.scopeGranted &&
+      !drive.enabled &&
       !previewOpen
     ) {
       onAutoOpenPreviewConsumed?.();
@@ -228,7 +240,7 @@ export function GoogleDriveSyncCard({
         commitSession({
           ...session,
           drive: {
-            ...session.drive,
+            ...drive,
             enabled: true,
             lastSyncedAt: result.syncedAt,
             lastStatus: 'synced',
@@ -254,7 +266,7 @@ export function GoogleDriveSyncCard({
     setConfirmOverwriteRemote(false);
     commitSession({
       ...session,
-      drive: { ...session.drive, lastStatus: 'syncing', lastError: null },
+      drive: { ...drive, lastStatus: 'syncing', lastError: null },
     });
     try {
       const result = await runDriveSync({
@@ -265,7 +277,7 @@ export function GoogleDriveSyncCard({
       commitSession({
         ...session,
         drive: {
-          ...session.drive,
+          ...drive,
           lastSyncedAt: result.syncedAt,
           lastStatus: 'synced',
           lastError: null,
@@ -281,7 +293,7 @@ export function GoogleDriveSyncCard({
       commitSession({
         ...session,
         drive: {
-          ...session.drive,
+          ...drive,
           lastStatus: 'error',
           lastError: classified.message,
         },
@@ -299,11 +311,11 @@ export function GoogleDriveSyncCard({
     setDismissedErrorSignature(null);
     commitSession({
       ...session,
-      drive: { ...session.drive, lastStatus: 'syncing', lastError: null },
+      drive: { ...drive, lastStatus: 'syncing', lastError: null },
     });
     try {
       const { result, nextSession, statusMessage: nextStatusMessage } =
-        await executeDrivePushOverwrite(session, getThemeSyncPayload());
+        await executeDrivePushOverwrite(normalizedSession!, getThemeSyncPayload());
       setConfirmOverwriteRemote(false);
       applySyncedTheme(result.clientLocalStorage, result.syncedAt);
       commitSession(nextSession);
@@ -315,7 +327,7 @@ export function GoogleDriveSyncCard({
       commitSession({
         ...session,
         drive: {
-          ...session.drive,
+          ...drive,
           lastStatus: 'error',
           lastError: classified.message,
         },
@@ -326,14 +338,14 @@ export function GoogleDriveSyncCard({
   };
 
   const handleDismissError = () => {
-    const rawErrorForSig = session?.drive.lastError ?? actionError?.message ?? null;
+    const rawErrorForSig = drive.lastError ?? actionError?.message ?? null;
     setActionError(null);
     setConfirmOverwriteRemote(false);
-    if (session?.drive || rawErrorForSig) {
+    if (session || rawErrorForSig) {
       setDismissedErrorSignature(
         buildPersistedDriveErrorSignature({
           lastError: rawErrorForSig,
-          lastSyncedAt: session?.drive.lastSyncedAt ?? null,
+          lastSyncedAt: drive.lastSyncedAt ?? null,
         }),
       );
     }
@@ -341,7 +353,7 @@ export function GoogleDriveSyncCard({
 
   const handleToggleAutoSync = async () => {
     if (!session) return;
-    const nextAutoSync = !session.drive.autoSync;
+    const nextAutoSync = !drive.autoSync;
     setBusyAction('settings');
     setActionError(null);
     try {
@@ -414,7 +426,7 @@ export function GoogleDriveSyncCard({
             lastSyncedAt: null,
             lastStatus: 'idle',
             lastError: null,
-            syncDebounceMs: session.drive.syncDebounceMs,
+            syncDebounceMs: drive.syncDebounceMs,
           },
         });
       }
@@ -432,21 +444,21 @@ export function GoogleDriveSyncCard({
   };
 
   const persistedDriveError = !actionError
-    ? resolvePersistedDriveError(session, dismissedErrorSignature)
+    ? resolvePersistedDriveError(normalizedSession, dismissedErrorSignature)
     : null;
 
   const displayedError = actionError ?? persistedDriveError;
   const canOverwriteRemoteNow = Boolean(
     displayedError?.canOverwriteRemote &&
       session?.authenticated &&
-      session.drive.scopeGranted &&
-      session.drive.enabled,
+      drive.scopeGranted &&
+      drive.enabled,
   );
-  const debounceSec = Math.round(resolveSyncDebounceMs(session) / 1000);
+  const debounceSec = Math.round(resolveSyncDebounceMs(normalizedSession) / 1000);
   const badgeStatus: DriveSyncStatus =
     busyAction === 'sync' || busyAction === 'overwrite'
       ? 'syncing'
-      : (session?.drive.lastStatus ?? 'idle');
+      : drive.lastStatus;
 
   return (
     <section
@@ -466,7 +478,7 @@ export function GoogleDriveSyncCard({
             Back up and sync study progress, attempts, read articles, and theme preference across devices via your private Google Drive app folder.
           </p>
         </div>
-        {session?.authenticated && !session.isPreviewBypass && session.drive.scopeGranted && session.drive.enabled ? (
+        {session?.authenticated && !session.isPreviewBypass && drive.scopeGranted && drive.enabled ? (
           <span
             data-testid="drive-sync-status"
             className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${statusBadgeStyle(
@@ -637,7 +649,7 @@ export function GoogleDriveSyncCard({
           </div>
 
           {/* State A: Signed in, profile-only (Drive scope not granted) */}
-          {!session.drive.scopeGranted ? (
+          {!drive.scopeGranted ? (
             <div
               data-testid="google-profile-only"
               className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-ink-line bg-ink px-3.5 py-3"
@@ -658,7 +670,7 @@ export function GoogleDriveSyncCard({
                 Connect Google Drive
               </button>
             </div>
-          ) : !session.drive.enabled ? (
+          ) : !drive.enabled ? (
             /* State B: Drive scope granted, not yet enabled */
             <div
               data-testid="google-drive-not-enabled"
@@ -687,7 +699,7 @@ export function GoogleDriveSyncCard({
                 <div className="text-[12px] text-inv-muted">
                   <span className="font-medium text-inv">Last synced:</span>{' '}
                   <span data-testid="drive-last-synced" className="font-mono tabular-nums">
-                    {session.drive.lastSyncedAt ? formatDateTime(session.drive.lastSyncedAt) : 'Never'}
+                    {drive.lastSyncedAt ? formatDateTime(drive.lastSyncedAt) : 'Never'}
                   </span>
                 </div>
 
@@ -715,7 +727,7 @@ export function GoogleDriveSyncCard({
                 <button
                   type="button"
                   role="switch"
-                  aria-checked={session.drive.autoSync}
+                  aria-checked={drive.autoSync}
                   aria-labelledby="drive-auto-sync-label"
                   aria-describedby="drive-auto-sync-desc"
                   disabled={busyAction !== null}
@@ -726,7 +738,7 @@ export function GoogleDriveSyncCard({
                   <span
                     aria-hidden
                     className={`inline-flex h-6 w-11 items-center rounded-full border p-0.5 transition-colors ${
-                      session.drive.autoSync
+                      drive.autoSync
                         ? 'border-green/50 bg-green/30'
                         : 'border-ink-line bg-ink-3'
                     }`}
@@ -734,7 +746,7 @@ export function GoogleDriveSyncCard({
                     <span
                       aria-hidden
                       className={`h-4 w-4 rounded-full transition-transform ${
-                        session.drive.autoSync
+                        drive.autoSync
                           ? 'translate-x-5 bg-green'
                           : 'translate-x-0 bg-inv-muted'
                       }`}
@@ -813,7 +825,7 @@ export function GoogleDriveSyncCard({
         >
           <p className="font-medium">{displayedError.message}</p>
           <div className="mt-2.5 flex flex-wrap items-center gap-2">
-            {displayedError.canRetry && session?.authenticated && session.drive.enabled ? (
+            {displayedError.canRetry && session?.authenticated && drive.enabled ? (
               <button
                 type="button"
                 disabled={busyAction !== null}

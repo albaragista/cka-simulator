@@ -458,7 +458,10 @@ export function App() {
     authSession,
     previewRequested,
   });
-  const canFetchPersonal = canFetchPersonalWorkspaceData(accessMode);
+  const canFetchPersonal =
+    canFetchPersonalWorkspaceData(accessMode) &&
+    !authLoading &&
+    authSession?.authenticated === true;
   const canStartLiveLab = canLaunchLiveLab(accessMode);
 
   useEffect(() => {
@@ -610,28 +613,38 @@ export function App() {
 
   // The exercise ladder feeds the "Exercise by sequence" section; history feeds
   // both that section's completion badges and the History section.
+  const handlePersonalRequestError = useCallback((cause: unknown) => {
+    if (!isUnauthorizedApiError(cause)) return;
+    setAuthRequired(true);
+    setAuthSession((previous) =>
+      previous ? { ...previous, authenticated: false, user: null } : previous,
+    );
+    clearSessionViewState();
+    forgetAttempt();
+  }, [clearSessionViewState]);
+
   const refreshHistory = useCallback(() => {
     listHistory()
       .then(setHistory)
-      .catch(() => undefined);
-  }, []);
+      .catch(handlePersonalRequestError);
+  }, [handlePersonalRequestError]);
 
   // SPEC 3: attendance days are derived from graded attempts, so they refresh
   // alongside history.
   const refreshAttendance = useCallback(() => {
     getAttendance()
       .then((res) => setAttendance(res.days))
-      .catch(() => undefined)
+      .catch(handlePersonalRequestError)
       .finally(() => setAttendanceLoading(false));
-  }, []);
+  }, [handlePersonalRequestError]);
 
   // SPEC 4: study paths refresh when the profile changes (auto-pick may shift).
   const refreshStudyPaths = useCallback(() => {
     listStudyPaths()
       .then(setStudyPaths)
-      .catch(() => undefined)
+      .catch(handlePersonalRequestError)
       .finally(() => setStudyPathsLoading(false));
-  }, []);
+  }, [handlePersonalRequestError]);
 
   /**
    * After a graded attempt: refresh badges/history/attendance, and SPEC 4 — if a
@@ -691,19 +704,23 @@ export function App() {
         active = false;
       };
     }
+    // Personal learner endpoints require a settled authenticated session. This
+    // also covers local/anonymous boot, where the UI remains usable without a
+    // Google session but must not probe protected history or study APIs.
+    if (!canFetchPersonal) return;
     refreshHistory();
     refreshAttendance();
     // SPEC 4: load study data on mount (profile + progress + paths).
     getStudyProfile()
       .then((res) => { if (active) setStudyProfile(res.profile); })
-      .catch(() => undefined);
+      .catch(handlePersonalRequestError);
     getStudyProgress()
       .then((res) => { if (active) setStudyProgress(res.progress); })
-      .catch(() => undefined);
+      .catch(handlePersonalRequestError);
     return () => {
       active = false;
     };
-  }, [lockscreenUnlocked, accessMode, refreshHistory, refreshAttendance, refreshStudyPaths]);
+  }, [lockscreenUnlocked, accessMode, canFetchPersonal, refreshHistory, refreshAttendance, refreshStudyPaths, handlePersonalRequestError]);
 
   // Restore an in-flight attempt (exam or lab) across a reload once unlocked.
   useEffect(() => {
