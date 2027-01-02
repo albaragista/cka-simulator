@@ -289,6 +289,13 @@ export function App() {
   const [sessionsRefreshToken, setSessionsRefreshToken] = useState(0);
   const [resourceCapacityError, setResourceCapacityError] = useState(false);
   const [pendingPrepare, setPendingPrepare] = useState<{ kind: 'path' | 'standalone'; start: () => void } | null>(null);
+  const [preparationFailure, setPreparationFailure] = useState<{
+    kind: 'path' | 'standalone';
+    exerciseNumber?: number;
+    planPath?: number[];
+    initialLab?: number;
+    message: string;
+  } | null>(null);
 
   // A slow restore must never clobber an attempt the user started manually.
   const startedRef = useRef(false);
@@ -800,6 +807,7 @@ export function App() {
     setError(null);
     setResourceCapacityError(false);
     setPracticeBanner(null);
+    setPreparationFailure(null);
     try {
       const created = await createSession({ exerciseNumber });
       setLabPrepPhase('hydrating');
@@ -810,6 +818,18 @@ export function App() {
       setLabPrepPhase('ready');
     } catch (cause) {
       handleSessionStartError(cause);
+      if (
+        !isResourceCapacityReachedError(cause) &&
+        !isLabAccessPendingApprovalError(cause) &&
+        !isAccountBannedError(cause) &&
+        !isLockscreenRequiredError(cause)
+      ) {
+        setPreparationFailure({
+          kind: 'standalone',
+          exerciseNumber,
+          message: 'Lab preparation failed. Check your connection and retry.',
+        });
+      }
     } finally {
       setStartingLab(null);
       setLabPrepPhase('provisioning');
@@ -836,6 +856,7 @@ export function App() {
     setError(null);
     setResourceCapacityError(false);
     setPracticeBanner(null);
+    setPreparationFailure(null);
     try {
       const created = await createSession({
         planPath,
@@ -849,6 +870,19 @@ export function App() {
       setLabPrepPhase('ready');
     } catch (cause) {
       handleSessionStartError(cause);
+      if (
+        !isResourceCapacityReachedError(cause) &&
+        !isLabAccessPendingApprovalError(cause) &&
+        !isAccountBannedError(cause) &&
+        !isLockscreenRequiredError(cause)
+      ) {
+        setPreparationFailure({
+          kind: 'path',
+          planPath: [...planPath],
+          initialLab,
+          message: 'Learning Path preparation failed. Check your connection and retry.',
+        });
+      }
     } finally {
       setStartingPlanPath(false);
       setLabPrepPhase('provisioning');
@@ -1345,6 +1379,42 @@ export function App() {
           <div className="mt-3 flex justify-end gap-2">
             <button type="button" onClick={() => setPendingPrepare(null)} className="rounded border border-ink-line px-3 py-1.5 text-xs text-inv-muted">Cancel</button>
             <button type="button" onClick={() => { const next = pendingPrepare.start; setPendingPrepare(null); next(); }} className="rounded border border-green/50 bg-green/15 px-3 py-1.5 text-xs font-semibold text-green">Continue to prepare</button>
+          </div>
+        </aside>
+      ) : null}
+      {preparationFailure ? (
+        <aside
+          role="alertdialog"
+          aria-label="Lab preparation failed"
+          data-testid="lab-preparation-error"
+          className="fixed inset-x-3 bottom-3 z-50 mx-auto max-w-xl rounded-lg border border-critical/50 bg-ink-2 p-4 shadow-2xl sm:inset-x-auto sm:right-5"
+        >
+          <h2 className="text-sm font-semibold text-inv">Preparation could not finish</h2>
+          <p className="mt-1 text-[12.5px] leading-5 text-critical">{preparationFailure.message}</p>
+          <div className="mt-3 flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setPreparationFailure(null)}
+              className="min-h-[44px] rounded border border-ink-line px-3 py-1.5 text-xs text-inv-muted"
+            >
+              Dismiss
+            </button>
+            <button
+              type="button"
+              data-testid="lab-preparation-retry"
+              onClick={() => {
+                const failure = preparationFailure;
+                setPreparationFailure(null);
+                if (failure.kind === 'path' && failure.planPath) {
+                  void beginPlanPath(failure.planPath, failure.initialLab);
+                } else if (failure.exerciseNumber != null) {
+                  void beginLab(failure.exerciseNumber);
+                }
+              }}
+              className="min-h-[44px] rounded border border-green/50 bg-green/15 px-3 py-1.5 text-xs font-semibold text-green"
+            >
+              Retry preparation
+            </button>
           </div>
         </aside>
       ) : null}
