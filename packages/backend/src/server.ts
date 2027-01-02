@@ -25,7 +25,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 
 import { WebSocketServer, type WebSocket } from 'ws';
 
-import { REPO_ROOT, type ContentBundle } from './content.ts';
+import { REPO_ROOT, resolveExerciseNumber, type ContentBundle } from './content.ts';
 import { DOMAIN_IDS, layoutStudyPath, pickBestPath, type Exercise, type LearnerProfile, type StudyPath } from '@cka/content';
 import { examStatus, revealQuestion, submitExam, type SubmitReason } from './exam.ts';
 import { gradeCheckSet, runSingleCheck, commandOf, describeExpectation } from './grader/engine.ts';
@@ -1003,6 +1003,7 @@ function parseLabPayload(raw: unknown, partial: boolean): import('./store.ts').U
 }
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
+  const canonicalExerciseNumber = (number: number): number => resolveExerciseNumber(number, deps.content.aliases);
   const effectiveAuthEnv = deps.authEnv ?? process.env;
   assertValidPreviewAuthBypassConfig(effectiveAuthEnv, {
     boundaryEnvironment: deps.productionBoundary?.environment,
@@ -2251,7 +2252,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.get<{ Params: { id: string; number: string } }>('/api/sessions/:id/labs/:number/progress', async (request) => {
     const store = scopedOrLocalStore(request);
     if (!store) return { note: '', elapsedMs: 0 };
-    const number = Number(request.params.number);
+    const number = canonicalExerciseNumber(Number(request.params.number));
     const timerKey = `lab:${request.params.id}:${number}`;
     const noteKey = `lab-note:${number}`;
     const legacy = store.getLearnerState<{ note?: string }>(timerKey);
@@ -3422,7 +3423,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const planPath =
         !exam && Array.isArray(body.planPath)
           ? body.planPath
-            .map((n) => Number(n))
+            .map((n) => canonicalExerciseNumber(Number(n)))
             .filter((n) => Number.isInteger(n) && deps.content.byNumber.has(n))
           : undefined;
 
@@ -3449,8 +3450,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           }
         }
         const initialLab =
-          body.exerciseNumber !== undefined && deps.content.byNumber.has(Number(body.exerciseNumber))
-            ? Number(body.exerciseNumber)
+          body.exerciseNumber !== undefined && deps.content.byNumber.has(canonicalExerciseNumber(Number(body.exerciseNumber)))
+            ? canonicalExerciseNumber(Number(body.exerciseNumber))
             : planPath[0];
         let session: Session;
         try {
@@ -3470,7 +3471,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       // exam; the lab panel resumes it on reload via `exerciseNumber`.
       let exerciseNumber: number | undefined;
       if (!exam && body.exerciseNumber !== undefined) {
-        const number = Number(body.exerciseNumber);
+        const number = canonicalExerciseNumber(Number(body.exerciseNumber));
         if (!deps.content.byNumber.get(number)) {
           return reply.code(404).send({ error: `exercise ${body.exerciseNumber} not found` });
         }
@@ -3548,7 +3549,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
 
       if (q.exerciseNumber !== undefined && q.exerciseNumber !== '') {
-        const ex = Number(q.exerciseNumber);
+        const ex = canonicalExerciseNumber(Number(q.exerciseNumber));
         if (!Number.isInteger(ex)) return { sessions: [] };
         filter.exerciseNumber = ex;
       }
@@ -3622,7 +3623,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     '/api/sessions/:id',
     async (request, reply) => {
       if (!enforceLabAccess(request, reply)) return reply;
-      const exerciseNumber = Number(request.body?.exerciseNumber);
+      const exerciseNumber = canonicalExerciseNumber(Number(request.body?.exerciseNumber));
       if (!Number.isInteger(exerciseNumber) || exerciseNumber <= 0) {
         return reply.code(400).send({ error: 'exerciseNumber must be a positive integer' });
       }
@@ -3961,7 +3962,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const session = deps.sessions.get(request.params.id);
       if (!session) return reply.code(404).send({ error: 'session not found' });
 
-      const number = Number(request.body?.exerciseNumber);
+      const number = canonicalExerciseNumber(Number(request.body?.exerciseNumber));
       const exercise = effectiveExercise(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
 
@@ -3991,7 +3992,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         }
       }
 
-      const number = Number(request.body?.exerciseNumber);
+      const number = canonicalExerciseNumber(Number(request.body?.exerciseNumber));
       const exercise = effectiveExercise(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
 
@@ -4048,7 +4049,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       tasks = examTaskChecks(questionNumber);
       if (!tasks) return reply.code(404).send({ error: `exam question ${questionNumber} not found` });
     } else {
-      const number = Number(request.body?.exerciseNumber);
+      const number = canonicalExerciseNumber(Number(request.body?.exerciseNumber));
       const exercise = effectiveExercise(number);
       if (!exercise) return reply.code(404).send({ error: `exercise ${number} not found` });
       tasks = labTaskChecks(exercise);
