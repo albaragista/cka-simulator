@@ -389,7 +389,10 @@ test('GET /api/exercises exposes effective grading contracts for all labs', asyn
       taskCheckDetails: Array<Record<string, unknown>>;
     }>;
     assert.equal(labs.length, content.exercises.length);
-    assert.equal(labs.length, 34);
+    assert.deepEqual(labs.map((lab) => lab.number), [
+      ...Array.from({ length: 25 }, (_, index) => index + 1),
+      ...Array.from({ length: 8 }, (_, index) => index + 27),
+    ]);
 
     for (const lab of labs) {
       assert.ok(Array.isArray(lab.actionableChecks), `lab ${lab.number} actionableChecks`);
@@ -432,12 +435,15 @@ test('GET /api/exercises exposes effective grading contracts for all labs', asyn
       assert.ok(lab.actionableChecks.length > 0);
       assert.ok(lab.commandValidations.length > 0);
     }
-    for (const number of [26, 27]) {
+    for (const number of [9, 18, 27, 30, 31]) {
       const lab = byNumber.get(number)!;
       assert.equal(lab.grading.status, 'unsupported');
       assert.deepEqual(lab.actionableChecks, []);
       assert.deepEqual(lab.commandValidations, []);
+      assert.deepEqual(lab.taskChecks, []);
+      assert.deepEqual(lab.taskCheckDetails, []);
     }
+    assert.equal(byNumber.has(26), false, 'legacy Lab 26 must not create a duplicate API entry');
   } finally {
     await app.close();
   }
